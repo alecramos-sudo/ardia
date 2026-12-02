@@ -174,6 +174,43 @@ fn a_group_holding_groups_moves_with_its_tabs_nesting_and_split() {
 }
 
 #[test]
+fn tabs_moved_together_keep_a_split_that_lies_wholly_among_them() {
+    let mut w = World::new();
+    let win = w.open();
+    let a = w.open_tab(&win, "https://a.test/");
+    let b = w.open_tab(&win, "https://b.test/");
+    let c = w.open_tab(&win, "https://c.test/");
+    let d = w.open_tab(&win, "https://d.test/");
+    w.act(Action::SplitTabs {
+        tabs: vec![b.clone(), c.clone()],
+        orientation: Orientation::Horizontal,
+    });
+    w.act(Action::SplitTabs {
+        tabs: vec![a.clone(), d.clone()],
+        orientation: Orientation::Vertical,
+    });
+    let work = work_profile(&mut w);
+    w.act(Action::MoveTabsToProfile {
+        tabs: vec![a.clone(), b.clone(), c.clone()],
+        profile: work.clone(),
+        before: None,
+        background: true,
+    });
+    for t in [&a, &b, &c] {
+        assert_eq!(w.state.tabs[t].profile_id, work);
+    }
+    let kept = w.state.split_of(b.as_str()).expect("the split moves whole");
+    assert_eq!(kept.tab_ids(), vec![b.clone(), c.clone()]);
+    assert_eq!(kept.orientation, Orientation::Horizontal);
+    assert_eq!(kept.window_id, win);
+    assert!(
+        w.state.split_of(a.as_str()).is_none() && w.state.split_of(d.as_str()).is_none(),
+        "a split only partly moved comes apart"
+    );
+    check_invariants(&w.state);
+}
+
+#[test]
 fn dropping_a_tab_on_an_unvisited_profile_brings_back_its_parked_pins() {
     let mut w = World::new();
     let work = work_profile(&mut w);

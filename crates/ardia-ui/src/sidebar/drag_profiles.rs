@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ardia_state::{Action, ProfileId, TabId, WindowId};
+use ardia_state::{Action, GroupId, ProfileId, TabId, WindowId};
 use gpui::{App, Bounds, Pixels, Point, Window};
 
 use crate::host::UiHost;
@@ -28,12 +28,18 @@ pub struct DotAim {
     pub hold_started: bool,
 }
 
+pub const DOT_DROP_SCALE: f32 = 1.35;
+
 pub fn carries_profile(s: &DragState) -> bool {
-    s.dragging.is_some()
-        && s.lifted
-        && s.home.is_some()
-        && s.kind != Some(DragKind::Group)
-        && !drag::drags_split(s)
+    s.dragging.is_some() && s.lifted && s.home.is_some()
+}
+
+fn pages_profiles(s: &DragState) -> bool {
+    carries_profile(s) && s.kind != Some(DragKind::Group) && !drag::drags_split(s)
+}
+
+fn dragged_group(s: &DragState) -> Option<&GroupId> {
+    s.group.as_ref().filter(|_| s.kind == Some(DragKind::Group))
 }
 
 pub fn aim_dot(s: &mut DragState, profile: &ProfileId, shown: &ProfileId, inside: bool) -> DotAim {
@@ -49,7 +55,7 @@ pub fn aim_dot(s: &mut DragState, profile: &ProfileId, shown: &ProfileId, inside
     let mut hold_started = false;
     if inside {
         s.over_profile = Some(profile.clone());
-        if profile != shown && !mine(hold_before.as_ref()) {
+        if profile != shown && pages_profiles(s) && !mine(hold_before.as_ref()) {
             s.profile_hold = Some((profile.clone(), Instant::now()));
             hold_started = true;
         }
@@ -93,17 +99,35 @@ pub fn drop_messages(s: &DragState, tab: &TabId, profile: &ProfileId) -> Vec<Msg
     {
         return Vec::new();
     }
+    if let Some(group) = dragged_group(s) {
+        return vec![
+            Msg::Store(Action::MoveGroupToProfile {
+                group: group.clone(),
+                profile: profile.clone(),
+                background: false,
+            }),
+            Msg::Count("profile_dot_group_moves"),
+        ];
+    }
+    let split = drag::split_row_id(tab).is_some();
     let tabs = match &s.folder {
         Some((_, members)) if !members.is_empty() => members.as_ref().clone(),
-        _ if s.moving.contains(tab) => s.moving.to_vec(),
+        _ if split || s.moving.contains(tab) => s.moving.to_vec(),
         _ => vec![tab.clone()],
     };
-    vec![Msg::Store(Action::MoveTabsToProfile {
+    if tabs.is_empty() {
+        return Vec::new();
+    }
+    let mut messages = vec![Msg::Store(Action::MoveTabsToProfile {
         tabs,
         profile: profile.clone(),
         before: None,
         background: false,
-    })]
+    })];
+    if split {
+        messages.push(Msg::Count("profile_dot_split_moves"));
+    }
+    messages
 }
 
 impl DotTarget {
@@ -211,12 +235,29 @@ mod tests {
     }
 
     #[test]
-    fn a_group_or_an_unlifted_press_never_reaches_the_dots() {
+    fn a_group_aims_at_the_dots_without_paging_and_an_unlifted_press_never_reaches_them() {
         let b = ProfileId::new("b");
         let a = ProfileId::new("a");
         let mut group = dragging("a");
         group.kind = Some(DragKind::Group);
-        assert!(!aim_dot(&mut group, &b, &a, true).changed);
+        group.group = Some(GroupId::new("g"));
+        let aim = aim_dot(&mut group, &b, &a, true);
+        assert!(aim.changed && !aim.hold_started);
+        assert!(group.profile_hold.is_none());
+        match drop_messages(&group, &TabId::new("t"), &b).as_slice() {
+            [
+                Msg::Store(Action::MoveGroupToProfile {
+                    group: moved,
+                    profile,
+                    background: false,
+                }),
+                Msg::Count("profile_dot_group_moves"),
+            ] => {
+                assert_eq!(moved, &GroupId::new("g"));
+                assert_eq!(profile, &b);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
         let mut pressed = dragging("a");
         pressed.lifted = false;
         assert!(!aim_dot(&mut pressed, &b, &a, true).changed);
@@ -279,6 +320,27 @@ mod tests {
         ));
         match drop_messages(&s, &tab, &b).as_slice() {
             [Msg::Store(Action::MoveTabsToProfile { tabs, .. })] => assert_eq!(tabs.len(), 2),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn letting_a_split_row_go_on_another_profiles_dot_moves_its_panes_without_paging() {
+        let mut s = dragging("a");
+        let b = ProfileId::new("b");
+        let row = drag::split_row_key("s1");
+        s.dragging = Some(row.clone());
+        s.moving = std::rc::Rc::new(vec![TabId::new("l"), TabId::new("r")]);
+        let aim = aim_dot(&mut s, &b, &ProfileId::new("a"), true);
+        assert!(aim.changed && !aim.hold_started);
+        match drop_messages(&s, &row, &b).as_slice() {
+            [
+                Msg::Store(Action::MoveTabsToProfile { tabs, profile, .. }),
+                Msg::Count("profile_dot_split_moves"),
+            ] => {
+                assert_eq!(tabs, &vec![TabId::new("l"), TabId::new("r")]);
+                assert_eq!(profile, &b);
+            }
             other => panic!("unexpected {other:?}"),
         }
     }

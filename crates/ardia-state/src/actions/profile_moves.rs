@@ -12,11 +12,15 @@ impl Tx<'_> {
             return Err(ActionError::Invalid("no such profile"));
         }
         self.show_parked_pins_for(tabs, profile);
+        let kept_splits = self.splits_within(tabs);
         let mut last = None;
         for id in tabs {
             if self.move_tab_into_profile(id, profile, before) {
                 last = Some(id.clone());
             }
+        }
+        for view in &kept_splits {
+            self.restore_splits(std::slice::from_ref(view), &view.window_id);
         }
         if let Some(last) = &last {
             self.out.tab = Some(last.clone());
@@ -133,14 +137,7 @@ impl Tx<'_> {
                 .iter()
                 .filter_map(|id| self.s.groups.get(id).cloned()),
         );
-        let members: HashSet<&TabId> = g.tab_ids.iter().collect();
-        let kept_splits: Vec<Arc<SplitView>> = self
-            .s
-            .splits
-            .values()
-            .filter(|v| v.tab_ids().iter().all(|t| members.contains(t)))
-            .cloned()
-            .collect();
+        let kept_splits = self.splits_within(&g.tab_ids);
         for id in &g.tab_ids {
             self.move_tab_into_profile(id, profile, None);
         }
@@ -234,6 +231,16 @@ impl Tx<'_> {
             self.switch_to(&last);
         }
         Ok(())
+    }
+
+    fn splits_within(&self, tabs: &[TabId]) -> Vec<Arc<SplitView>> {
+        let members: HashSet<&TabId> = tabs.iter().collect();
+        self.s
+            .splits
+            .values()
+            .filter(|v| v.tab_ids().iter().all(|t| members.contains(t)))
+            .cloned()
+            .collect()
     }
 
     fn restore_splits(&mut self, kept: &[Arc<SplitView>], window: &WindowId) {

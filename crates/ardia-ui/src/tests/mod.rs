@@ -66,6 +66,7 @@ mod pinned_folder_open;
 mod pinned_group_fold;
 mod plugin_settings;
 mod popover_motion;
+mod profile_dot_drops;
 mod profile_drop_tip;
 mod profile_swipe;
 mod profile_wheel;

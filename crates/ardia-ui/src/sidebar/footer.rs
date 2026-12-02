@@ -483,7 +483,14 @@ fn dots(c: &Chrome, side_room: f32, position: f32) -> AnyElement {
         } else {
             levels.idle
         };
-        let opacity = levels.at(index as f32 - position, rest);
+        let drop_target = tab_dragging
+            && *id != c.window.profile_id
+            && crate::sidebar::drag::with_drag(&key, |s| s.over_profile.as_ref() == Some(id));
+        let opacity = if drop_target {
+            levels.selected
+        } else {
+            levels.at(index as f32 - position, rest)
+        };
         let cell = switcher_cell(icon.is_some());
         let name = SharedString::from(profile.name.clone());
         let lifted = reorder.as_ref().is_some_and(|r| r.started && r.id == *id);
@@ -498,9 +505,6 @@ fn dots(c: &Chrome, side_room: f32, position: f32) -> AnyElement {
             host: std::sync::Arc::clone(c.host),
         };
         let dot_drop = dot_target.clone();
-        let drop_target = tab_dragging
-            && *id != c.window.profile_id
-            && crate::sidebar::drag::with_drag(&key, |s| s.over_profile.as_ref() == Some(id));
         let show_tip = drop_target
             || (is_hovered && !reordering && !tab_dragging && pressed.as_ref() != Some(id));
         let (tip_key, tip_delay) = if drop_target {
@@ -611,6 +615,9 @@ fn dots(c: &Chrome, side_room: f32, position: f32) -> AnyElement {
                         .debug_selector(|| "profile-dot-mark".into())
                         .when(pressed_here, |this| {
                             this.scale(crate::primitives::tokens::press_scale::ICON)
+                        })
+                        .when(drop_target, |this| {
+                            this.scale(crate::sidebar::drag_profiles::DOT_DROP_SCALE)
                         })
                         .child(mark(c.host.as_ref(), icon.as_deref(), p.mark, opacity)),
                 )

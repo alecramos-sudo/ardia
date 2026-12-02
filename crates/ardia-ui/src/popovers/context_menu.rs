@@ -1099,6 +1099,10 @@ fn item_row(ctx: &MenuCtx, item: &MenuItem, depth: usize) -> impl IntoElement {
     });
     div()
         .id(SharedString::from(format!("menu-item-wrap:{}", item.key)))
+        .debug_selector({
+            let key = item.key.clone();
+            move || format!("menu-item:{key}")
+        })
         .relative()
         .on_hover(hover_closes(ctx, depth))
         .child(row)
@@ -1147,6 +1151,10 @@ fn submenu_row(ctx: &MenuCtx, sub: &Submenu, depth: usize) -> impl IntoElement {
     });
     div()
         .id(SharedString::from(format!("menu-sub-wrap:{}", sub.key)))
+        .debug_selector({
+            let key = sub.key.clone();
+            move || format!("menu-sub:{key}")
+        })
         .relative()
         .on_hover(move |hovered, _, cx| {
             if *hovered && enabled {
