@@ -79,6 +79,11 @@ fn in_pinned_container(state: &BrowserState, groups: &Groups, tab: &TabId) -> bo
         .is_some_and(|t| t.pin.is_some() || crate::groups::in_pinned_group(groups, tab.as_str()))
 }
 
+fn open_in_pinned_container(state: &BrowserState, groups: &Groups, tab: &TabId) -> bool {
+    in_pinned_container(state, groups, tab)
+        && state.tabs.get(tab).is_some_and(|t| !t.page.is_asleep())
+}
+
 fn newly_shown(next: &BrowserState, prev: &BrowserState) -> Vec<TabId> {
     let mut out: Vec<TabId> = Vec::new();
     if !Arc::ptr_eq(&next.windows, &prev.windows) {
@@ -136,12 +141,12 @@ pub fn settle_shown_tabs(next: &BrowserState, prev: &BrowserState) -> Option<Gro
         let below = groups::descendants(&next.groups, group.id.as_str());
         without_shown(&mut groups, &below);
     }
-    for group in &toggled {
-        if let Some(active) = active_of(next, group)
-            && group.collapsed
-            && group.tab_ids.contains(&active)
-        {
-            with_shown_tab(&mut groups, &active);
+    for group in toggled.iter().filter(|g| g.collapsed) {
+        let active = active_of(next, group);
+        for tab in &group.tab_ids {
+            if Some(tab) == active.as_ref() || open_in_pinned_container(next, &groups, tab) {
+                with_shown_tab(&mut groups, tab);
+            }
         }
     }
     let ids: Vec<GroupId> = groups.keys().cloned().collect();
@@ -168,9 +173,9 @@ pub fn settle_shown_tabs(next: &BrowserState, prev: &BrowserState) -> Option<Gro
             .filter(|tab| {
                 group.tab_ids.contains(tab)
                     && !moved_hidden(tab)
-                    && !(Some(*tab) != active.as_ref()
-                        && in_pinned_container(next, &groups, tab)
-                        && next.tabs.get(*tab).is_some_and(|t| t.page.is_asleep()))
+                    && (Some(*tab) == active.as_ref()
+                        || !in_pinned_container(next, &groups, tab)
+                        || open_in_pinned_container(next, &groups, tab))
             })
             .cloned()
             .collect();
@@ -267,5 +272,109 @@ mod tests {
         );
         state.apply(collapse(false), 5, &ids).expect("expand");
         assert_eq!(state.groups[&group].shown_tab_ids, None);
+    }
+
+    #[test]
+    fn collapsing_a_pinned_group_keeps_every_open_tab_shown_but_not_sleeping_ones() {
+        let ids = IdGen::with_launch("shown-pinned");
+        let mut state = BrowserState::from_session(SessionData::fresh(LoadOptions::default()), 0);
+        let window = state
+            .apply(
+                Action::OpenWindow {
+                    kind: WindowKind::Main,
+                    profile: None,
+                    url: Some("https://outside.example".into()),
+                    frame: None,
+                },
+                1,
+                &ids,
+            )
+            .expect("window")
+            .window
+            .expect("a window");
+        let outside = state.windows[&window].tab_ids[0].clone();
+        let mut at = 2;
+        let mut open = |state: &mut BrowserState, url: &str| {
+            at += 1;
+            state
+                .apply(
+                    Action::NewTab {
+                        window: window.clone(),
+                        tab: NewTab {
+                            url: Some(url.into()),
+                            ..NewTab::default()
+                        },
+                    },
+                    at,
+                    &ids,
+                )
+                .expect("tab")
+                .tab
+                .expect("a tab")
+        };
+        let first = open(&mut state, "https://first.example");
+        let second = open(&mut state, "https://second.example");
+        let sleeping = open(&mut state, "https://sleeping.example");
+        let unpinned = open(&mut state, "https://unpinned.example");
+        let other = open(&mut state, "https://other.example");
+        let mut act = |state: &mut BrowserState, action: Action| {
+            at += 1;
+            state.apply(action, at, &ids).expect("applies");
+        };
+        act(
+            &mut state,
+            Action::GroupTabs {
+                tabs: vec![first.clone(), second.clone(), sleeping.clone()],
+                name: "Pinned".into(),
+                pinned: true,
+            },
+        );
+        act(
+            &mut state,
+            Action::GroupTabs {
+                tabs: vec![unpinned, other],
+                name: "Plain".into(),
+                pinned: false,
+            },
+        );
+        let named = |state: &BrowserState, name: &str| {
+            state
+                .groups
+                .values()
+                .find(|g| g.name == name)
+                .map(|g| g.id.clone())
+                .expect("the group")
+        };
+        let pinned = named(&state, "Pinned");
+        let plain = named(&state, "Plain");
+        assert!(state.groups[&pinned].pinned);
+        act(
+            &mut state,
+            Action::SleepTabs {
+                tabs: vec![sleeping],
+            },
+        );
+        act(&mut state, Action::ActivateTab { tab: outside });
+        let collapse = |group: &GroupId, collapsed| Action::UpdateGroup {
+            group: group.clone(),
+            patch: GroupPatch {
+                collapsed: Some(collapsed),
+                ..GroupPatch::default()
+            },
+        };
+        act(&mut state, collapse(&pinned, true));
+        act(&mut state, collapse(&plain, true));
+        assert_eq!(
+            state.groups[&pinned].shown_tab_ids.as_deref(),
+            Some(&[first.clone(), second.clone()][..])
+        );
+        assert_eq!(state.groups[&plain].shown_tab_ids, None);
+        act(&mut state, Action::SleepTabs { tabs: vec![first] });
+        assert_eq!(
+            state.groups[&pinned].shown_tab_ids.as_deref(),
+            Some(std::slice::from_ref(&second))
+        );
+        act(&mut state, collapse(&pinned, false));
+        assert_eq!(state.groups[&pinned].shown_tab_ids, None);
     }
 }

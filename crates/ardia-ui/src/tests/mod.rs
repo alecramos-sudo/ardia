@@ -63,6 +63,7 @@ mod pin_drag;
 mod pinned_close;
 mod pinned_folder_drag;
 mod pinned_folder_open;
+mod pinned_group_fold;
 mod plugin_settings;
 mod popover_motion;
 mod profile_swipe;
