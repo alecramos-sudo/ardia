@@ -38,6 +38,7 @@ fn the_tab_menu_matches_the_old_sections(cx: &mut TestAppContext) {
         [
             "Copy Link",
             "Duplicate",
+            "Open in Incognito",
             "Open in Split View",
             "Mute Tab",
             "-",

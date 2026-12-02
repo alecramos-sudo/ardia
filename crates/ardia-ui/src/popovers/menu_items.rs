@@ -343,6 +343,7 @@ pub const TAB_SYMBOLS: &[(&str, &str)] = &[
     ("copy", "link"),
     ("copyMd", "link"),
     ("duplicate", "plus.square.on.square"),
+    ("openInIncognito", "eyeglasses"),
     ("unsplit", "rectangle.split.2x1.slash"),
     ("split", "rectangle.split.2x1"),
     ("backToPin", "arrow.uturn.backward"),
@@ -1071,6 +1072,9 @@ pub fn tab_menu_full(
             }))
             .entry(),
     );
+    if !f.incognito {
+        quick.push(open_in_incognito(tab));
+    }
     quick.extend(split_items(state, tab, &f));
     quick.extend(mute_items(state, tab));
     quick.extend(pip_entries(tab, extras.pip_open));
@@ -1714,6 +1718,16 @@ pub fn profile_switch_items(state: &BrowserState, window: &BrowserWindow) -> Vec
         .collect()
 }
 
+pub const OPEN_IN_INCOGNITO: &str = "openInIncognito";
+
+fn open_in_incognito(tab: &Tab) -> MenuEntry {
+    MenuItem::new(OPEN_IN_INCOGNITO, "Open in Incognito")
+        .icon(Icon::Incognito)
+        .enabled(ardia_state::shopify_preview::is_web_page(&tab.url))
+        .msg(Msg::OpenInIncognito(tab.id.clone()))
+        .entry()
+}
+
 pub fn little_profile_menu(state: &BrowserState, window: &BrowserWindow) -> Vec<MenuEntry> {
     if window.kind != WindowKind::LittleArdia {
         return Vec::new();
@@ -1751,6 +1765,11 @@ pub fn little_profile_menu(state: &BrowserState, window: &BrowserWindow) -> Vec<
             }
             .entry()
         })
+        .chain(
+            state
+                .active_tab(window.id.as_str())
+                .map(|tab| open_in_incognito(tab)),
+        )
         .collect();
     let switch_to = profiles
         .iter()

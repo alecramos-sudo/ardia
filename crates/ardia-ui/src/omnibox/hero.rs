@@ -91,6 +91,18 @@ impl BrowserWindowView {
         ardia_state::store::now_ms()
     }
 
+    pub(crate) fn note_panel_privacy(&mut self) {
+        self.panel.incognito = self
+            .state
+            .window(self.window_id.as_str())
+            .is_some_and(|w| w.kind == WindowKind::Incognito);
+        self.panel.client_sites = if self.panel.incognito {
+            self.host.client_sites()
+        } else {
+            std::sync::Arc::default()
+        };
+    }
+
     pub(crate) fn sync_hero(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let shown = hero_shown(&self.state, self.window_id.as_str());
         if self.panel.is_hero() && (shown.is_none() || shown != self.panel.hero_tab) {
@@ -102,13 +114,14 @@ impl BrowserWindowView {
         if self.panel.is_open() || self.rename_input.read(cx).is_focused(window) {
             return;
         }
-        self.panel.incognito = self
-            .state
-            .window(self.window_id.as_str())
-            .is_some_and(|w| w.kind == WindowKind::Incognito);
+        self.note_panel_privacy();
         let style = field_style(&self.look, Variant::Hero);
         let state = std::sync::Arc::clone(&self.state);
         self.panel.open_hero(&state, &tab, style, window, cx);
+        if self.panel.lists_client_sites() {
+            self.panel
+                .refresh(&state, &self.window_id, false, Self::now(), cx);
+        }
         let opened = ardia_telemetry::ids::now_ms();
         ardia_telemetry::journeys::bar_committed(tab.as_str(), opened);
         ardia_telemetry::journeys::bar_focused(tab.as_str(), opened);

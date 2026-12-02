@@ -1135,6 +1135,12 @@ pub trait UiHost: Send + Sync + 'static {
         Vec::new()
     }
 
+    fn client_sites(&self) -> Arc<Vec<ardia_state::client_sites::ClientSiteGroup>> {
+        Arc::default()
+    }
+
+    fn open_in_incognito(&self, _tab: TabId) {}
+
     fn live_connect(
         &self,
         request: crate::settings::automations::LiveConnect,

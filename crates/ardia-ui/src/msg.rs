@@ -53,6 +53,7 @@ pub enum Msg {
     Store(Action),
     Stores(Vec<Action>),
     SleepFromMenu(Vec<TabId>),
+    OpenInIncognito(TabId),
     SwitchToTab(TabId),
     SplitEmpty {
         tab: TabId,
@@ -282,6 +283,7 @@ impl Msg {
                 }
             }
             Msg::SleepFromMenu(tabs) => host.sleep_tabs_from_menu(tabs),
+            Msg::OpenInIncognito(tab) => host.open_in_incognito(tab),
             Msg::SwitchToTab(tab) => crate::switch_tab::switch_to_tab(host, tab),
             Msg::Navigate { tab, input } => match window {
                 Some(window) => host.navigate(window.clone(), tab, input),

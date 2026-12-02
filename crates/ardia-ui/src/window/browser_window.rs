@@ -1695,9 +1695,7 @@ impl BrowserWindowView {
         }
         let style = crate::omnibox::view::field_style(&self.look, variant);
         let state = Arc::clone(&self.state);
-        self.panel.incognito = state
-            .window(self.window_id.as_str())
-            .is_some_and(|w| w.kind == ardia_state::windows::WindowKind::Incognito);
+        self.note_panel_privacy();
         self.panel.prepare_variant(
             &state,
             variant,
@@ -1718,7 +1716,7 @@ impl BrowserWindowView {
                     &self.window_id,
                 ));
         }
-        if self.panel.idle() {
+        if self.panel.idle() || self.panel.lists_client_sites() {
             self.panel.refresh(
                 &state,
                 &self.window_id,

@@ -1271,6 +1271,17 @@
    ]
   },
   {
+   "id": "gpui-evaluate-result:shopifyPreviewTheme",
+   "source": "main-world",
+   "guard": "Open in Incognito reads window.Shopify.theme with a one-second deadline; read_rendered_theme takes only an object with a 1-20 digit id and a non-empty role, a role of main or any other answer opens the plain URL, and the tab's URL must be unchanged when the answer arrives. Only preview_theme_id=<digits> is ever added to the URL",
+   "checks": [
+    "crates/ardia-state/src/shopify_preview.rs#read_rendered_theme",
+    "crates/ardia-state/src/shopify_preview.rs#incognito_url",
+    "crates/ardia-app/src/incognito_opens.rs#hostile_probe_answers_never_reach_the_opened_url"
+   ],
+   "detected": false
+  },
+  {
    "id": "gpui-renderer-result:pageHeaderDrag",
    "source": "page",
    "guard": "The Chromium renderer returns a typed boolean after native DOM listener and shadow tree checks. The Objective-C bridge decodes a boolean. The shell revalidates the original document, tab, view and frame after the renderer reply and requires native left-mouse travel before moving.",

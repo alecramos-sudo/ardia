@@ -4411,6 +4411,14 @@ impl UiHost for AppCoordinator {
         self.recent_link_apps()
     }
 
+    fn client_sites(&self) -> Arc<Vec<ardia_state::client_sites::ClientSiteGroup>> {
+        self.client_site_groups()
+    }
+
+    fn open_in_incognito(&self, tab: TabId) {
+        self.open_page_in_incognito(tab);
+    }
+
     fn live_connect(
         &self,
         request: ardia_ui::settings::automations::LiveConnect,

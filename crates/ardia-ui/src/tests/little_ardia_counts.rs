@@ -690,6 +690,7 @@ fn the_profile_menu_is_one_level_and_open_in_another_profile_moves_the_page_ther
         [
             "Open in Personal",
             "Open in Work",
+            "Open in Incognito",
             "---",
             "Switch This Window to Work",
             "---",
@@ -969,4 +970,29 @@ fn a_page_that_isnt_on_the_web_cant_be_shown_as_an_iphone(cx: &mut TestAppContex
             .any(|call| matches!(call, crate::mock::HostCall::AppCommand { command, .. } if command == "showAsIphone")),
         "the button is disabled on a file"
     );
+}
+
+#[gpui::test]
+fn open_in_incognito_in_the_profile_menu_asks_for_the_page_in_a_private_window(
+    cx: &mut TestAppContext,
+) {
+    let host = MockUiHost::fresh();
+    with_work_profile(&host);
+    let (handle, tab) = little_ardia(cx, &host, true);
+    let shown = pick_from_profile_menu(cx, handle, &host, "openInIncognito");
+    let item = shown
+        .iter()
+        .find(|item| item.id == "openInIncognito")
+        .expect("the item");
+    assert_eq!(item.title, "Open in Incognito");
+    assert!(item.enabled);
+    let asked: Vec<TabId> = host
+        .calls()
+        .into_iter()
+        .filter_map(|call| match call {
+            crate::mock::HostCall::OpenInIncognito(tab) => Some(tab),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(asked, vec![tab]);
 }

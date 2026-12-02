@@ -127,6 +127,11 @@ pub enum Action {
         window: WindowId,
         profile: ProfileId,
     },
+    OpenInIncognito {
+        tab: TabId,
+        url: String,
+        preview: crate::shopify_preview::PreviewKept,
+    },
     MarkLinkFromApp {
         window: WindowId,
         app: String,

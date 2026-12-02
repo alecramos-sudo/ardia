@@ -29,6 +29,7 @@ mod changes;
 mod closing;
 mod group_moves;
 mod group_ops;
+mod incognito_opens;
 mod library;
 mod little_routes;
 mod peek;
@@ -422,6 +423,9 @@ impl<'a> Tx<'a> {
             Action::PromoteLittleArdia { window } => self.promote_little_learning(&window),
             Action::OpenLittleArdiaInProfile { window, profile } => {
                 self.open_little_in_profile(&window, &profile)
+            }
+            Action::OpenInIncognito { tab, url, preview } => {
+                self.open_in_incognito(&tab, url, preview)
             }
             Action::MarkLinkFromApp { window, app } => self.mark_link_from_app(&window, app),
             Action::SetSiteAlwaysOpens { site, profile, on } => {

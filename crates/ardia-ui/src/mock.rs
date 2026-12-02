@@ -47,6 +47,7 @@ pub fn zoom_after(current: f64, direction: i32) -> f64 {
 #[derive(Clone, Debug, PartialEq)]
 pub enum HostCall {
     RaiseWindow(WindowId),
+    OpenInIncognito(TabId),
     WakeOnHover(TabId),
     Live(ardia_state::live::LiveCommand),
     Settings(crate::settings::data::SettingsCall),
@@ -329,6 +330,7 @@ struct Recorded {
     suggestion_asks: Vec<SuggestionAsk>,
     downloads: Option<crate::host::DownloadSettings>,
     live_pointer: Option<gpui::Point<gpui::Pixels>>,
+    client_sites: Arc<Vec<ardia_state::client_sites::ClientSiteGroup>>,
     #[cfg(test)]
     scrolled_down: std::collections::HashSet<TabId>,
 }
@@ -383,6 +385,10 @@ impl MockUiHost {
     pub fn scroll_toolbar_down(&self, tab: &TabId) {
         self.recorded.lock().scrolled_down.insert(tab.clone());
         self.signal.emit(HostTopics::PAGE);
+    }
+
+    pub fn set_client_sites(&self, groups: Vec<ardia_state::client_sites::ClientSiteGroup>) {
+        self.recorded.lock().client_sites = Arc::new(groups);
     }
 
     pub fn set_live_pointer(&self, at: Option<gpui::Point<gpui::Pixels>>) {
@@ -1436,6 +1442,14 @@ impl UiHost for MockUiHost {
             tab: tab_id,
             extension: extension_id,
         });
+    }
+
+    fn client_sites(&self) -> Arc<Vec<ardia_state::client_sites::ClientSiteGroup>> {
+        Arc::clone(&self.recorded.lock().client_sites)
+    }
+
+    fn open_in_incognito(&self, tab: TabId) {
+        self.record(HostCall::OpenInIncognito(tab));
     }
 
     fn open_little_ardia_in_main(&self, window_id: WindowId) {

@@ -1,4 +1,5 @@
 pub mod chosen;
+pub mod client_rows;
 pub mod frame;
 pub mod hero;
 pub mod key_loss;
@@ -168,6 +169,7 @@ pub struct CommandPanel {
     pub add_menu: Option<Point<Pixels>>,
     pub hero_tab: Option<TabId>,
     pub incognito: bool,
+    pub client_sites: Arc<Vec<ardia_state::client_sites::ClientSiteGroup>>,
     pub extensions: Vec<ExtensionCandidate>,
     pub providers: Vec<ActiveProvider>,
     pub keyword_scopes: bool,
@@ -393,6 +395,7 @@ impl CommandPanel {
             add_menu: None,
             hero_tab: None,
             incognito: false,
+            client_sites: Arc::default(),
             extensions: Vec::new(),
             providers: Vec::new(),
             keyword_scopes: true,
@@ -449,6 +452,19 @@ impl CommandPanel {
 
     pub fn previewing(&self) -> bool {
         self.selected_index() > 0 && !self.idle()
+    }
+
+    fn bar_text(&self) -> client_rows::BarText<'_> {
+        client_rows::BarText {
+            typed: &self.typed,
+            edited: self.edited,
+            scoped: self.scope.is_some(),
+            idle: self.idle(),
+        }
+    }
+
+    pub fn lists_client_sites(&self) -> bool {
+        client_rows::lists_client_sites(&self.client_sites, &self.bar_text())
     }
 
     pub fn idle(&self) -> bool {
@@ -724,6 +740,7 @@ impl CommandPanel {
         } else {
             self.suggest(state, window, prevent_inline, now, index)
         };
+        let result = client_rows::with_client_sites(&self.client_sites, result, &self.bar_text());
         let engines = state.search_engines();
         let hosts = Self::known_hosts(state, window, index);
         let keywords = keyword_providers(&self.providers);
@@ -1170,6 +1187,12 @@ impl CommandPanel {
     ) -> Outcome {
         self.add_menu = None;
         let chosen = index.and_then(|at| self.result.items.get(at)).cloned();
+        if chosen
+            .as_ref()
+            .is_some_and(ardia_state::client_sites::is_client_site_row)
+        {
+            ardia_telemetry::counts::count("client_site_picks");
+        }
         if chosen.is_some() || self.scope.is_none() {
             let via = chosen.as_ref().and_then(|s| self.result.via_of(s));
             chosen::track_suggestion_chosen(chosen.as_ref(), via);
