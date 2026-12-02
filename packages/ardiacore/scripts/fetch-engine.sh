@@ -74,16 +74,9 @@ if [ -f "$adopted/.complete" ] && [ -f "$adopted/adopted" ] && [ "$("$match_scri
   exit 0
 fi
 
-remote_table=""
 lookup() {
-  local line
   [ -n "$1" ] || return 0
-  line=$(awk -v t="$1" '$1 == t { print; exit }' "$table" 2>/dev/null || true)
-  if [ -z "$line" ] && [ "$offline" = 0 ]; then
-    [ -n "$remote_table" ] || remote_table=$(curl -fsL --retry 2 --max-time 30 "https://raw.githubusercontent.com/$repo/main/packages/ardiacore/prebuilt-engines.tsv" || echo "#")
-    line=$(awk -v t="$1" '$1 == t { print; exit }' <<<"$remote_table")
-  fi
-  echo "$line"
+  awk -v t="$1" '$1 == t { print; exit }' "$table" 2>/dev/null || true
 }
 release_tag() {
   case "$1" in engine-*) echo "$1" ;; *) echo "v$1" ;; esac

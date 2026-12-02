@@ -87,7 +87,7 @@ echo "quick-gate: $version (candidate) against $control_version (control) in $ou
 bench=(node "$here/native-bench.mjs" --port "$port" --quick --template-cache "$out/templates")
 labels=(--label candidate --control-label control)
 code=12
-"${bench[@]}" --adhoc --only prepare --app "$cand_app" --control "$ctrl_app" "${labels[@]}" --out "$out/prep" > "$out/prep.log" 2>&1 ||
+"${bench[@]}" --only prepare --app "$cand_app" --control "$ctrl_app" "${labels[@]}" --out "$out/prep" > "$out/prep.log" 2>&1 ||
   die "the prepare failed ($out/prep.log)"
 rounds=()
 for r in 1 2; do

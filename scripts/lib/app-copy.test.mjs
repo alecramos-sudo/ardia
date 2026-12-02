@@ -4,7 +4,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { identityFromCodesign, prepareApp, untouchedCopy } from "./app-copy.mjs";
+import { INJECTION_ENTITLEMENTS, identityFromCodesign, isTestCopy, prepareApp, signTestCopy, untouchedCopy } from "./app-copy.mjs";
 
 const macTest = (name, fn) => test(name, { skip: process.platform !== "darwin" && "codesign is macOS only" }, fn);
 
@@ -77,6 +77,31 @@ macTest("the injection entitlements still force a re-sign", () => {
   const { dir, app, own } = fakeApp();
   const copy = prepareApp(app, join(dir, "out"), { bundle: own, entitlements: ["com.apple.security.cs.disable-library-validation"] });
   assert.match(execFileSync("codesign", ["-d", "--entitlements", "-", "--xml", copy], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }), /disable-library-validation/);
+});
+
+macTest("a changed copy is an ad hoc test copy with its own bundle id and name, never the source's identity", () => {
+  const { dir, app, own } = fakeApp();
+  const copy = prepareApp(app, join(dir, "out"), { bundle: own, entitlements: INJECTION_ENTITLEMENTS });
+  const info = (key) => execFileSync("plutil", ["-extract", key, "raw", "-o", "-", join(copy, "Contents/Info.plist")], { encoding: "utf8" }).trim();
+  assert.equal(info("CFBundleIdentifier"), "dev.ardia.fake.testcopy");
+  assert.match(info("CFBundleName"), / Test Copy$/);
+  assert.equal(isTestCopy(copy), true);
+  assert.equal(isTestCopy(app), false);
+  execFileSync("codesign", ["--verify", "--strict", copy]);
+});
+
+macTest("a test copy is deleted when the process that made it exits, unless it was kept", () => {
+  const { dir, app, own } = fakeApp();
+  const make = (out, keep) =>
+    execFileSync(process.execPath, ["--input-type=module", "-e", `import { prepareApp } from ${JSON.stringify(join(import.meta.dirname, "app-copy.mjs"))}; prepareApp(${JSON.stringify(app)}, ${JSON.stringify(out)}, { bundle: ${JSON.stringify(own)}, entitlements: ["com.apple.security.cs.disable-library-validation"], keep: ${keep} });`], { stdio: "ignore" });
+  make(join(dir, "gone"), false);
+  assert.equal(existsSync(join(dir, "gone")), false);
+  make(join(dir, "kept"), true);
+  assert.equal(existsSync(join(dir, "kept/Ardia.app")), true);
+});
+
+macTest("a test copy refuses an app in /Applications", () => {
+  assert.throws(() => signTestCopy("/Applications/Safari.app", "<plist><dict></dict></plist>"), /installed in \/Applications/);
 });
 
 test("untouchedCopy: only an unchanged release bundle without missing entitlements skips the re-sign", () => {

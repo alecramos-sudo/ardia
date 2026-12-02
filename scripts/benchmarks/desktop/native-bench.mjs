@@ -199,7 +199,6 @@ const { values: opt } = parseArgs({
     quick: { type: "boolean" },
     "quick-settle": { type: "string", default: "15" },
     "quick-idle": { type: "string", default: "20" },
-    adhoc: { type: "boolean" },
     "video-file": { type: "string" },
     "energy-idle": { type: "string", default: "60" },
     "energy-video": { type: "string", default: "30" },
@@ -462,7 +461,7 @@ class Cdp {
 }
 
 function prepareBenchApp(app, out, bundle) {
-  const copy = prepareApp(app, out, { bundle, entitlements: INJECTION_ENTITLEMENTS, adhoc: !!opt.adhoc });
+  const copy = prepareApp(app, out, { bundle, entitlements: INJECTION_ENTITLEMENTS, keep: only.size === 1 && only.has("prepare") });
   writeFileSync(join(out, "prepared.json"), JSON.stringify({ app, bundle, source: appIdentity(app), date: new Date().toISOString() }));
   return copy;
 }

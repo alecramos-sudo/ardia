@@ -245,7 +245,8 @@ scripts/benchmarks/desktop/quick-gate.sh <Ardia.app|.dmg|.zip> [--previous <v>] 
 ```
 
 `quick-gate.sh` downloads the previous nightly's DMG (`--previous` names one; `--control` takes any app instead),
-makes ad-hoc signed bench copies of both (scratch launches use Chromium's mock keychain, so nothing reads the login
+makes ad-hoc signed bench copies of both (test copies: `<bundle id>.testcopy`, a name ending in "Test Copy", never
+the source's signing identity, and deleted when the run exits unless `--only prepare` keeps them; `scripts/lib/app-copy.mjs`) (scratch launches use Chromium's mock keychain, so nothing reads the login
 keychain and it runs over ssh), seeds both templates with two profiles, then runs two rounds of
 `native-bench --quick` under the perflab lock and reads them with `gate-verdict.mjs --quick`. A quick round is, per
 side, interleaved: 4 launches, then one instance that settles 15 s, idles 20 s at 1 tab, opens 9 tabs, switches 8
