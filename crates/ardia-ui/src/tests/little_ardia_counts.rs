@@ -463,3 +463,350 @@ fn clicking_calc_and_command_rows_in_little_ardias_dropdown_uses_panel_outcomes(
         "clicking a command row does not navigate"
     );
 }
+
+fn pinch_gesture(
+    visual: &mut gpui::VisualTestContext,
+    steps: &[(gpui::TouchPhase, f32)],
+) -> Vec<bool> {
+    let size = visual.update(|window, _| window.viewport_size());
+    let at = gpui::point(size.width / 2., size.height / 2.);
+    let mut heard_by_page = Vec::new();
+    for (phase, delta) in steps {
+        let result = visual.update(|window, cx| {
+            window.dispatch_event(
+                gpui::PlatformInput::Pinch(gpui::PinchEvent {
+                    position: at,
+                    delta: *delta,
+                    modifiers: gpui::Modifiers::none(),
+                    phase: *phase,
+                    ..Default::default()
+                }),
+                cx,
+            )
+        });
+        heard_by_page.push(result.propagate);
+        visual.run_until_parked();
+    }
+    heard_by_page
+}
+
+const SPREAD_THEN_PINCH_IN: &[(gpui::TouchPhase, f32)] = &[
+    (gpui::TouchPhase::Started, 0.0),
+    (gpui::TouchPhase::Moved, 0.2),
+    (gpui::TouchPhase::Moved, 0.2),
+    (gpui::TouchPhase::Moved, -0.4),
+    (gpui::TouchPhase::Moved, -0.35),
+    (gpui::TouchPhase::Ended, 0.0),
+];
+
+const PINCH_IN: &[(gpui::TouchPhase, f32)] = &[
+    (gpui::TouchPhase::Started, 0.0),
+    (gpui::TouchPhase::Moved, -0.15),
+    (gpui::TouchPhase::Moved, -0.15),
+    (gpui::TouchPhase::Ended, 0.0),
+];
+
+fn closed(host: &MockUiHost, window: &ardia_state::WindowId) -> bool {
+    host.calls()
+        .contains(&crate::mock::HostCall::CloseWindow(window.clone()))
+}
+
+#[gpui::test]
+fn a_spread_zooms_the_page_and_never_opens_the_main_window(cx: &mut TestAppContext) {
+    let sharing = sharing_on("little-pinch-spread");
+    let host = MockUiHost::fresh();
+    let (handle, _) = little_ardia(cx, &host, true);
+    let little = handle
+        .update(cx, |view, _, _| view.window_id().clone())
+        .expect("open");
+    let _ = ardia_telemetry::counts::take(sharing.on.as_ref());
+    let mut visual = gpui::VisualTestContext::from_window(handle.into(), cx);
+    let heard = pinch_gesture(
+        &mut visual,
+        &[
+            (gpui::TouchPhase::Started, 0.0),
+            (gpui::TouchPhase::Moved, 0.2),
+            (gpui::TouchPhase::Moved, 0.2),
+            (gpui::TouchPhase::Ended, 0.0),
+        ],
+    );
+    assert!(
+        heard.iter().all(|heard| *heard),
+        "the page hears the whole spread: {heard:?}"
+    );
+    assert!(
+        !host
+            .calls()
+            .contains(&crate::mock::HostCall::LittleToMain(little.clone())),
+        "a spread no longer opens Little Ardia in the main window"
+    );
+    assert!(!closed(&host, &little));
+    let field = taken(&sharing);
+    assert_eq!(field("little_ardia_pinch_page_zooms"), 1);
+    assert_eq!(field("little_ardia_pinch_opens"), 0);
+    assert_eq!(field("little_ardia_pinch_closes"), 0);
+}
+
+#[gpui::test]
+fn a_pinch_in_from_normal_zoom_closes_the_window(cx: &mut TestAppContext) {
+    let sharing = sharing_on("little-pinch-close");
+    let host = MockUiHost::fresh();
+    let (handle, _) = little_ardia(cx, &host, true);
+    let little = handle
+        .update(cx, |view, _, _| view.window_id().clone())
+        .expect("open");
+    let _ = ardia_telemetry::counts::take(sharing.on.as_ref());
+    let mut visual = gpui::VisualTestContext::from_window(handle.into(), cx);
+    pinch_gesture(&mut visual, PINCH_IN);
+    assert!(closed(&host, &little), "a pinch in from 100% closes");
+    let field = taken(&sharing);
+    assert_eq!(field("little_ardia_pinch_closes"), 1);
+    assert_eq!(field("little_ardia_pinch_page_zooms"), 0);
+}
+
+#[gpui::test]
+fn a_pinch_in_on_a_zoomed_page_zooms_it_back_and_keeps_the_window(cx: &mut TestAppContext) {
+    let sharing = sharing_on("little-pinch-zoomed");
+    let host = MockUiHost::fresh();
+    let (handle, tab) = little_ardia(cx, &host, true);
+    let little = handle
+        .update(cx, |view, _, _| view.window_id().clone())
+        .expect("open");
+    host.set_page_pinch_scale(tab, 1.6);
+    let _ = ardia_telemetry::counts::take(sharing.on.as_ref());
+    let mut visual = gpui::VisualTestContext::from_window(handle.into(), cx);
+    let heard = pinch_gesture(&mut visual, PINCH_IN);
+    assert!(heard.iter().all(|heard| *heard), "{heard:?}");
+    assert!(
+        !closed(&host, &little),
+        "the page owns a pinch that starts zoomed in"
+    );
+    let field = taken(&sharing);
+    assert_eq!(field("little_ardia_pinch_page_zooms"), 1);
+    assert_eq!(field("little_ardia_pinch_closes"), 0);
+}
+
+#[gpui::test]
+fn a_gesture_that_spreads_first_never_closes_with_or_without_reduce_motion(
+    cx: &mut TestAppContext,
+) {
+    for reduce in [false, true] {
+        let sharing = sharing_on(if reduce {
+            "little-pinch-spread-reduced"
+        } else {
+            "little-pinch-spread-back"
+        });
+        cx.update(|cx| cx.set_reduce_motion(reduce));
+        let host = MockUiHost::fresh();
+        let (handle, _) = little_ardia(cx, &host, true);
+        let little = handle
+            .update(cx, |view, _, _| view.window_id().clone())
+            .expect("open");
+        let _ = ardia_telemetry::counts::take(sharing.on.as_ref());
+        let mut visual = gpui::VisualTestContext::from_window(handle.into(), cx);
+        pinch_gesture(&mut visual, SPREAD_THEN_PINCH_IN);
+        assert!(
+            !closed(&host, &little),
+            "reduce {reduce}: once a gesture spreads, the page owns all of it"
+        );
+        assert_eq!(taken(&sharing)("little_ardia_pinch_page_zooms"), 1);
+        pinch_gesture(&mut visual, PINCH_IN);
+        assert!(
+            closed(&host, &little),
+            "reduce {reduce}: a new pinch in from 100% still closes"
+        );
+        drop(sharing);
+    }
+    cx.update(|cx| cx.set_reduce_motion(false));
+}
+
+fn with_work_profile(host: &MockUiHost) -> ardia_state::ProfileId {
+    host.dispatch(Action::CreateProfile {
+        name: "Work".into(),
+        color: None,
+        icon: None,
+    });
+    host.store()
+        .snapshot()
+        .profile_order
+        .last()
+        .cloned()
+        .expect("a second profile")
+}
+
+fn pick_from_profile_menu(
+    cx: &mut TestAppContext,
+    handle: WindowHandle<LittleArdiaWindowView>,
+    host: &MockUiHost,
+    pick: &str,
+) -> Vec<crate::host::NativeMenuItem> {
+    let before = host.calls().len();
+    host.set_menu_pick(Some(Some(pick.to_owned())));
+    let mut visual = gpui::VisualTestContext::from_window(handle.into(), cx);
+    visual.run_until_parked();
+    let button = visual
+        .debug_bounds("little-profile")
+        .expect("the profile button shows with two profiles");
+    visual.simulate_click(button.center(), gpui::Modifiers::none());
+    visual.run_until_parked();
+    host.calls()
+        .into_iter()
+        .skip(before)
+        .find_map(|call| match call {
+            crate::mock::HostCall::ShowMenu(items) => Some(items),
+            _ => None,
+        })
+        .expect("the profile menu")
+}
+
+fn lines(items: &[crate::host::NativeMenuItem]) -> Vec<String> {
+    items
+        .iter()
+        .map(|item| {
+            if item.separator {
+                "---".to_owned()
+            } else if item.checked {
+                format!("{} \u{2713}", item.title)
+            } else {
+                item.title.clone()
+            }
+        })
+        .collect()
+}
+
+#[gpui::test]
+fn the_profile_menu_is_one_level_and_open_in_another_profile_moves_the_page_there(
+    cx: &mut TestAppContext,
+) {
+    let host = MockUiHost::fresh();
+    let work = with_work_profile(&host);
+    let (handle, tab) = little_ardia(cx, &host, true);
+    let little = handle
+        .update(cx, |view, _, _| view.window_id().clone())
+        .expect("open");
+    let shown = pick_from_profile_menu(cx, handle, &host, &format!("open-in:{work}"));
+    assert_eq!(
+        lines(&shown),
+        [
+            "Open in Personal",
+            "Open in Work",
+            "---",
+            "Switch This Window to Work",
+            "---",
+            "Always Open news.example in Personal",
+        ]
+    );
+    assert!(
+        shown
+            .iter()
+            .all(|item| item.children.is_empty() && !item.alternate)
+    );
+    assert_eq!(
+        shown[0].key, "o",
+        "Open in this window's profile keeps \u{2318}O"
+    );
+    let state = host.store().snapshot();
+    assert!(
+        state.window(little.as_str()).is_none(),
+        "Little Ardia closes"
+    );
+    assert!(state.tab(tab.as_str()).is_none());
+    let opened = state
+        .tabs
+        .values()
+        .find(|t| t.url == "https://news.example/story")
+        .expect("the page opened as a tab");
+    assert_eq!(opened.profile_id, work);
+    let target = state.window(opened.window_id.as_str()).expect("its window");
+    assert_eq!(target.kind, WindowKind::Main);
+    assert_eq!(target.profile_id, work);
+    assert_eq!(state.focus_order.first(), Some(&opened.window_id));
+    assert!(
+        !state
+            .closed
+            .tabs
+            .iter()
+            .any(|c| c.tab.url == "https://news.example/story"),
+        "the page isn't left in Recently Closed"
+    );
+}
+
+#[gpui::test]
+fn always_open_in_the_profile_menu_adds_and_removes_a_little_ardia_rule(cx: &mut TestAppContext) {
+    let host = MockUiHost::fresh();
+    with_work_profile(&host);
+    let (handle, _) = little_ardia(cx, &host, true);
+    let rules = |host: &MockUiHost| {
+        host.store()
+            .snapshot()
+            .air_traffic
+            .rules
+            .iter()
+            .map(|r| (r.when.clone(), r.target.profile_id.clone(), r.target.open))
+            .collect::<Vec<_>>()
+    };
+    pick_from_profile_menu(cx, handle, &host, "always-open");
+    assert_eq!(
+        rules(&host),
+        [(
+            ardia_state::air_traffic::LinkCondition::Site("news.example".into()),
+            Some(ardia_state::ProfileId::default_profile()),
+            ardia_state::air_traffic::OpenAs::LittleArdia,
+        )]
+    );
+    let shown = pick_from_profile_menu(cx, handle, &host, "always-open");
+    assert_eq!(
+        lines(&shown).last().map(String::as_str),
+        Some("Always Open news.example in Personal \u{2713}")
+    );
+    assert!(rules(&host).is_empty(), "picking it again turns it off");
+}
+
+#[gpui::test]
+fn the_learned_route_toasts_undo_button_puts_the_old_rules_back(cx: &mut TestAppContext) {
+    let browser = crate::tests::support::Browser::open(cx);
+    let personal = ardia_state::ProfileId::default_profile();
+    browser.act(
+        cx,
+        Action::SetSiteAlwaysOpens {
+            site: "news.example".into(),
+            profile: personal,
+            on: true,
+        },
+    );
+    let always = browser.state().air_traffic.rules.clone();
+    for _ in 0..2 {
+        let little = browser
+            .host
+            .open_window(WindowKind::LittleArdia, Some("https://news.example/story"))
+            .expect("a little window");
+        browser.act(
+            cx,
+            Action::MarkLinkFromApp {
+                window: little.clone(),
+                app: "com.tinyspeck.slackmacgap".into(),
+            },
+        );
+        browser.act(cx, Action::PromoteLittleArdia { window: little });
+    }
+    let state = browser.state();
+    assert_eq!(state.air_traffic.rules.len(), 1);
+    assert_eq!(
+        state.air_traffic.rules[0].target.open,
+        ardia_state::air_traffic::OpenAs::Tab,
+        "the second send to Personal learned a tab rule"
+    );
+    let toast = state
+        .window(browser.window.as_str())
+        .and_then(|w| w.chrome.toasts.back().cloned())
+        .expect("the toast shows in the window the page went to");
+    assert_eq!(toast.message, "Links to news.example now open in Personal");
+    browser.redraw(cx);
+    browser.click(cx, "toast-action");
+    cx.run_until_parked();
+    assert_eq!(
+        browser.state().air_traffic.rules,
+        always,
+        "Undo restores the Always Open rule"
+    );
+}

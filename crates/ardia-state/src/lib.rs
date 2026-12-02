@@ -22,6 +22,7 @@ pub mod history;
 pub mod ids;
 pub mod import;
 pub mod json;
+pub mod link_habits;
 pub mod link_routing;
 pub mod live;
 pub mod migration;

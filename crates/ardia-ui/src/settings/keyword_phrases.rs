@@ -1588,6 +1588,19 @@ pub const PHRASES: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "automations.learnLinkRoutes",
+        &[
+            "air traffic control",
+            "atc",
+            "learn",
+            "smart routing",
+            "automatic rules",
+            "little ardia",
+            "open in profile",
+            "habits",
+        ],
+    ),
+    (
         "automations.testLink",
         &[
             "air traffic control",

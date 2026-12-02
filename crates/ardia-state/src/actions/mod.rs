@@ -30,6 +30,7 @@ mod closing;
 mod group_moves;
 mod group_ops;
 mod library;
+mod little_routes;
 mod peek;
 mod pin_homes;
 mod pin_mirror;
@@ -53,6 +54,7 @@ use changes::push_unique;
 pub(crate) use changes::settle_cast_popovers;
 pub use changes::{ChangeSet, Topics};
 pub use group_moves::can_move_group;
+pub use little_routes::{LEARNED_ROUTE_SYMBOL, UNDO_LEARNED_ROUTE};
 pub use pin_homes::{away_from_home, keeps_last_page, reopens_at_pinned_url, same_address};
 pub(crate) use window_ops::parked_tab_snapshot;
 
@@ -417,7 +419,15 @@ impl<'a> Tx<'a> {
                 Ok(())
             }
             Action::SwitchProfile { window, profile } => self.switch_profile(&window, &profile),
-            Action::PromoteLittleArdia { window } => self.promote_little(&window).map(|_| ()),
+            Action::PromoteLittleArdia { window } => self.promote_little_learning(&window),
+            Action::OpenLittleArdiaInProfile { window, profile } => {
+                self.open_little_in_profile(&window, &profile)
+            }
+            Action::MarkLinkFromApp { window, app } => self.mark_link_from_app(&window, app),
+            Action::SetSiteAlwaysOpens { site, profile, on } => {
+                self.set_site_always_opens(&site, &profile, on)
+            }
+            Action::UndoLearnedRoute { rule } => self.undo_learned_route(&rule),
             Action::NewTab { window, tab } => self.new_tab(&window, tab).map(|_| ()),
             Action::ActivateTab { tab } => {
                 self.require_tab(&tab)?;

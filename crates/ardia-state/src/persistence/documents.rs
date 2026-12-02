@@ -3,6 +3,7 @@ use crate::bookmarks::{BookmarkNode, BookmarkTree};
 use crate::closed::ParkedPins;
 use crate::downloads::{Download, DownloadList};
 use crate::json::{self, Fields};
+use crate::link_habits::{self, LinkHabits};
 use crate::model::Millis;
 use crate::omnibox::bangs::Bangs;
 use crate::omnibox::typed_redirects::{self, TypedRedirects};
@@ -162,6 +163,27 @@ pub fn save_air_traffic(dir: &DataDir, config: &AirTrafficConfig) -> Result<bool
         "version",
         air_traffic::VERSION,
         config.to_value(),
+    )
+}
+
+pub fn load_link_habits(dir: &DataDir) -> LinkHabits {
+    usable(read_versioned(
+        dir,
+        link_habits::DOCUMENT,
+        "version",
+        link_habits::VERSION,
+    ))
+    .map(|doc| LinkHabits::from_value(&Value::Object(doc)))
+    .unwrap_or_default()
+}
+
+pub fn save_link_habits(dir: &DataDir, habits: &LinkHabits) -> Result<bool, PersistError> {
+    write_versioned(
+        dir,
+        link_habits::DOCUMENT,
+        "version",
+        link_habits::VERSION,
+        habits.to_value(),
     )
 }
 

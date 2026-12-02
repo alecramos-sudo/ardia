@@ -169,6 +169,18 @@ pub fn site_host(input: &str) -> Option<String> {
     Some(host)
 }
 
+pub fn page_site(url: &str) -> Option<String> {
+    let page = url::Url::parse(url.trim()).ok()?;
+    if !matches!(page.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = site_host(page.host_str()?)?;
+    Some(match host.strip_prefix("www.") {
+        Some(rest) if !rest.is_empty() => rest.to_owned(),
+        _ => host,
+    })
+}
+
 fn link_text(text: &str) -> String {
     let lower = text.trim().to_lowercase();
     let rest = match lower.find("://") {
@@ -714,6 +726,12 @@ impl LinkCondition {
 }
 
 impl Rule {
+    fn sends_site(&self, site: &str) -> bool {
+        self.enabled
+            && self.from.is_none()
+            && matches!(&self.when, LinkCondition::Site(host) if host == site)
+    }
+
     fn from_value(value: &Value) -> Option<Rule> {
         let fields = value.as_object()?;
         let id = fields.get("id")?.as_str().filter(|id| !id.is_empty())?;
@@ -862,6 +880,69 @@ impl AirTrafficConfig {
         let before = self.rules.len();
         self.rules.retain(|r| r.id != id);
         before != self.rules.len()
+    }
+
+    pub fn site_rule(&self, site: &str, profile: &ProfileId, open: OpenAs) -> Option<&Rule> {
+        self.rules.iter().find(|r| {
+            r.sends_site(site)
+                && r.target.profile_id.as_ref() == Some(profile)
+                && r.target.open == open
+        })
+    }
+
+    pub fn send_site(
+        &mut self,
+        id: RuleId,
+        site: &str,
+        profile: &ProfileId,
+        open: OpenAs,
+    ) -> Result<Vec<(usize, Rule)>, &'static str> {
+        if site_host(site).as_deref() != Some(site) {
+            return Err("site");
+        }
+        if self.rules.iter().any(|r| r.id == id) {
+            return Err("exists");
+        }
+        let replaced: Vec<(usize, Rule)> = self
+            .rules
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.sends_site(site))
+            .map(|(at, r)| (at, r.clone()))
+            .collect();
+        let kept = self.rules.len() - replaced.len();
+        if kept >= MAX_RULES {
+            return Err("full");
+        }
+        let at = replaced.first().map_or(kept, |(at, _)| *at);
+        self.rules.retain(|r| !r.sends_site(site));
+        self.rules.insert(
+            at,
+            Rule {
+                id,
+                enabled: true,
+                from: None,
+                when: LinkCondition::Site(site.to_owned()),
+                target: Target {
+                    profile_id: Some(profile.clone()),
+                    open,
+                    group_key: None,
+                },
+            },
+        );
+        Ok(replaced)
+    }
+
+    pub fn put_back(&mut self, id: &str, replaced: &[(usize, Rule)]) -> bool {
+        if !self.remove(id) {
+            return false;
+        }
+        for (at, rule) in replaced {
+            if self.rules.len() < MAX_RULES && !self.rules.iter().any(|r| r.id == rule.id) {
+                self.rules.insert((*at).min(self.rules.len()), rule.clone());
+            }
+        }
+        true
     }
 }
 
@@ -1108,5 +1189,99 @@ mod tests {
         assert!(contains.matches(
             "https://id.atlassian.com/login/authorize?continue=https%3A%2F%2Fcompany.atlassian.net%2F%57iki%2Fspaces"
         ));
+    }
+
+    #[test]
+    fn page_sites_are_web_hosts_without_www() {
+        assert_eq!(
+            page_site("https://www.GitHub.com/a/b?c"),
+            Some("github.com".into())
+        );
+        assert_eq!(
+            page_site("http://gist.github.com/"),
+            Some("gist.github.com".into())
+        );
+        assert_eq!(page_site("file:///Users/me/a.html"), None);
+        assert_eq!(page_site("ardia://settings"), None);
+        assert_eq!(page_site("not a url"), None);
+    }
+
+    #[test]
+    fn sending_a_site_replaces_its_plain_rules_in_place_and_put_back_restores_them() {
+        let (work, home) = (ProfileId::new("work"), ProfileId::new("home"));
+        let mut config = AirTrafficConfig::from_value(&json!({"version": 2, "rules": [
+            {"id": "a", "enabled": true, "from": null, "when": {"kind": "any"}, "profileId": "home", "open": "tab"},
+            {"id": "b", "enabled": true, "from": null, "when": {"kind": "site", "host": "github.com"}, "profileId": "home", "open": "littleArdia"},
+            {"id": "c", "enabled": true, "from": {"bundleId": null, "name": "Slack"}, "when": {"kind": "site", "host": "github.com"}, "profileId": "home", "open": "tab"},
+            {"id": "d", "enabled": false, "from": null, "when": {"kind": "site", "host": "github.com"}, "profileId": "home", "open": "window"}
+        ]}));
+        let before = config.clone();
+        assert!(
+            config
+                .site_rule("github.com", &home, OpenAs::LittleArdia)
+                .is_some()
+        );
+        let replaced = config
+            .send_site(RuleId::new("n"), "github.com", &work, OpenAs::Tab)
+            .expect("sent");
+        assert_eq!(
+            replaced
+                .iter()
+                .map(|(at, r)| (*at, r.id.as_str()))
+                .collect::<Vec<_>>(),
+            [(1, "b")]
+        );
+        assert_eq!(
+            config
+                .rules
+                .iter()
+                .map(|r| r.id.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "n", "c", "d"],
+            "the new rule takes the old one's place; app and disabled rules stay"
+        );
+        assert!(config.site_rule("github.com", &work, OpenAs::Tab).is_some());
+        assert_eq!(
+            config.send_site(RuleId::new("n"), "linear.app", &work, OpenAs::Tab),
+            Err("exists")
+        );
+        assert_eq!(
+            config.send_site(RuleId::new("x"), "bad host", &work, OpenAs::Tab),
+            Err("site")
+        );
+        assert!(config.put_back("n", &replaced));
+        assert_eq!(config, before);
+        assert!(!config.put_back("n", &replaced), "an undo runs once");
+    }
+
+    #[test]
+    fn a_full_rule_list_takes_no_new_site() {
+        let mut config = AirTrafficConfig {
+            rules: (0..MAX_RULES)
+                .map(|i| Rule {
+                    id: RuleId::new(format!("r{i}")),
+                    enabled: true,
+                    from: None,
+                    when: LinkCondition::Site(format!("s{i}.example")),
+                    target: Target {
+                        profile_id: None,
+                        open: OpenAs::Tab,
+                        group_key: None,
+                    },
+                })
+                .collect(),
+            ..AirTrafficConfig::default()
+        };
+        let work = ProfileId::new("work");
+        assert_eq!(
+            config.send_site(RuleId::new("n"), "github.com", &work, OpenAs::Tab),
+            Err("full")
+        );
+        assert!(
+            config
+                .send_site(RuleId::new("n"), "s3.example", &work, OpenAs::Tab)
+                .is_ok(),
+            "replacing a site's own rule still fits"
+        );
     }
 }

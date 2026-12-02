@@ -100,6 +100,9 @@ pub trait UiHost: Send + Sync + 'static {
     fn resolve_autofill_prompt(&self, tab_id: TabId, prompt_id: i64, action: String);
     fn execute_extension_action(&self, tab_id: TabId, extension_id: String);
     fn open_little_ardia_in_main(&self, window_id: WindowId);
+    fn page_pinch_scale(&self, _tab_id: &TabId) -> f64 {
+        1.0
+    }
     fn open_utility_window(&self, kind: UtilityWindowKind);
     fn start_import(&self, source: String, profile_id: ProfileId);
     fn request_window_close(&self, window_id: WindowId);

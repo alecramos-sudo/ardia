@@ -178,6 +178,14 @@ fn rules_group(view: &SettingsWindowView) -> AnyElement {
                 ),
             )
             .render(view),
+        RowSpec::new("setting:automations.learnLinkRoutes")
+            .anchor("automations.learnLinkRoutes")
+            .title("Learn from where I send links")
+            .description(Some(
+                "Send a site from Little Ardia to the same profile twice, and its links open there.",
+            ))
+            .control(crate::settings::panes::setting_toggle(view, "learnLinkRoutes"))
+            .render(view),
     ];
     rows.extend(hooks.into_iter().map(|hook| {
         RowSpec::new(SharedString::from(format!("link-hook:{}", hook.name)))
@@ -454,7 +462,10 @@ pub fn blocks(view: &SettingsWindowView) -> Vec<Block> {
                 Some("Choose where links from other apps open."),
             ),
         ),
-        block(vec!["automations.linkRules"], rules_group(view)),
+        block(
+            vec!["automations.linkRules", "automations.learnLinkRoutes"],
+            rules_group(view),
+        ),
         block(
             vec!["automations.testLink"],
             div().mt(px(16.)).child(test_group(view)).into_any_element(),

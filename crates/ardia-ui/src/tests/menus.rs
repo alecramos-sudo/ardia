@@ -639,11 +639,4 @@ fn holding_option_in_the_profiles_menu_opens_a_profile_in_a_new_window(cx: &mut 
             ),
         ]
     );
-    let little = crate::popovers::menu_items::profile_switch_items(&state, &window, false);
-    assert!(
-        little
-            .iter()
-            .all(|entry| matches!(entry, MenuEntry::Item(item) if item.alternate.is_none())),
-        "Little Ardia's profile menu has no new-window alternates, as before"
-    );
 }

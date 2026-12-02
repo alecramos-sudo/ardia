@@ -79,6 +79,7 @@ struct Dirty {
     bookmarks: bool,
     air_traffic: bool,
     typed_redirects: bool,
+    link_habits: bool,
 }
 
 impl Dirty {
@@ -89,11 +90,17 @@ impl Dirty {
             bookmarks: changes.topics.intersects(Topics::BOOKMARKS),
             air_traffic: changes.topics.intersects(Topics::AIR_TRAFFIC),
             typed_redirects: changes.topics.intersects(Topics::TYPED_REDIRECTS),
+            link_habits: changes.topics.intersects(Topics::LINK_HABITS),
         }
     }
 
     fn any(self) -> bool {
-        self.session || self.downloads || self.bookmarks || self.air_traffic || self.typed_redirects
+        self.session
+            || self.downloads
+            || self.bookmarks
+            || self.air_traffic
+            || self.typed_redirects
+            || self.link_habits
     }
 
     fn union(self, other: Dirty) -> Dirty {
@@ -103,6 +110,7 @@ impl Dirty {
             bookmarks: self.bookmarks || other.bookmarks,
             air_traffic: self.air_traffic || other.air_traffic,
             typed_redirects: self.typed_redirects || other.typed_redirects,
+            link_habits: self.link_habits || other.link_habits,
         }
     }
 }
@@ -189,6 +197,7 @@ pub fn load_state(
     state.downloads = Arc::new(downloads);
     state.air_traffic = Arc::new(documents::load_air_traffic(dir));
     state.typed_redirects = Arc::new(documents::load_typed_redirects(dir));
+    state.link_habits = Arc::new(documents::load_link_habits(dir));
     state.bookmarks = Arc::new(
         documents::load_bookmarks(dir, now)
             .into_iter()
@@ -530,6 +539,7 @@ impl BrowserStore {
                 bookmarks: true,
                 air_traffic: true,
                 typed_redirects: true,
+                link_habits: true,
             },
             SAVE_DELAY,
         );
@@ -550,6 +560,7 @@ impl BrowserStore {
             && !dirty.bookmarks
             && !dirty.air_traffic
             && !dirty.typed_redirects
+            && !dirty.link_habits
         {
             COSMETIC_SAVE_DELAY
         } else {
@@ -889,6 +900,14 @@ fn save_dirty(
                 .map(|_| ())
                 .map_err(|e| format!("typed redirects: {e}")),
             &mut failed.typed_redirects,
+        );
+    }
+    if dirty.link_habits {
+        note(
+            documents::save_link_habits(dir, &state.link_habits)
+                .map(|_| ())
+                .map_err(|e| format!("link habits: {e}")),
+            &mut failed.link_habits,
         );
     }
     SaveOutcome {

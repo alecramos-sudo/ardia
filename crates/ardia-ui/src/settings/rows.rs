@@ -1015,6 +1015,9 @@ pub const ROWS: &[Row] = &[
     row("automations.linkRules", Automations, "Link routing", "Rules", Note)
         .explains("The first rule that matches a link decides where it opens.")
         .keys("arc air traffic control atc links from other apps route links open links in profile default browser work profile rule add rule tab group group link rules hooks hooks.json link.opening automation link hooks from hooks.json"),
+    row("automations.learnLinkRoutes", Automations, "Link routing", "Learn from where I send links", Toggle("learnLinkRoutes"))
+        .explains("Send a site from Little Ardia to the same profile twice, and its links open there.")
+        .keys("air traffic control atc learn smart routing automatic rules little ardia open in profile habits"),
     row("automations.testLink", Automations, "Link routing", "Test a link", Note)
         .explains("See where a link would open, without opening it.")
         .keys("air traffic control atc test preview check try a link"),

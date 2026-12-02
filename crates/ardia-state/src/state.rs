@@ -59,6 +59,7 @@ pub struct BrowserState {
     pub bookmarks: Arc<IndexMap<String, Arc<BookmarkTree>>>,
     pub typed_redirects: Arc<TypedRedirects>,
     pub air_traffic: Arc<AirTrafficConfig>,
+    pub link_habits: Arc<crate::link_habits::LinkHabits>,
     pub cleared: Arc<IndexMap<WindowId, ClearedTabs>>,
     pub private_site_mutes: Arc<IndexMap<WindowId, IndexMap<String, bool>>>,
     pub persisted: Arc<Persisted>,

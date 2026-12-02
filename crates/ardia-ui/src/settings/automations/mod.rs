@@ -314,6 +314,7 @@ pub const BLOCK_OF: &[(&str, usize)] = &[
     ("automations.confluence", 6),
     ("automations.gdrive", 6),
     ("automations.linkRules", 8),
+    ("automations.learnLinkRoutes", 8),
     ("automations.testLink", 9),
     ("automations.linkFallback", 10),
     ("automations.linkFallbackGroup", 10),
