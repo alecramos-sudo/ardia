@@ -1300,6 +1300,7 @@ mod tests {
             page_full_screen: false,
             has_sidebar: true,
             field_hidden: false,
+            extension_row: false,
         })
     }
 

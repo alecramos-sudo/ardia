@@ -222,7 +222,10 @@ pub fn sidebar_field_anchor(c: &Chrome) -> Option<UrlAnchor> {
     let shown = c.layout.sidebar.or(c.layout.peek)?;
     Some(UrlAnchor {
         left: shown.x + sidebar::INSET,
-        top: shown.y + c.layout.first_row_top - ARC_FIELD_GAP - ARC_FIELD_ROW,
+        top: shown.y + c.layout.first_row_top
+            - c.layout.extension_band
+            - ARC_FIELD_GAP
+            - ARC_FIELD_ROW,
         width: (shown.w - 2.0 * sidebar::INSET).max(0.0),
     })
 }

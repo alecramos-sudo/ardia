@@ -639,8 +639,7 @@ fn sidebar_site_controls_toggle_never_flickers_in_classic_or_glass(cx: &mut Test
         browser.new_tab(cx, "https://x.com/home");
         browser.redraw(cx);
 
-        let (_, btn_center) =
-            hover_field_and_find(&browser, cx, "arc-address", "field-site-trailing");
+        let (_, btn_center) = hover_field_and_find(&browser, cx, "arc-address", "field-site");
         let spec = FlickerSpec {
             name: if glass {
                 "sidebar site controls toggle (glass)"
@@ -651,15 +650,15 @@ fn sidebar_site_controls_toggle_never_flickers_in_classic_or_glass(cx: &mut Test
             watched_selectors: vec![
                 "url-trail-shown",
                 "field-copy",
-                "field-site-trailing",
-                "sidebar-field-extensions",
+                "field-site",
+                "sidebar-extension-row",
             ],
             expected_surface: if glass {
                 ExpectedSurface::Glass
             } else {
                 ExpectedSurface::Solid
             },
-            button_selector: Some("field-site-trailing"),
+            button_selector: Some("field-site"),
         };
         let frames = drive_hover_open_close_film(
             &browser,
@@ -705,7 +704,7 @@ fn sidebar_site_controls_close_from_elsewhere_in_search_bar_never_flickers(
     browser.new_tab(cx, "https://x.com/home");
     browser.redraw(cx);
 
-    let (_, site_center) = hover_field_and_find(&browser, cx, "arc-address", "field-site-trailing");
+    let (_, site_center) = hover_field_and_find(&browser, cx, "arc-address", "field-site");
     let copy_center = browser
         .bounds(cx, "field-copy")
         .expect("field-copy visible")
@@ -716,8 +715,8 @@ fn sidebar_site_controls_close_from_elsewhere_in_search_bar_never_flickers(
         watched_selectors: vec![
             "url-trail-shown",
             "field-copy",
-            "field-site-trailing",
-            "sidebar-field-extensions",
+            "field-site",
+            "sidebar-extension-row",
         ],
         expected_surface: ExpectedSurface::Solid,
         button_selector: None,
@@ -752,6 +751,16 @@ fn sidebar_site_controls_close_from_elsewhere_in_search_bar_never_flickers(
     assert_clean_film(&spec, &frames);
 }
 
+fn between_first_extension_buttons(browser: &Browser, cx: &mut TestAppContext) -> Point<Pixels> {
+    let first = browser
+        .bounds(cx, "toolbar-action:ext-a")
+        .expect("the first extension button");
+    point(
+        first.origin.x + first.size.width + px(1.0),
+        first.center().y,
+    )
+}
+
 #[gpui::test]
 fn sidebar_extensions_menu_cast_url_menu_and_empty_tab_never_flicker(cx: &mut TestAppContext) {
     let browser = Browser::open_with(cx, |host| {
@@ -762,6 +771,12 @@ fn sidebar_extensions_menu_cast_url_menu_and_empty_tab_never_flicker(cx: &mut Te
             pinned_extension("ext-d", "Delta", 3),
             pinned_extension("ext-e", "Echo", 4),
             pinned_extension("ext-f", "Foxtrot", 5),
+            pinned_extension("ext-g", "Golf", 6),
+            pinned_extension("ext-h", "Hotel", 7),
+            pinned_extension("ext-i", "India", 8),
+            pinned_extension("ext-j", "Juliett", 9),
+            pinned_extension("ext-k", "Kilo", 10),
+            pinned_extension("ext-l", "Lima", 11),
         ]);
     });
     setting(&browser, cx, "addressBar", "sidebar");
@@ -777,15 +792,11 @@ fn sidebar_extensions_menu_cast_url_menu_and_empty_tab_never_flicker(cx: &mut Te
         .expect("arc-address")
         .origin
         + point(px(16.0), px(16.0));
+    let row_gap = between_first_extension_buttons(&browser, cx);
     let ext_spec = FlickerSpec {
         name: "sidebar extensions overflow menu toggle",
         field_selector: "arc-address",
-        watched_selectors: vec![
-            "url-trail-shown",
-            "field-copy",
-            "field-site-trailing",
-            "toolbar-extensions",
-        ],
+        watched_selectors: vec!["sidebar-extension-row", "toolbar-extensions"],
         expected_surface: ExpectedSurface::Solid,
         button_selector: None,
     };
@@ -796,7 +807,7 @@ fn sidebar_extensions_menu_cast_url_menu_and_empty_tab_never_flicker(cx: &mut Te
         ToggleClicks {
             hover: ext_btn,
             open: ext_btn,
-            close: field_left,
+            close: row_gap,
             right_click_open: false,
         },
         |b, cx| assert!(b.view(cx, |v| v.ui().menu.is_some())),
@@ -810,8 +821,8 @@ fn sidebar_extensions_menu_cast_url_menu_and_empty_tab_never_flicker(cx: &mut Te
         watched_selectors: vec![
             "url-trail-shown",
             "field-copy",
-            "field-site-trailing",
-            "sidebar-field-extensions",
+            "field-site",
+            "sidebar-extension-row",
         ],
         expected_surface: ExpectedSurface::Solid,
         button_selector: None,
@@ -839,12 +850,7 @@ fn sidebar_extensions_menu_cast_url_menu_and_empty_tab_never_flicker(cx: &mut Te
     let cast_spec = FlickerSpec {
         name: "sidebar cast popover toggle",
         field_selector: "arc-address",
-        watched_selectors: vec![
-            "url-trail-shown",
-            "field-copy",
-            "field-site-trailing",
-            "toolbar-cast",
-        ],
+        watched_selectors: vec!["sidebar-extension-row", "toolbar-cast"],
         expected_surface: ExpectedSurface::Solid,
         button_selector: Some("toolbar-cast"),
     };
@@ -969,15 +975,11 @@ fn sidebar_extensions_menu_cast_url_menu_and_empty_tab_never_flicker(cx: &mut Te
     browser.redraw(cx);
     let (_, empty_ext_btn) =
         hover_field_and_find(&browser, cx, "arc-address", "toolbar-extensions");
-    let empty_left = browser
-        .bounds(cx, "arc-address")
-        .expect("arc-address")
-        .origin
-        + point(px(16.0), px(16.0));
+    let empty_gap = between_first_extension_buttons(&browser, cx);
     let empty_spec = FlickerSpec {
         name: "empty tab sidebar field extensions menu toggle",
         field_selector: "arc-address",
-        watched_selectors: vec!["sidebar-field-extensions", "toolbar-extensions"],
+        watched_selectors: vec!["sidebar-extension-row", "toolbar-extensions"],
         expected_surface: ExpectedSurface::Solid,
         button_selector: None,
     };
@@ -988,7 +990,7 @@ fn sidebar_extensions_menu_cast_url_menu_and_empty_tab_never_flicker(cx: &mut Te
         ToggleClicks {
             hover: empty_ext_btn,
             open: empty_ext_btn,
-            close: empty_left,
+            close: empty_gap,
             right_click_open: false,
         },
         |b, cx| assert!(b.view(cx, |v| v.ui().menu.is_some())),
@@ -1012,12 +1014,7 @@ fn sidebar_extension_popup_dismiss_never_flickers(cx: &mut TestAppContext) {
     let spec = FlickerSpec {
         name: "sidebar extension popup open and dismiss",
         field_selector: "arc-address",
-        watched_selectors: vec![
-            "url-trail-shown",
-            "field-copy",
-            "field-site-trailing",
-            "toolbar-action:ext-a",
-        ],
+        watched_selectors: vec!["sidebar-extension-row", "toolbar-action:ext-a"],
         expected_surface: ExpectedSurface::Solid,
         button_selector: None,
     };
@@ -1541,7 +1538,7 @@ fn clicking_outside_search_bar_to_close_popover_collapses_cleanly_without_stuck_
     cx: &mut TestAppContext,
 ) {
     for (mode, field, button) in [
-        ("sidebar", "arc-address", "field-site-trailing"),
+        ("sidebar", "arc-address", "field-site"),
         ("toolbar", "url-field", "url-site-controls"),
     ] {
         let browser = Browser::open(cx);
@@ -1604,7 +1601,7 @@ fn escape_while_pointer_rests_on_search_bar_never_bounces(cx: &mut TestAppContex
     browser.new_tab(cx, "https://x.com/home");
     browser.redraw(cx);
 
-    let (_, btn_center) = hover_field_and_find(&browser, cx, "arc-address", "field-site-trailing");
+    let (_, btn_center) = hover_field_and_find(&browser, cx, "arc-address", "field-site");
     {
         let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
         visual.simulate_click(btn_center, Modifiers::none());
@@ -1620,15 +1617,15 @@ fn escape_while_pointer_rests_on_search_bar_never_bounces(cx: &mut TestAppContex
     let spec = FlickerSpec {
         name: "escape dismisses without bounce",
         field_selector: "arc-address",
-        watched_selectors: vec!["url-trail-shown", "field-site-trailing"],
+        watched_selectors: vec!["url-trail-shown", "field-site"],
         expected_surface: ExpectedSurface::None,
         button_selector: None,
     };
     let mut frames = Vec::new();
     let baseline = capture_single_frame(&browser, cx, 0, "before-escape", &spec);
     assert!(
-        baseline.selectors.contains_key("field-site-trailing"),
-        "field-site-trailing must be visible before Escape"
+        baseline.selectors.contains_key("field-site"),
+        "field-site must be visible before Escape"
     );
     assert!(
         baseline.selectors.contains_key("url-trail-shown"),
@@ -1680,7 +1677,7 @@ fn escape_while_pointer_rests_on_search_bar_never_bounces(cx: &mut TestAppContex
         ));
         cx.run_until_parked();
     }
-    for sel in ["field-site-trailing", "url-trail-shown"] {
+    for sel in ["field-site", "url-trail-shown"] {
         let mut transitions = 0usize;
         for pair in frames.windows(2) {
             let a = pair[0].selectors.contains_key(sel);
@@ -1737,7 +1734,7 @@ fn flicker_catcher_self_tests_flag_transient_button_trail_fill_and_jump_regressi
         let mut selectors = HashMap::new();
         selectors.insert("arc-address", field_bounds);
         if has_btn {
-            selectors.insert("field-site-trailing", btn_bounds);
+            selectors.insert("field-site", btn_bounds);
         }
         if has_trail {
             selectors.insert("url-trail-shown", rect);
@@ -1754,9 +1751,9 @@ fn flicker_catcher_self_tests_flag_transient_button_trail_fill_and_jump_regressi
     let spec = FlickerSpec {
         name: "synthetic",
         field_selector: "arc-address",
-        watched_selectors: vec!["url-trail-shown", "field-site-trailing"],
+        watched_selectors: vec!["url-trail-shown", "field-site"],
         expected_surface: ExpectedSurface::Solid,
-        button_selector: Some("field-site-trailing"),
+        button_selector: Some("field-site"),
     };
 
     let clean = vec![
@@ -1774,7 +1771,7 @@ fn flicker_catcher_self_tests_flag_transient_button_trail_fill_and_jump_regressi
     let errs = check_no_flicker(&spec, &dropped_button);
     assert!(
         errs.iter()
-            .any(|e| e.contains("field-site-trailing") && e.contains("flickered")),
+            .any(|e| e.contains("field-site") && e.contains("flickered")),
         "{errs:?}"
     );
     assert!(

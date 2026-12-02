@@ -3,6 +3,8 @@ use ardia_theme::layout::{PageFrame, lights, sidebar, tab_strip, toolbar};
 
 pub const ARC_FIELD_ROW: f32 = 34.0;
 pub const ARC_FIELD_GAP: f32 = 6.0;
+pub const ARC_EXTENSION_ROW: f32 = 24.0;
+pub const ARC_EXTENSION_BAND: f32 = ARC_EXTENSION_ROW + ARC_FIELD_GAP;
 pub const PEEK_OVERRUN: f32 = 12.0;
 pub const RESIZE_HANDLE: f32 = 8.0;
 pub const WINDOW_CORNER_RADIUS: f32 = 17.5;
@@ -48,6 +50,7 @@ pub struct LayoutInput {
     pub page_full_screen: bool,
     pub has_sidebar: bool,
     pub field_hidden: bool,
+    pub extension_row: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -60,6 +63,7 @@ pub struct ChromeLayout {
     pub sidebar_width: f32,
     pub trailing: bool,
     pub sidebar_field: bool,
+    pub extension_band: f32,
     pub header: f32,
     pub first_row_top: f32,
     pub card: Rect,
@@ -95,6 +99,14 @@ impl ChromeLayout {
             return 1.0;
         }
         (1.0 - (peek.x - rest).abs() / travel).clamp(0.0, 1.0)
+    }
+
+    pub fn field_band(&self) -> f32 {
+        if self.sidebar_field {
+            ARC_FIELD_ROW + ARC_FIELD_GAP + self.extension_band
+        } else {
+            0.0
+        }
     }
 
     pub fn sidebar_shows_address(&self) -> bool {
@@ -134,6 +146,11 @@ fn docked_layout(input: LayoutInput) -> ChromeLayout {
     let sidebar_width = input.sidebar_width.max(0.0);
     let arc = input.layout == EffectiveLayout::ArcSidebar;
     let sidebar_field = arc && !input.field_hidden;
+    let extension_band = if sidebar_field && input.extension_row {
+        ARC_EXTENSION_BAND
+    } else {
+        0.0
+    };
     let lights_y = lights::center(inset, input.compact)[1];
     let header = if arc {
         sidebar::HEADER
@@ -141,7 +158,7 @@ fn docked_layout(input: LayoutInput) -> ChromeLayout {
         sidebar::header_of(false, lights_y)
     };
     let first_row_top = if sidebar_field {
-        sidebar::first_row_top(true, lights_y) + ARC_FIELD_ROW + ARC_FIELD_GAP
+        sidebar::first_row_top(true, lights_y) + ARC_FIELD_ROW + ARC_FIELD_GAP + extension_band
             - (sidebar::PINNED_TOP - sidebar::HEADER)
     } else if arc {
         sidebar::first_row_top(true, lights_y)
@@ -166,6 +183,7 @@ fn docked_layout(input: LayoutInput) -> ChromeLayout {
             sidebar_width,
             trailing: false,
             sidebar_field,
+            extension_band,
             header,
             first_row_top,
             card,
@@ -244,6 +262,7 @@ fn docked_layout(input: LayoutInput) -> ChromeLayout {
         sidebar_width,
         trailing: input.trailing,
         sidebar_field,
+        extension_band,
         header,
         first_row_top,
         card,
@@ -288,6 +307,7 @@ mod tests {
             page_full_screen: false,
             has_sidebar: true,
             field_hidden: false,
+            extension_row: false,
         }
     }
 
@@ -396,6 +416,32 @@ mod tests {
         assert!(arc.first_row_top > arc.header + ARC_FIELD_ROW);
         assert!(arc.sidebar_shows_address());
         assert!(arc.sidebar_field);
+    }
+
+    #[test]
+    fn the_extension_row_sits_under_the_field_and_pushes_the_list_down() {
+        let plain = chrome_layout(input(EffectiveLayout::ArcSidebar, 9.0));
+        let with_row = chrome_layout(LayoutInput {
+            extension_row: true,
+            ..input(EffectiveLayout::ArcSidebar, 9.0)
+        });
+        assert_eq!(plain.extension_band, 0.0);
+        assert_eq!(with_row.extension_band, ARC_EXTENSION_BAND);
+        assert_eq!(
+            with_row.first_row_top - plain.first_row_top,
+            ARC_EXTENSION_BAND
+        );
+        assert_eq!(
+            with_row.field_band(),
+            ARC_FIELD_ROW + ARC_FIELD_GAP + ARC_EXTENSION_BAND
+        );
+        let hidden_field = chrome_layout(LayoutInput {
+            extension_row: true,
+            field_hidden: true,
+            ..input(EffectiveLayout::ArcSidebar, 9.0)
+        });
+        assert_eq!(hidden_field.extension_band, 0.0);
+        assert_eq!(hidden_field.field_band(), 0.0);
     }
 
     #[test]
