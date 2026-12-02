@@ -160,11 +160,24 @@ pub fn memory_gb() -> Option<u64> {
 }
 
 pub fn app_info(scratch: bool) -> AppInfo {
+    app_info_for(
+        scratch,
+        cfg!(debug_assertions),
+        crate::cli::main_bundle_id().as_deref(),
+    )
+}
+
+fn app_info_for(scratch: bool, debug: bool, bundle_id: Option<&str>) -> AppInfo {
     AppInfo {
         app_version: crate::cli::current_app_version(),
         app_build: Some("gpui".to_owned()),
         os_version: os_version(),
-        dev: cfg!(debug_assertions),
+        dev: crate::cli::is_dev_build_for(
+            debug,
+            cfg!(target_os = "macos"),
+            bundle_id,
+            option_env!("ARDIA_RELEASE_VERSION"),
+        ),
         isolated: scratch,
         engine_version: None,
         process_start: Some(ardia_telemetry::ids::now_ms()),
@@ -763,6 +776,54 @@ pub(crate) mod test_client {
             _serial: serial,
             _scope: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod official_app_tests {
+    use super::app_info_for;
+    use ardia_telemetry::client::SendRule;
+
+    #[test]
+    fn a_release_build_under_another_bundle_id_posts_nothing() {
+        for bundle_id in [
+            Some("com.alecramos.ardiafork"),
+            Some("dev.ardia.browser"),
+            None,
+        ] {
+            let rule = SendRule::new(&app_info_for(false, false, bundle_id), None);
+            assert!(!rule.events, "{bundle_id:?} sent events");
+            assert!(!rule.daily, "{bundle_id:?} sent the daily count");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_the_official_release_build_posts() {
+        let official = SendRule::new(
+            &app_info_for(false, false, Some(crate::cli::RELEASE_BUNDLE_ID)),
+            None,
+        );
+        assert!(official.events && official.daily);
+        let debug = SendRule::new(
+            &app_info_for(false, true, Some(crate::cli::RELEASE_BUNDLE_ID)),
+            None,
+        );
+        assert!(!debug.events && !debug.daily);
+        let scratch = SendRule::new(
+            &app_info_for(true, false, Some(crate::cli::RELEASE_BUNDLE_ID)),
+            None,
+        );
+        assert!(!scratch.events && !scratch.daily);
+    }
+
+    #[test]
+    fn a_loopback_test_endpoint_still_receives_from_any_build() {
+        let rule = SendRule::new(
+            &app_info_for(true, false, Some("com.alecramos.ardiafork")),
+            Some("http://127.0.0.1:9/otel"),
+        );
+        assert!(rule.events && rule.daily);
     }
 }
 
