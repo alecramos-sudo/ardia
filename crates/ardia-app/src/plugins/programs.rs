@@ -187,7 +187,7 @@ pub fn registry_refusal(
         .then(|| format!("{program} belongs to Ardia's official {owner} plugin"))
 }
 
-pub fn version_folder_name(version: Option<&str>, approved: &str) -> String {
+pub fn version_folder_name(version: Option<&str>, digest: &str) -> String {
     let kept: String = version
         .unwrap_or_default()
         .chars()
@@ -196,7 +196,29 @@ pub fn version_folder_name(version: Option<&str>, approved: &str) -> String {
         .collect();
     let trimmed = kept.trim_start_matches(['.', '-']);
     let base = if trimmed.is_empty() { "0.0.0" } else { trimmed };
-    format!("{base}-{}", &approved[..approved.len().min(12)])
+    let digest: String = digest
+        .chars()
+        .filter(char::is_ascii_hexdigit)
+        .take(64)
+        .collect();
+    format!("{base}-{digest}")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PayloadPin<'a> {
+    Signed(&'a Pinned),
+    Approved(&'a str),
+    Manifest,
+}
+
+impl PayloadPin<'_> {
+    pub fn store_digest<'b>(&'b self, approved: &'b str) -> &'b str {
+        match self {
+            PayloadPin::Signed(pinned) => pinned.payload(),
+            PayloadPin::Approved(files) => files,
+            PayloadPin::Manifest => approved,
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -721,7 +743,9 @@ fn copy_tree(
         let from = source.join(&name);
         let meta =
             std::fs::symlink_metadata(&from).map_err(|_| format!("{label} couldn't be read"))?;
-        if name == CACHES && meta.is_dir() {
+        if (name == CACHES && meta.is_dir())
+            || (!meta.is_dir() && super::payload::skipped_file(&name))
+        {
             continue;
         }
         let to = destination.join(&name);
@@ -900,6 +924,11 @@ fn holds_approved(folder: &Path, folder_id: &str, approved: &str, programs: &[Pr
 }
 
 #[cfg(unix)]
+fn holds_approved_files(folder: &Path, files: Option<&str>) -> bool {
+    files.is_none_or(|files| super::payload::path_digest(folder).is_ok_and(|found| found == files))
+}
+
+#[cfg(unix)]
 fn seal_keeping_root(root: &Path) -> bool {
     fn walk(path: &Path, is_root: bool) -> bool {
         let Ok(meta) = std::fs::symlink_metadata(path) else {
@@ -960,6 +989,7 @@ fn stage(
     plugin_store: &Path,
     folder_id: &str,
     approved: &str,
+    files: Option<&str>,
     programs: &[Program],
 ) -> Result<PathBuf, String> {
     let staged = plugin_store.join(format!(".stage-{}", random_tag()));
@@ -977,6 +1007,9 @@ fn stage(
     };
     if let Err(problem) = copy_tree(folder, &staged, "", pinned.as_deref()) {
         return refuse(problem);
+    }
+    if !holds_approved_files(&staged, files) {
+        return refuse(super::payload::FILES_CHANGED.into());
     }
     if read_manifest(&staged).is_none_or(|text| approval_hash(&text, folder_id) != approved) {
         return refuse("its plugin.json changed since you approved it".into());
@@ -1070,17 +1103,19 @@ fn sweep_locked(plugin: &str, places: &Places, keep_current: bool) {
 }
 
 #[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
 pub fn install(
     plugin: &str,
     folder: &Path,
     folder_id: &str,
     approved: &str,
+    files: Option<&str>,
     version: Option<&str>,
     programs: &[Program],
     places: &Places,
 ) -> Result<Linked, String> {
     install_adopting(
-        plugin, folder, folder_id, approved, version, programs, places, None,
+        plugin, folder, folder_id, approved, files, version, programs, places, None,
     )
 }
 
@@ -1091,11 +1126,15 @@ pub fn install_adopting(
     folder: &Path,
     folder_id: &str,
     approved: &str,
+    files: Option<&str>,
     version: Option<&str>,
     programs: &[Program],
     places: &Places,
     adoption: Option<&LegacyInstall>,
 ) -> Result<Linked, String> {
+    if files.is_some_and(|files| !super::payload::is_digest(files)) {
+        return Err(super::payload::FILES_CHANGED.into());
+    }
     let Some(_held) = plugin_lock(places, plugin) else {
         return Err("its program folder couldn't be locked".into());
     };
@@ -1110,7 +1149,13 @@ pub fn install_adopting(
             "its program folder ({store_shown}) is inside a folder other users can change"
         ));
     }
-    let base = version_folder_name(version, approved);
+    let pinned = official_pinned(folder, folder_id)?;
+    let pin = match (pinned.as_deref(), files) {
+        (Some(pinned), _) => PayloadPin::Signed(pinned),
+        (None, Some(files)) => PayloadPin::Approved(files),
+        (None, None) => PayloadPin::Manifest,
+    };
+    let base = version_folder_name(version, pin.store_digest(approved));
     let mut reusable = vec![base.clone()];
     let mut rebuilt: Vec<String> = std::fs::read_dir(&plugin_store)
         .map(|dir| {
@@ -1121,10 +1166,11 @@ pub fn install_adopting(
         .unwrap_or_default();
     rebuilt.sort();
     reusable.extend(rebuilt);
-    let pinned = official_pinned(folder, folder_id)?;
     let name = match reusable.iter().find(|n| {
         let candidate = plugin_store.join(n);
-        if !holds_approved(&candidate, folder_id, approved, programs) {
+        if !holds_approved(&candidate, folder_id, approved, programs)
+            || !holds_approved_files(&candidate, files)
+        {
             return false;
         }
         let matches = pinned
@@ -1145,7 +1191,7 @@ pub fn install_adopting(
             } else {
                 base
             };
-            let staged = stage(folder, &plugin_store, folder_id, approved, programs)?;
+            let staged = stage(folder, &plugin_store, folder_id, approved, files, programs)?;
             let target = plugin_store.join(&name);
             if std::fs::symlink_metadata(&target).is_ok()
                 || std::fs::rename(&staged, &target).is_err()
@@ -1414,17 +1460,19 @@ pub fn link_target(path: &Path) -> Option<String> {
 }
 
 #[cfg(not(unix))]
+#[allow(clippy::too_many_arguments)]
 pub fn install(
     plugin: &str,
     folder: &Path,
     folder_id: &str,
     approved: &str,
+    files: Option<&str>,
     version: Option<&str>,
     programs: &[Program],
     places: &Places,
 ) -> Result<Linked, String> {
     let _ = (
-        plugin, folder, folder_id, approved, version, programs, places,
+        plugin, folder, folder_id, approved, files, version, programs, places,
     );
     Err("putting plugin programs on PATH needs Ardia on macOS or Linux for now".to_owned())
 }
@@ -1451,6 +1499,7 @@ pub fn install_adopting(
     folder: &Path,
     folder_id: &str,
     approved: &str,
+    files: Option<&str>,
     version: Option<&str>,
     programs: &[Program],
     places: &Places,
@@ -1458,7 +1507,7 @@ pub fn install_adopting(
 ) -> Result<Linked, String> {
     let _ = adoption;
     install(
-        plugin, folder, folder_id, approved, version, programs, places,
+        plugin, folder, folder_id, approved, files, version, programs, places,
     )
 }
 

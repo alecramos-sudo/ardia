@@ -390,6 +390,7 @@ mod tests {
             id: 1,
             name: "notes".into(),
             hash: "h".into(),
+            files: None,
             owner: ConsentOwner::Settings,
             title: Some("Notes".into()),
             icon: None,

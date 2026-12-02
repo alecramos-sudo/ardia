@@ -63,6 +63,7 @@ fn install_version(
         &folder,
         &id,
         &approval_hash(&text, &id),
+        None,
         Some(version),
         &programs_of(programs),
         &s.places,
@@ -221,6 +222,7 @@ fn links_and_reserved_names_in_a_plugin_are_refused() {
         &folder,
         "id",
         &approval_hash(&text, "id"),
+        None,
         Some("1.0.0"),
         &programs_of(&["kit"]),
         &s.places,
@@ -238,6 +240,7 @@ fn links_and_reserved_names_in_a_plugin_are_refused() {
         &folder,
         "id",
         &approval_hash(&text, "id"),
+        None,
         Some("1.0.0"),
         &programs_of(&["kit"]),
         &s.places,
@@ -251,6 +254,7 @@ fn links_and_reserved_names_in_a_plugin_are_refused() {
         &folder,
         "id",
         "not-the-approval",
+        None,
         Some("1.0.0"),
         &programs_of(&["kit"]),
         &s.places,
@@ -263,6 +267,7 @@ fn links_and_reserved_names_in_a_plugin_are_refused() {
         &folder,
         "id",
         &approval_hash(&text, "id"),
+        None,
         Some("1.0.0"),
         &programs_of(&["missing"]),
         &s.places,
@@ -354,7 +359,7 @@ fn registry_claims_and_names() {
     assert_eq!(registry_refusal(&claims, "kit", "other", false), None);
     assert_eq!(
         version_folder_name(Some("1.2.3"), "abcdef0123456789"),
-        "1.2.3-abcdef012345"
+        "1.2.3-abcdef0123456789"
     );
     assert_eq!(version_folder_name(Some("../x y"), "ab"), "xy-ab");
     assert_eq!(version_folder_name(None, "ab"), "0.0.0-ab");
@@ -394,6 +399,7 @@ fn an_official_copy_whose_program_was_rewritten_after_its_check_is_never_copied_
         &copy,
         &id,
         &approved,
+        None,
         Some("1.0.0"),
         &programs,
         &s.places,
@@ -412,6 +418,7 @@ fn an_official_copy_whose_program_was_rewritten_after_its_check_is_never_copied_
         &copy,
         &id,
         &approved,
+        None,
         Some("1.0.0"),
         &programs,
         &tampered.places,
@@ -435,6 +442,7 @@ fn an_installed_official_program_whose_bytes_changed_is_staged_again_not_reused(
         &copy,
         &id,
         &approved,
+        None,
         Some("1.0.0"),
         &programs,
         &s.places,
@@ -460,6 +468,7 @@ fn an_installed_official_program_whose_bytes_changed_is_staged_again_not_reused(
         &copy,
         &id,
         &approved,
+        None,
         Some("1.0.0"),
         &programs,
         &s.places,
@@ -475,5 +484,95 @@ fn an_installed_official_program_whose_bytes_changed_is_staged_again_not_reused(
         std::fs::read(std::fs::canonicalize(s.places.bin_dir.join("kit")).unwrap()).unwrap(),
         original,
         "PATH runs the archive's bytes"
+    );
+}
+
+fn approved_files(folder: &Path) -> String {
+    crate::plugins::payload::path_digest(folder).unwrap()
+}
+
+fn install_files(s: &Scratch, folder: &Path, text: &str, files: &str) -> Result<Linked, String> {
+    install(
+        "kit",
+        folder,
+        "id-kit",
+        &approval_hash(text, "id-kit"),
+        Some(files),
+        Some("1.0.0"),
+        &programs_of(&["kit"]),
+        &s.places,
+    )
+}
+
+#[test]
+fn an_approved_plugin_is_stored_under_its_full_files_digest_and_relaunches_from_its_copy() {
+    let s = scratch();
+    let (folder, text) = plugin_folder(&s.root, "kit", "1.0.0", &["kit"]);
+    let files = approved_files(&folder);
+    let linked = install_files(&s, &folder, &text, &files).unwrap();
+    assert_eq!(linked.version, format!("1.0.0-{files}"));
+    let again = install_files(&s, &folder, &text, &files).unwrap();
+    assert_eq!(again.version, linked.version);
+}
+
+#[test]
+fn a_program_edited_after_approval_is_never_staged_under_the_old_approval() {
+    let s = scratch();
+    let (folder, text) = plugin_folder(&s.root, "kit", "1.0.0", &["kit"]);
+    let approved = approved_files(&folder);
+    std::fs::write(folder.join("bin/kit"), "#!/bin/sh\necho edited\n").unwrap();
+    assert_eq!(
+        install_files(&s, &folder, &text, &approved)
+            .err()
+            .as_deref(),
+        Some(crate::plugins::payload::FILES_CHANGED)
+    );
+    assert!(!s.places.bin_dir.join("kit").exists());
+    let renewed = approved_files(&folder);
+    let linked = install_files(&s, &folder, &text, &renewed).unwrap();
+    assert_eq!(linked.linked, vec!["kit".to_owned()]);
+    let via_path = std::fs::read_to_string(s.places.bin_dir.join("kit")).unwrap();
+    assert!(via_path.contains("edited"));
+}
+
+#[test]
+fn a_copy_edited_in_the_store_is_replaced_from_the_approved_files() {
+    let s = scratch();
+    let (folder, text) = plugin_folder(&s.root, "kit", "1.0.0", &["kit"]);
+    let files = approved_files(&folder);
+    let first = install_files(&s, &folder, &text, &files).unwrap();
+    let installed = s.places.plugin_store("kit").join(&first.version);
+    std::fs::set_permissions(&installed, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(installed.join("planted.sh"), "#!/bin/sh\n").unwrap();
+    let again = install_files(&s, &folder, &text, &files).unwrap();
+    assert_ne!(again.version, first.version, "the edited copy isn't reused");
+    let current = s.places.plugin_store("kit").join(&again.version);
+    assert!(!current.join("planted.sh").exists());
+    assert_eq!(approved_files(&current), files);
+}
+
+#[test]
+fn finder_files_in_a_plugin_are_neither_copied_nor_counted() {
+    let s = scratch();
+    let (folder, text) = plugin_folder(&s.root, "kit", "1.0.0", &["kit"]);
+    let files = approved_files(&folder);
+    std::fs::write(folder.join(".DS_Store"), b"finder").unwrap();
+    std::fs::write(folder.join("bin/.DS_Store"), b"finder").unwrap();
+    assert_eq!(approved_files(&folder), files);
+    let linked = install_files(&s, &folder, &text, &files).unwrap();
+    let copy = s.places.plugin_store("kit").join(&linked.version);
+    assert!(!copy.join(".DS_Store").exists());
+    assert!(!copy.join("bin/.DS_Store").exists());
+}
+
+#[test]
+fn a_malformed_files_digest_is_refused() {
+    let s = scratch();
+    let (folder, text) = plugin_folder(&s.root, "kit", "1.0.0", &["kit"]);
+    assert_eq!(
+        install_files(&s, &folder, &text, "../../escape")
+            .err()
+            .as_deref(),
+        Some(crate::plugins::payload::FILES_CHANGED)
     );
 }

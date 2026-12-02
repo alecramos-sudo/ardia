@@ -1408,6 +1408,17 @@
    "detected": false
   },
   {
+   "id": "plugin-files:payload-digest",
+   "source": "plugin",
+   "guard": "A plugin you installed that lists programs has its whole folder digested at each scan through directory descriptors only (O_NOFOLLOW at every level, each file read from the descriptor it was opened by and checked to be the inode it listed); links, hard links, special files, control-character names and more than 50,000 entries refuse it, and the digest is pinned in the approval and checked again on the staged and reused store copy",
+   "checks": [
+    "crates/ardia-app/src/plugins/payload.rs#pub fn folder_digest",
+    "crates/ardia-app/src/plugins/payload.rs#the_digest_refuses_what_the_copy_refuses",
+    "crates/ardia-app/src/plugins/programs/tests.rs#a_program_edited_after_approval_is_never_staged_under_the_old_approval"
+   ],
+   "detected": false
+  },
+  {
    "id": "plugin-update:official-auto",
    "source": "plugin",
    "guard": "An official update's manifest is approved without a sheet only when the installed copy and the download are the pin's verified copies and every field but cosmetic text is identical to the approved manifest (a first command-bar-only main excepted); anything else, unknown or malformed keeps the prompt",

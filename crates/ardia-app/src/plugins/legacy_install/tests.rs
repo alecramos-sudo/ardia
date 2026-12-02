@@ -48,6 +48,7 @@ fn install_cli(
         &folder,
         "id-cli",
         &approval_hash(&text, "id-cli"),
+        None,
         Some("0.7.0"),
         &programs_of(&["ardia"]),
         &s.places,

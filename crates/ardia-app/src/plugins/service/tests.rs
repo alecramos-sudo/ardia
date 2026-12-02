@@ -2781,6 +2781,253 @@ mod program_links {
         );
         assert!(!data.join("bin/ardia").exists());
     }
+
+    fn listed_files(service: &PluginService, name: &str) -> Option<String> {
+        service
+            .state
+            .lock()
+            .listings
+            .get(name)
+            .and_then(|l| l.files.clone())
+    }
+
+    fn saved_files(data: &Path, name: &str) -> Option<String> {
+        read_records(data).get(name).and_then(|r| r.files.clone())
+    }
+
+    fn active(service: &PluginService, name: &str) -> bool {
+        service.state.lock().active(name).is_some()
+    }
+
+    fn edit_tool(data: &Path, text: &str) {
+        std::fs::write(data.join("config/plugins/tools/bin/tool"), text).unwrap();
+    }
+
+    fn reviewed(service: &PluginService) -> ardia_ui::host::PluginReview {
+        service.settings_detail("tools").unwrap().review
+    }
+
+    #[test]
+    fn turning_one_on_approves_its_files_as_the_scan_read_them_and_pins_them_on_the_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let (service, data) = linked_service(dir.path(), true);
+        let files =
+            listed_files(&service, "tools").expect("a plugin with programs has its files read");
+        assert!(crate::plugins::payload::is_digest(&files));
+        assert_eq!(
+            crate::plugins::payload::path_digest(&data.join("config/plugins/tools")).unwrap(),
+            files
+        );
+        assert!(service.request_consent("tools", ConsentOwner::Settings));
+        let request = PluginHost::consent(service.as_ref()).unwrap();
+        assert_eq!(request.files.as_deref(), Some(files.as_str()));
+        assert!(
+            request
+                .lines
+                .iter()
+                .any(|l| l.text == crate::plugins::consent::FILES_PINNED_LINE)
+        );
+        assert!(service.answer_consent(ConsentOwner::Settings, request.id, true));
+        assert_eq!(saved_files(&data, "tools").as_deref(), Some(files.as_str()));
+        settled(&service);
+        let current = programs::link_target(&data.join("Programs/tools/current")).unwrap();
+        assert_eq!(
+            current,
+            format!("1.0.0-{files}"),
+            "the store copy is named by the whole digest"
+        );
+    }
+
+    #[test]
+    fn an_unchanged_plugin_relaunches_without_a_prompt_and_links_with_its_approved_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let (service, data) = linked_service(dir.path(), true);
+        approve(&service, "tools");
+        settled(&service);
+        let first = programs::link_target(&data.join("Programs/tools/current")).unwrap();
+        service.stop_all();
+        drop(service);
+        let (again, _) = linked_service(dir.path(), true);
+        assert!(active(&again, "tools"));
+        assert!(PluginHost::consent(again.as_ref()).is_none());
+        let shown = settled(&again);
+        assert_eq!(shown[0].line(), "On your PATH: tool");
+        assert_eq!(
+            programs::link_target(&data.join("Programs/tools/current")).unwrap(),
+            first,
+            "the copy approved before is reused"
+        );
+    }
+
+    #[test]
+    fn a_plugin_approved_before_its_files_were_pinned_asks_once_before_its_commands_go_back_on_path()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let (service, data) = linked_service(dir.path(), true);
+        approve(&service, "tools");
+        settled(&service);
+        let mut records = read_records(&data);
+        records.get_mut("tools").unwrap().files = None;
+        crate::plugins::records::write_records(&data, &records).unwrap();
+        service.stop_all();
+        drop(service);
+        let (again, _) = linked_service(dir.path(), true);
+        assert!(!active(&again, "tools"));
+        assert!(again.settings_detail("tools").unwrap().needs_review);
+        assert_eq!(
+            reviewed(&again),
+            ardia_ui::host::PluginReview::FilesNeverApproved
+        );
+        wait_for(|| programs::link_target(&data.join("bin/tool")).is_none());
+        approve(&again, "tools");
+        assert!(active(&again, "tools"));
+        assert_eq!(settled(&again)[0].line(), "On your PATH: tool");
+        assert_eq!(saved_files(&data, "tools"), listed_files(&again, "tools"));
+    }
+
+    #[test]
+    fn an_edited_program_file_stops_the_plugin_and_takes_its_commands_off_path_until_approved_again()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let (service, data) = linked_service(dir.path(), true);
+        approve(&service, "tools");
+        settled(&service);
+        let approved = saved_files(&data, "tools").unwrap();
+        assert!(programs::link_target(&data.join("bin/tool")).is_some());
+        edit_tool(&data, "#!/bin/sh\necho changed\n");
+        service.rescan();
+        assert!(!active(&service, "tools"));
+        assert!(PluginHost::plugin_programs(service.as_ref()).is_empty());
+        wait_for(|| programs::link_target(&data.join("bin/tool")).is_none());
+        let detail = service.settings_detail("tools").unwrap();
+        assert!(detail.needs_review && !detail.active);
+        assert_eq!(detail.review, ardia_ui::host::PluginReview::FilesChanged);
+        assert_eq!(
+            ardia_ui::settings::extras::status_of(&detail, false),
+            "Its files changed. Review it to turn it back on."
+        );
+        assert_eq!(
+            saved_files(&data, "tools").as_deref(),
+            Some(approved.as_str())
+        );
+        approve(&service, "tools");
+        let renewed = saved_files(&data, "tools").unwrap();
+        assert_ne!(renewed, approved);
+        assert_eq!(settled(&service)[0].line(), "On your PATH: tool");
+        let via_path = std::fs::read_to_string(data.join("bin/tool")).unwrap();
+        assert!(
+            via_path.contains("changed"),
+            "PATH runs the files approved now"
+        );
+    }
+
+    #[test]
+    fn a_sheet_cant_approve_files_other_than_the_ones_it_was_opened_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let (service, data) = linked_service(dir.path(), true);
+        assert!(service.request_consent("tools", ConsentOwner::Settings));
+        let request = PluginHost::consent(service.as_ref()).unwrap();
+        assert!(!request.changed);
+        edit_tool(&data, "#!/bin/sh\necho swapped\n");
+        service.rescan();
+        assert!(PluginHost::consent(service.as_ref()).unwrap().changed);
+        assert!(!service.answer_consent(ConsentOwner::Settings, request.id, true));
+        assert!(!active(&service, "tools"));
+        assert_eq!(saved_files(&data, "tools"), None);
+    }
+
+    #[test]
+    fn a_plugin_with_programs_whose_files_cant_be_read_cant_be_turned_on_and_says_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = std::fs::canonicalize(dir.path()).unwrap();
+        write_plugin(
+            &data,
+            "tools",
+            TOOLS,
+            &[("bin/tool", "#!/bin/sh\necho tool\n")],
+        );
+        std::os::unix::fs::symlink("/etc/hosts", data.join("config/plugins/tools/hosts")).unwrap();
+        let (service, _) = linked_service_without_writing(&data);
+        let detail = service.settings_detail("tools").unwrap();
+        assert!(!detail.loads);
+        assert_eq!(
+            detail.problems,
+            vec!["Its files can't be approved: hosts is a link; a plugin's programs may not contain links".to_owned()]
+        );
+        assert!(!service.request_consent("tools", ConsentOwner::Settings));
+    }
+
+    #[test]
+    fn only_a_plugin_you_installed_that_puts_programs_on_path_pins_its_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = std::fs::canonicalize(dir.path()).unwrap();
+        write_plugin(
+            &data,
+            "pages",
+            r#"{"manifest":2,"name":"pages","title":"Pages"}"#,
+            &[("index.html", "<p>hi</p>")],
+        );
+        let (service, _) = linked_service_without_writing(&data);
+        assert_eq!(listed_files(&service, "pages"), None);
+        assert!(service.request_consent("pages", ConsentOwner::Settings));
+        let request = PluginHost::consent(service.as_ref()).unwrap();
+        assert_eq!(request.files, None);
+        assert!(
+            !request
+                .lines
+                .iter()
+                .any(|l| l.text == crate::plugins::consent::FILES_PINNED_LINE)
+        );
+        assert!(service.answer_consent(ConsentOwner::Settings, request.id, true));
+        assert_eq!(saved_files(&data, "pages"), None);
+        std::fs::write(
+            data.join("config/plugins/pages/index.html"),
+            "<p>edited</p>",
+        )
+        .unwrap();
+        service.rescan();
+        assert!(
+            active(&service, "pages"),
+            "a page-only plugin isn't pinned by its files"
+        );
+    }
+
+    #[test]
+    fn browsing_a_plugin_in_finder_leaves_it_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let (service, data) = linked_service(dir.path(), true);
+        approve(&service, "tools");
+        settled(&service);
+        std::fs::write(data.join("config/plugins/tools/.DS_Store"), b"finder").unwrap();
+        std::fs::write(data.join("config/plugins/tools/bin/.DS_Store"), b"finder").unwrap();
+        service.rescan();
+        assert!(active(&service, "tools"));
+        let current = programs::link_target(&data.join("Programs/tools/current")).unwrap();
+        assert!(
+            !data
+                .join("Programs/tools")
+                .join(current)
+                .join(".DS_Store")
+                .exists()
+        );
+    }
+
+    fn linked_service_without_writing(data: &Path) -> (Arc<PluginService>, PathBuf) {
+        let service = PluginService::new(
+            PluginFolders {
+                data_dir: data.to_path_buf(),
+                config_dir: data.join("config"),
+                pin: Vec::new(),
+            },
+            Arc::new(FakeEnv::default()),
+        );
+        let mut found = Places::new(data.join("Programs"), data.join("bin"));
+        found.shadowable = Vec::new();
+        found.confined = Some(data.to_path_buf());
+        service.set_program_places(Ok(found));
+        service.start();
+        (service, data.to_path_buf())
+    }
 }
 
 #[test]

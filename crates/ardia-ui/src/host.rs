@@ -1548,6 +1548,29 @@ pub struct PluginLine {
     pub text: String,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PluginReview {
+    #[default]
+    None,
+    Manifest,
+    FilesChanged,
+    FilesNeverApproved,
+}
+
+impl PluginReview {
+    pub fn status(self) -> &'static str {
+        match self {
+            PluginReview::None | PluginReview::Manifest => {
+                "Its plugin.json changed. Review it to turn it back on."
+            }
+            PluginReview::FilesChanged => "Its files changed. Review it to turn it back on.",
+            PluginReview::FilesNeverApproved => {
+                "Ardia now approves the files of a plugin that puts programs on your PATH. Review it to turn it back on."
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PluginDetail {
     pub name: String,
@@ -1561,6 +1584,7 @@ pub struct PluginDetail {
     pub active: bool,
     pub enabled: bool,
     pub needs_review: bool,
+    pub review: PluginReview,
     pub status: Option<String>,
     pub program: Option<(String, String)>,
     pub programs: Vec<String>,

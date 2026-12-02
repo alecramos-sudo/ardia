@@ -61,10 +61,22 @@ impl PluginService {
         let enabled = record.is_some_and(|r| r.enabled);
         let hash = listing.hash.as_ref();
         let approved = |h: &Option<String>| h.as_ref().is_some_and(|h| Some(h) == hash);
-        let needs_review = enabled
-            && !active
-            && listing.read.manifest.is_some()
-            && record.is_some_and(|r| !approved(&r.approved) && !approved(&r.previous));
+        let manifest_approved =
+            record.is_some_and(|r| approved(&r.approved) || approved(&r.previous));
+        let reviewable = enabled && !active && listing.read.manifest.is_some();
+        let files_review = reviewable
+            && manifest_approved
+            && record.is_some_and(|r| !listing.files_approved(r.files.as_deref()));
+        let needs_review = files_review || (reviewable && !manifest_approved);
+        let review = if !needs_review {
+            ardia_ui::host::PluginReview::None
+        } else if !files_review {
+            ardia_ui::host::PluginReview::Manifest
+        } else if record.is_some_and(|r| r.files.is_none()) {
+            ardia_ui::host::PluginReview::FilesNeverApproved
+        } else {
+            ardia_ui::host::PluginReview::FilesChanged
+        };
         let process = state.supervised.get(name).map(|s| s.state.clone());
         let manifest = listing.read.manifest.as_ref();
         let context = ConsentContext {
@@ -72,6 +84,7 @@ impl PluginService {
             official: listing.official && !active,
             moves_profiles,
             installed: active,
+            pins_files: listing.pins_files(),
         };
         let program = manifest.and_then(|m| {
             if let Some(sidecar) = &m.sidecar {
@@ -100,6 +113,7 @@ impl PluginService {
             active,
             enabled,
             needs_review,
+            review,
             status: if active {
                 process_text(process.as_ref(), manifest.is_some_and(|m| m.main.is_some()))
             } else {

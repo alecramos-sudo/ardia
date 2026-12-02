@@ -229,8 +229,44 @@ pub struct Listing {
     pub text: Option<String>,
     pub read: ManifestRead,
     pub hash: Option<String>,
+    pub files: Option<String>,
     pub legacy_hash: Option<String>,
     pub status: String,
+}
+
+pub const FILES_UNAPPROVABLE: &str = "Its files can't be approved";
+
+impl Listing {
+    pub fn pins_files(&self) -> bool {
+        !self.official
+            && self
+                .read
+                .manifest
+                .as_ref()
+                .is_some_and(|m| !m.contributes.programs.is_empty())
+    }
+
+    pub fn files_approved(&self, approved: Option<&str>) -> bool {
+        !self.pins_files() || (self.files.is_some() && self.files.as_deref() == approved)
+    }
+
+    #[cfg(unix)]
+    fn pin_files(mut self, opened: &Folder) -> Listing {
+        if !self.pins_files() {
+            return self;
+        }
+        match super::payload::folder_digest(opened) {
+            Ok(digest) => self.files = Some(digest),
+            Err(reason) => {
+                self.read = ManifestRead {
+                    manifest: None,
+                    problems: vec![format!("{FILES_UNAPPROVABLE}: {reason}")],
+                    newer: false,
+                };
+            }
+        }
+        self
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -502,6 +538,7 @@ fn listing(
         text,
         read,
         hash,
+        files: None,
         legacy_hash: None,
         status,
     }
@@ -632,7 +669,10 @@ impl PluginFolders {
             let Ok(id) = opened.id() else {
                 continue;
             };
-            out.push(listing(&name, real, Some(&opened), id, false, false));
+            let found = listing(&name, real, Some(&opened), id, false, false);
+            #[cfg(unix)]
+            let found = found.pin_files(&opened);
+            out.push(found);
         }
         out.sort_by(|a, b| a.name.cmp(&b.name));
         out

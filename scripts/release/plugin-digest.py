@@ -2,7 +2,8 @@
 """Usage: scripts/release/plugin-digest.py <plugin folder>
   Prints the folder's payload digest, the one PluginPrograms.payloadDigest computes for the copy it publishes: the
   SHA-256 of one line per entry, sorted by path bytes, `d <path>` or `f <755 if executable, else 644> <sha256> <path>`, leaving out
-  every __pycache__ folder and the top-level names Ardia keeps for itself (.leases, .after-update, .after-update-claim).
+  every __pycache__ folder, every .DS_Store file (Finder's) and the top-level names Ardia keeps for itself (.leases,
+  .after-update, .after-update-claim).
   A link, a name with control characters or any other kind of file is refused, as Ardia refuses it."""
 import hashlib
 import os
@@ -10,6 +11,7 @@ import stat
 import sys
 
 RESERVED = {".leases", ".after-update", ".after-update-claim"}
+FINDER_INFO = ".DS_Store"
 
 
 def digest(root: str) -> str:
@@ -19,6 +21,7 @@ def digest(root: str) -> str:
         dirs[:] = [d for d in dirs if d != "__pycache__" and not (relative == "." and d in RESERVED)]
         if relative == ".":
             files = [f for f in files if f not in RESERVED]
+        files = [f for f in files if f != FINDER_INFO]
         for name in dirs + files:
             if any(ord(c) < 0x20 or ord(c) == 0x7F for c in name):
                 raise SystemExit(f"plugin-digest: a name in {relative} has control characters")
