@@ -655,9 +655,25 @@ pub fn bottom_field(c: &Chrome) -> bool {
         && ardia_theme::theme_look::address_field_bottom()
 }
 
+fn bottom_extension_row(c: &Chrome) -> bool {
+    bottom_field(c)
+        && crate::content::toolbar::sidebar_extension_row_wanted(c.host.as_ref(), &c.window.id)
+}
+
+fn bottom_extension_band(c: &Chrome) -> f32 {
+    if bottom_extension_row(c) {
+        crate::window::layout::ARC_EXTENSION_BAND
+    } else {
+        0.0
+    }
+}
+
 fn bottom_field_band(c: &Chrome) -> f32 {
     if bottom_field(c) {
-        BOTTOM_FIELD_ABOVE + crate::window::layout::ARC_FIELD_ROW + BOTTOM_FIELD_BELOW
+        BOTTOM_FIELD_ABOVE
+            + bottom_extension_band(c)
+            + crate::window::layout::ARC_FIELD_ROW
+            + BOTTOM_FIELD_BELOW
     } else {
         0.0
     }
@@ -699,13 +715,26 @@ pub fn footer(c: &Chrome, position: f32) -> Option<AnyElement> {
                     cx,
                 )
             })
-            .when(bottom_field(c), |this| {
+            .when(bottom_extension_row(c), |this| {
                 this.child(
                     div()
                         .absolute()
                         .left(px(sidebar::INSET))
                         .right(px(sidebar::INSET))
                         .top(px(BOTTOM_FIELD_ABOVE))
+                        .children(crate::content::toolbar::sidebar_extension_row(
+                            c,
+                            crate::sidebar::field_load_width(c.layout.sidebar_width),
+                        )),
+                )
+            })
+            .when(bottom_field(c), |this| {
+                this.child(
+                    div()
+                        .absolute()
+                        .left(px(sidebar::INSET))
+                        .right(px(sidebar::INSET))
+                        .top(px(BOTTOM_FIELD_ABOVE + bottom_extension_band(c)))
                         .child(crate::sidebar::sidebar_address_field(c)),
                 )
             })

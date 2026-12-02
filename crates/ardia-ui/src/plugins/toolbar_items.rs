@@ -540,10 +540,8 @@ mod tests {
         use ardia_theme::layout::{DEFAULT_SIDEBAR_WIDTH, SIDEBAR_MIN_WIDTH, toolbar};
 
         let button = crate::sidebar::FIELD_CONTROL_BOX;
-        let controls = crate::sidebar::field_buttons(true, false, false);
-        let plugin_room = |width| {
-            crate::sidebar::field_accessory_room(width, Some(controls)) - button - toolbar::ITEM_GAP
-        };
+        let plugin_room =
+            |width| crate::sidebar::field_load_width(width) - button - toolbar::ITEM_GAP;
         let long_label = "A toolbar label that reaches the maximum width";
         let mut pair = vec![entry(Some(long_label)); 2];
         let room = plugin_room(DEFAULT_SIDEBAR_WIDTH);
@@ -555,14 +553,17 @@ mod tests {
 
         let mut three = vec![entry(Some(long_label)); 3];
         let (direct, overflow, width) = sidebar_fit(&mut three, button, room, true);
-        assert_eq!((direct, overflow, width), (1, true, 50.0));
+        assert_eq!((direct, overflow, width), (3, false, 76.0));
         assert!(width <= room);
-        assert_eq!(label_of(&three[1]).as_deref(), Some(long_label));
 
-        let room = plugin_room(SIDEBAR_MIN_WIDTH);
-        let (direct, overflow, width) = sidebar_fit(&mut three, button, room, true);
-        assert_eq!((direct, overflow, width), (0, true, 24.0));
-        assert!(width <= room);
+        for width in [DEFAULT_SIDEBAR_WIDTH, SIDEBAR_MIN_WIDTH] {
+            let mut many = vec![entry(Some(long_label)); 12];
+            let room = plugin_room(width);
+            let (direct, overflow, used) = sidebar_fit(&mut many, button, room, true);
+            assert!(overflow && direct > 0 && direct < many.len());
+            assert!(used <= room);
+            assert_eq!(label_of(&many[direct]).as_deref(), Some(long_label));
+        }
         assert_eq!(
             sidebar_fit(&mut three, button, button - 1.0, true),
             (0, false, 0.0)

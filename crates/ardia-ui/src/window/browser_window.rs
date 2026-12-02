@@ -3210,6 +3210,10 @@ impl BrowserWindowView {
             field_hidden: self.state.minimalism_in(id)
                 || ardia_theme::theme_look::hides("addressField")
                 || ardia_theme::theme_look::address_field_bottom(),
+            extension_row: crate::content::toolbar::sidebar_extension_row_wanted(
+                self.host.as_ref(),
+                &self.window_id,
+            ),
         });
         self.layout = Some(computed);
         computed

@@ -1046,6 +1046,7 @@ impl LittleArdiaWindowView {
             page_full_screen: false,
             has_sidebar: false,
             field_hidden: false,
+            extension_row: false,
         });
         let layout = ChromeLayout {
             card,

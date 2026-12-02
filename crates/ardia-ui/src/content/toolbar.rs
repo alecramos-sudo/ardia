@@ -7,7 +7,7 @@ use ardia_state::omnibox::url::{breadcrumb_host, display_url};
 use ardia_state::settings::AddressBarButtons;
 use ardia_state::tabs::{SecurityState, Tab};
 use ardia_state::windows::Popover;
-use ardia_state::{ProfileId, TabId};
+use ardia_state::{ProfileId, TabId, WindowId};
 use ardia_theme::layout::toolbar;
 use ardia_theme::tokens::site_toolbar_roles;
 use gpui::{
@@ -1041,56 +1041,67 @@ pub const SIDEBAR_FIELD_ROW: toolbar::ToolbarRow = toolbar::ToolbarRow {
     extension_button: crate::sidebar::FIELD_CONTROL_BOX,
     ..toolbar::REGULAR
 };
-pub fn sidebar_field_extensions_shown(c: &Chrome, hovered: bool) -> bool {
-    c.state.settings.address_bar_buttons == AddressBarButtons::Always
-        || hovered
-        || c.host.extension_popup(&c.window.id).is_some()
-        || crate::content::toolbar_extensions::drag_of(&c.window.id).is_some()
+pub fn sidebar_extension_row_wanted(host: &dyn crate::host::UiHost, window: &WindowId) -> bool {
+    host.casting(window)
+        || !host.extensions(window).toolbar().is_empty()
+        || host.plugins().is_some_and(|plugins| {
+            plugins.window_eligible(window) && !plugins.toolbar_items().is_empty()
+        })
 }
 
-pub fn sidebar_field_accessories(
-    c: &Chrome,
-    shown: bool,
-    room: f32,
-    pressed: Option<&'static str>,
-) -> (Option<AnyElement>, Option<AnyElement>) {
-    let tab = c.active.filter(|_| shown);
-    let feed = tab.map(|tab| {
-        crate::content::toolbar_extensions::feed_from_host(
-            c.host.as_ref(),
-            &c.window.id,
-            Some(&tab.id),
-        )
-    });
-    let actions = feed
-        .as_ref()
-        .map_or(&[][..], |feed| feed.actions_of(&c.window.profile_id));
-    let casting = feed
-        .as_ref()
-        .zip(tab)
-        .is_some_and(|(feed, tab)| feed.casting.contains(&tab.id));
+pub fn sidebar_extension_row(c: &Chrome, room: f32) -> Option<AnyElement> {
+    let tab = c.active?;
+    let pressed = tab
+        .url
+        .is_empty()
+        .then_some("empty_tab_sidebar_extension_presses");
+    let feed = crate::content::toolbar_extensions::feed_from_host(
+        c.host.as_ref(),
+        &c.window.id,
+        Some(&tab.id),
+    );
+    let actions = feed.actions_of(&c.window.profile_id);
+    let casting = feed.casting.contains(&tab.id);
     let row = &SIDEBAR_FIELD_ROW;
     let reserved_slots =
         (usize::from(casting) + usize::from(!actions.is_empty())).min(items_fitting(row, room));
     let reserved = reserved_slots as f32 * (row.extension_button + toolbar::ITEM_GAP);
-    let plugins = crate::plugins::toolbar_items::mount_sidebar(c, shown, room - reserved);
+    let plugins = crate::plugins::toolbar_items::mount_sidebar(c, true, room - reserved);
     let occupied = plugins
         .as_ref()
         .map_or(0.0, |(_, width)| width + toolbar::ITEM_GAP);
     let limit = items_fitting(row, room - occupied);
     let items = trailing_items(casting && limit > 0, actions.len(), limit);
-    let extensions = tab.filter(|_| items.count() > 0).map(|tab| {
+    let extensions = (items.count() > 0).then(|| {
         let bar = Bar {
             c,
             ink: ink_for(c, None),
             row,
             pressed,
         };
-        trailing_row(&bar, tab, actions, items, "sidebar-field-extensions")
+        trailing_row(&bar, tab, actions, items, "sidebar-extension-buttons")
             .flex_none()
             .into_any_element()
     });
-    (plugins.map(|(element, _)| element), extensions)
+    if plugins.is_none() && extensions.is_none() {
+        return None;
+    }
+    Some(
+        div()
+            .id("sidebar-extension-row")
+            .debug_selector(|| "sidebar-extension-row".into())
+            .flex_none()
+            .w_full()
+            .h(px(crate::window::layout::ARC_EXTENSION_ROW))
+            .mb(px(crate::window::layout::ARC_FIELD_GAP))
+            .flex()
+            .items_center()
+            .justify_start()
+            .gap(px(toolbar::ITEM_GAP))
+            .children(extensions)
+            .children(plugins.map(|(element, _)| element))
+            .into_any_element(),
+    )
 }
 
 fn trailing_row(
