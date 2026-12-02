@@ -27,6 +27,7 @@ pub const FOOTER_BOTTOM_GAP: f32 = 3.0;
 pub const DOT_TOOLTIP_LIFT: f32 = 18.25;
 pub const TOOLTIP_DELAY: Duration = Duration::from_millis(500);
 pub const TOOLTIP_FADE: Duration = Duration::from_millis(100);
+pub const PROFILE_DOT_TIP: &str = "profile-dot-tip";
 pub const DOT_DRAG_START: f32 = 4.0;
 pub const DOT_SETTLE: Duration = Duration::from_millis(150);
 
@@ -260,11 +261,18 @@ fn shifted(state: &mut FooterState, id: &ProfileId, target: f32, now: Instant) -
     state.tweens.get(id).map_or(target, |t| t.value(now))
 }
 
-fn tooltip_above(c: &Chrome, name: SharedString, cell: f32, key: String) -> AnyElement {
+fn tooltip_above(
+    c: &Chrome,
+    name: SharedString,
+    cell: f32,
+    key: String,
+    delay: Duration,
+) -> AnyElement {
     let p = *c.surface().p;
-    let delay = TOOLTIP_DELAY.as_secs_f32();
+    let delay = delay.as_secs_f32();
     let total = delay + TOOLTIP_FADE.as_secs_f32();
     div()
+        .debug_selector(|| PROFILE_DOT_TIP.into())
         .absolute()
         .left(px(cell / 2.0 - 140.0))
         .w(px(280.0))
@@ -490,11 +498,22 @@ fn dots(c: &Chrome, side_room: f32, position: f32) -> AnyElement {
             host: std::sync::Arc::clone(c.host),
         };
         let dot_drop = dot_target.clone();
-        let show_tip = is_hovered && !reordering && !tab_dragging && pressed.as_ref() != Some(id);
-        let tip_key = hovered
-            .as_ref()
-            .map(|(_, at)| format!("dot-tip:{key}:{id}:{at:?}"))
-            .unwrap_or_default();
+        let drop_target = tab_dragging
+            && *id != c.window.profile_id
+            && crate::sidebar::drag::with_drag(&key, |s| s.over_profile.as_ref() == Some(id));
+        let show_tip = drop_target
+            || (is_hovered && !reordering && !tab_dragging && pressed.as_ref() != Some(id));
+        let (tip_key, tip_delay) = if drop_target {
+            (format!("dot-drop-tip:{key}:{id}"), Duration::ZERO)
+        } else {
+            (
+                hovered
+                    .as_ref()
+                    .map(|(_, at)| format!("dot-tip:{key}:{id}:{at:?}"))
+                    .unwrap_or_default(),
+                TOOLTIP_DELAY,
+            )
+        };
         let hover_key = key.clone();
         let down_key = key.clone();
         let click_key = key.clone();
@@ -582,7 +601,7 @@ fn dots(c: &Chrome, side_room: f32, position: f32) -> AnyElement {
                     page_to_profile(&window_for_click, &click_id, index, &emit, window, cx);
                 })
                 .when(show_tip, |this| {
-                    this.child(tooltip_above(c, name.clone(), cell, tip_key))
+                    this.child(tooltip_above(c, name.clone(), cell, tip_key, tip_delay))
                 })
                 .when(lifted || held, |this| {
                     this.child(crate::profiles::hold_plate(icon.is_some(), cell, p.dark))
