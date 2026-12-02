@@ -30,6 +30,14 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> i32 {
             return code;
         }
     };
+    let config =
+        match crate::scratch_dir::claim_launch(config, &crate::scratch_dir::installed_data_dir()) {
+            Ok(config) => config,
+            Err(refusal) => {
+                eprintln!("{refusal}");
+                return crate::scratch_dir::REFUSED_EXIT;
+            }
+        };
     if let Some(refusal) =
         cli::pipe_refusal(&config.switches, config.launch_options().mock_keychain)
     {
@@ -763,6 +771,12 @@ fn run_standalone(
         ardia_engine::macos::platform::install_background_guard()?;
     }
     if !engine.is_started() {
+        if let Some(refusal) =
+            crate::scratch_dir::chromium_refusal(&config, &crate::scratch_dir::installed_data_dir())
+        {
+            eprintln!("{refusal}");
+            return Ok(crate::scratch_dir::REFUSED_EXIT);
+        }
         engine.run_with_args(&config.launch_options().to_args())?;
     }
     if let Some(adoption) = adoption
@@ -1065,6 +1079,12 @@ mod chromium {
                     }
                 }
             });
+        }
+        if let Some(refusal) =
+            crate::scratch_dir::chromium_refusal(&config, &crate::scratch_dir::installed_data_dir())
+        {
+            eprintln!("{refusal}");
+            return Ok(crate::scratch_dir::REFUSED_EXIT);
         }
         crate::launch_journey::mark_chromium();
         let exit = engine.launch(&config.launch_options());

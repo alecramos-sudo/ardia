@@ -367,7 +367,7 @@ with `launch(app, { instance, test, trace })` in `scripts/lib/instance.mjs`. A l
 
 | Variable | Key / value | What it does |
 | --- | --- | --- |
-| `ARDIA_DATA_DIR` | path | Scratch data dir: Chrome's data in `<dir>/Chromium`, the app's documents, defaults, keychain items and Sparkle state; Chrome gets `--use-mock-keychain`. A Debug build refuses to start without one |
+| `ARDIA_DATA_DIR` | path | Scratch data dir: Chrome's data in `<dir>/Chromium`, the app's documents, defaults, keychain items and Sparkle state; Chrome gets `--use-mock-keychain`. A Debug build refuses to start without one. The app resolves it once (making missing parts 0700) and refuses one at or inside the installed app's data folder, or one holding a symlink into that folder or to a folder outside the scratch dir (three levels, the first 4,096 entries; Chromium's dangling `Singleton*` links are fine), and checks `<dir>/Chromium` again just before Chrome starts (`scratch_dir.rs`) |
 | `ARDIA_BACKGROUND` | `1` (anything but empty or `0`) | Hidden test instance (Rules › never steal focus; `docs/testing.md`) |
 | `ARDIA_REMOTE_DEBUGGING_PORT` | port | CDP on that port, only on the mock keychain. CDP doesn't go through Settings › Advanced › Let programs control Ardia, so that switch can't be judged on an instance with a port: test it on one launched without |
 | `ARDIA_INSTANCE` | `chromiumSwitches=--a --b=x,y` | Extra Chrome switches, space-separated, only on the mock keychain; background mode drops the auto-accept capture ones, and `--ardia-*` never passes |
