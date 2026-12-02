@@ -2,6 +2,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
 import { join } from "node:path";
+import { grantSeededSettings } from "../../lib/settingGrants.mjs";
 
 export const SOCKET = "ArdiaControl.sock";
 export const PROTOCOL = 4;
@@ -44,6 +45,7 @@ export function writeGpuiAccess(dataDir, client = benchClientKey()) {
   const file = join(dataDir, "ArdiaControlApprovals.json");
   writeFileSync(file, JSON.stringify([{ key: client.key, name: "native-bench", signedBy: "Not signed by an identified developer", path: client.path, added: Date.now() / 1000 }]));
   chmodSync(file, 0o600);
+  grantSeededSettings(dataDir, { cliControl: true });
   const rule = { id: "bench-window", enabled: true, from: null, when: { kind: "contains", text: NEW_WINDOW_MARK }, profileId: "default", open: "window" };
   writeFileSync(join(dataDir, "air-traffic.json"), JSON.stringify({ rules: [rule], fallback: null, fallbackChosen: true }));
 }

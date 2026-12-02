@@ -3417,20 +3417,33 @@ impl PluginService {
             }
             (plan.patch, !kept && asks_control)
         };
-        let (mut patch, may_turn_control_on) = patch;
+        let (patch, may_turn_control_on) = patch;
+        self.apply_settings_patch(patch);
         if may_turn_control_on
             && ardia_telemetry::counts::counting_under(consent, || {
                 self.env.control_on_by_approval()
             })
         {
-            patch.push(("cliControl".to_owned(), Value::Bool(true)));
+            self.turn_control_on_as_approved();
         }
-        self.apply_settings_patch(patch);
         ardia_telemetry::counts::count("plugin_enables");
         true
     }
 
+    fn turn_control_on_as_approved(&self) {
+        if let Err(error) = self.env.dispatch(ardia_state::Action::UpdateSettings {
+            patch: ardia_state::settings::SettingsPatch::new().set("cliControl", true),
+            from_sync: false,
+        }) {
+            log::warn!("[plugins] control didn't turn on for an approved plugin: {error}");
+        }
+    }
+
     pub(super) fn apply_settings_patch(&self, patch: Vec<(String, Value)>) {
+        let patch: Vec<(String, Value)> = patch
+            .into_iter()
+            .filter(|(key, _)| super::defaults::plugin_may_set(key))
+            .collect();
         if patch.is_empty() {
             return;
         }

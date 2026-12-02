@@ -433,6 +433,10 @@ const WRITERS: &[(&str, &str)] = &[
         "ardia-app/src/config_settings.rs",
         "names cliControl only to refuse it from config.json",
     ),
+    (
+        "ardia-app/src/guarded_settings.rs",
+        "holds it off at launch until the record of choices made in Ardia, or the launch question, allows it",
+    ),
 ];
 
 fn sources(dir: &Path, out: &mut Vec<PathBuf>) {

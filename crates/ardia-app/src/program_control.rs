@@ -682,6 +682,13 @@ impl AppCoordinator {
     }
 
     pub(crate) fn restore_control_at_launch(&self, consent: Option<Consent>) {
+        self.turn_on_guarded(
+            crate::guarded_settings::Guarded::Control,
+            move |coordinator| coordinator.restore_control_now(consent),
+        );
+    }
+
+    fn restore_control_now(&self, consent: Option<Consent>) {
         let writes = self.bridge.lock().program_control.writes();
         let armed = consent.clone();
         let committed = self.store().dispatch_if(

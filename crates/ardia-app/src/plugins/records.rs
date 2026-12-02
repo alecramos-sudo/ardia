@@ -74,7 +74,7 @@ fn applied_of(raw: Option<&Value>) -> BTreeMap<String, AppliedStep> {
         .filter_map(|(key, entry)| {
             let entry = entry.as_object()?;
             let value = entry.get("value")?.clone();
-            Some((
+            let step = (
                 key.clone(),
                 AppliedStep {
                     value,
@@ -90,7 +90,8 @@ fn applied_of(raw: Option<&Value>) -> BTreeMap<String, AppliedStep> {
                         .filter(|n| is_name(n))
                         .map(str::to_owned),
                 },
-            ))
+            );
+            super::defaults::valid_restore_step(&step.0, &step.1).then_some(step)
         })
         .collect()
 }

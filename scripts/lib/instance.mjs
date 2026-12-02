@@ -8,8 +8,9 @@ import { fileURLToPath } from "node:url";
 import { forBuild, launchVariables, mergeLaunchEnv, scratchInstance } from "./launchEnv.mjs";
 
 import { isAlive } from "./pid.mjs";
+import { grantSeededSettings } from "./settingGrants.mjs";
 
-export { isAlive, launchVariables, mergeLaunchEnv };
+export { grantSeededSettings, isAlive, launchVariables, mergeLaunchEnv };
 
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const here = fileURLToPath(import.meta.url);
@@ -350,7 +351,10 @@ export async function launch(app, opts = {}) {
   let previous = null;
   try { previous = JSON.parse(readFileSync(join(data, "instance.json"), "utf8")); } catch {}
   for (const f of ["dev-eval.js", "dev-eval-result.json", "instance.json"]) rmSync(join(data, f), { force: true });
-  if (opts.session) writeFileSync(join(data, "session.json"), JSON.stringify(opts.session));
+  if (opts.session) {
+    writeFileSync(join(data, "session.json"), JSON.stringify(opts.session));
+    grantSeededSettings(data, opts.session.settings);
+  }
   if (opts.onboarded) writeFileSync(join(data, "onboarding.json"), JSON.stringify({ version: 1, completedAt: 1 }));
   if (opts.probe) writeFileSync(join(data, "perf-probe"), "");
   for (const [name, text] of Object.entries(opts.files ?? {})) writeFileSync(join(data, name), typeof text === "string" ? text : JSON.stringify(text));

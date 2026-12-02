@@ -346,6 +346,9 @@ Drive and capture a hidden instance of the GPUI app (`scripts/build-gpui-macos.s
   as `scripts/agent/config_matrix/live.py`'s `seed` does. A background instance refuses `eval_command` (use the
   dedicated socket methods: `apply`, `tabs.*`, `peek.*`, `settings.set`, …), and a shortcut sent through the input
   socket may not reach the browser, so set layout and settings by seeding rather than by keys where you can.
+  Seeding `cliControl` or `allowJavaScriptFromAppleEvents` on also needs their grant in the data dir's
+  `Connected Accounts.json` (`grantSeededSettings` in `scripts/lib/settingGrants.mjs`; `launch()` and `live.py` write
+  it), or the instance keeps them off (`docs/automation.md` › The control socket).
 - **Real input.** Launch with `ARDIA_TEST_INPUT=1` and send `{"method": "input", "params": {"actions": [...]}}` on
   the control socket: `move`, `click` and `key` (`"key": "cmd-s"`), in window points from the top left. `"native":
   true` on a click or key makes it an AppKit event sent to the window; nothing moves the real pointer.

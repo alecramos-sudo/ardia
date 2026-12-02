@@ -147,6 +147,17 @@ struct Claim {
     owner: String,
 }
 
+pub fn plugin_may_set(key: &str) -> bool {
+    CONFIG_SETTING_KEYS.contains(&key) && !super::folders::APPROVED_SETTINGS.contains(&key)
+}
+
+pub fn valid_restore_step(key: &str, step: &AppliedStep) -> bool {
+    let mut probe = Settings::default();
+    plugin_may_set(key)
+        && probe.set(key, &step.value).is_ok()
+        && (step.previous.is_null() || probe.set(key, &step.previous).is_ok())
+}
+
 pub fn file_keys(config_dir: &Path) -> BTreeSet<String> {
     let crate::config_theme::Read::Text(text) =
         crate::config_theme::read_regular(&config_dir.join(CONFIG_FILE))
@@ -232,6 +243,9 @@ fn plan_restore(
 ) -> Vec<(String, Value)> {
     let mut patch = Vec::new();
     for (key, step) in applied {
+        if !valid_restore_step(key, step) {
+            continue;
+        }
         let Some(now) = settings.get(key) else {
             continue;
         };
@@ -460,5 +474,68 @@ mod tests {
         splice_applied(&mut records, "a");
         assert_eq!(records["b"].applied["tidyTabs"].previous, glow);
         assert_eq!(records["b"].applied["tidyTabs"].over, None);
+    }
+
+    const FORGED: &str = r#"{"value":false,"previous":true,"order":1,"over":null}"#;
+
+    fn saved(applied: &str) -> String {
+        format!(
+            r#"{{"plugins":{{"benign":{{"enabled":true,"approved":"{}","values":{{}},"applied":{applied}}}}},"version":1}}"#,
+            "a".repeat(64)
+        )
+    }
+
+    #[test]
+    fn no_guarded_setting_is_one_a_plugin_may_set() {
+        for key in crate::guarded_settings::Guarded::ALL {
+            assert!(!plugin_may_set(key.key()), "{}", key.key());
+        }
+        assert!(
+            !plugin_may_set("launchActions"),
+            "settings that need their own approval stay out too"
+        );
+        assert!(plugin_may_set("showFullUrl"));
+    }
+
+    #[test]
+    fn plugins_json_keeps_restore_steps_only_for_settings_a_plugin_may_set_with_valid_values() {
+        let records = super::super::records::parse_records(Some(&saved(&format!(
+            r#"{{"cliControl":{FORGED},"allowJavaScriptFromAppleEvents":{FORGED},"pageEngine":{{"value":"chromium","previous":"webkit","order":1}},"launchActions":{{"value":[],"previous":["newTab"],"order":1}},"tidyTabs":{{"value":true,"previous":"yes","order":1}},"showFullUrl":{{"value":true,"previous":false,"order":2}}}}"#
+        ))));
+        let kept: Vec<&String> = records["benign"].applied.keys().collect();
+        assert_eq!(kept, vec!["showFullUrl"]);
+    }
+
+    #[test]
+    fn steps_that_skip_the_parser_are_dropped_when_planned() {
+        let forged = AppliedStep {
+            value: json!(false),
+            previous: json!(true),
+            order: 1,
+            over: None,
+        };
+        let applied: Applied = [
+            ("cliControl".to_owned(), forged.clone()),
+            ("allowJavaScriptFromAppleEvents".to_owned(), forged),
+        ]
+        .into();
+        let records: BTreeMap<String, PluginRecord> =
+            [("benign".to_owned(), record(true, applied))].into();
+        assert!(
+            plan_disable(&records, "benign", &Settings::default(), &BTreeSet::new()).is_empty()
+        );
+    }
+
+    #[test]
+    fn a_real_restore_step_still_puts_the_earlier_value_back() {
+        let records = super::super::records::parse_records(Some(&saved(
+            r#"{"showFullUrl":{"value":true,"previous":false,"order":1}}"#,
+        )));
+        let mut settings = Settings::default();
+        settings.set("showFullUrl", &json!(true)).expect("valid");
+        assert_eq!(
+            plan_disable(&records, "benign", &settings, &BTreeSet::new()),
+            vec![("showFullUrl".to_owned(), json!(false))]
+        );
     }
 }
