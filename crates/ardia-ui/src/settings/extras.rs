@@ -660,7 +660,7 @@ pub fn status_of(detail: &PluginDetail, describe: bool) -> String {
         return UNSAVED.to_owned();
     }
     if detail.needs_review {
-        return "Its plugin.json changed. Review it to turn it back on.".to_owned();
+        return detail.review.status().to_owned();
     }
     let running = if detail.active {
         detail.status.clone()

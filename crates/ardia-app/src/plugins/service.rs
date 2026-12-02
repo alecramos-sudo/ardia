@@ -348,8 +348,10 @@ impl State {
         let hash = listing.hash.as_ref()?;
         let record = self.records.get(name)?;
         let approves = |h: &Option<String>| h.as_ref() == Some(hash);
-        (record.enabled && (approves(&record.approved) || approves(&record.previous)))
-            .then_some(manifest)
+        (record.enabled
+            && (approves(&record.approved) || approves(&record.previous))
+            && listing.files_approved(record.files.as_deref()))
+        .then_some(manifest)
     }
 
     fn active_names(&self) -> Vec<String> {
@@ -3299,11 +3301,16 @@ impl PluginService {
                 official: listing.official,
                 moves_profiles,
                 installed: record.is_some_and(|r| r.installed),
+                pins_files: listing.pins_files(),
             };
+            if listing.pins_files() && listing.files.is_none() {
+                return false;
+            }
             ConsentRequest {
                 id: state.next_consent + 1,
                 name: name.to_owned(),
                 hash,
+                files: listing.files.clone().filter(|_| listing.pins_files()),
                 owner,
                 title: Some(m.title.clone()),
                 icon: m.icon.clone(),
@@ -3337,7 +3344,13 @@ impl PluginService {
         self.reconcile_programs();
     }
 
-    fn save_approval(&self, name: &str, hash: &str, candidate: Option<&Listing>) -> bool {
+    fn save_approval(
+        &self,
+        name: &str,
+        hash: &str,
+        files: Option<&str>,
+        candidate: Option<&Listing>,
+    ) -> bool {
         let consent = ardia_telemetry::counts::consent_in_scope();
         let settings = self.env.state().map(|b| b.settings.clone());
         let file_keys = super::defaults::file_keys(&self.folders.config_dir);
@@ -3345,7 +3358,15 @@ impl PluginService {
             let mut state = self.state.lock();
             let manifest = candidate
                 .or_else(|| state.listings.get(name))
-                .filter(|l| l.name == name && l.hash.as_deref() == Some(hash))
+                .filter(|l| {
+                    l.name == name
+                        && l.hash.as_deref() == Some(hash)
+                        && (if l.pins_files() {
+                            l.files.is_some() && l.files.as_deref() == files
+                        } else {
+                            files.is_none()
+                        })
+                })
                 .and_then(|l| l.read.manifest.clone());
             let Some(manifest) = manifest else {
                 return false;
@@ -3377,6 +3398,7 @@ impl PluginService {
             let previous = record.approved.clone().filter(|a| a != hash);
             record.enabled = true;
             record.approved = Some(hash.to_owned());
+            record.files = files.map(str::to_owned);
             record.previous = previous;
             record.applied = plan.applied;
             record.updated = None;
@@ -4011,12 +4033,12 @@ impl PluginHost for PluginService {
     fn consent(&self) -> Option<ConsentRequest> {
         let mut request = self.state.lock().consent.clone()?;
         let state = self.state.lock();
-        request.changed = state
+        let listing = state
             .candidates
             .get(&request.name)
-            .or_else(|| state.listings.get(&request.name))
-            .and_then(|l| l.hash.as_deref())
-            != Some(request.hash.as_str());
+            .or_else(|| state.listings.get(&request.name));
+        request.changed = listing.and_then(|l| l.hash.as_deref()) != Some(request.hash.as_str())
+            || listing.and_then(|l| l.files.as_deref()) != request.files.as_deref();
         Some(request)
     }
 
@@ -4033,7 +4055,12 @@ impl PluginHost for PluginService {
             if candidate.is_some() {
                 self.mark_installing(&asked.name);
             }
-            if !self.save_approval(&asked.name, &asked.hash, candidate.as_ref()) {
+            if !self.save_approval(
+                &asked.name,
+                &asked.hash,
+                asked.files.as_deref(),
+                candidate.as_ref(),
+            ) {
                 if candidate.is_some() {
                     self.close_install_consent(
                         &asked.name,

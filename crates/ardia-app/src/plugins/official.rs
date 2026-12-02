@@ -823,6 +823,10 @@ pub enum PinnedRead {
 }
 
 impl Pinned {
+    pub fn payload(&self) -> &str {
+        &self.payload
+    }
+
     pub fn file(&self, relative: &str) -> Option<&PinnedFile> {
         self.files.get(relative)
     }
@@ -913,7 +917,7 @@ impl Sink for DigestSink {
     }
 }
 
-fn digest_lines(mut lines: Vec<(String, String)>) -> String {
+pub(crate) fn digest_lines(mut lines: Vec<(String, String)>) -> String {
     lines.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
     let mut hasher = Sha256::new();
     for (_, line) in lines {

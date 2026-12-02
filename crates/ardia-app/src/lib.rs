@@ -149,6 +149,7 @@ pub mod report_local;
 pub mod report_telemetry;
 pub mod request_ticket;
 pub mod saved_history;
+pub mod scratch_dir;
 pub mod screen_capture;
 pub mod screen_lock;
 pub mod screen_share;

@@ -9,13 +9,23 @@ use super::PluginService;
 pub const NO_PLACES: &str = "this copy of Ardia doesn't put programs on PATH";
 pub const NO_PROGRAMS: &str = "This plugin has no programs.";
 pub const LINKING_NOW: &str = "Its programs are being put on PATH now.";
+pub const FILES_NOT_APPROVED: &str =
+    "its files weren't approved; review it to put its programs on PATH";
 
 pub type ProgramJob = Box<dyn FnOnce() + Send>;
-type Offered = (String, String, Vec<Program>, String, Option<String>);
+struct Offered {
+    name: String,
+    title: String,
+    programs: Vec<Program>,
+    hash: String,
+    files: Option<String>,
+    version: Option<String>,
+}
 
 #[derive(Clone, Debug)]
 pub struct ProgramsEntry {
     pub hash: String,
+    pub files: Option<String>,
     pub request: u64,
     pub status: ProgramsStatus,
 }
@@ -26,6 +36,7 @@ struct LinkJob {
     name: String,
     listing: super::super::folders::Listing,
     hash: String,
+    files: Option<String>,
     version: Option<String>,
     programs: Vec<Program>,
     after_update: Vec<(String, Vec<String>)>,
@@ -118,7 +129,9 @@ impl PluginService {
                 if manifest.contributes.programs.is_empty() {
                     return None;
                 }
-                let hash = state.listings.get(&name)?.hash.clone()?;
+                let listing = state.listings.get(&name)?;
+                let hash = listing.hash.clone()?;
+                let files = listing.files.clone().filter(|_| listing.pins_files());
                 let programs = manifest
                     .contributes
                     .programs
@@ -128,13 +141,14 @@ impl PluginService {
                         path: p.path.clone(),
                     })
                     .collect();
-                Some((
+                Some(Offered {
                     name,
-                    manifest.title.clone(),
+                    title: manifest.title.clone(),
                     programs,
                     hash,
-                    manifest.version.clone(),
-                ))
+                    files,
+                    version: manifest.version.clone(),
+                })
             })
             .collect()
     }
@@ -172,7 +186,7 @@ impl PluginService {
     pub(super) fn reconcile_programs(&self) {
         self.retry_control_at_launch();
         let active = self.with_programs();
-        let names: BTreeSet<String> = active.iter().map(|(n, ..)| n.clone()).collect();
+        let names: BTreeSet<String> = active.iter().map(|offered| offered.name.clone()).collect();
         let places = self.places();
         let official: BTreeSet<String> = self.folders.pin.iter().map(|e| e.name.clone()).collect();
         let (withdrawn, sweep) = {
@@ -207,26 +221,29 @@ impl PluginService {
                 }
             }));
         }
-        for (name, _, programs, hash, version) in active {
+        for offered in active {
             let stale = self
                 .state
                 .lock()
                 .programs
-                .get(&name)
-                .is_none_or(|entry| entry.hash != hash);
+                .get(&offered.name)
+                .is_none_or(|entry| entry.hash != offered.hash || entry.files != offered.files);
             if stale {
-                self.link_programs(&name, programs, hash, version);
+                self.link_programs(offered);
             }
         }
     }
 
-    fn link_programs(
-        &self,
-        name: &str,
-        programs: Vec<Program>,
-        hash: String,
-        version: Option<String>,
-    ) {
+    fn link_programs(&self, offered: Offered) {
+        let Offered {
+            name,
+            programs,
+            hash,
+            files,
+            version,
+            ..
+        } = offered;
+        let name = name.as_str();
         let claims = programs::registry_claims(&self.folders.pin);
         let (request, listing, after_update) = {
             let mut state = self.state.lock();
@@ -250,6 +267,7 @@ impl PluginService {
                 name.to_owned(),
                 ProgramsEntry {
                     hash: hash.clone(),
+                    files: files.clone(),
                     request,
                     status: ProgramsStatus::Linking,
                 },
@@ -259,6 +277,9 @@ impl PluginService {
         let Some(listing) = listing else {
             return self.finish_link(name, request, Err("it changed while linking".into()));
         };
+        if listing.pins_files() && files.is_none() {
+            return self.finish_link(name, request, Err(FILES_NOT_APPROVED.to_owned()));
+        }
         let built_in = listing.official && !listing.legacy;
         if let Some(reason) = programs
             .iter()
@@ -274,6 +295,7 @@ impl PluginService {
             name: name.to_owned(),
             listing,
             hash,
+            files,
             version,
             programs,
             after_update,
@@ -295,6 +317,7 @@ impl PluginService {
                         &folder,
                         &job.listing.folder_id,
                         &job.hash,
+                        job.files.as_deref(),
                         job.version.as_deref(),
                         &job.programs,
                         &job.places,
@@ -548,15 +571,15 @@ impl PluginService {
         let state = self.state.lock();
         active
             .into_iter()
-            .map(|(name, title, programs, hash, _)| PluginPrograms {
+            .map(|offered| PluginPrograms {
                 status: state
                     .programs
-                    .get(&name)
-                    .filter(|e| e.hash == hash)
+                    .get(&offered.name)
+                    .filter(|e| e.hash == offered.hash && e.files == offered.files)
                     .map_or(ProgramsStatus::Linking, |e| e.status.clone()),
-                plugin: name,
-                title,
-                programs: programs.into_iter().map(|p| p.name).collect(),
+                plugin: offered.name,
+                title: offered.title,
+                programs: offered.programs.into_iter().map(|p| p.name).collect(),
             })
             .collect()
     }
@@ -585,15 +608,20 @@ impl PluginService {
     }
 
     pub fn linked_programs(&self, plugin: &str) -> Vec<ardia_ui::host::LinkedProgram> {
-        let Some((_, _, _, hash, version)) = self
+        let Some(offered) = self
             .with_programs()
             .into_iter()
-            .find(|(name, ..)| name == plugin)
+            .find(|offered| offered.name == plugin)
         else {
             return Vec::new();
         };
+        let version = offered.version;
         let state = self.state.lock();
-        match state.programs.get(plugin).filter(|e| e.hash == hash) {
+        match state
+            .programs
+            .get(plugin)
+            .filter(|e| e.hash == offered.hash && e.files == offered.files)
+        {
             Some(ProgramsEntry {
                 status: ProgramsStatus::Linked { linked, .. },
                 ..

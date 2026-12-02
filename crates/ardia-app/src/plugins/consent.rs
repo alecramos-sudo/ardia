@@ -10,7 +10,10 @@ pub struct ConsentContext {
     pub official: bool,
     pub moves_profiles: usize,
     pub installed: bool,
+    pub pins_files: bool,
 }
+
+pub const FILES_PINNED_LINE: &str = "Approves its files as they are now. If any of them changes, it turns off until you approve it again";
 
 const COMPUTER: &str = "Mac";
 
@@ -593,6 +596,9 @@ pub fn consent_lines(m: &PluginManifest, context: ConsentContext) -> Vec<Consent
     lines.extend(contribution_lines(m));
     lines.extend(password_manager_lines(m, context));
     lines.extend(page_bar_lines(m));
+    if context.pins_files {
+        lines.push(line("lock.doc", FILES_PINNED_LINE));
+    }
     lines
 }
 

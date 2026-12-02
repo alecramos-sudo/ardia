@@ -261,6 +261,7 @@ pub struct ConsentRequest {
     pub id: u64,
     pub name: String,
     pub hash: String,
+    pub files: Option<String>,
     pub owner: ConsentOwner,
     pub title: Option<String>,
     pub icon: Option<String>,

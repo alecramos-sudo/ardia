@@ -17,6 +17,8 @@ pub mod manifest;
 pub mod official;
 pub mod official_update;
 pub mod page_view;
+#[cfg(unix)]
+pub mod payload;
 pub mod process;
 pub mod programs;
 pub mod records;

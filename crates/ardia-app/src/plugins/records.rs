@@ -172,6 +172,7 @@ pub fn switch_origin(url: &str) -> Option<String> {
 pub struct PluginRecord {
     pub enabled: bool,
     pub approved: Option<String>,
+    pub files: Option<String>,
     pub previous: Option<String>,
     pub installed: bool,
     pub values: Map<String, Value>,
@@ -223,6 +224,11 @@ impl PluginRecord {
         PluginRecord {
             enabled: raw.get("enabled") == Some(&Value::Bool(true)) && approved.is_some(),
             approved,
+            files: raw
+                .get("files")
+                .and_then(Value::as_str)
+                .filter(|h| is_hash(h))
+                .map(str::to_owned),
             previous: raw
                 .get("previous")
                 .and_then(Value::as_str)
@@ -244,6 +250,10 @@ impl PluginRecord {
             "approved".into(),
             self.approved.clone().map_or(Value::Null, Value::String),
         );
+        match &self.files {
+            Some(files) => out.insert("files".into(), Value::String(files.clone())),
+            None => out.remove("files"),
+        };
         out.insert("values".into(), Value::Object(self.values.clone()));
         out.insert("applied".into(), applied_raw(&self.applied));
         match &self.updated {
@@ -355,6 +365,31 @@ mod tests {
     }
 
     #[test]
+    fn a_files_digest_is_kept_only_when_well_formed() {
+        let hash = "a".repeat(64);
+        let files = "b".repeat(64);
+        let text = format!(
+            r#"{{"plugins":{{"tools":{{"enabled":true,"approved":"{hash}","files":"{files}"}},
+            "upper":{{"enabled":true,"approved":"{hash}","files":"{upper}"}},
+            "short":{{"enabled":true,"approved":"{hash}","files":"abc"}},
+            "number":{{"enabled":true,"approved":"{hash}","files":7}}}},"version":1}}"#,
+            upper = "B".repeat(64)
+        );
+        let records = parse_records(Some(&text));
+        assert_eq!(records["tools"].files.as_deref(), Some(files.as_str()));
+        for name in ["upper", "short", "number"] {
+            assert_eq!(records[name].files, None, "{name}");
+            assert!(
+                records[name].enabled,
+                "an old or odd files field doesn't turn {name} off by itself"
+            );
+        }
+        let saved = parse_records(Some(&records_json(&records)));
+        assert_eq!(saved["tools"].files.as_deref(), Some(files.as_str()));
+        assert!(!records_json(&saved).contains(&"B".repeat(64)));
+    }
+
+    #[test]
     fn records_round_trip_and_drop_bad_entries() {
         let hash = "a".repeat(64);
         let text = format!(
@@ -371,6 +406,7 @@ mod tests {
         let again = parse_records(Some(&records_json(&records)));
         assert_eq!(again["cli"].raw["extra"], serde_json::json!(7));
         assert_eq!(again["cli"].approved, cli.approved);
+        assert_eq!(cli.files, None);
         assert_eq!(
             switch_origin("https://User@Example.COM.:443/x"),
             Some("https://example.com".into())

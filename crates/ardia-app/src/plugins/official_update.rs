@@ -243,6 +243,7 @@ fn lines(m: &PluginManifest) -> Vec<String> {
         official: false,
         moves_profiles: 0,
         installed: false,
+        pins_files: false,
     };
     consent_lines(&sorted, context)
         .into_iter()

@@ -282,6 +282,18 @@ pub struct SentReport {
 }
 
 pub const RECORD_FAILED: &str = "Ardia couldn't record this window.";
+pub const NO_REPORT_SERVER: &str = "This copy isn't the official Ardia app, so it has no report server to send to. Your draft is kept.";
+
+pub fn no_report_server() -> UploadState {
+    UploadState::Failed {
+        stage: FailedStage::Create,
+        message: NO_REPORT_SERVER.to_owned(),
+        created: None,
+        class: FailureClass::Rejected,
+        status: 0,
+        attempts: 0,
+    }
+}
 pub const RECORDING_SAVE_FAILED: &str = "The recording couldn't be saved.";
 
 #[derive(Clone, Debug, PartialEq)]

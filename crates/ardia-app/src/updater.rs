@@ -209,6 +209,83 @@ pub fn feed_configured(feed: &str, key: &str) -> bool {
     matches!(scheme.as_deref(), Some("https" | "http")) && !key.trim().is_empty()
 }
 
+pub const FEED_ENV: &str = "ARDIA_UPDATE_FEED";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FeedOverride {
+    Unset,
+    Accepted(String),
+    Refused,
+}
+
+pub fn feed_override_for(raw: Option<&str>, distribution: bool) -> FeedOverride {
+    let Some(raw) = raw.map(str::trim).filter(|raw| !raw.is_empty()) else {
+        return FeedOverride::Unset;
+    };
+    if feed_override_accepted(raw, distribution) {
+        FeedOverride::Accepted(raw.to_owned())
+    } else {
+        FeedOverride::Refused
+    }
+}
+
+fn feed_override_accepted(raw: &str, distribution: bool) -> bool {
+    let Some((scheme, rest)) = raw.split_once("://") else {
+        return false;
+    };
+    if rest.is_empty()
+        || rest.starts_with(['/', '\\'])
+        || raw
+            .chars()
+            .any(|c| c == '\\' || c.is_whitespace() || c.is_control())
+    {
+        return false;
+    }
+    let Ok(url) = url::Url::parse(raw) else {
+        return false;
+    };
+    let named_host = url.host_str().is_some_and(|host| !host.is_empty());
+    let no_credentials = url.username().is_empty() && url.password().is_none();
+    if !named_host || !no_credentials {
+        return false;
+    }
+    match scheme.to_ascii_lowercase().as_str() {
+        "https" => true,
+        "http" => !distribution && loopback_host(&url),
+        _ => false,
+    }
+}
+
+fn loopback_host(url: &url::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
+        None => false,
+    }
+}
+
+fn distribution_signed() -> bool {
+    static SIGNED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SIGNED.get_or_init(crate::control_peer::signed_for_distribution)
+}
+
+fn feed_override_state() -> FeedOverride {
+    let state = feed_override_for(
+        std::env::var(FEED_ENV).ok().as_deref(),
+        distribution_signed(),
+    );
+    if state == FeedOverride::Refused {
+        static LOGGED: std::sync::Once = std::sync::Once::new();
+        LOGGED.call_once(|| {
+            log::warn!(
+                "[updater] {FEED_ENV} isn't an https feed with a host and no credentials (plain http only on loopback, in a build not signed for distribution), so updates are off"
+            )
+        });
+    }
+    state
+}
+
 pub struct Updater {
     isolated: bool,
     background: bool,
@@ -827,6 +904,10 @@ pub fn on_staged(build: &str, shown: &str, channel: Option<&str>) {
 }
 
 fn effective_feed() -> Option<String> {
+    let state = feed_override_state();
+    if state == FeedOverride::Refused {
+        return None;
+    }
     Updater::feed_override()
         .or_else(|| FEED.with(|feed| feed.borrow().clone()))
         .or_else(|| platform::info_string("SUFeedURL"))
@@ -1420,18 +1501,19 @@ impl Updater {
     }
 
     fn feed_override() -> Option<String> {
-        std::env::var("ARDIA_UPDATE_FEED")
-            .ok()
-            .filter(|feed| !feed.is_empty())
+        match feed_override_state() {
+            FeedOverride::Accepted(feed) => Some(feed),
+            FeedOverride::Unset | FeedOverride::Refused => None,
+        }
     }
 
     fn configured_by_bundle(&self) -> bool {
-        if self.isolated && Self::feed_override().is_none() {
-            return false;
-        }
-        let feed = Self::feed_override()
-            .or_else(|| platform::info_string("SUFeedURL"))
-            .unwrap_or_default();
+        let feed = match feed_override_state() {
+            FeedOverride::Refused => return false,
+            FeedOverride::Unset if self.isolated => return false,
+            FeedOverride::Accepted(feed) => feed,
+            FeedOverride::Unset => platform::info_string("SUFeedURL").unwrap_or_default(),
+        };
         let key = platform::info_string("SUPublicEDKey").unwrap_or_default();
         feed_configured(&feed, &key)
     }
@@ -2582,6 +2664,78 @@ mod tests {
         assert_eq!(display_version("0.2.49"), "0.2.49");
         assert_eq!(display_version("0.2.49-nightly."), "0.2.49-nightly.");
         assert_eq!(display_version("0.2.49-nightly.x"), "0.2.49-nightly.x");
+    }
+
+    #[test]
+    fn an_https_feed_override_is_taken_in_every_build() {
+        for distribution in [true, false] {
+            for feed in [
+                "https://ardia.dev/appcast.xml",
+                "https://ardia.mini/fork/appcast.xml",
+                " HTTPS://ardia.dev/appcast.xml ",
+                "https://127.0.0.1:8443/appcast.xml",
+            ] {
+                assert_eq!(
+                    feed_override_for(Some(feed), distribution),
+                    FeedOverride::Accepted(feed.trim().to_owned()),
+                    "{feed} distribution={distribution}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn plain_http_is_taken_only_on_loopback_outside_a_distribution_build() {
+        for feed in [
+            "http://127.0.0.1:8000/appcast.xml",
+            "http://localhost:8000/appcast.xml",
+            "http://[::1]:8000/appcast.xml",
+        ] {
+            assert_eq!(
+                feed_override_for(Some(feed), false),
+                FeedOverride::Accepted(feed.to_owned())
+            );
+            assert_eq!(feed_override_for(Some(feed), true), FeedOverride::Refused);
+        }
+        for distribution in [true, false] {
+            assert_eq!(
+                feed_override_for(Some("http://ardia.dev/appcast.xml"), distribution),
+                FeedOverride::Refused
+            );
+            assert_eq!(
+                feed_override_for(
+                    Some("http://127.0.0.1.evil.example/appcast.xml"),
+                    distribution
+                ),
+                FeedOverride::Refused
+            );
+        }
+    }
+
+    #[test]
+    fn any_other_feed_override_is_refused_and_an_empty_one_is_unset() {
+        for feed in [
+            "appcast.xml",
+            "file:///tmp/appcast.xml",
+            "ftp://ardia.dev/appcast.xml",
+            "https://",
+            "https:///appcast.xml",
+            "https:\\\\evil.example/appcast.xml",
+            "https://user:secret@ardia.dev/appcast.xml",
+            "https://user@ardia.dev/appcast.xml",
+            "https://ardia.dev/app cast.xml",
+            "javascript:alert(1)",
+        ] {
+            for distribution in [true, false] {
+                assert_eq!(
+                    feed_override_for(Some(feed), distribution),
+                    FeedOverride::Refused,
+                    "{feed} distribution={distribution}"
+                );
+            }
+        }
+        assert_eq!(feed_override_for(None, true), FeedOverride::Unset);
+        assert_eq!(feed_override_for(Some("  "), true), FeedOverride::Unset);
     }
 
     #[test]

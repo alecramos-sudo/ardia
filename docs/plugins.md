@@ -95,7 +95,7 @@ definePlugin({ views: { releases: Releases }, commands: { refresh: async () => a
 
 ```
 <config folder>/plugins/<name>/plugin.json     the manifest, and the plugin's own files beside it
-<data dir>/plugins.json                         which plugins are on, what you approved, your row values
+<data dir>/plugins.json                         which plugins are on, what you approved (and its files), your row values
 <data dir>/PluginData/<name>/                   the helper's home, temp folder and log
 <data dir>/OfficialPlugins/<name>/<sha256>/     official plugins as fetched and verified on Install (below)
 ~/Library/Application Support/Ardia/Programs/   Ardia's copies of the programs plugins put on PATH (below)
@@ -658,7 +658,8 @@ through the approved, opened folder (one path component at a time, no links, an 
 `./bin/helper` with that opened folder as its working directory, so a folder swapped in for the approved one never
 runs. The program file itself is looked up again by that path when it starts: whoever can change files inside the
 approved folder can change what runs between the check and the start, as they can change the code at any time; the
-approval covers the manifest's declarations, not the code. An absolute path or a bare name is outside the plugin:
+approval covers the manifest's declarations, not the code (a plugin you installed that lists `programs` also has its
+files pinned, below; its helper still starts from the folder). An absolute path or a bare name is outside the plugin:
 it is whatever is at that path when the helper starts. The approval names it ("Runs a program in the background:
 /usr/bin/python3 helper.py"), it may not live in Ardia's data or config folder, and beyond that it is trusted as
 installed, like a hook's program in `hooks.json`.
@@ -699,7 +700,27 @@ and the GPUI app's plugin host (`packages/plugin-broker`, `crates/ardia-app/src/
 ### programs
 
 At most 4. Each is a command Ardia puts on your PATH while the plugin is on: `name` (like a plugin's name) is the
-command and `path` an executable file in the plugin's folder. Two more keys need manifest 2:
+command and `path` an executable file in the plugin's folder.
+
+- **Its files are approved too.** A program runs as you, outside the sandbox, and can load anything beside it, so for
+  a plugin you installed whose manifest lists programs the approval pins the whole folder, not only `plugin.json`.
+  - The scan computes the folder's payload digest through descriptors only (`plugins/payload.rs`: one folder at a
+    time with `O_NOFOLLOW`, each file read from the descriptor it was opened by and checked to be the inode it
+    listed), in the format `scripts/release/plugin-digest.py` prints. A link, a hard link, a FIFO, socket or device or
+    a name with control characters, or more than 50,000 entries, makes it a listing problem ("Its files can't be approved: bin/x is a link; …"),
+    so the plugin can't be turned on. `__pycache__` folders and Finder's `.DS_Store` files are neither hashed nor
+    copied, so browsing the folder doesn't turn it off.
+  - The consent sheet pins the manifest approval and the digest together ("Approves its files as they are now. If any
+    of them changes, it turns off until you approve it again"), and turns stale if either changes while it is open.
+    `plugins.json` keeps the digest as `files` (64 lowercase hex; a document without it reads as no files).
+  - Any edit (a program, a helper script, a page file, an executable bit) turns the plugin off at the next scan,
+    takes its commands off PATH and shows "Its files changed. Review it to turn it back on." in Settings. Approving
+    it again keeps its settings defaults and row values. A plugin approved before files were pinned asks once.
+  - Linking passes the approved digest; the store copy is checked against it after staging and before it is reused.
+  - Built-in plugins are unchanged (their signed digest, no `files`), and so is a plugin with no programs. A helper's
+    start and page files still check only the folder and the manifest.
+
+Two more keys need manifest 2:
 
 - **`example`**: a command to try, up to 120 characters, shown with **Copy** on an official plugin's Settings row once
   the program is on PATH (`ardia tabs` for the command line).
@@ -738,16 +759,20 @@ Ardia never runs a plugin's program itself, with one exception for official plug
   `install.sh` did after an upgrade.
 
 - **Turning on** copies the approved folder into a store Ardia owns,
-  `~/Library/Application Support/Ardia/Programs/<plugin>/<version>-<first 12 hex of the approval>/`. The copy is made
+  `~/Library/Application Support/Ardia/Programs/<plugin>/<version>-<digest>/`, the whole 64-hex digest: the approved
+  files digest for a plugin you installed, the signed payload digest for a built-in, the approval for a test
+  instance's built-in with no signed digest. The copy is made
   through the approved, opened folder, one directory descriptor at a time (`openat` with `O_NOFOLLOW`, each file cloned
   with `fclonefileat` from the descriptor it was opened by), never by path, so a folder put in place after the
   approval is never read. A link anywhere in it (a hard link too), a FIFO, socket or device, a name with control
   characters, or a top-level `.leases`, `.after-update` or `.after-update-claim` refuses the plugin; `__pycache__`
-  folders are left behind; file modes are cut to `0755`, so set-user-ID bits and group or other write never survive.
+  folders and `.DS_Store` files are left behind; file modes are cut to `0755`, so set-user-ID bits and group or other
+  write never survive.
   Then its `plugin.json` must still hash to the approval and each program must be an executable file. An existing copy
-  is reused only if it still passes the same checks (through the opened copy) and, for a built-in, the same digest; a
+  is reused only if it still passes the same checks (through the opened copy) and the same digest (signed for a
+  built-in, approved for yours); a
   copy that doesn't is never deleted in place, since a program may be running from it: a new one is made beside it
-  (`<version>-<approval>-r<random>`), and the old one goes once nothing leases it.
+  (`<version>-<digest>-r<random>`), and the old one goes once nothing leases it.
   It gets an empty `.leases/` folder, and `current` is switched to it with one rename (`previous` keeps the version
   before). Then `~/.local/bin/<name>` links to `Programs/<plugin>/current/<path>`, so an update never touches the link.
   Programs run from Ardia's copy, never from the plugin's folder or the app bundle, so an app update or a replaced
