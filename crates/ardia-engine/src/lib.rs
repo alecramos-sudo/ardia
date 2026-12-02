@@ -752,6 +752,52 @@ assert.equal(listeners.size, 0);
     }
 
     #[test]
+    fn site_peeks_treat_a_subdomain_or_parent_domain_as_the_same_site() {
+        let script_path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/page_script.js");
+        let harness = r#"
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { runInNewContext } from "node:vm";
+const script = readFileSync(process.argv[1], "utf8");
+const definition = (name) => {
+  const start = script.indexOf(`    const ${name} = `, script.indexOf("    const siteKey = "));
+  const end = script.indexOf(";\n    const ", start);
+  assert.ok(start > 0 && end > start, name);
+  return script.slice(start, end + 1);
+};
+const block = ["withoutWww", "sameOrUnder", "otherSite"].map(definition).join("\n") + "\notherSite;";
+const otherSiteFrom = (pageHost) =>
+  runInNewContext(block, {
+    pageHost,
+    apply: Reflect.apply,
+    test: RegExp.prototype.test,
+    sliceText: String.prototype.slice,
+    URLCtor: URL,
+    hostnameOf: (url) => url.hostname,
+  });
+assert.equal(otherSiteFrom("bank.example")("https://app.bank.example/login"), false);
+assert.equal(otherSiteFrom("app.bank.example")("https://bank.example/help"), false);
+assert.equal(otherSiteFrom("www.bank.example")("https://login.eu.bank.example/"), false);
+assert.equal(otherSiteFrom("bank.example")("https://www.bank.example/"), false);
+assert.equal(otherSiteFrom("mail.suite.example")("https://docs.suite.example/d/1"), true);
+assert.equal(otherSiteFrom("bank.example")("https://notbank.example/"), true);
+assert.equal(otherSiteFrom("bank.example")("https://bank.example.evil.test/"), true);
+assert.equal(otherSiteFrom("a.example")("https://b.example/"), true);
+"#;
+        let output = std::process::Command::new("node")
+            .args(["--input-type=module", "-e", harness])
+            .arg(&script_path)
+            .output()
+            .expect("node runs the page script's same-site check");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
     fn engine_version_is_the_workspace_version() {
         assert_eq!(engine_version(), env!("CARGO_PKG_VERSION"));
         assert!(!engine_version().is_empty());

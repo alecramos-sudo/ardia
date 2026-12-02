@@ -1622,7 +1622,12 @@
       return base ? apply(getAttribute, base, ["target"]) || "" : "";
     };
     const replacesPage = (link) => apply(test, /^(_self|_top|_parent)?$/i, [targetOf(link)]);
-    const otherSite = (url) => withoutWww(hostnameOf(new URLCtor(url))) !== withoutWww(pageHost);
+    const sameOrUnder = (host, site) => host === site || (site.length > 0 && host.length > site.length + 1 && apply(sliceText, host, [-(site.length + 1)]) === "." + site);
+    const otherSite = (url) => {
+      const to = withoutWww(hostnameOf(new URLCtor(url)));
+      const from = withoutWww(pageHost);
+      return !sameOrUnder(to, from) && !sameOrUnder(from, to);
+    };
     const selecting = () => {
       const selection = apply(selectionOf, document, []);
       return !!selection && !collapsed(selection);

@@ -68,8 +68,26 @@ fn host(url: &str) -> Option<String> {
     (!host.is_empty()).then_some(host)
 }
 
+fn within(host: &str, site: &str) -> bool {
+    host == site
+        || host
+            .strip_suffix(site)
+            .is_some_and(|rest| !site.is_empty() && rest.ends_with('.'))
+}
+
+fn on_same_site(host: &str, other: &str) -> bool {
+    within(host, other) || within(other, host)
+}
+
 pub fn leaves_site(url: &str, page_url: &str) -> bool {
-    host(url).is_some_and(|to| Some(to) != host(page_url))
+    host(url).is_some_and(|to| host(page_url).is_none_or(|from| !on_same_site(&to, &from)))
+}
+
+fn on_a_related_host(url: &str, page_url: &str) -> bool {
+    match (host(url), host(page_url)) {
+        (Some(to), Some(from)) => to != from && on_same_site(&to, &from),
+        _ => false,
+    }
 }
 
 pub fn route(
@@ -110,10 +128,13 @@ pub fn route(
             }
         }
         "foreground_tab" if keys == Some(0) => {
-            if crate::peek_links::peeks_other_sites(state, &source.id)
-                && leaves_site(url, &source.url)
-            {
-                return LinkRoute::Peek;
+            if crate::peek_links::peeks_other_sites(state, &source.id) {
+                if leaves_site(url, &source.url) {
+                    return LinkRoute::Peek;
+                }
+                if on_a_related_host(url, &source.url) {
+                    ardia_telemetry::counts::count("site_links_kept_on_subdomain");
+                }
             }
             match state.settings.new_tab_links_open_in {
                 NewTabLinksOpenIn::Peek => LinkRoute::Peek,
@@ -485,5 +506,53 @@ mod tests {
             "https://a.example/y"
         ));
         assert!(!leaves_site("about:blank", "https://a.example/"));
+    }
+
+    #[test]
+    fn a_subdomain_or_parent_domain_is_the_same_site_and_a_sibling_is_not() {
+        assert!(!leaves_site(
+            "https://app.bank.example/login",
+            "https://bank.example/"
+        ));
+        assert!(!leaves_site(
+            "https://bank.example/help",
+            "https://app.bank.example/dashboard"
+        ));
+        assert!(!leaves_site(
+            "https://login.eu.bank.example/",
+            "https://www.bank.example/"
+        ));
+        assert!(leaves_site(
+            "https://docs.suite.example/d/1",
+            "https://mail.suite.example/inbox"
+        ));
+        assert!(leaves_site(
+            "https://notbank.example/",
+            "https://bank.example/"
+        ));
+        assert!(leaves_site(
+            "https://bank.example.evil.test/",
+            "https://bank.example/"
+        ));
+        assert!(leaves_site("https://a.example/", "about:blank"));
+    }
+
+    #[test]
+    fn a_pinned_pages_link_to_its_own_subdomain_keeps_the_new_tab_setting() {
+        let (mut state, ids, window, tab) = browser(WindowKind::Main);
+        act(
+            &mut state,
+            &ids,
+            Action::PinTabs {
+                tabs: vec![tab.clone()],
+                pin: Some(ardia_state::model::TabPin::Row),
+            },
+        );
+        setting(&mut state, &ids, "newTabLinksOpenIn", "tab");
+        assert!(crate::peek_links::peeks_other_sites(&state, &tab));
+        let go = |url: &str| route(&state, &window, Some(&tab), url, "foreground_tab", Some(0));
+        assert_eq!(go("https://app.a.example/login"), LinkRoute::Tab);
+        assert_eq!(go("https://b.example/"), LinkRoute::Peek);
+        assert_eq!(go("https://sub.b.example/"), LinkRoute::Peek);
     }
 }
