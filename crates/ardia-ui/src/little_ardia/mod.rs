@@ -677,6 +677,11 @@ impl LittleArdiaWindowView {
                 }
             }
             "littleArdia:copyLink" => self.copy_link(cx),
+            "littleArdia:devTools" => {
+                if let Some(tab) = tab {
+                    self.toggle_devtools(tab);
+                }
+            }
             "littleArdia:profileMenu" => {}
             "copyUrl" => {
                 if let Some(url) = self
@@ -754,6 +759,17 @@ impl LittleArdiaWindowView {
             }
         }
         self.sync(Topics::ALL, window, cx);
+    }
+
+    fn toggle_devtools(&mut self, tab: TabId) {
+        let open = self
+            .host
+            .tab_native_views(tab.clone())
+            .is_some_and(|views| views.devtools_view.is_some());
+        if !open {
+            ardia_telemetry::counts::count("little_ardia_devtools_opens");
+        }
+        self.host.toggle_devtools(tab);
     }
 
     fn copy_link(&mut self, cx: &mut Context<Self>) {
@@ -1307,6 +1323,16 @@ pub fn field_left() -> f32 {
 
 const BAR_BUTTONS: usize = 2;
 
+fn webkit_page(c: &Chrome, tab: &ardia_state::tabs::Tab) -> bool {
+    c.host.offers_engine_choice()
+        && ardia_state::engines::tab_engine(c.state, tab.id.as_str())
+            == ardia_state::model::PageEngine::Webkit
+}
+
+fn shows_devtools(c: &Chrome, tab: Option<&Arc<ardia_state::tabs::Tab>>) -> bool {
+    tab.is_some_and(|tab| !webkit_page(c, tab))
+}
+
 fn bar_profile(c: &Chrome) -> Option<Arc<ardia_state::profiles::Profile>> {
     profile_button_shown(c.state, c.window)
         .then(|| c.state.profile(c.window.profile_id.as_str()).cloned())
@@ -1314,7 +1340,9 @@ fn bar_profile(c: &Chrome) -> Option<Arc<ardia_state::profiles::Profile>> {
 }
 
 fn field_right(c: &Chrome) -> f32 {
-    let count = BAR_BUTTONS + usize::from(bar_profile(c).is_some());
+    let count = BAR_BUTTONS
+        + usize::from(shows_devtools(c, c.active))
+        + usize::from(bar_profile(c).is_some());
     SMALL_INSET + buttons_width(count) + SMALL_FIELD_GAP
 }
 
@@ -1346,7 +1374,18 @@ fn little_bar(
     let has_url = tab.is_some_and(|t| !t.url.is_empty());
     let link = crate::keybindings::hint(c.state, "copyUrl").or_else(|| Some("⇧⌘C".to_owned()));
     let open = crate::keybindings::hint(c.state, "openFile").or_else(|| Some("⌘O".to_owned()));
-    let buttons = vec![
+    let devtools = crate::keybindings::hint(c.state, "devTools");
+    let mut buttons = Vec::with_capacity(BAR_BUTTONS + 1);
+    if shows_devtools(c, tab) {
+        buttons.push(SmallButton {
+            id: "little-devtools".into(),
+            glyph: Icon::DevTools,
+            tooltip: crate::content::find_bar::with_shortcut("Developer Tools", devtools),
+            disabled: !has_url,
+            msg: Msg::Command(SharedString::new_static("littleArdia:devTools")),
+        });
+    }
+    buttons.extend([
         SmallButton {
             id: "little-copy".into(),
             glyph: if bar.copied { Icon::Check } else { Icon::Link },
@@ -1361,7 +1400,7 @@ fn little_bar(
             disabled: false,
             msg: Msg::Command(SharedString::new_static("littleArdia:promote")),
         },
-    ];
+    ]);
     let profile = bar_profile(c);
     let field_right = field_right(c);
     let nav = |id: &'static str,

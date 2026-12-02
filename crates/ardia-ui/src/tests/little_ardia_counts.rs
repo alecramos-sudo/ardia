@@ -810,3 +810,89 @@ fn the_learned_route_toasts_undo_button_puts_the_old_rules_back(cx: &mut TestApp
         "Undo restores the Always Open rule"
     );
 }
+
+fn press(
+    cx: &mut TestAppContext,
+    handle: WindowHandle<LittleArdiaWindowView>,
+    selector: &'static str,
+) {
+    let mut visual = gpui::VisualTestContext::from_window(handle.into(), cx);
+    visual.run_until_parked();
+    let button = visual
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("{selector} is in the bar"));
+    visual.simulate_click(button.center(), gpui::Modifiers::none());
+    visual.run_until_parked();
+}
+
+fn shown(
+    cx: &mut TestAppContext,
+    handle: WindowHandle<LittleArdiaWindowView>,
+    selector: &'static str,
+) -> bool {
+    let mut visual = gpui::VisualTestContext::from_window(handle.into(), cx);
+    visual.run_until_parked();
+    visual.debug_bounds(selector).is_some()
+}
+
+fn devtools_presses(host: &MockUiHost, tab: &TabId) -> usize {
+    host.calls()
+        .iter()
+        .filter(|call| **call == crate::mock::HostCall::DevTools(tab.clone()))
+        .count()
+}
+
+#[gpui::test]
+fn the_developer_tools_button_opens_devtools_for_the_windows_page(cx: &mut TestAppContext) {
+    let sharing = sharing_on("little-devtools");
+    let host = MockUiHost::fresh();
+    let (handle, tab) = little_ardia(cx, &host, true);
+    let _ = ardia_telemetry::counts::take(sharing.on.as_ref());
+    press(cx, handle, "little-devtools");
+    assert_eq!(
+        devtools_presses(&host, &tab),
+        1,
+        "the press reaches the host's DevTools toggle for the window's tab"
+    );
+    assert_eq!(taken(&sharing)("little_ardia_devtools_opens"), 1);
+    host.set_native_views(
+        tab.clone(),
+        Some(ardia_engine::NativeViewHandle(
+            std::ptr::NonNull::<u8>::dangling().as_ptr().cast(),
+        )),
+        Some(ardia_engine::NativeViewHandle(
+            std::ptr::NonNull::<u16>::dangling().as_ptr().cast(),
+        )),
+    );
+    press(cx, handle, "little-devtools");
+    assert_eq!(
+        devtools_presses(&host, &tab),
+        2,
+        "a second press toggles DevTools closed"
+    );
+    assert_eq!(
+        taken(&sharing)("little_ardia_devtools_opens"),
+        0,
+        "closing DevTools isn't counted as an open"
+    );
+}
+
+#[gpui::test]
+fn a_webkit_page_has_no_developer_tools_button(cx: &mut TestAppContext) {
+    let host = MockUiHost::fresh();
+    host.set_webkit(true, false, false);
+    let (handle, tab) = little_ardia(cx, &host, true);
+    assert!(shown(cx, handle, "little-devtools"));
+    host.store()
+        .dispatch(Action::SetEngine {
+            tab,
+            engine: Some(ardia_state::model::PageEngine::Webkit),
+        })
+        .expect("the page moves to WebKit");
+    cx.run_until_parked();
+    assert!(
+        !shown(cx, handle, "little-devtools"),
+        "WebKit's inspector has no button to open it from"
+    );
+    assert!(shown(cx, handle, "little-copy"));
+}
