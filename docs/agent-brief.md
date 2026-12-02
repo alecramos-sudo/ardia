@@ -412,6 +412,7 @@ with `launch(app, { instance, test, trace })` in `scripts/lib/instance.mjs`. A l
 | | `externalAppLaunch=1` | Windows self-check only: run each link in the data folder's `external-app-links.txt` through the real app-link gate and launch (`!` first marks one that must stay refused) |
 | | `loginsDelay=<profile\|account>:<ms>`, `loginsReleaseAfter=<profile\|account>`, `loginsTimeout=<s>` | Sync's password read (`ac_passwords_logins`): hold one store's answer, drop the read as a profile shutdown does once that store has answered, and the bridge's deadline (30 s otherwise) |
 | `ARDIA_FEEDBACK_URL` | URL | Report a Problem's endpoint, e.g. `http://127.0.0.1:4319/api/feedback` for `node infra/feedback/server.mjs --local <dir>` |
+| `ARDIA_UPDATE_FEED` | URL | The GPUI app's Sparkle feed, in place of `SUFeedURL`; a scratch instance checks for updates only with one. Taken only as `https` with a host and no credentials; plain `http` only on loopback (`127.0.0.1`, `localhost`, `[::1]`) in a build not signed for distribution. Any other value turns updates off for the launch, never falls back to `SUFeedURL` (`updater.rs` `feed_override_for`) |
 | `ARDIA_PREWARM` | set | Not a setting: an older running app sets it on the staged update it prewarms, which then exits at once |
 
 `ARDIA_TEST` and `ARDIA_TRACE` count only in a test instance: a build that isn't signed for distribution (Debug and
