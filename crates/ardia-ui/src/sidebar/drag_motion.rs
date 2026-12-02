@@ -298,13 +298,33 @@ fn aim_among(
     if at > 0 {
         let above = among[at - 1];
         if !above.open_group && above.lane != below.lane {
-            let seam = (top(above) + m.height + top(below)) / 2.0;
+            let seam = if kept_row(frames, above) && pinned_folder_head(below) {
+                top(above) + m.height
+            } else {
+                (top(above) + m.height + top(below)) / 2.0
+            };
             if y < seam {
                 return Some(DropSpot::AfterRow(above.tab.clone()));
             }
         }
     }
     Some(DropSpot::BeforeRow(below.tab.clone()))
+}
+
+fn is_folder_head(frame: &RowFrame) -> bool {
+    crate::sidebar::drag::folded_group_id(&frame.tab).is_some()
+}
+
+fn pinned_folder_head(frame: &RowFrame) -> bool {
+    frame.lane.pinned && is_folder_head(frame)
+}
+
+fn kept_row(frames: &[RowFrame], row: &RowFrame) -> bool {
+    !is_folder_head(row)
+        && row.lane.group.as_ref().is_some_and(|group| {
+            let head = group_row_key(group);
+            frames.iter().any(|f| f.tab == head && !f.open_group)
+        })
 }
 
 pub fn pins_a_row(frames: &[RowFrame], spot: Option<&DropSpot>) -> bool {

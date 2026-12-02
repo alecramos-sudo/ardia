@@ -979,3 +979,95 @@ fn dragging_first_split_in_expanded_folder_to_folder_top_edge_places_it_above_fo
         "first split lands above the expanded folder, not below it: {ord:?}"
     );
 }
+
+fn kept_rows(browser: &Browser, group: &GroupId) -> Vec<TabId> {
+    browser
+        .state()
+        .groups
+        .get(group)
+        .and_then(|g| g.shown_tab_ids.clone())
+        .unwrap_or_default()
+}
+
+fn row_bottom(browser: &Browser, tab: &TabId) -> f32 {
+    let top = crate::sidebar::list_motion::row_frames(browser.window.as_str())
+        .into_iter()
+        .find(|(id, ..)| id == tab)
+        .map(|(_, top, ..)| top)
+        .unwrap_or_else(|| panic!("row {tab:?} frame is recorded"));
+    top + sidebar::row_height() * crate::scale::current()
+}
+
+#[gpui::test]
+fn a_folder_dropped_under_a_collapsed_folders_kept_rows_lands_between_the_folders(
+    cx: &mut TestAppContext,
+) {
+    let browser = Browser::open(cx);
+    let t: Vec<TabId> = (0..8)
+        .map(|i| browser.new_tab(cx, &format!("https://kept{i}.test/")))
+        .collect();
+    browser.act(cx, Action::ActivateTab { tab: t[7].clone() });
+    browser.redraw(cx);
+    browser.settle_rows(cx);
+    let upper = make_group(&browser, cx, &[&t[0], &t[1]], "Upper", true, true);
+    let lower = make_group(&browser, cx, &[&t[2], &t[3]], "Lower", true, true);
+    let moved = make_group(&browser, cx, &[&t[4], &t[5]], "Moved", true, true);
+    assert_eq!(
+        kept_rows(&browser, &upper),
+        vec![t[0].clone(), t[1].clone()],
+        "the collapsed upper folder keeps both open rows"
+    );
+    let from = group_header_center(&browser, &moved);
+    let (_, left, width) = group_frame(&browser, &lower);
+    let boundary = point(
+        Pixels::from(left + width / 2.0),
+        Pixels::from(row_bottom(&browser, &t[1]) + 1.0),
+    );
+    let aimed = drag_to(&browser, cx, from, boundary);
+    assert_eq!(
+        aimed,
+        Some(DropSpot::BeforeRow(
+            crate::sidebar::drag_motion::group_row_key(&lower)
+        )),
+        "the boundary under the kept rows aims before the lower folder"
+    );
+    let state = browser.state();
+    assert!(state.groups[&moved].pinned);
+    assert_eq!(
+        state.groups[&moved].parent_id, None,
+        "the folder does not nest in the upper one"
+    );
+    let ord = order(&browser);
+    assert!(
+        at(&ord, &t[1]) < at(&ord, &t[4]) && at(&ord, &t[5]) < at(&ord, &t[2]),
+        "the folder lands between the upper and lower folders: {ord:?}"
+    );
+}
+
+#[gpui::test]
+fn a_tab_dropped_on_a_kept_rows_middle_still_joins_its_folder(cx: &mut TestAppContext) {
+    let browser = Browser::open(cx);
+    let t: Vec<TabId> = (0..6)
+        .map(|i| browser.new_tab(cx, &format!("https://join{i}.test/")))
+        .collect();
+    browser.act(cx, Action::ActivateTab { tab: t[5].clone() });
+    browser.redraw(cx);
+    browser.settle_rows(cx);
+    let upper = make_group(&browser, cx, &[&t[0], &t[1]], "Upper", true, true);
+    let _lower = make_group(&browser, cx, &[&t[2], &t[3]], "Lower", true, true);
+    assert_eq!(
+        kept_rows(&browser, &upper),
+        vec![t[0].clone(), t[1].clone()]
+    );
+    let from = tab_row(&browser, cx, &t[4]).center();
+    let middle = tab_row(&browser, cx, &t[1]).center();
+    let aimed = drag_to(&browser, cx, from, middle);
+    assert_eq!(
+        browser
+            .state()
+            .group_of(t[4].as_str())
+            .map(|g| g.id.clone()),
+        Some(upper),
+        "a tab dropped on the kept row's middle joins its folder; aimed={aimed:?}"
+    );
+}

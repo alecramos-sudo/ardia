@@ -1,0 +1,1 @@
+Plain clicks on a pinned tab's new-tab links kept with the new-tab links setting, not peeked, because the link led to the page's own subdomain or its parent domain
