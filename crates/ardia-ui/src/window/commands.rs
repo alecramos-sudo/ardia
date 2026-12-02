@@ -724,6 +724,16 @@ impl BrowserWindowView {
             }
             return;
         }
+        if let Some(rule) = id.strip_prefix(ardia_state::actions::UNDO_LEARNED_ROUTE) {
+            self.dispatch(
+                Action::UndoLearnedRoute {
+                    rule: ardia_state::RuleId::new(rule),
+                },
+                window,
+                cx,
+            );
+            return;
+        }
         if let Some((target, key)) = id
             .strip_prefix(crate::sidebar::sort_tabs::SORT_GROUP_PREFIX)
             .and_then(|arg| crate::sidebar::sort_tabs::group_command(arg, &self.window_id))

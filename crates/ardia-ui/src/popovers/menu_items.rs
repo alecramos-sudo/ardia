@@ -1653,7 +1653,7 @@ pub fn group_menu_full(
 }
 
 pub fn profile_menu(state: &BrowserState, window: &BrowserWindow) -> Vec<MenuEntry> {
-    let mut out = profile_switch_items(state, window, true);
+    let mut out = profile_switch_items(state, window);
     if out.is_empty() {
         return out;
     }
@@ -1675,11 +1675,7 @@ pub fn profile_menu(state: &BrowserState, window: &BrowserWindow) -> Vec<MenuEnt
     out
 }
 
-pub fn profile_switch_items(
-    state: &BrowserState,
-    window: &BrowserWindow,
-    new_window_alternates: bool,
-) -> Vec<MenuEntry> {
+pub fn profile_switch_items(state: &BrowserState, window: &BrowserWindow) -> Vec<MenuEntry> {
     if window.kind == WindowKind::Incognito {
         return Vec::new();
     }
@@ -1700,10 +1696,7 @@ pub fn profile_switch_items(
                 window: window.id.clone(),
                 profile: id.clone(),
             }));
-            let alternate = new_window_alternates
-                .then(|| crate::keybindings::profile_window_hint(state, id.as_str()))
-                .flatten();
-            match alternate {
+            match crate::keybindings::profile_window_hint(state, id.as_str()) {
                 Some(keys) => switch.alternate(
                     MenuItem::new(
                         SharedString::from(format!("profile-window:{id}")),
@@ -1719,6 +1712,89 @@ pub fn profile_switch_items(
             .entry()
         })
         .collect()
+}
+
+pub fn little_profile_menu(state: &BrowserState, window: &BrowserWindow) -> Vec<MenuEntry> {
+    if window.kind != WindowKind::LittleArdia {
+        return Vec::new();
+    }
+    let current = &window.profile_id;
+    let profiles: Vec<_> = state
+        .profile_order
+        .iter()
+        .filter(|id| !id.is_incognito())
+        .filter_map(|id| state.profile(id.as_str()).map(|p| (id, p)))
+        .collect();
+    let swatch = |profile: &ardia_state::profiles::Profile| {
+        Some(hsla(ardia_theme::profile_accent(profile.look())))
+    };
+    let open_in = profiles
+        .iter()
+        .filter(|(id, _)| *id == current)
+        .chain(profiles.iter().filter(|(id, _)| *id != current))
+        .map(|(id, profile)| {
+            let item = MenuItem::new(
+                SharedString::from(format!("open-in:{id}")),
+                format!("Open in {}", profile.name),
+            )
+            .swatch(swatch(profile));
+            if *id == current {
+                item.shortcut(hint(state, "openFile"))
+                    .msg(store(Action::PromoteLittleArdia {
+                        window: window.id.clone(),
+                    }))
+            } else {
+                item.msg(store(Action::OpenLittleArdiaInProfile {
+                    window: window.id.clone(),
+                    profile: (*id).clone(),
+                }))
+            }
+            .entry()
+        })
+        .collect();
+    let switch_to = profiles
+        .iter()
+        .filter(|(id, _)| *id != current)
+        .map(|(id, profile)| {
+            MenuItem::new(
+                SharedString::from(format!("profile:{id}")),
+                format!("Switch This Window to {}", profile.name),
+            )
+            .swatch(swatch(profile))
+            .shortcut(hint(state, &format!("switchProfile:{id}")))
+            .msg(store(Action::SwitchProfile {
+                window: window.id.clone(),
+                profile: (*id).clone(),
+            }))
+            .entry()
+        })
+        .collect();
+    let always_open = state
+        .active_tab(window.id.as_str())
+        .and_then(|tab| ardia_state::air_traffic::page_site(&tab.url))
+        .zip(state.profile(current.as_str()))
+        .map(|(site, profile)| {
+            let on = state
+                .air_traffic
+                .site_rule(
+                    &site,
+                    current,
+                    ardia_state::air_traffic::OpenAs::LittleArdia,
+                )
+                .is_some();
+            MenuItem::new(
+                "always-open",
+                format!("Always Open {site} in {}", profile.name),
+            )
+            .checked(on)
+            .msg(store(Action::SetSiteAlwaysOpens {
+                site,
+                profile: current.clone(),
+                on: !on,
+            }))
+            .entry()
+        });
+    sections(vec![open_in, switch_to, always_open.into_iter().collect()])
 }
 
 fn settings(patch: SettingsPatch) -> Msg {

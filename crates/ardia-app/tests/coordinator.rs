@@ -5070,3 +5070,67 @@ fn external_link_batch_with_pinned_folder_route_keeps_regular_order() {
         "a pinned-folder route in the middle of a batch must not overwrite the regular-strip anchor"
     );
 }
+
+#[test]
+fn a_link_from_another_app_marks_its_little_ardia_and_two_sends_learn_a_route() {
+    let h = Harness::new();
+    let main = h.window();
+    h.app.dispatch(Action::OpenWindow {
+        kind: WindowKind::LittleArdia,
+        profile: None,
+        url: Some("https://github.com/acme/app".into()),
+        frame: None,
+    });
+    h.pump();
+    let own = h.windows(WindowKind::LittleArdia)[0].clone();
+    assert_eq!(
+        h.state().window(own.as_str()).unwrap().chrome.link_app,
+        None,
+        "a Little Ardia window opened in Ardia came from no other app"
+    );
+    h.app.dispatch(Action::PromoteLittleArdia { window: own });
+    h.pump();
+    assert!(h.state().link_habits.habit("github.com").is_none());
+    for pull in 1..=2 {
+        h.app
+            .open_url(&format!("https://github.com/acme/app/pull/{pull}"));
+        h.pump();
+        let little = h.windows(WindowKind::LittleArdia);
+        assert_eq!(little.len(), 1);
+        assert!(
+            h.state()
+                .window(little[0].as_str())
+                .unwrap()
+                .chrome
+                .link_app
+                .is_some(),
+            "a link from another app marks its window"
+        );
+        h.app.dispatch(Action::PromoteLittleArdia {
+            window: little[0].clone(),
+        });
+        h.pump();
+    }
+    let state = h.state();
+    let rules = &state.air_traffic.rules;
+    assert_eq!(rules.len(), 1, "{rules:?}");
+    assert_eq!(
+        rules[0].when,
+        ardia_state::air_traffic::LinkCondition::Site("github.com".into())
+    );
+    assert_eq!(rules[0].target.open, ardia_state::air_traffic::OpenAs::Tab);
+    assert_eq!(
+        state
+            .window(main.as_str())
+            .and_then(|w| w.chrome.toasts.back())
+            .map(|t| t.message.as_str()),
+        Some("Links to github.com now open in Personal")
+    );
+    drop(state);
+    h.app.open_url("https://github.com/acme/app/pull/3");
+    h.pump();
+    assert!(
+        h.windows(WindowKind::LittleArdia).is_empty(),
+        "the next link opens as a tab"
+    );
+}

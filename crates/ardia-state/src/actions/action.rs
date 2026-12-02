@@ -123,6 +123,22 @@ pub enum Action {
     PromoteLittleArdia {
         window: WindowId,
     },
+    OpenLittleArdiaInProfile {
+        window: WindowId,
+        profile: ProfileId,
+    },
+    MarkLinkFromApp {
+        window: WindowId,
+        app: String,
+    },
+    SetSiteAlwaysOpens {
+        site: String,
+        profile: ProfileId,
+        on: bool,
+    },
+    UndoLearnedRoute {
+        rule: crate::ids::RuleId,
+    },
     NewTab {
         window: WindowId,
         tab: NewTab,

@@ -1,5 +1,3 @@
-use std::sync::atomic::{AtomicU64, Ordering};
-
 use crate::scale::px;
 use ardia_state::windows::{Toast, ToastKind};
 use gpui::{
@@ -90,8 +88,6 @@ fn action_title(toast: &Toast, action: &str) -> &'static str {
     }
 }
 
-static NEXT_TOAST: AtomicU64 = AtomicU64::new(1);
-
 pub const UNDO_CLEAR_ACTION: &str = "undoClearTabs";
 
 pub const CONFIG_PROBLEMS_ACTION: &str = "configProblems.dismiss";
@@ -118,6 +114,10 @@ pub fn undo_still_possible(
     if let Some(arg) = action.strip_prefix(crate::sidebar::clean_up_upsell::UNDO_PREFIX) {
         return crate::sidebar::clean_up_upsell::can_undo(state, arg);
     }
+    if let Some(rule) = action.strip_prefix(ardia_state::actions::UNDO_LEARNED_ROUTE) {
+        return state.link_habits.learned(rule).is_some()
+            && state.air_traffic.rules.iter().any(|r| r.id == rule);
+    }
     true
 }
 
@@ -143,7 +143,7 @@ pub fn still_shown(
 }
 
 pub fn next_toast_id() -> u64 {
-    NEXT_TOAST.fetch_add(1, Ordering::Relaxed)
+    ardia_state::windows::next_toast_id()
 }
 
 pub fn toast(message: impl Into<String>, kind: ToastKind, action: Option<&str>, now: i64) -> Toast {

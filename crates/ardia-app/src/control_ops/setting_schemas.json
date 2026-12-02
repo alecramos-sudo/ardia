@@ -1413,6 +1413,16 @@
   "synced": true
  },
  {
+  "key": "learnLinkRoutes",
+  "schema": {
+   "type": "boolean"
+  },
+  "default": true,
+  "writable": false,
+  "why": "learnLinkRoutes can't be set from the ardia command yet",
+  "synced": true
+ },
+ {
   "key": "littleArdiaShortcutFromAnyApp",
   "schema": {
    "type": "boolean"

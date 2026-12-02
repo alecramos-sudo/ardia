@@ -989,7 +989,7 @@ pub fn toggle_disabled(settings: &Settings, key: &str) -> bool {
     key == "compactCliPill" && !settings.show_cli_pill
 }
 
-fn setting_toggle(view: &SettingsWindowView, key: &'static str) -> AnyElement {
+pub(crate) fn setting_toggle(view: &SettingsWindowView, key: &'static str) -> AnyElement {
     let on = bool_value(&view.state.settings, key);
     let disabled = toggle_disabled(&view.state.settings, key);
     toggle_in(view, key, on, disabled, move |value| set(key, value))

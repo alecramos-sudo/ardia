@@ -2039,12 +2039,17 @@ impl AppCoordinator {
         return_to: Option<crate::little_handoff::LinkReturn>,
     ) {
         let state = self.store.snapshot();
+        let from_app = source
+            .bundle_id
+            .clone()
+            .or_else(|| source.app_name.clone())
+            .unwrap_or_default();
         if matches!(
             state.route_link(&url, &source).by,
             Some(ardia_state::air_traffic::RoutedBy::Rule(_))
         ) {
             let plan = plan_link(&state, &url, &source, batch);
-            return self.settle_planned_link(url, plan, batch, return_to);
+            return self.settle_planned_link(url, plan, batch, return_to, from_app);
         }
         let routed_source = source.clone();
         let link = url.clone();
@@ -2063,7 +2068,7 @@ impl AppCoordinator {
                 }
                 None => plan_link(&state, &url, &source, batch),
             };
-            me.settle_planned_link(url, plan, batch, return_to);
+            me.settle_planned_link(url, plan, batch, return_to, from_app);
         });
     }
 
@@ -2073,12 +2078,13 @@ impl AppCoordinator {
         plan: LinkPlan,
         batch: Batch,
         return_to: Option<crate::little_handoff::LinkReturn>,
+        from_app: String,
     ) {
         self.settle_link(
             batch,
             Some(Box::new(
                 move |me: &AppCoordinator, opened: &crate::links::BatchOpened| {
-                    me.open_planned_link(url, plan, batch.index, return_to, opened)
+                    me.open_planned_link(url, plan, batch.index, return_to, from_app, opened)
                 },
             )),
         );
@@ -2090,6 +2096,7 @@ impl AppCoordinator {
         plan: LinkPlan,
         batch_index: usize,
         return_to: Option<crate::little_handoff::LinkReturn>,
+        from_app: String,
         opened: &crate::links::BatchOpened,
     ) {
         let state = self.store.snapshot();
@@ -2156,6 +2163,10 @@ impl AppCoordinator {
                     if kind == WindowKind::LittleArdia
                         && let Some(window) = outcome.window
                     {
+                        self.dispatch_quietly(Action::MarkLinkFromApp {
+                            window: window.clone(),
+                            app: from_app,
+                        });
                         crate::little_handoff::link_opened(&window, return_to);
                     }
                 }

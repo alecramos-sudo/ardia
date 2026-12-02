@@ -210,6 +210,10 @@ impl Tx<'_> {
         persisted.parked_pins.shift_remove(id);
         persisted.pin_choices.shift_remove(id.as_str());
         persisted.pin_sync.shift_remove(id.as_str());
+        if Arc::make_mut(&mut self.s.link_habits).forget_profile(id) {
+            self.out.changes.note(Topics::LINK_HABITS, false);
+        }
+        let persisted = Arc::make_mut(&mut self.s.persisted);
         if engine_left && !persisted.orphaned_profile_data.contains(&engine) {
             persisted.orphaned_profile_data.push(engine.clone());
         }
