@@ -108,6 +108,8 @@ ARDIA_FEEDBACK_URL=http://127.0.0.1:4319                          # in the app's
 
 - `ARDIA_FEEDBACK_URL` is an origin, without a path: clients POST to `$ARDIA_FEEDBACK_URL/api/feedback`.
   Unset, it is `https://ardia.dev`. Local mode serves the same paths as production.
+- Unset, only the official app (release build, bundle id `com.ardia.browser`) has a report server. Any other build
+  (a debug build, a rebuild under its own bundle id) keeps the draft and says it has no report server to send to.
 - Options: `--port <n>` (default `$PORT`, else 4319), `--host <addr>` (default 127.0.0.1), `--rate-limits` (off
   in local mode). `FEEDBACK_UPLOAD_SECRET` is optional there; without it a secret is made once and kept in
   `<dir>/.upload-secret`, so tokens survive a restart. `--help` lists the production env.

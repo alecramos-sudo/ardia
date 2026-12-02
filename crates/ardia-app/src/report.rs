@@ -12,7 +12,7 @@ use ardia_ui::report::state::{
     APP_INGEST_KEY, AttachmentKey, Created, FEEDBACK_URL, FailedStage, INGEST_KEY_HEADER,
     RECORD_FAILED, RECORDING_SAVE_FAILED, RETRY_DELAYS_MS, Recorded, RecordingState, ReportCommand,
     ReportView, Sent, SentReport, TraceState, UploadState, failure_class, failure_message,
-    issue_number_of, report_path, restart_reason, upload_urls_from,
+    issue_number_of, no_report_server, report_path, restart_reason, upload_urls_from,
 };
 use ardia_ui::report::{
     PayloadContext, ReportFile, ReportKind, TRACE_MAX_SECONDS, build_payload, clamp_contact,
@@ -26,11 +26,17 @@ use crate::net::{NetError, Reply, Transport};
 
 pub const ENDPOINT_ENV: &str = "ARDIA_FEEDBACK_URL";
 
-pub fn endpoint() -> String {
-    std::env::var(ENDPOINT_ENV)
-        .ok()
+pub fn endpoint() -> Option<String> {
+    endpoint_for(
+        std::env::var(ENDPOINT_ENV).ok(),
+        !crate::cli::is_dev_build(),
+    )
+}
+
+pub fn endpoint_for(override_url: Option<String>, official: bool) -> Option<String> {
+    override_url
         .filter(|u| !u.is_empty())
-        .unwrap_or_else(|| FEEDBACK_URL.to_owned())
+        .or_else(|| official.then(|| FEEDBACK_URL.to_owned()))
 }
 
 struct JsonReply {
@@ -372,6 +378,7 @@ pub struct ReportHub {
     draft_dir: Mutex<Option<PathBuf>>,
     trace_started: Mutex<Option<Instant>>,
     transport: Option<Arc<dyn Transport>>,
+    endpoint: Option<String>,
     store: Option<Arc<BrowserStore>>,
     notify: Mutex<Vec<Arc<dyn Fn() + Send + Sync>>>,
     cancelled: Arc<AtomicBool>,
@@ -402,6 +409,16 @@ impl ReportHub {
         data_dir: Option<PathBuf>,
         tracer: Option<Arc<dyn EngineTracer>>,
     ) -> Arc<ReportHub> {
+        ReportHub::new_with_endpoint(transport, store, data_dir, tracer, endpoint())
+    }
+
+    pub fn new_with_endpoint(
+        transport: Option<Arc<dyn Transport>>,
+        store: Option<Arc<BrowserStore>>,
+        data_dir: Option<PathBuf>,
+        tracer: Option<Arc<dyn EngineTracer>>,
+        endpoint: Option<String>,
+    ) -> Arc<ReportHub> {
         Arc::new(ReportHub {
             view: Mutex::new(Arc::new(ReportView::default())),
             stop_asker: Mutex::new(None),
@@ -411,6 +428,7 @@ impl ReportHub {
             draft_dir: Mutex::new(None),
             trace_started: Mutex::new(None),
             transport,
+            endpoint,
             store,
             notify: Mutex::new(Vec::new()),
             cancelled: Arc::new(AtomicBool::new(false)),
@@ -1120,6 +1138,10 @@ impl ReportHub {
         let Some(transport) = self.transport.clone() else {
             return;
         };
+        let Some(endpoint) = self.endpoint.clone() else {
+            self.set(|v| v.upload = no_report_server());
+            return;
+        };
         self.cancelled.store(false, Ordering::Release);
         let consent = crate::counted::token();
         let hub = Arc::clone(self);
@@ -1153,7 +1175,7 @@ impl ReportHub {
                 let state_hub = Arc::clone(&hub);
                 let uploader = Uploader {
                     transport: transport.as_ref(),
-                    endpoint: endpoint(),
+                    endpoint,
                     sleep: &|d| std::thread::sleep(d),
                     cancelled: &move || cancelled.load(Ordering::Acquire),
                     on_state: &move |state| {
@@ -1665,11 +1687,12 @@ mod tests {
                 reply(200, json!({"id": "FB-31"}))
             }
         }));
-        let hub = ReportHub::new(
+        let hub = ReportHub::new_with_endpoint(
             Some(stub as Arc<dyn Transport>),
             None,
             Some(started.client.data_dir().to_path_buf()),
             None,
+            Some("http://stub/api/feedback".into()),
         );
         hub.command(ReportCommand::Open {
             window: WindowId::new("w"),
@@ -1872,6 +1895,49 @@ mod tests {
             "the draft still comes back, as in the old app, without its missing recording"
         );
         assert!(later.view().recording.recorded().is_none());
+    }
+
+    #[test]
+    fn only_the_official_app_or_an_override_has_a_report_server() {
+        assert_eq!(endpoint_for(None, true).as_deref(), Some(FEEDBACK_URL));
+        assert_eq!(
+            endpoint_for(Some(String::new()), true).as_deref(),
+            Some(FEEDBACK_URL)
+        );
+        assert_eq!(endpoint_for(None, false), None);
+        assert_eq!(endpoint_for(Some(String::new()), false), None);
+        assert_eq!(
+            endpoint_for(Some("http://127.0.0.1:4319/api/feedback".into()), false).as_deref(),
+            Some("http://127.0.0.1:4319/api/feedback")
+        );
+    }
+
+    #[test]
+    fn an_unofficial_build_keeps_the_draft_and_sends_nothing() {
+        assert!(
+            crate::cli::is_dev_build(),
+            "tests run as an unofficial build"
+        );
+        let stub = StubTransport::new(Box::new(|_, _, _| reply(201, json!({"id": "r1"}))));
+        let transport: Arc<dyn Transport> = stub.clone();
+        let hub = ReportHub::new(Some(transport), None, None, None);
+        hub.command(ReportCommand::Open {
+            window: WindowId::new("w"),
+            source: ReportSource::Menu,
+        });
+        hub.command(ReportCommand::SetTitle("Tabs vanish".into()));
+        hub.command(ReportCommand::SetDescription(
+            "Closing a window drops its pinned tabs.".into(),
+        ));
+        hub.command(ReportCommand::Send);
+        let view = hub.view();
+        assert!(!view.show_problems, "the draft itself is fine");
+        assert_eq!(view.upload, no_report_server());
+        assert_eq!(view.draft.title, "Tabs vanish");
+        assert!(view.sent.is_none());
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(stub.calls.lock().is_empty(), "nothing left the app");
+        assert!(view.may_start_sending());
     }
 
     #[test]
