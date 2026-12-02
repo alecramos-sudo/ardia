@@ -73,6 +73,7 @@ string_enum!(Command {
     RestoreArcFolders = "restoreArcFolders",
     ToggleMute = "toggleMute",
     TogglePageEngine = "togglePageEngine",
+    ShowAsIphone = "showAsIphone",
     ToggleReader = "toggleReader",
     Downloads = "downloads",
     MergeAllWindows = "mergeAllWindows",
@@ -614,6 +615,9 @@ pub const COMMANDS: &[CommandSpec] = &[
         .symbol("speaker.slash")
         .page(),
     spec(Command::TogglePageEngine, "Open Page in WebKit"),
+    spec(Command::ShowAsIphone, "Show as iPhone")
+        .symbol("iphone")
+        .page_in_little(),
     spec(Command::ToggleReader, "Show Reader")
         .bar("Toggle Reading Mode")
         .symbol("doc.plaintext")

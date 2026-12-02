@@ -94,7 +94,7 @@ struct SiteMove {
     consent: Option<Consent>,
 }
 
-type RoutedHere = Rc<dyn Fn(&AppCoordinator, &str) -> bool>;
+pub(crate) type RoutedHere = Rc<dyn Fn(&AppCoordinator, &str) -> bool>;
 
 fn routed_to(state: &BrowserState, tab: &TabId, engine: PageEngine, url: &str) -> bool {
     let Some(listed) = state.tab(tab.as_str()) else {
@@ -136,7 +136,7 @@ pub struct WebKitBook {
     pub offers: HashMap<TabId, EngineOffer>,
     declined: HashSet<String>,
     told_chromium_mode: HashSet<String>,
-    switching: HashSet<TabId>,
+    pub(crate) switching: HashSet<TabId>,
     pub mode_pending: Option<EngineMode>,
     last_moved: HashMap<TabId, Instant>,
     pending_moves: HashMap<TabId, SiteMove>,
@@ -302,6 +302,7 @@ impl AppCoordinator {
             zoom: listed.zoom,
             muted: listed.muted,
             inspectable: true,
+            device: self.little_iphone_look(tab),
             generation,
             sink: self.webkit_sink(generation),
         })
@@ -1742,7 +1743,7 @@ impl AppCoordinator {
         self.switch_engine_routed(tab, engine, rule, check_work, None, None)
     }
 
-    fn switch_engine_routed(
+    pub(crate) fn switch_engine_routed(
         &self,
         tab: &TabId,
         engine: PageEngine,

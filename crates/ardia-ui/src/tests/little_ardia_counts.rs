@@ -896,3 +896,77 @@ fn a_webkit_page_has_no_developer_tools_button(cx: &mut TestAppContext) {
     );
     assert!(shown(cx, handle, "little-copy"));
 }
+
+fn redraw(cx: &mut TestAppContext, handle: WindowHandle<LittleArdiaWindowView>) {
+    handle
+        .update(cx, |_, window, _| window.refresh())
+        .expect("open");
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn the_iphone_button_asks_the_app_to_show_the_page_as_an_iphone(cx: &mut TestAppContext) {
+    let host = MockUiHost::fresh();
+    let (handle, _) = little_ardia(cx, &host, true);
+    assert!(
+        !shown(cx, handle, "little-iphone"),
+        "no button where WebKit isn't offered"
+    );
+    host.set_webkit(true, false, false);
+    redraw(cx, handle);
+    let window = handle
+        .update(cx, |view, _, _| view.window_id().clone())
+        .expect("open");
+    host.take_calls();
+    press(cx, handle, "little-iphone");
+    assert!(host.calls().contains(&crate::mock::HostCall::AppCommand {
+        window: window.clone(),
+        command: "showAsIphone".into(),
+    }));
+    host.set_iphone(&window, true);
+    redraw(cx, handle);
+    host.take_calls();
+    press(cx, handle, "little-iphone");
+    assert!(
+        host.calls().contains(&crate::mock::HostCall::AppCommand {
+            window,
+            command: "showAsIphone".into(),
+        }),
+        "the same button shows the page as a desktop again"
+    );
+}
+
+#[gpui::test]
+fn a_page_that_isnt_on_the_web_cant_be_shown_as_an_iphone(cx: &mut TestAppContext) {
+    let host = MockUiHost::fresh();
+    host.set_webkit(true, false, false);
+    cx.update(crate::bind_global_keybindings);
+    let id = host
+        .open_window(WindowKind::LittleArdia, Some("file:///Users/me/page.html"))
+        .expect("a little window");
+    let shared: Arc<dyn UiHost> = host.clone();
+    let handle = cx
+        .update(|cx| {
+            open_little_ardia_window(
+                shared,
+                OpenWindowTarget {
+                    window_id: id,
+                    ..OpenWindowTarget::default()
+                },
+                cx,
+            )
+        })
+        .expect("little ardia opens")
+        .downcast::<LittleArdiaWindowView>()
+        .expect("a little ardia window");
+    cx.run_until_parked();
+    host.take_calls();
+    press(cx, handle, "little-iphone");
+    assert!(
+        !host
+            .calls()
+            .iter()
+            .any(|call| matches!(call, crate::mock::HostCall::AppCommand { command, .. } if command == "showAsIphone")),
+        "the button is disabled on a file"
+    );
+}

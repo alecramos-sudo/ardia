@@ -247,6 +247,7 @@ mod macos {
             zoom: 1.0,
             muted: false,
             inspectable: false,
+            device: None,
             generation: page::next_generation(),
             sink: Arc::new(move |tab: TabId, event: WebKitEvent| {
                 if let Ok(mut events) = sink.lock() {
@@ -254,6 +255,64 @@ mod macos {
                 }
             }),
         }
+    }
+
+    fn agent_of(tab: &TabId) -> Option<String> {
+        evaluated_on(tab, "post(\"result\", JSON.stringify(navigator.userAgent))")
+            .and_then(|json| serde_json::from_str::<String>(&json).ok())
+    }
+
+    fn page_zoom_of(tab: &TabId) -> Option<f64> {
+        let web = page::web_of(tab)?;
+        Some(unsafe { msg_send![&*web, pageZoom] })
+    }
+
+    fn iphone_pages_send_the_iphone_agent_until_let_go(run: &mut Run, base: &str) {
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+        let tab = TabId::new("native-iphone");
+        let mut shown = spec(&tab, format!("{base}/"), &seen);
+        shown.device = Some(page::DeviceLook {
+            user_agent: ardia_app::little_iphone::IPHONE_USER_AGENT.into(),
+            scale: 0.5,
+        });
+        let opened = page::open(shown).is_some() && wait(20, titled(&seen, "Native test"));
+        run.check(
+            "a page opened as an iPhone reports the iPhone's user agent",
+            opened
+                && agent_of(&tab).as_deref() == Some(ardia_app::little_iphone::IPHONE_USER_AGENT),
+        );
+        run.check(
+            "an iPhone page draws at its device scale and reports its own zoom",
+            page_zoom_of(&tab).is_some_and(|zoom| (zoom - 0.5).abs() < 1e-6)
+                && any(
+                    &seen,
+                    |e| matches!(e, WebKitEvent::Zoom(z) if (z - 1.0).abs() < 1e-6),
+                )
+                && !any(
+                    &seen,
+                    |e| matches!(e, WebKitEvent::Zoom(z) if (z - 0.5).abs() < 1e-6),
+                ),
+        );
+        page::zoom_step(&tab, 1);
+        run.check(
+            "zooming an iPhone page steps its own zoom and keeps the device scale",
+            page_zoom_of(&tab).is_some_and(|zoom| (zoom - 0.55).abs() < 1e-6),
+        );
+        page::set_zoom(&tab, 1.0);
+        page::set_device(&tab, None);
+        if let Ok(mut events) = seen.lock() {
+            events.clear();
+        }
+        page::reload(&tab, false);
+        let reloaded = wait(20, titled(&seen, "Native test"));
+        run.check(
+            "letting go of the iPhone look brings back the desktop agent and zoom",
+            reloaded
+                && agent_of(&tab)
+                    .is_some_and(|agent| !agent.contains("iPhone") && agent.contains("Macintosh"))
+                && page_zoom_of(&tab).is_some_and(|zoom| (zoom - 1.0).abs() < 1e-6),
+        );
+        page::close(&tab);
     }
 
     fn cookie_of(tab: &TabId) -> Option<String> {
@@ -914,6 +973,8 @@ document.dispatchEvent(new MouseEvent("click", {{ bubbles: true, cancelable: tru
                         && list[2] == Value::Bool(false)
                 }),
         );
+
+        iphone_pages_send_the_iphone_agent_until_let_go(&mut run, &base);
 
         let lost: Arc<Mutex<Option<Option<Value>>>> = Arc::new(Mutex::new(None));
         let lost_slot = lost.clone();

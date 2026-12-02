@@ -1604,7 +1604,8 @@ impl BrowserWindowView {
             | Command::CaretBrowsing
             | Command::EmailPageLocation
             | Command::MinimizeAll
-            | Command::ArrangeInFront => self.host.run_app_command(window_id, id),
+            | Command::ArrangeInFront
+            | Command::ShowAsIphone => self.host.run_app_command(window_id, id),
             Command::Undo
             | Command::Redo
             | Command::Cut

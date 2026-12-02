@@ -315,6 +315,7 @@ struct Recorded {
     arc_themes: Vec<crate::host::ArcThemeChoice>,
     open_when_done: Vec<String>,
     webkit: bool,
+    iphones: std::collections::HashSet<WindowId>,
     engine_switching: bool,
     passkeys_entitled: bool,
     held_covers: Option<Vec<futures::channel::oneshot::Sender<Option<u64>>>>,
@@ -574,6 +575,15 @@ impl MockUiHost {
             fresh_state(),
             IdGen::with_launch("mock"),
         )))
+    }
+
+    pub fn set_iphone(&self, window: &WindowId, on: bool) {
+        let mut recorded = self.recorded.lock();
+        if on {
+            recorded.iphones.insert(window.clone());
+        } else {
+            recorded.iphones.remove(window);
+        }
     }
 
     pub fn set_webkit(&self, offered: bool, switching: bool, passkeys_entitled: bool) {
@@ -2040,6 +2050,10 @@ impl UiHost for MockUiHost {
 
     fn offers_engine_choice(&self) -> bool {
         self.recorded.lock().webkit
+    }
+
+    fn shows_as_iphone(&self, window_id: &WindowId) -> bool {
+        self.recorded.lock().iphones.contains(window_id)
     }
 
     fn site_page(&self, tab_id: &TabId) -> Option<crate::site::SitePage> {

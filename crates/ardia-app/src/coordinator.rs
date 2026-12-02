@@ -323,6 +323,7 @@ pub struct Bridge {
     pub pin_handoffs: crate::pin_handoff::Handoffs,
     pub tab_pictures: crate::tab_pictures::TabPictures,
     pub webkit: crate::webkit::tabs::WebKitBook,
+    pub iphone: crate::little_iphone::IphoneBook,
     pub lifecycle: crate::tab_lifecycle::LifecycleBook,
     pub typed_redirects: crate::typed_redirects::TypedRedirectWatch,
 }
@@ -3892,6 +3893,10 @@ impl UiHost for AppCoordinator {
 
     fn offers_engine_choice(&self) -> bool {
         self.offers_webkit()
+    }
+
+    fn shows_as_iphone(&self, window_id: &WindowId) -> bool {
+        self.little_iphone_shown(window_id)
     }
 
     fn webkit_passkey_access(&self) -> ardia_ui::settings::engines::PasskeyAccess {

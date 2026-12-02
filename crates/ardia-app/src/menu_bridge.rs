@@ -870,6 +870,7 @@ impl AppCoordinator {
                 self.toggle_devtools(need_tab()?);
                 ran
             }
+            "showAsIphone" => self.toggle_little_iphone(run_window),
             "findInPage" => {
                 need_tab()?;
                 self.for_ui(

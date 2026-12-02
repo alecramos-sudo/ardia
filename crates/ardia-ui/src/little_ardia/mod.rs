@@ -677,6 +677,9 @@ impl LittleArdiaWindowView {
                 }
             }
             "littleArdia:copyLink" => self.copy_link(cx),
+            "showAsIphone" => self
+                .host
+                .run_app_command(self.window_id.clone(), "showAsIphone"),
             "littleArdia:devTools" => {
                 if let Some(tab) = tab {
                     self.toggle_devtools(tab);
@@ -1333,6 +1336,35 @@ fn shows_devtools(c: &Chrome, tab: Option<&Arc<ardia_state::tabs::Tab>>) -> bool
     tab.is_some_and(|tab| !webkit_page(c, tab))
 }
 
+fn iphone_button(c: &Chrome, tab: Option<&Arc<ardia_state::tabs::Tab>>) -> Option<SmallButton> {
+    if !c.host.offers_engine_choice() {
+        return None;
+    }
+    let on = c.host.shows_as_iphone(&c.window.id);
+    let shown = tab.is_some_and(|tab| {
+        ardia_state::engines::shows_as_iphone(ardia_state::engines::current_url(tab))
+    });
+    let hint = crate::keybindings::hint(c.state, "showAsIphone");
+    Some(SmallButton {
+        id: "little-iphone".into(),
+        glyph: if on {
+            Icon::DesktopComputer
+        } else {
+            Icon::Iphone
+        },
+        tooltip: crate::content::find_bar::with_shortcut(
+            if on {
+                "Show as Desktop"
+            } else {
+                "Show as iPhone"
+            },
+            hint,
+        ),
+        disabled: !on && !shown,
+        msg: Msg::Command(SharedString::new_static("showAsIphone")),
+    })
+}
+
 fn bar_profile(c: &Chrome) -> Option<Arc<ardia_state::profiles::Profile>> {
     profile_button_shown(c.state, c.window)
         .then(|| c.state.profile(c.window.profile_id.as_str()).cloned())
@@ -1341,6 +1373,7 @@ fn bar_profile(c: &Chrome) -> Option<Arc<ardia_state::profiles::Profile>> {
 
 fn field_right(c: &Chrome) -> f32 {
     let count = BAR_BUTTONS
+        + usize::from(iphone_button(c, c.active).is_some())
         + usize::from(shows_devtools(c, c.active))
         + usize::from(bar_profile(c).is_some());
     SMALL_INSET + buttons_width(count) + SMALL_FIELD_GAP
@@ -1375,7 +1408,8 @@ fn little_bar(
     let link = crate::keybindings::hint(c.state, "copyUrl").or_else(|| Some("⇧⌘C".to_owned()));
     let open = crate::keybindings::hint(c.state, "openFile").or_else(|| Some("⌘O".to_owned()));
     let devtools = crate::keybindings::hint(c.state, "devTools");
-    let mut buttons = Vec::with_capacity(BAR_BUTTONS + 1);
+    let mut buttons = Vec::with_capacity(BAR_BUTTONS + 2);
+    buttons.extend(iphone_button(c, tab));
     if shows_devtools(c, tab) {
         buttons.push(SmallButton {
             id: "little-devtools".into(),
