@@ -284,6 +284,7 @@ struct Recorded {
     page_frames: HashMap<TabId, ardia_engine::PageFrame>,
     page_overlays: HashMap<TabId, crate::window::page_overlays::PageOverlay>,
     icon_themes: HashMap<TabId, IconTheme>,
+    page_pinch_scales: HashMap<TabId, f64>,
     find_matches: u32,
     extensions: Vec<ExtensionItem>,
     popups: HashMap<WindowId, PopupRecord>,
@@ -600,6 +601,10 @@ impl MockUiHost {
 
     pub fn set_icon_theme(&self, tab: TabId, theme: IconTheme) {
         self.recorded.lock().icon_themes.insert(tab, theme);
+    }
+
+    pub fn set_page_pinch_scale(&self, tab: TabId, scale: f64) {
+        self.recorded.lock().page_pinch_scales.insert(tab, scale);
     }
 
     pub fn hold_covers(&self) {
@@ -1426,6 +1431,15 @@ impl UiHost for MockUiHost {
     fn open_little_ardia_in_main(&self, window_id: WindowId) {
         self.record(HostCall::LittleToMain(window_id.clone()));
         self.act(Action::PromoteLittleArdia { window: window_id });
+    }
+
+    fn page_pinch_scale(&self, tab_id: &TabId) -> f64 {
+        self.recorded
+            .lock()
+            .page_pinch_scales
+            .get(tab_id)
+            .copied()
+            .unwrap_or(1.0)
     }
 
     fn open_utility_window(&self, kind: UtilityWindowKind) {

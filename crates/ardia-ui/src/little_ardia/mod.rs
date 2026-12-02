@@ -4,7 +4,7 @@ use std::time::Instant;
 use crate::primitives::a11y::Accessible;
 use crate::scale::px;
 use ardia_state::windows::{CommandBarPlacementState, CommandBarState};
-use ardia_state::{Action, BrowserState, Interest, Topics, WindowId};
+use ardia_state::{Action, BrowserState, Interest, TabId, Topics, WindowId};
 use ardia_theme::layout::LITTLE_ARDIA_BAR_HEIGHT;
 use gpui::{
     App, ClipboardItem, Context, Entity, FocusHandle, Focusable, IntoElement, MouseButton,
@@ -777,12 +777,13 @@ impl LittleArdiaWindowView {
     }
 
     fn on_pinch(&mut self, event: &gpui::PinchEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if !window.is_fullscreen() {
-            cx.stop_propagation();
-        }
         let mut motion = LittlePinch {
             host: Arc::clone(&self.host),
             window: self.window_id.clone(),
+            page: self
+                .state
+                .active_tab(self.window_id.as_str())
+                .map(|tab| tab.id.clone()),
             full_screen: window.is_fullscreen(),
             reduce: cx.reduce_motion(),
             leaving: &mut self.leaving,
@@ -1020,18 +1021,6 @@ impl LittleArdiaWindowView {
                 let gradients = self.backdrop.gradients();
                 gradients.opacity(gradients.opacity * swipe_alpha)
             }));
-        let headroom = LITTLE_ARDIA_BAR_HEIGHT.min(crate::window::layout::WINDOW_CORNER_RADIUS);
-        let corner = gestures::zoomed_corner(
-            zoom,
-            width,
-            height,
-            inset,
-            radius,
-            crate::window::layout::WINDOW_CORNER_RADIUS,
-        )
-        .unwrap_or(0.0);
-        let card_top_radius = radius.max(corner - headroom);
-        let card_bottom_radius = radius.max(corner);
         let base: ChromeLayout = chrome_layout(LayoutInput {
             width,
             height,
@@ -1079,8 +1068,8 @@ impl LittleArdiaWindowView {
                     cx,
                 );
                 let shape = SlotCorners {
-                    top: card_top_radius,
-                    bottom: card_bottom_radius,
+                    top: radius,
+                    bottom: radius,
                 }
                 .native();
                 let scale = crate::scale::current();
@@ -1173,8 +1162,8 @@ impl LittleArdiaWindowView {
                 devtools,
                 dt_layout,
                 SlotCorners {
-                    top: card_top_radius,
-                    bottom: card_bottom_radius,
+                    top: radius,
+                    bottom: radius,
                 },
             ),
             None => div().into_any_element(),
@@ -1236,10 +1225,10 @@ impl LittleArdiaWindowView {
                                     .top(px(card.y))
                                     .w(px(card.w))
                                     .h(px(card.h))
-                                    .rounded_tl(px(card_top_radius))
-                                    .rounded_tr(px(card_top_radius))
-                                    .rounded_bl(px(card_bottom_radius))
-                                    .rounded_br(px(card_bottom_radius))
+                                    .rounded_tl(px(radius))
+                                    .rounded_tr(px(radius))
+                                    .rounded_bl(px(radius))
+                                    .rounded_br(px(radius))
                                     .bg(p.card)
                                     .child(content)
                                     .children(history_capsule),
@@ -1523,9 +1512,12 @@ fn little_bar(
         )
 }
 
+const PAGE_SCALE_SLACK: f64 = 0.005;
+
 pub struct LittlePinch<'a> {
     pub host: Arc<dyn UiHost>,
     pub window: WindowId,
+    pub page: Option<TabId>,
     pub full_screen: bool,
     pub reduce: bool,
     pub leaving: &'a mut bool,
@@ -1542,6 +1534,25 @@ impl crate::primitives::pinch::PinchMotion for LittlePinch<'_> {
         self.full_screen || *self.leaving
     }
 
+    fn accepts(&mut self) -> bool {
+        let at_normal_zoom = self
+            .page
+            .as_ref()
+            .is_none_or(|page| self.host.page_pinch_scale(page) <= 1.0 + PAGE_SCALE_SLACK);
+        if !at_normal_zoom {
+            self.yielded();
+        }
+        at_normal_zoom
+    }
+
+    fn yields_after_spread(&self) -> f32 {
+        gestures::PAGE_ZOOM_FROM
+    }
+
+    fn yielded(&mut self) {
+        ardia_telemetry::counts::count("little_ardia_pinch_page_zooms");
+    }
+
     fn begin(&mut self) {
         self.zoom.stop(self.now);
     }
@@ -1551,12 +1562,6 @@ impl crate::primitives::pinch::PinchMotion for LittlePinch<'_> {
     }
 
     fn settle(&mut self) {
-        self.zoom.settle(self.now);
-    }
-
-    fn open(&mut self) {
-        ardia_telemetry::counts::count("little_ardia_pinch_opens");
-        self.host.open_little_ardia_in_main(self.window.clone());
         self.zoom.settle(self.now);
     }
 

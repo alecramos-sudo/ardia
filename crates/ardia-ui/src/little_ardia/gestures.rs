@@ -5,14 +5,13 @@ use ardia_theme::motion::{CubicBezier, Spring};
 use crate::window::swipe_overlay::{PageSwipe, SwipePhase};
 
 pub const PINCH_SMALLEST: f32 = 0.6;
-pub const PINCH_LARGEST: f32 = 1.04;
+pub const PAGE_ZOOM_FROM: f32 = 0.02;
 pub const SWIPE_DISTANCE: f32 = 120.0;
 pub const SWIPE_VELOCITY: f32 = 600.0;
 pub const SWIPE_FADE_OVER: f32 = 280.0;
 pub const SWIPE_LEAVE: Duration = Duration::from_millis(140);
 pub const SETTLE_SPRING: Spring = Spring::new(0.2, 0.9);
 pub const REST_DISPLACEMENT: f32 = 0.001;
-pub const SPREAD_STARTS: f32 = 0.0001;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Settle {
@@ -70,8 +69,7 @@ impl LittleZoom {
 
     pub fn follow(&mut self, magnification: f32) {
         self.settle = None;
-        self.value =
-            crate::primitives::pinch::pinch_scale(magnification, PINCH_SMALLEST, PINCH_LARGEST);
+        self.value = crate::primitives::pinch::pinch_shrink(magnification, PINCH_SMALLEST);
     }
 
     pub fn settle(&mut self, now: Instant) {
@@ -82,32 +80,6 @@ impl LittleZoom {
             start: now,
         });
     }
-}
-
-pub fn zoomed_corner(
-    scale: f32,
-    width: f32,
-    height: f32,
-    inset: f32,
-    card_radius: f32,
-    window_radius: f32,
-) -> Option<f32> {
-    if inset <= 0.0 || width <= 0.0 || height <= 0.0 {
-        return None;
-    }
-    let spreading = 1.0 + SPREAD_STARTS;
-    let touches_edge = (1.0 + 2.0 * inset / width.max(height)).max(spreading + SPREAD_STARTS);
-    let radius = if scale <= 1.0 {
-        0.0
-    } else if scale <= spreading {
-        card_radius * (scale - 1.0) / SPREAD_STARTS
-    } else if scale < touches_edge {
-        card_radius
-            + (window_radius - card_radius) * (scale - spreading) / (touches_edge - spreading)
-    } else {
-        window_radius
-    };
-    Some(radius / scale.max(1e-3))
 }
 
 pub fn swipe_closes(
@@ -301,36 +273,24 @@ mod tests {
     }
 
     #[test]
-    fn a_pinch_follows_the_old_curve_and_springs_back_without_overshoot() {
+    fn a_pinch_shrinks_the_window_never_grows_it_and_springs_back_without_overshoot() {
         let now = Instant::now();
         let mut zoom = LittleZoom::default();
-        zoom.follow(-0.2);
-        assert!((zoom.value(now) - 0.8).abs() < 1e-5);
+        zoom.follow(0.4);
+        assert_eq!(zoom.value(now), 1.0);
         zoom.follow(-0.9);
         assert_eq!(zoom.value(now), PINCH_SMALLEST);
-        zoom.follow(0.4);
-        assert!((zoom.value(now) - PINCH_LARGEST).abs() < 1e-5);
+        zoom.follow(-0.2);
+        assert!((zoom.value(now) - 0.8).abs() < 1e-5);
         zoom.settle(now);
         let mut last = zoom.value(now);
         for i in 1..120 {
             let v = zoom.value(now + Duration::from_millis(i * 5));
-            assert!(v <= last + 1e-6 && v >= 1.0 - 1e-6);
+            assert!(v >= last - 1e-6 && v <= 1.0 + 1e-6);
             last = v;
         }
         assert_eq!(zoom.value(now + Duration::from_secs(2)), 1.0);
         assert!(!zoom.running());
-    }
-
-    #[test]
-    fn the_corner_rounds_only_while_spreading() {
-        assert_eq!(zoomed_corner(1.0, 900.0, 640.0, 8.0, 10.0, 16.0), Some(0.0));
-        assert_eq!(zoomed_corner(0.8, 900.0, 640.0, 8.0, 10.0, 16.0), Some(0.0));
-        let edge = 1.0 + 16.0 / 900.0;
-        let at_edge = zoomed_corner(edge, 900.0, 640.0, 8.0, 10.0, 16.0).unwrap();
-        assert!((at_edge - 16.0 / edge).abs() < 1e-3);
-        let spreading = zoomed_corner(1.0 + SPREAD_STARTS, 900.0, 640.0, 8.0, 10.0, 16.0).unwrap();
-        assert!((spreading - 10.0).abs() < 1e-2);
-        assert_eq!(zoomed_corner(1.02, 900.0, 640.0, 0.0, 10.0, 16.0), None);
     }
 
     #[test]

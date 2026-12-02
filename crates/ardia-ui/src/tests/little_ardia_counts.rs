@@ -463,3 +463,159 @@ fn clicking_calc_and_command_rows_in_little_ardias_dropdown_uses_panel_outcomes(
         "clicking a command row does not navigate"
     );
 }
+
+fn pinch_gesture(
+    visual: &mut gpui::VisualTestContext,
+    steps: &[(gpui::TouchPhase, f32)],
+) -> Vec<bool> {
+    let size = visual.update(|window, _| window.viewport_size());
+    let at = gpui::point(size.width / 2., size.height / 2.);
+    let mut heard_by_page = Vec::new();
+    for (phase, delta) in steps {
+        let result = visual.update(|window, cx| {
+            window.dispatch_event(
+                gpui::PlatformInput::Pinch(gpui::PinchEvent {
+                    position: at,
+                    delta: *delta,
+                    modifiers: gpui::Modifiers::none(),
+                    phase: *phase,
+                    ..Default::default()
+                }),
+                cx,
+            )
+        });
+        heard_by_page.push(result.propagate);
+        visual.run_until_parked();
+    }
+    heard_by_page
+}
+
+const SPREAD_THEN_PINCH_IN: &[(gpui::TouchPhase, f32)] = &[
+    (gpui::TouchPhase::Started, 0.0),
+    (gpui::TouchPhase::Moved, 0.2),
+    (gpui::TouchPhase::Moved, 0.2),
+    (gpui::TouchPhase::Moved, -0.4),
+    (gpui::TouchPhase::Moved, -0.35),
+    (gpui::TouchPhase::Ended, 0.0),
+];
+
+const PINCH_IN: &[(gpui::TouchPhase, f32)] = &[
+    (gpui::TouchPhase::Started, 0.0),
+    (gpui::TouchPhase::Moved, -0.15),
+    (gpui::TouchPhase::Moved, -0.15),
+    (gpui::TouchPhase::Ended, 0.0),
+];
+
+fn closed(host: &MockUiHost, window: &ardia_state::WindowId) -> bool {
+    host.calls()
+        .contains(&crate::mock::HostCall::CloseWindow(window.clone()))
+}
+
+#[gpui::test]
+fn a_spread_zooms_the_page_and_never_opens_the_main_window(cx: &mut TestAppContext) {
+    let sharing = sharing_on("little-pinch-spread");
+    let host = MockUiHost::fresh();
+    let (handle, _) = little_ardia(cx, &host, true);
+    let little = handle
+        .update(cx, |view, _, _| view.window_id().clone())
+        .expect("open");
+    let _ = ardia_telemetry::counts::take(sharing.on.as_ref());
+    let mut visual = gpui::VisualTestContext::from_window(handle.into(), cx);
+    let heard = pinch_gesture(
+        &mut visual,
+        &[
+            (gpui::TouchPhase::Started, 0.0),
+            (gpui::TouchPhase::Moved, 0.2),
+            (gpui::TouchPhase::Moved, 0.2),
+            (gpui::TouchPhase::Ended, 0.0),
+        ],
+    );
+    assert!(
+        heard.iter().all(|heard| *heard),
+        "the page hears the whole spread: {heard:?}"
+    );
+    assert!(
+        !host
+            .calls()
+            .contains(&crate::mock::HostCall::LittleToMain(little.clone())),
+        "a spread no longer opens Little Ardia in the main window"
+    );
+    assert!(!closed(&host, &little));
+    let field = taken(&sharing);
+    assert_eq!(field("little_ardia_pinch_page_zooms"), 1);
+    assert_eq!(field("little_ardia_pinch_opens"), 0);
+    assert_eq!(field("little_ardia_pinch_closes"), 0);
+}
+
+#[gpui::test]
+fn a_pinch_in_from_normal_zoom_closes_the_window(cx: &mut TestAppContext) {
+    let sharing = sharing_on("little-pinch-close");
+    let host = MockUiHost::fresh();
+    let (handle, _) = little_ardia(cx, &host, true);
+    let little = handle
+        .update(cx, |view, _, _| view.window_id().clone())
+        .expect("open");
+    let _ = ardia_telemetry::counts::take(sharing.on.as_ref());
+    let mut visual = gpui::VisualTestContext::from_window(handle.into(), cx);
+    pinch_gesture(&mut visual, PINCH_IN);
+    assert!(closed(&host, &little), "a pinch in from 100% closes");
+    let field = taken(&sharing);
+    assert_eq!(field("little_ardia_pinch_closes"), 1);
+    assert_eq!(field("little_ardia_pinch_page_zooms"), 0);
+}
+
+#[gpui::test]
+fn a_pinch_in_on_a_zoomed_page_zooms_it_back_and_keeps_the_window(cx: &mut TestAppContext) {
+    let sharing = sharing_on("little-pinch-zoomed");
+    let host = MockUiHost::fresh();
+    let (handle, tab) = little_ardia(cx, &host, true);
+    let little = handle
+        .update(cx, |view, _, _| view.window_id().clone())
+        .expect("open");
+    host.set_page_pinch_scale(tab, 1.6);
+    let _ = ardia_telemetry::counts::take(sharing.on.as_ref());
+    let mut visual = gpui::VisualTestContext::from_window(handle.into(), cx);
+    let heard = pinch_gesture(&mut visual, PINCH_IN);
+    assert!(heard.iter().all(|heard| *heard), "{heard:?}");
+    assert!(
+        !closed(&host, &little),
+        "the page owns a pinch that starts zoomed in"
+    );
+    let field = taken(&sharing);
+    assert_eq!(field("little_ardia_pinch_page_zooms"), 1);
+    assert_eq!(field("little_ardia_pinch_closes"), 0);
+}
+
+#[gpui::test]
+fn a_gesture_that_spreads_first_never_closes_with_or_without_reduce_motion(
+    cx: &mut TestAppContext,
+) {
+    for reduce in [false, true] {
+        let sharing = sharing_on(if reduce {
+            "little-pinch-spread-reduced"
+        } else {
+            "little-pinch-spread-back"
+        });
+        cx.update(|cx| cx.set_reduce_motion(reduce));
+        let host = MockUiHost::fresh();
+        let (handle, _) = little_ardia(cx, &host, true);
+        let little = handle
+            .update(cx, |view, _, _| view.window_id().clone())
+            .expect("open");
+        let _ = ardia_telemetry::counts::take(sharing.on.as_ref());
+        let mut visual = gpui::VisualTestContext::from_window(handle.into(), cx);
+        pinch_gesture(&mut visual, SPREAD_THEN_PINCH_IN);
+        assert!(
+            !closed(&host, &little),
+            "reduce {reduce}: once a gesture spreads, the page owns all of it"
+        );
+        assert_eq!(taken(&sharing)("little_ardia_pinch_page_zooms"), 1);
+        pinch_gesture(&mut visual, PINCH_IN);
+        assert!(
+            closed(&host, &little),
+            "reduce {reduce}: a new pinch in from 100% still closes"
+        );
+        drop(sharing);
+    }
+    cx.update(|cx| cx.set_reduce_motion(false));
+}

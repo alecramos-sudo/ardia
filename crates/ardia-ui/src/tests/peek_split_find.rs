@@ -463,43 +463,6 @@ fn replace_notes_follow_the_old_copy() {
     assert!(note.shown_at(1000) && note.shown_at(3199) && !note.shown_at(3200));
 }
 
-#[test]
-fn a_spread_pinch_opens_little_ardia_in_the_main_window() {
-    use ardia_state::windows::WindowKind;
-
-    use crate::UiHost;
-    use crate::primitives::pinch::pinch_step;
-
-    let host = crate::mock::MockUiHost::fresh();
-    let little = host
-        .open_window(WindowKind::LittleArdia, Some("https://news.example"))
-        .expect("a little window");
-    let shared: std::sync::Arc<dyn UiHost> = host.clone();
-    let mut leaving = false;
-    let mut zoom = crate::little_ardia::gestures::LittleZoom::default();
-    let mut motion = crate::little_ardia::LittlePinch {
-        host: shared,
-        window: little.clone(),
-        full_screen: false,
-        reduce: false,
-        leaving: &mut leaving,
-        zoom: &mut zoom,
-        now: std::time::Instant::now(),
-    };
-    pinch_step(&mut motion, gpui::TouchPhase::Started, 0.0);
-    pinch_step(&mut motion, gpui::TouchPhase::Ended, 0.1);
-    assert!(
-        !host
-            .calls()
-            .contains(&crate::mock::HostCall::LittleToMain(little.clone()))
-    );
-    pinch_step(&mut motion, gpui::TouchPhase::Ended, 0.35);
-    assert!(
-        host.calls()
-            .contains(&crate::mock::HostCall::LittleToMain(little))
-    );
-}
-
 #[gpui::test]
 fn a_peek_opened_at_a_click_remembers_the_point(cx: &mut TestAppContext) {
     let browser = Browser::open(cx);
@@ -827,7 +790,7 @@ fn a_pinch_that_ends_off_the_shrunken_card_still_settles_the_peek(cx: &mut TestA
 }
 
 #[gpui::test]
-fn a_pinch_in_little_ardia_is_consumed_and_a_spread_opens_it_in_the_main_window(
+fn a_pinch_in_little_ardia_reaches_the_page_and_a_spread_never_opens_the_main_window(
     cx: &mut TestAppContext,
 ) {
     use std::sync::Arc;
@@ -863,32 +826,23 @@ fn a_pinch_in_little_ardia_is_consumed_and_a_spread_opens_it_in_the_main_window(
     let card = visual
         .debug_bounds("little-ardia-card")
         .expect("a page card");
-    assert!(!pinch_at(
+    assert!(pinch_at(
         &mut visual,
         card.center(),
         TouchPhase::Started,
         0.0
     ));
-    assert!(!pinch_at(
-        &mut visual,
-        card.center(),
-        TouchPhase::Moved,
-        0.2
-    ));
-    assert!(!pinch_at(
+    assert!(pinch_at(&mut visual, card.center(), TouchPhase::Moved, 0.2));
+    assert!(pinch_at(
         &mut visual,
         card.center(),
         TouchPhase::Moved,
         0.15
     ));
-    assert!(!pinch_at(
-        &mut visual,
-        card.center(),
-        TouchPhase::Ended,
-        0.0
-    ));
+    assert!(pinch_at(&mut visual, card.center(), TouchPhase::Ended, 0.0));
     assert!(
-        host.calls()
+        !host
+            .calls()
             .contains(&crate::mock::HostCall::LittleToMain(little))
     );
 }

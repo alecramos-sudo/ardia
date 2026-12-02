@@ -1,0 +1,1 @@
+Trackpad pinches on a Little Ardia window left to zoom the page, either because the page was already zoomed in when the pinch began or because the pinch spread past the page-zoom threshold first.

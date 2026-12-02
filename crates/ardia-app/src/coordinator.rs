@@ -4055,6 +4055,15 @@ impl UiHost for AppCoordinator {
         self.dispatch(Action::PromoteLittleArdia { window: window_id });
     }
 
+    fn page_pinch_scale(&self, tab_id: &TabId) -> f64 {
+        self.engine_tab(tab_id)
+            .zip(self.engine())
+            .and_then(|(tab, engine)| engine.tab_info(tab).ok())
+            .map(|info| info.pinch_scale)
+            .filter(|scale| scale.is_finite())
+            .unwrap_or(1.0)
+    }
+
     fn open_utility_window(&self, kind: UtilityWindowKind) {
         self.effect(ShellEffect::OpenUtility(kind));
     }
