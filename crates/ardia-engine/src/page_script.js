@@ -67,9 +67,21 @@
   };
 
   const displayRequests = new Map();
-  const MAX_DISPLAY_REQUESTS = 4;
+  const DISPLAY_BURST = 4;
+  const DISPLAY_PER_SECOND = 1;
+  const displayClock = clock && clock.now;
+  const displayNow = () => (displayClock ? apply(displayClock, clock, []) / 1000 : 0);
+  let displayTokens = DISPLAY_BURST;
+  let displayRefilledAt = displayNow();
+  const takeDisplayToken = () => {
+    const now = displayNow();
+    displayTokens = Math.min(DISPLAY_BURST, displayTokens + Math.max(0, now - displayRefilledAt) * DISPLAY_PER_SECOND);
+    displayRefilledAt = Math.max(displayRefilledAt, now);
+    if (displayTokens < 1) return false;
+    displayTokens -= 1;
+    return true;
+  };
   let displaySeq = 0;
-  let displayPending = 0;
   let displayMediaShim = null;
   let nativeGetDisplayMedia = null;
   const controllerTracks = new WeakMap();
@@ -166,15 +178,26 @@
         return Promise.reject(new DOMException("getDisplayMedia() requires transient activation (user gesture).", "InvalidStateError"));
       if (controller !== undefined && usedControllers.has(controller))
         return Promise.reject(new DOMException("A CaptureController object may only be used with a single getDisplayMedia() invocation.", "InvalidStateError"));
-      if (displayPending >= MAX_DISPLAY_REQUESTS) return Promise.reject(new DOMException("Permission denied", "NotAllowedError"));
+      const options = constraints || {};
+      let asked;
+      try {
+        const windowAudio = options.windowAudio === "exclude" || options.windowAudio === "window" ? options.windowAudio : "system";
+        asked = { audio: !!options.audio, systemAudio: options.systemAudio !== "exclude", windowAudio, video: options.video };
+      } catch (error) {
+        return Promise.reject(error);
+      }
+      if (!takeDisplayToken()) return Promise.reject(new DOMException("Permission denied", "NotAllowedError"));
       if (controller !== undefined) usedControllers.add(controller);
       return new Promise((resolve, reject) => {
         const id = ++displaySeq;
-        const options = constraints || {};
-        displayRequests.set(id, { self, resolve, reject, constraints: options, controller });
-        displayPending++;
-        const windowAudio = options.windowAudio === "exclude" || options.windowAudio === "window" ? options.windowAudio : "system";
-        send("displayMedia", { id, audio: !!options.audio, systemAudio: options.systemAudio !== "exclude", windowAudio, controller: controller !== undefined });
+        displayRequests.set(id, { self, resolve, reject, video: asked.video, controller });
+        try {
+          send("displayMedia", { id, audio: asked.audio, systemAudio: asked.systemAudio, windowAudio: asked.windowAudio, controller: controller !== undefined });
+        } catch (error) {
+          displayRequests.delete(id);
+          displayTokens = Math.min(DISPLAY_BURST, displayTokens + 1);
+          reject(error);
+        }
       });
     });
     proto.getDisplayMedia = displayMediaShim;
@@ -188,12 +211,11 @@
       const request = displayRequests.get(id);
       if (!request) return;
       displayRequests.delete(id);
-      displayPending--;
       if (!sourceId) {
         request.reject(new DOMException("Permission denied", "NotAllowedError"));
         return;
       }
-      const video = request.constraints.video;
+      const video = request.video;
       const frameRate = (video && video.frameRate && (video.frameRate.max || video.frameRate.ideal || video.frameRate)) || 30;
       apply(getUserMedia, request.self, [
         {
