@@ -4,6 +4,7 @@
 #define CHROME_BROWSER_ARDIA_AC_CLI_TOKEN_IDLE_H_
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <optional>
 #include <string>
@@ -37,16 +38,16 @@ class ControlTokenLife {
     republish_delay_ = 0;
   }
 
-  void StartClock(double now) {
-    now = Seen(now);
+  void StartClock(std::optional<double> reading) {
+    const double now = SeenOrLatest(reading);
     if (live_ && !ticking_) {
       ticking_ = true;
       idle_since_ = now;
     }
   }
 
-  void Connections(size_t count, double now) {
-    now = Seen(now);
+  void Connections(size_t count, std::optional<double> reading) {
+    const double now = SeenOrLatest(reading);
     if (count == 0 && connections_ != 0) {
       idle_since_ = now;
     }
@@ -60,14 +61,14 @@ class ControlTokenLife {
     return idle_since_ + idle_seconds_;
   }
 
-  bool Due(double now) {
-    now = Seen(now);
+  bool Due(std::optional<double> reading) {
+    const std::optional<double> now = Seen(reading);
     const std::optional<double> at = RotateAt();
-    return at && now >= *at;
+    return now && at && *now >= *at;
   }
 
-  void Rotate(std::string fresh, double now) {
-    now = Seen(now);
+  void Rotate(std::string fresh, std::optional<double> reading) {
+    const double now = SeenOrLatest(reading);
     const double retire_until =
         std::min(now, idle_since_ + idle_seconds_) + kRetiringTokenGraceSeconds;
     if (now <= retire_until) {
@@ -80,9 +81,12 @@ class ControlTokenLife {
     idle_since_ = now;
   }
 
-  bool Accepts(std::string_view token, double now) {
-    now = Seen(now);
-    if (!retiring_.empty() && now > retiring_until_) {
+  bool Accepts(std::string_view token, std::optional<double> reading) {
+    const std::optional<double> now = Seen(reading);
+    if (!now) {
+      return false;
+    }
+    if (!retiring_.empty() && *now > retiring_until_) {
       retiring_.clear();
     }
     if (!live_ || token.empty()) {
@@ -122,9 +126,16 @@ class ControlTokenLife {
     return differ == 0;
   }
 
-  double Seen(double now) {
-    latest_ = std::max(latest_, now);
+  std::optional<double> Seen(std::optional<double> reading) {
+    if (!reading || !std::isfinite(*reading)) {
+      return std::nullopt;
+    }
+    latest_ = std::max(latest_, *reading);
     return latest_;
+  }
+
+  double SeenOrLatest(std::optional<double> reading) {
+    return Seen(reading).value_or(latest_);
   }
 
   double idle_seconds_;

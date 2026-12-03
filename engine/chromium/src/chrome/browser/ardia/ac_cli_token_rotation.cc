@@ -35,20 +35,25 @@ double IdleTokenSeconds() {
              : kControlTokenIdleSeconds;
 }
 
-double SecondsCountingSleep() {
+std::optional<double> SecondsCountingSleep() {
 #if BUILDFLAG(IS_APPLE)
   static const mach_timebase_info_data_t timebase = [] {
-    mach_timebase_info_data_t info;
+    mach_timebase_info_data_t info = {0, 0};
     mach_timebase_info(&info);
     return info;
   }();
+  if (timebase.denom == 0) {
+    return std::nullopt;
+  }
   return static_cast<double>(mach_continuous_time()) * timebase.numer /
          timebase.denom / 1e9;
 #elif BUILDFLAG(IS_WIN)
   return static_cast<double>(GetTickCount64()) / 1e3;
 #else
   struct timespec now;
-  clock_gettime(CLOCK_BOOTTIME, &now);
+  if (clock_gettime(CLOCK_BOOTTIME, &now) != 0) {
+    return std::nullopt;
+  }
   return static_cast<double>(now.tv_sec) + now.tv_nsec / 1e9;
 #endif
 }
@@ -78,7 +83,7 @@ void ControlToken::Connections(size_t count) {
 }
 
 void ControlToken::ExpireIfDue() {
-  const double now = SecondsCountingSleep();
+  const std::optional<double> now = SecondsCountingSleep();
   if (!life_.Due(now)) {
     return Arm();
   }
@@ -109,8 +114,11 @@ void ControlToken::Arm() {
   if (!at) {
     return;
   }
+  const std::optional<double> now = SecondsCountingSleep();
   idle_timer_.Start(
-      FROM_HERE, std::max(base::Seconds(*at - SecondsCountingSleep()), base::TimeDelta()),
+      FROM_HERE,
+      now ? std::max(base::Seconds(*at - *now), base::TimeDelta())
+          : base::Seconds(1),
       base::BindOnce(&ControlToken::ExpireIfDue, base::Unretained(this)));
 }
 

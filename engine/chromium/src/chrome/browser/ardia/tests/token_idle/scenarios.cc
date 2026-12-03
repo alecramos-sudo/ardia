@@ -1,5 +1,6 @@
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <optional>
 #include <string>
 
@@ -146,6 +147,26 @@ void AStoppedServerAcceptsAndSchedulesNothing() {
   Expect(life.RotateAt() == std::optional<double>(2000 + kIdle), "a restarted server starts with no clients");
 }
 
+void AFailedClockReadRefusesAndNeverMovesTheClock() {
+  ControlTokenLife life = Issued(0);
+  Expect(!life.Accepts("first-token-0123456789", std::nullopt), "no reading: the file token is refused");
+  Expect(!life.Due(std::nullopt), "no reading: nothing is decided due");
+  Expect(life.Accepts("first-token-0123456789", 10), "the next good reading accepts it again");
+  life.Connections(1, std::nullopt);
+  life.Connections(0, std::nullopt);
+  Expect(life.RotateAt() == std::optional<double>(10 + kIdle), "a disconnect read without a clock counts from the last good reading");
+  Expect(!life.Due(kIdle), "a failed read doesn't push the latch: still not due at the old deadline");
+  Expect(life.Due(10 + kIdle), "due one idle time after the last good reading");
+  ControlTokenLife nan = Issued(0);
+  Expect(!nan.Accepts("first-token-0123456789", std::numeric_limits<double>::quiet_NaN()), "a NaN reading is refused");
+  Expect(!nan.Accepts("first-token-0123456789", std::numeric_limits<double>::infinity()), "an infinite reading is refused");
+  Expect(nan.Accepts("first-token-0123456789", 5) && !nan.Due(kIdle - 1), "and neither moved the clock");
+  ControlTokenLife unstarted(kIdle);
+  unstarted.Issue("first-token-0123456789");
+  unstarted.StartClock(std::nullopt);
+  Expect(unstarted.RotateAt() == std::optional<double>(kIdle), "a first write without a reading starts the clock at the last good reading, never later");
+}
+
 void TokensMustMatchExactly() {
   ControlTokenLife life = Issued(0);
   Expect(!life.Accepts("", 1), "an empty token is refused");
@@ -168,6 +189,7 @@ int main() {
   AnEndedOldTokenNeverComesBack();
   TheClockStartsWhenTheFirstFileIsWritten();
   AStoppedServerAcceptsAndSchedulesNothing();
+  AFailedClockReadRefusesAndNeverMovesTheClock();
   TokensMustMatchExactly();
   if (failures) {
     std::printf("%d failures\n", failures);
