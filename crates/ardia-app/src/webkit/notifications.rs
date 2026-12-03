@@ -1972,7 +1972,7 @@ mod tests {
 
     #[test]
     fn a_page_icon_is_decoded_out_of_process_or_refused_never_in_the_app() {
-        let _started = crate::telemetry::test_client::start(true);
+        let _started = crate::telemetry::test_client::start_isolated(true);
         let engine = Arc::new(ardia_engine::MockBrowserEngine::started());
         let store = Arc::new(ardia_state::BrowserStore::in_memory(
             ardia_state::BrowserState::from_session(
@@ -2013,8 +2013,7 @@ mod tests {
             .id
             .clone();
         let live = app.engine_tab(&tab).unwrap();
-        let _ = taken("web_notification_icons_decoded_in_app");
-        let _ = taken("web_notification_icons_refused");
+        let _ = ardia_telemetry::counts::take(ardia_telemetry::consent_now().as_ref());
         let inline = "data:image/png;base64,iVBORw0KGgo=";
         engine.set_page_image(
             inline,
@@ -2055,8 +2054,10 @@ mod tests {
             app.pump();
             std::thread::sleep(Duration::from_millis(20));
         }
+        let counts = ardia_telemetry::counts::take(ardia_telemetry::consent_now().as_ref());
+        let count = |field: &str| counts.get(field).and_then(Value::as_u64).unwrap_or(0);
         assert_eq!(
-            taken("web_notification_icons_refused"),
+            count("web_notification_icons_refused"),
             1,
             "the SVG is refused"
         );
@@ -2075,7 +2076,7 @@ mod tests {
         );
         assert!(engine.icon_fetches().is_empty());
         assert_eq!(
-            taken("web_notification_icons_decoded_in_app"),
+            count("web_notification_icons_decoded_in_app"),
             0,
             "the app's own decoder never sees page bytes"
         );
