@@ -212,7 +212,8 @@ git history.
 - **A push that leaves a generated copy stale is refused.** `GENERATED_COPIES` in `scripts/agent/guard-git` lists each
   checked-in copy CI rebuilds with `--check`: the meadow in `packages/shaders/assets/meadow` and
   `packages/shaders/windows/meadow/page.ts` (`packages/shaders/scripts/meadow.mjs`), the iPhone app's shared bundles
-  (`apps/phone/scripts/bundle-shared.mjs`). When the pushed commits change an entry's inputs against the merge base
+  (`apps/phone/scripts/bundle-shared.mjs`), the crawler extension's rulesets and manifest
+  (`packages/ardiacore/scripts/crawler-rules.mjs`). When the pushed commits change an entry's inputs against the merge base
   with origin/main, the guard runs its check on the pushed commit (a scratch copy when the working tree differs) and
   refuses with the command that regenerates it. The checks need `node_modules`: `scripts/agent/worktree-setup <dir>`.
   A new generator whose output is checked in gets a row there. `scripts/telemetry/old-app-fields.mjs` stays out (a
@@ -382,6 +383,7 @@ with `launch(app, { instance, test, trace })` in `scripts/lib/instance.mjs`. A l
 | | `syncFolder=<dir>` | The sync folder |
 | | `sharedFolders=<dir>` | Where Share Folder… creates shared folders and where Add Shared Folder… starts (`iCloud Drive › Ardia Shared` otherwise; a scratch data dir uses `<data dir>/Ardia Shared`), `docs/shared-folders.md` |
 | | `importSourceDir=<dir>` · `importSafariHome=<dir>` | Where import looks for other browsers and Safari's home, so a scratch instance never sees the owner's profiles |
+| | `crawler=on` · `crawlerHeader=<value>` · `crawlerShopifySignatures=<file>` | Crawler mode (`docs/crawler-mode.md`): every profile blocks trackers and is ready only after its self-test; exit 78 without a scratch data dir or when a profile can't get ready. The header defaults to `qa; run=<id>`; the signatures file must be a regular 0600 file. Start it with `scripts/agent/crawler-launch` |
 | `ARDIA_SWITCHES` | `name=on\|off,…` | Kill switches (`platform/killSwitches.ts` `SWITCHES`, at most 8, on by default) and experiments (`EXPERIMENTS`: `serverWindowDragAllOpen`, `dragRegionEveryMount`, off by default). Honoured in every build (`docs/kill-switches.md`) |
 | `ARDIA_TRACE` | `visibility` | Occlusion and each WebView attach/detach, `[ardiacore-vis]` in the system log |
 | | `pip` · `pipZoom` | PiP windows to `/tmp/ac-pip-trace.log` · PiP zoom gestures, `[pip-zoom]` |
@@ -412,6 +414,7 @@ with `launch(app, { instance, test, trace })` in `scripts/lib/instance.mjs`. A l
 | | `bangsUrl` · `onboarding` · `whatsNew` · `telemetry` · `liveMock=<url>` · `calendarFixture` | Debug builds only: bang list, run onboarding, show What's New, send telemetry, live folders from a mock, the calendar fixture |
 | | `cdpTabsVisible` | A tab that a DevTools-port client (`ARDIA_REMOTE_DEBUGGING_PORT`) attaches to stays visible to its renderer until that session detaches, as on the `ardia` command's token path (`ac_cli_visible_tabs.cc`; `docs/cli.md` › Input). The hold goes through `ardia::KeepTabVisible`, which the full screen controller discounts, so a page's full screen still reaches the window when no other visible capture is active |
 | | `nativeDragRefused` | The engine refuses every macOS drag session a page asks for, as when one is already open, and ends the page's drag (`drag-end-check.mjs`; `docs/engine-build.md`, `chromium-drag-always-ends.patch`) |
+| | `crawlerRulesFail` | Crawler mode turns its trackers ruleset off instead of on, so the self-test fails and the instance quits (78): the fail-closed proof |
 | | `externalAppLaunch=1` | Windows self-check only: run each link in the data folder's `external-app-links.txt` through the real app-link gate and launch (`!` first marks one that must stay refused) |
 | | `loginsDelay=<profile\|account>:<ms>`, `loginsReleaseAfter=<profile\|account>`, `loginsTimeout=<s>` | Sync's password read (`ac_passwords_logins`): hold one store's answer, drop the read as a profile shutdown does once that store has answered, and the bridge's deadline (30 s otherwise) |
 | `ARDIA_FEEDBACK_URL` | URL | Report a Problem's endpoint, e.g. `http://127.0.0.1:4319/api/feedback` for `node infra/feedback/server.mjs --local <dir>` |

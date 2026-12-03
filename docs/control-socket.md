@@ -272,6 +272,7 @@ changes it today, 🔍 read only, 🗺️ designed below, ⛔ deliberately not e
 | Hooks, config, approvals | hook rules, config.json, approvals | `hooks.json`, `config.json`, `automation-approvals.json` | files the user edits; ⛔ approvals |
 | Prompts on screen | permission, save password, save address or card prompts per tab | memory (`state/tabs/pageState.ts`) | ✅ `permissions.*`, `passwords.prompts`/`respond`, `autofill.prompts`/`respond` |
 | Native menus | page context menus a hidden Ardia captures, the menu bar's static catalog | `OpenSurfaces.swift`, `MenuCatalog` | ✅ `menus.open`, `menus.bar`, `menus.runBar`; menus on screen (`<select>` popups, live context menus, Ardia's menus, WebKit's) aren't socket-visible; 🗺️ the color popup, payment and WebAuthn sheets; ⛔ macOS's own sheets |
+| Crawler mode | each crawler profile's readiness, header, signature domains and expiry, blocked counts | `<data dir>/crawler/status.json` (scratch instances with `crawler=on`) | ✅ `crawler.*`; ⛔ signature values |
 | Telemetry, reports, onboarding, release notes | the app's own bookkeeping | their documents | ⛔ not profile data |
 
 ## Methods
@@ -323,6 +324,7 @@ changes it today, 🔍 read only, 🗺️ designed below, ⛔ deliberately not e
 | sharedFolders | `sharedFolders.list` | none yet; `share`, `add`, `sync` and `stop` are designed under Next |
 | live | `live.list {profile?}`, `live.items {folder, limit?, offset?}` | `live.create {kind, profile?, sources?, name?}`, `live.update`, `live.remove`, `live.refresh`, `live.hide {folder, items}`, `live.unhide`, `live.markRead {folder, items?}`, `live.setRepoHidden {folder, repo, hidden}`, `live.open {folder, item, window?}` |
 | presets | `presets.describe {code}` | `presets.apply {code, window?}` |
+| crawler | `crawler.state` → `{instanceMode, rulesVersion, profiles}`, `crawler.profile {profile}` → `{id, name, engineProfile, ready, reason}` | `crawler.reset {profile}` → `{ok, profile, name, engineProfile}`, `crawler.setProfile {profileId, enabled, name?}` (always `refused` in this build), `crawler.test {action, seconds?}` (test instances only); see › Crawler mode |
 | airTraffic | `airTraffic.rules`, `airTraffic.test {url, from?}` | `airTraffic.addRule`, `airTraffic.updateRule {id, …}`, `airTraffic.removeRule {id}`, `airTraffic.moveRule {id, index}`, `airTraffic.setFallback {open, profile?, group?}` |
 
 `settings.set` takes the same keys and values `config.json` does (`state/settings/configAllowlist.ts`, checked by
@@ -621,6 +623,29 @@ The method took an `origin` before and silently cleared more than that origin; i
 `origin`, so an older caller gets `bad_request` instead of a wider delete. Clearing a single origin needs an engine change
 (an origin filter in place of the site filter), which can't ship in this app-only change; if it's wanted, it comes as
 `sites.clearOriginData {origin}` with the next engine.
+
+### Crawler mode
+
+A scratch instance started with `ARDIA_INSTANCE crawler=on` makes every profile a crawler profile (`docs/crawler-mode.md`).
+These methods live in `crates/ardia-app/src/control_ops/crawler.rs`; on any other instance they answer as if no profile
+were a crawler profile.
+
+- `crawler.state` is the status file's view plus `profileId`, `engineProfile` and `detail` (why a profile that isn't
+  ready isn't, while it starts or fails). Signature values never appear: only each domain, its expiry, whether it is
+  sent and why not.
+- `crawler.profile {profile}` finds a profile by its id or by one unambiguous name (`bad_request` when two share it)
+  and is `refused` when it isn't a crawler profile that has loaded.
+- `crawler.reset {profile}` is the between-runs clear: the block-everything session rule must be confirmed first
+  (otherwise `failed` and nothing changed), then every tab of the profile closes, Ardia waits until they're destroyed,
+  clears its site data and checks crawler mode again. It answers once the check has started; poll `crawler.profile`
+  for `ready`. A page that outlives the close deadline or a clear that fails leaves the profile blocked and not ready.
+- `crawler.setProfile` is the everyday browser's per-profile switch, which this build doesn't have: it is `refused`
+  with the reason.
+- `crawler.test {action}` is for test instances (`docs/agent-brief.md` › Launch variables): `failNextBridge` and
+  `retryNextBridge` fault the next call to the extension, `fail` fails every crawler profile (the instance quits),
+  `reconfigure` reinstalls the header and the still-valid signatures, `clock {seconds}` moves the crawler's clock
+  forward and reconfigures (signature expiry), and `logRules` logs the session rule ids and header labels, never a
+  signature value.
 
 ## Plugin sessions
 
