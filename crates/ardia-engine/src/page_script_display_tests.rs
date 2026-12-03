@@ -189,6 +189,62 @@ const load = () => {
   await page.tick();
   assert.equal(page.shown().length, 7, "a page replacing Math.min and Math.max doesn't refill the bucket");
 }
+{
+  const page = load();
+  const calls = [];
+  for (let n = 0; n < 8; n++) {
+    calls.push(page.settled(page.run(`clockMs += 1000; navigator.mediaDevices.getDisplayMedia({ video: true })`)));
+  }
+  await page.tick();
+  page.run(`
+    for (const name of ["get", "set", "delete", "has"]) Map.prototype[name] = function () { throw new Error("page Map " + name); };
+    Object.defineProperty(Map.prototype, "size", { get() { throw new Error("page Map size"); } });
+  `);
+  page.receive("displayMedia", JSON.stringify({ id: page.shown()[0].data.id }));
+  await page.tick();
+  assert.equal(calls[0].state, "NotAllowedError", "a refusal settles with the page's Map methods replaced");
+  const next = page.settled(page.run(`clockMs += 60000; navigator.mediaDevices.getDisplayMedia({ video: true })`));
+  await page.tick();
+  assert.equal(page.shown().length, 9, "and its place is free for the next request");
+  assert.equal(next.state, "pending");
+}
+
+{
+  const page = load();
+  page.run(`
+    WeakSet.prototype.has = () => false;
+    WeakSet.prototype.add = function () { throw new Error("page WeakSet add"); };
+  `);
+  const [first, again] = Array.from(page.run(`(() => {
+    const controller = new CaptureController();
+    return [navigator.mediaDevices.getDisplayMedia({ controller }), navigator.mediaDevices.getDisplayMedia({ controller })];
+  })()`), page.settled);
+  await page.tick();
+  assert.equal(first.state, "pending");
+  assert.equal(again.state, "InvalidStateError", "a replaced WeakSet.prototype.has doesn't let a controller be used twice");
+}
+
+{
+  const page = load();
+  const calls = [];
+  for (let n = 0; n < 8; n++) {
+    calls.push(page.settled(page.run(`clockMs += 1000; navigator.mediaDevices.getDisplayMedia({ video: true })`)));
+  }
+  await page.tick();
+  page.run(`
+    globalThis.DOMException = class { constructor() { throw new Error("page DOMException"); } };
+    globalThis.Promise = class { constructor() { throw new Error("page Promise"); } };
+  `);
+  page.receive("displayMedia", JSON.stringify({ id: page.shown()[0].data.id }));
+  await page.tick();
+  assert.equal(calls[0].state, "NotAllowedError", "a refusal settles with the page's DOMException replaced");
+  const next = page.settled(page.run(`clockMs += 60000; navigator.mediaDevices.getDisplayMedia({ video: true })`));
+  const refused = page.settled(page.run(`navigator.mediaDevices.getDisplayMedia({ video: true })`));
+  await page.tick();
+  assert.equal(page.shown().length, 9, "its place is free for the next request");
+  assert.equal(next.state, "pending");
+  assert.equal(refused.state, "NotAllowedError", "a refusal at the call is built without the page's constructors");
+}
 console.log("display media shim checks passed");
 "#;
 

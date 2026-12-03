@@ -67,6 +67,23 @@
   };
 
   const displayRequests = new Map();
+  const { get: mapGet, set: mapSet, delete: mapDelete } = Map.prototype;
+  const { has: weakSetHas, add: weakSetAdd } = WeakSet.prototype;
+  const NativePromise = Promise;
+  const promiseReject = Promise.reject;
+  const NativeDOMException = DOMException;
+  const NativeError = Error;
+  const domError = (message, name) => {
+    try {
+      return new NativeDOMException(message, name);
+    } catch (error) {
+      return new NativeError(message);
+    }
+  };
+  const rejected = (error) => apply(promiseReject, NativePromise, [error]);
+  const getRequest = (id) => apply(mapGet, displayRequests, [id]);
+  const setRequest = (id, request) => apply(mapSet, displayRequests, [id, request]);
+  const deleteRequest = (id) => apply(mapDelete, displayRequests, [id]);
   const DISPLAY_BURST = 4;
   const DISPLAY_PER_SECOND = 1;
   const DISPLAY_MOST_OUTSTANDING = 8;
@@ -196,7 +213,7 @@
     displayMediaShim = asNative(nativeGetDisplayMedia, (target, self, args) => {
       const constraints = args[0];
       if (nativeRejects(self, constraints)) return apply(target, self, args);
-      const refuse = () => Promise.reject(new DOMException("Permission denied", "NotAllowedError"));
+      const refuse = () => rejected(domError("Permission denied", "NotAllowedError"));
       let controller;
       let asked;
       try {
@@ -204,28 +221,28 @@
         controller = options.controller;
         asked = readDisplayOptions(options);
       } catch (error) {
-        return Promise.reject(error);
+        return rejected(error);
       }
       if (controller !== undefined) installZoomLevels();
       if (controller !== undefined && !isController(controller)) return badController();
       if (activation && isActive && !apply(isActive, activation, []))
-        return Promise.reject(new DOMException("getDisplayMedia() requires transient activation (user gesture).", "InvalidStateError"));
-      if (controller !== undefined && usedControllers.has(controller))
-        return Promise.reject(new DOMException("A CaptureController object may only be used with a single getDisplayMedia() invocation.", "InvalidStateError"));
+        return rejected(domError("getDisplayMedia() requires transient activation (user gesture).", "InvalidStateError"));
+      if (controller !== undefined && apply(weakSetHas, usedControllers, [controller]))
+        return rejected(domError("A CaptureController object may only be used with a single getDisplayMedia() invocation.", "InvalidStateError"));
       if (displayOutstanding >= DISPLAY_MOST_OUTSTANDING || !takeDisplayToken()) return refuse();
-      if (controller !== undefined) usedControllers.add(controller);
+      if (controller !== undefined) apply(weakSetAdd, usedControllers, [controller]);
       const id = ++displaySeq;
       let settle;
-      const answer = new Promise((resolve, reject) => (settle = { resolve, reject }));
-      displayRequests.set(id, { self, resolve: settle.resolve, reject: settle.reject, frameRate: asked.frameRate, controller });
+      const answer = new NativePromise((resolve, reject) => (settle = { resolve, reject }));
+      setRequest(id, { self, resolve: settle.resolve, reject: settle.reject, frameRate: asked.frameRate, controller });
       displayOutstanding++;
       try {
         send("displayMedia", { id, audio: asked.audio, systemAudio: asked.systemAudio, windowAudio: asked.windowAudio, controller: controller !== undefined });
       } catch (error) {
-        displayRequests.delete(id);
+        deleteRequest(id);
         displayOutstanding--;
         refundDisplayToken();
-        settle.reject(new DOMException("Permission denied", "NotAllowedError"));
+        settle.reject(domError("Permission denied", "NotAllowedError"));
       }
       return answer;
     });
@@ -240,16 +257,16 @@
       if (typeof message !== "object" || message === null) return;
       setPrototypeOf(message, null);
       const id = message.id;
-      const request = displayRequests.get(id);
+      const request = getRequest(id);
       if (!request) return;
-      displayRequests.delete(id);
+      deleteRequest(id);
       displayOutstanding--;
-      const sourceId = typeof message.sourceId === "string" ? message.sourceId : "";
-      if (!sourceId) {
-        request.reject(new DOMException("Permission denied", "NotAllowedError"));
-        return;
-      }
       try {
+        const sourceId = typeof message.sourceId === "string" ? message.sourceId : "";
+        if (!sourceId) {
+          request.reject(domError("Permission denied", "NotAllowedError"));
+          return;
+        }
         const granted = apply(getUserMedia, request.self, [
           {
             audio: message.audio === true ? { mandatory: { chromeMediaSource: "desktop" } } : false,
