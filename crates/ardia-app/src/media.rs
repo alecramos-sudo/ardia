@@ -10,8 +10,8 @@ use ardia_state::{ProfileId, TabId, WindowId};
 use ardia_ui::host_data::HostTopics;
 use ardia_ui::media::mini_player::now_ms;
 use ardia_ui::media::session::{
-    FrameReports, MediaAction, MediaBook, MediaCommand, NowPlaying, Playback, Session,
-    can_report_media, resume_commands,
+    FrameReports, MediaAction, MediaBook, MediaCommand, NowPlaying, Session, can_report_media,
+    resume_commands,
 };
 
 use serde_json::Value;
@@ -525,11 +525,7 @@ impl AppCoordinator {
             let resume = media
                 .waking
                 .get(tab)
-                .filter(|_| {
-                    report
-                        .as_ref()
-                        .is_some_and(|r| r.playback != Playback::None)
-                })
+                .filter(|_| report.as_ref().is_some_and(NowPlaying::playable))
                 .map(|wake| resume_commands(wake.before.as_ref(), report.as_ref(), now));
             if resume.is_some() {
                 media.waking.remove(tab);
@@ -718,8 +714,12 @@ impl AppCoordinator {
                 .waking
                 .get(tab)
                 .is_some_and(|w| w.generation == generation);
-            let targeted = media.frames.get(tab).is_some_and(|f| f.target().is_some());
-            if current && targeted {
+            let playable = media
+                .frames
+                .get(tab)
+                .and_then(FrameReports::selected)
+                .is_some_and(NowPlaying::playable);
+            if current && playable {
                 media.waking.remove(tab)
             } else {
                 None
@@ -1073,6 +1073,39 @@ mod playback_tests {
             vec!["grant", "play"],
             "once the page reports, a toggle follows its state again"
         );
+        app.begin_shutdown();
+    }
+
+    fn metadata_only(engine: &MockBrowserEngine, app: &AppCoordinator, tab: &ardia_state::TabId) {
+        engine.emit(EngineEvent::PageMessage {
+            tab: app.engine_tab(tab).unwrap(),
+            message: PageMessage {
+                kind: "nowPlaying".into(),
+                json: r#"{"title":"Song","playbackState":"paused"}"#.into(),
+                frame_id: "main-frame".into(),
+                main_frame: true,
+                origin: Some("https://media.example".into()),
+            },
+        });
+        app.pump();
+    }
+
+    #[test]
+    fn a_wake_to_play_outlasts_metadata_that_comes_before_a_player() {
+        let (engine, app, tab) = playing_tab("metadata-first-wake");
+        app.wake_to_play(tab.clone(), None);
+        let generation = app.bridge.lock().media.waking[&tab].generation;
+        metadata_only(&engine, &app, &tab);
+        engine.take_calls();
+        app.finish_wake_after_load(&tab, generation);
+        assert!(
+            sent(&engine).is_empty(),
+            "a title with no player or play handler can't take the play yet"
+        );
+        assert!(app.bridge.lock().media.waking.contains_key(&tab));
+        report(&engine, &app, &tab, "paused");
+        assert_eq!(sent(&engine), vec!["grant", "play"]);
+        assert!(!app.bridge.lock().media.waking.contains_key(&tab));
         app.begin_shutdown();
     }
 

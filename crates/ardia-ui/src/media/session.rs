@@ -98,6 +98,10 @@ impl NowPlaying {
         self.playback == Playback::Playing
     }
 
+    pub fn playable(&self) -> bool {
+        self.controllable || self.actions.iter().any(|action| action == "play")
+    }
+
     fn controllably_playing(&self) -> bool {
         self.controllable && self.is_playing()
     }
