@@ -325,10 +325,7 @@ fn with_both_folders_the_bundle_id_folder_wins_and_neither_changes() {
     assert_eq!(after, target_before);
     assert_eq!(snapshot(&source), source_before);
     assert!(!target.join("client-sites.json").exists());
-    assert_eq!(
-        SecretStore::isolated(target.clone()).get("settingGrants"),
-        None
-    );
+    assert_eq!(SecretStore::isolated(target).get("settingGrants"), None);
 }
 
 #[test]
