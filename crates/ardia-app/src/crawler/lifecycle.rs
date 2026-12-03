@@ -62,13 +62,13 @@ async fn within<T>(
 struct Plan {
     entries: Vec<Signature>,
     sendable: usize,
-    withheld: HashMap<String, &'static str>,
+    not_sent: HashMap<String, &'static str>,
 }
 
 pub fn shopify_statuses(
     entries: &[Signature],
     installed: &[String],
-    withheld: &HashMap<String, &'static str>,
+    not_sent: &HashMap<String, &'static str>,
 ) -> Vec<ShopifyStatus> {
     entries
         .iter()
@@ -79,7 +79,7 @@ pub fn shopify_statuses(
                 expires: signatures::expiry(&entry.signature_input).ok().flatten(),
                 sent,
                 detail: (!sent).then(|| {
-                    withheld
+                    not_sent
                         .get(&entry.domain)
                         .copied()
                         .unwrap_or("not installed")
@@ -1028,12 +1028,12 @@ async fn configure(
         };
         let now = coordinator.crawler_now();
         let page_open = coordinator.crawler_net_log_page_open();
-        let mut withheld = HashMap::new();
+        let mut not_sent = HashMap::new();
         let mut sendable = Vec::new();
         for entry in &entries {
             match signatures::withheld_because(entry, now, launch.net_log, page_open) {
                 Some(why) => {
-                    withheld.insert(entry.domain.clone(), why);
+                    not_sent.insert(entry.domain.clone(), why);
                 }
                 None => sendable.push(json!({
                     "domain": entry.domain,
@@ -1052,7 +1052,7 @@ async fn configure(
             Plan {
                 entries,
                 sendable: count,
-                withheld,
+                not_sent,
             },
         ))
     };
@@ -1073,7 +1073,7 @@ async fn configure(
         }
         if let Some(state) = book.profiles.get_mut(profile) {
             state.navigation_header = session_rules == expected;
-            state.shopify = shopify_statuses(&plan.entries, &signed, &plan.withheld);
+            state.shopify = shopify_statuses(&plan.entries, &signed, &plan.not_sent);
         }
         true
     });

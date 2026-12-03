@@ -112,7 +112,7 @@ mod tests {
                 sources.push_str(&std::fs::read_to_string(&path).unwrap_or_default());
             }
         }
-        for method in super::super::table::methods() {
+        for method in super::super::table::ported() {
             assert!(
                 sources.contains(&format!("\"{}\"", method.name)),
                 "{} isn't an old socket method",

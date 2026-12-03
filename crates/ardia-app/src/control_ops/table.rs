@@ -85,11 +85,16 @@ const AREAS: &[&[SocketMethod]] = &[
     super::favicons::METHODS,
     super::air_traffic::METHODS,
     super::files::METHODS,
-    super::crawler::METHODS,
 ];
 
-pub fn methods() -> impl Iterator<Item = &'static SocketMethod> {
+const NEW_IN_GPUI: &[&[SocketMethod]] = &[super::crawler::METHODS];
+
+pub fn ported() -> impl Iterator<Item = &'static SocketMethod> {
     AREAS.iter().flat_map(|area| area.iter())
+}
+
+pub fn methods() -> impl Iterator<Item = &'static SocketMethod> {
+    ported().chain(NEW_IN_GPUI.iter().flat_map(|area| area.iter()))
 }
 
 pub fn connection_closed(connection: u64) {
