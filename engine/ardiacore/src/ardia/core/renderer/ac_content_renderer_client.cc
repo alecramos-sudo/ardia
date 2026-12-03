@@ -54,6 +54,7 @@
 #include "v8/include/v8-script.h"
 
 namespace blink {
+BLINK_EXPORT bool ArdiaBeginMainWorldEvaluation(WebLocalFrame& frame);
 BLINK_EXPORT bool ArdiaAllowsPageWindowDrag(const WebNode& hit,
                                             v8::Isolate* isolate,
                                             int app_script_id,
@@ -340,7 +341,7 @@ class ACPageObserver : public content::RenderFrameObserver,
     v8::Isolate* isolate = frame->GetAgentGroupScheduler()->Isolate();
     v8::HandleScope handle_scope(isolate);
     v8::Local<v8::Context> context = frame->MainWorldScriptContext();
-    if (context.IsEmpty()) {
+    if (context.IsEmpty() || !blink::ArdiaBeginMainWorldEvaluation(*frame)) {
       std::move(callback).Run(std::nullopt);
       return;
     }
