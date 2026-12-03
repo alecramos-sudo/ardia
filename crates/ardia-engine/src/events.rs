@@ -260,6 +260,11 @@ pub enum EngineEvent {
         frame_id: String,
         id: String,
     },
+    DisplayMediaRefused {
+        tab: EngineTabId,
+        frame_id: String,
+        id: u32,
+    },
     ContextMenuShown {
         tab: EngineTabId,
         items: Vec<Value>,
@@ -381,6 +386,7 @@ impl EngineEvent {
             | ContextMenuCommand { tab, .. }
             | ShareFromContextMenu { tab, .. }
             | NotificationRefused { tab, .. }
+            | DisplayMediaRefused { tab, .. }
             | ContextMenuShown { tab, .. }
             | NavigationBecameDownload { tab, .. }
             | DiscardedChanged { tab, .. }
@@ -515,6 +521,7 @@ impl EngineEvent {
                 .sum(),
             ContinuedActivity { url } => url.len(),
             NotificationRefused { frame_id, id, .. } => frame_id.len() + id.len(),
+            DisplayMediaRefused { frame_id, .. } => frame_id.len(),
             PermissionRequested { request, .. } => serialized_weight(request),
             ExtensionInstallPrompt { prompt, .. } => serialized_weight(prompt),
             TabOffered { offer } => offer.id.len() + offer.url.len() + offer.profile.len(),
@@ -535,11 +542,30 @@ impl EngineEvent {
             return Some(self.clone());
         }
         let (tab, message) = match self {
-            EngineEvent::NotificationRefused { .. } => return Some(self.clone()),
+            EngineEvent::NotificationRefused { .. } | EngineEvent::DisplayMediaRefused { .. } => {
+                return Some(self.clone());
+            }
             EngineEvent::PageMessage { tab, message } => (tab, message),
             _ => return None,
         };
-        if message.kind != "notification" || message.frame_id.len() > REFUSED_ID_LIMIT {
+        if message.frame_id.len() > REFUSED_ID_LIMIT {
+            return None;
+        }
+        if message.kind == "displayMedia" {
+            let id = serde_json::from_str::<serde_json::Value>(&message.json)
+                .ok()?
+                .get("id")?
+                .as_u64()
+                .filter(|id| *id >= 1)
+                .and_then(|id| u32::try_from(id).ok())
+                .filter(|id| i32::try_from(*id).is_ok())?;
+            return Some(EngineEvent::DisplayMediaRefused {
+                tab: *tab,
+                frame_id: message.frame_id.clone(),
+                id,
+            });
+        }
+        if message.kind != "notification" {
             return None;
         }
         let asked: Asked = serde_json::from_str(&message.json)
@@ -1940,6 +1966,58 @@ mod tests {
             events.pending() <= 8,
             "{} forged refusals kept",
             events.pending()
+        );
+    }
+
+    #[test]
+    fn a_dropped_display_media_request_comes_back_as_a_refusal_for_its_frame() {
+        let bus = EventBus::with_capacity(1);
+        let events = bus.subscribe();
+        let tab = tab(1);
+        let asked = |kind: &str, id: serde_json::Value| EngineEvent::PageMessage {
+            tab,
+            message: PageMessage {
+                kind: kind.into(),
+                json: serde_json::json!({ "id": id, "audio": false }).to_string(),
+                frame_id: "4:9".into(),
+                main_frame: false,
+                origin: Some("https://meet.example".into()),
+            },
+        };
+        for n in 1..=6u32 {
+            bus.publish(EngineEvent::TabWillClose { tab });
+            bus.publish(asked("displayMedia", serde_json::json!(n)));
+        }
+        bus.publish(asked("displayMedia", serde_json::json!(0)));
+        bus.publish(asked(
+            "displayMedia",
+            serde_json::json!(u64::from(u32::MAX)),
+        ));
+        let drained = events.drain();
+        let refused: Vec<u32> = drained
+            .iter()
+            .filter_map(|event| match event {
+                EngineEvent::DisplayMediaRefused {
+                    tab: at,
+                    frame_id,
+                    id,
+                } if *at == tab && frame_id == "4:9" => Some(*id),
+                _ => None,
+            })
+            .collect();
+        let delivered = drained
+            .iter()
+            .filter(|event| matches!(event, EngineEvent::PageMessage { message, .. } if message.kind == "displayMedia"))
+            .count();
+        assert!(!refused.is_empty(), "a dropped request comes back refused");
+        assert!(
+            refused.iter().all(|id| (1..=6).contains(id)),
+            "only well-formed ids are refused: {refused:?}"
+        );
+        assert!(
+            refused.len() + delivered >= 6,
+            "no well-formed request is lost: {} refused, {delivered} delivered",
+            refused.len()
         );
     }
 

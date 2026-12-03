@@ -81,6 +81,9 @@
   const loadGetUserMedia = loadDevicesProto && loadDevicesProto.getUserMedia;
   const loadStreamProto = window.MediaStream && window.MediaStream.prototype;
   const loadVideoTracksOf = loadStreamProto && loadStreamProto.getVideoTracks;
+  const transitionProto = window.PageTransitionEvent && window.PageTransitionEvent.prototype;
+  const persistedDescriptor = transitionProto && Object.getOwnPropertyDescriptor(transitionProto, "persisted");
+  const persistedOf = persistedDescriptor && persistedDescriptor.get;
   const domError = (message, name) => {
     try {
       return new NativeDOMException(message, name);
@@ -298,7 +301,7 @@
   };
   installDisplayMedia();
   const abandonDisplayRequests = guard((event) => {
-    if (event.isTrusted !== true || event.persisted !== true) return;
+    if (event.isTrusted !== true || !persistedOf || apply(persistedOf, event, []) !== true) return;
     apply(mapForEach, displayRequests, [
       (request) => {
         try {

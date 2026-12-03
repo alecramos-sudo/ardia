@@ -390,32 +390,58 @@ fn share(host: &Arc<dyn UiHost>, tab: &TabId, request: &str, picked: Option<(Str
         return;
     };
     let request_info = host.display_request(tab).filter(|info| info.id == request);
-    ardia_telemetry::counts::count(match kind {
-        SourceKind::Tab => "shares_picked_tab",
-        SourceKind::Window => "shares_picked_window",
-        SourceKind::Screen => "shares_picked_screen",
-    });
-    if request_info.as_ref().is_some_and(|r| r.controller) {
-        ardia_telemetry::counts::count("shares_with_capture_controller");
-    }
+    let controller = request_info.as_ref().is_some_and(|r| r.controller);
     let offer = request_info.and_then(|r| r.audio);
     let audio = audio_offered(Some(kind), offer.as_ref())
         && with_picker(tab, request, |state| {
             state.audio.get(&kind).copied().unwrap_or(false)
         });
-    match id.strip_prefix(TAB_PREFIX) {
+    let accepted = match id.strip_prefix(TAB_PREFIX) {
         Some(shared) => {
             host.share_tab_with(tab.clone(), request.to_owned(), TabId::from(shared), audio)
         }
         None => host.answer_display_request(tab.clone(), request.to_owned(), Some(id), audio),
+    };
+    if !accepted {
+        return;
+    }
+    ardia_telemetry::counts::count(match kind {
+        SourceKind::Tab => "shares_picked_tab",
+        SourceKind::Window => "shares_picked_window",
+        SourceKind::Screen => "shares_picked_screen",
+    });
+    if controller {
+        ardia_telemetry::counts::count("shares_with_capture_controller");
     }
 }
 
+thread_local! {
+    static SHOWN: RefCell<HashMap<TabId, String>> = RefCell::new(HashMap::new());
+}
+
+pub fn shown_request(tab: &TabId) -> Option<String> {
+    SHOWN.with(|shown| shown.borrow().get(tab).cloned())
+}
+
+fn note_shown(tab: &TabId, request: Option<&str>) {
+    SHOWN.with(|shown| {
+        let mut shown = shown.borrow_mut();
+        match request {
+            Some(request) => {
+                shown.insert(tab.clone(), request.to_owned());
+            }
+            None => {
+                shown.remove(tab);
+            }
+        }
+    });
+}
+
 pub fn picker_key(host: &Arc<dyn UiHost>, tab: &TabId, key: &str) -> bool {
-    let Some(request) = host.display_request(tab) else {
+    let Some(request) = shown_request(tab) else {
         return false;
     };
-    let (order, columns, selected) = with_picker(tab, &request.id, |state| {
+    let (order, columns, selected) = with_picker(tab, &request, |state| {
         (
             state.order.clone(),
             state.columns.max(1),
@@ -436,11 +462,11 @@ pub fn picker_key(host: &Arc<dyn UiHost>, tab: &TabId, key: &str) -> bool {
     };
     let next = match key {
         "escape" => {
-            host.answer_display_request(tab.clone(), request.id, None, false);
+            host.answer_display_request(tab.clone(), request, None, false);
             return true;
         }
         "enter" => {
-            share(host, tab, &request.id, at.map(|i| order[i].clone()));
+            share(host, tab, &request, at.map(|i| order[i].clone()));
             return true;
         }
         "left" => step(-1),
@@ -451,7 +477,7 @@ pub fn picker_key(host: &Arc<dyn UiHost>, tab: &TabId, key: &str) -> bool {
     };
     if let Some(next) = next {
         let id = order[next].0.clone();
-        with_picker(tab, &request.id, |state| {
+        with_picker(tab, &request, |state| {
             let segment = state.segment;
             state.picked.insert(segment, id);
         });
@@ -464,7 +490,9 @@ thread_local! {
 }
 
 pub fn share_picker(c: &Chrome, tab: &TabId) -> Option<AnyElement> {
-    let request = c.host.display_request(tab)?;
+    let request = c.host.display_request(tab);
+    note_shown(tab, request.as_ref().map(|request| request.id.as_str()));
+    let request = request?;
     let p = c.p;
     let page = c.layout.page();
     let width = WIDTH.min(page.w - 24.0).max(0.0);
@@ -734,7 +762,7 @@ pub fn share_picker(c: &Chrome, tab: &TabId) -> Option<AnyElement> {
                             cancel_request.clone(),
                             None,
                             false,
-                        )
+                        );
                     },
                 )))
                 .child(

@@ -505,19 +505,25 @@ impl MockUiHost {
         *self.unlock_refused.lock() = refused;
     }
 
-    fn take_display(&self, tab: &TabId, request: &str) {
+    fn take_display(&self, tab: &TabId, request: &str) -> bool {
         let mut display = self.display.lock();
-        if display
+        display
             .get(tab)
             .is_some_and(|pending| pending.id == request)
-        {
-            display.remove(tab);
-        }
+            && display.remove(tab).is_some()
     }
 
     pub fn set_display_request(&self, tab: &TabId, request: crate::media::share::DisplayRequest) {
         self.display.lock().insert(tab.clone(), request);
         self.signal.emit(crate::host_data::HostTopics::PAGE);
+    }
+
+    pub fn replace_display_request_unseen(
+        &self,
+        tab: &TabId,
+        request: crate::media::share::DisplayRequest,
+    ) {
+        self.display.lock().insert(tab.clone(), request);
     }
 
     pub fn set_share_bar(
@@ -1134,14 +1140,15 @@ impl UiHost for MockUiHost {
         request: String,
         source: Option<String>,
         audio: bool,
-    ) {
-        self.take_display(&tab_id, &request);
+    ) -> bool {
+        let taken = self.take_display(&tab_id, &request);
         self.record(HostCall::AnswerDisplay {
             tab: tab_id,
             request,
             source,
             audio,
         });
+        taken
     }
 
     fn install_crx(&self, window_id: WindowId, path: String) {
@@ -1151,14 +1158,15 @@ impl UiHost for MockUiHost {
         });
     }
 
-    fn share_tab_with(&self, tab_id: TabId, request: String, shared: TabId, audio: bool) {
-        self.take_display(&tab_id, &request);
+    fn share_tab_with(&self, tab_id: TabId, request: String, shared: TabId, audio: bool) -> bool {
+        let taken = self.take_display(&tab_id, &request);
         self.record(HostCall::ShareTabWith {
             tab: tab_id,
             request,
             shared,
             audio,
         });
+        taken
     }
 
     fn share_bar(&self, tab_id: &TabId) -> Option<(TabId, crate::media::share::TabShare)> {

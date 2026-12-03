@@ -4677,12 +4677,12 @@ impl UiHost for AppCoordinator {
         request: String,
         source: Option<String>,
         audio: bool,
-    ) {
-        AppCoordinator::answer_display_request(self, &tab_id, &request, source, audio);
+    ) -> bool {
+        AppCoordinator::answer_display_request(self, &tab_id, &request, source, audio)
     }
 
-    fn share_tab_with(&self, tab_id: TabId, request: String, shared: TabId, audio: bool) {
-        AppCoordinator::share_tab_with(self, &tab_id, &request, &shared, audio);
+    fn share_tab_with(&self, tab_id: TabId, request: String, shared: TabId, audio: bool) -> bool {
+        AppCoordinator::share_tab_with(self, &tab_id, &request, &shared, audio)
     }
 
     fn display_sources(&self) -> Vec<ardia_ui::media::share::DisplaySource> {

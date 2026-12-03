@@ -438,6 +438,86 @@ fn escape_refuses_the_share_request(cx: &mut TestAppContext) {
     }));
 }
 
+fn display_request_as(id: &str) -> crate::media::share::DisplayRequest {
+    crate::media::share::DisplayRequest {
+        id: id.into(),
+        ..display_request()
+    }
+}
+
+fn answered(browser: &Browser, request: &str) -> bool {
+    browser.host.calls().iter().any(|call| {
+        matches!(call, HostCall::AnswerDisplay { request: answered, .. } | HostCall::ShareTabWith { request: answered, .. } if answered == request)
+    })
+}
+
+#[gpui::test]
+fn escape_answers_the_request_the_picker_shows_not_one_that_replaced_it(cx: &mut TestAppContext) {
+    let browser = Browser::open(cx);
+    let tab = browser.active();
+    browser.host.set_display_request(&tab, display_request());
+    browser.redraw(cx);
+    assert!(browser.bounds(cx, "share-picker").is_some());
+    browser.keys(cx, "left");
+    browser.redraw(cx);
+    browser
+        .host
+        .replace_display_request_unseen(&tab, display_request_as("req-2"));
+    browser.keys(cx, "escape");
+    assert!(
+        answered(&browser, "req-1"),
+        "Escape answers the painted request"
+    );
+    assert!(
+        !answered(&browser, "req-2"),
+        "the unseen request isn't touched"
+    );
+    assert_eq!(
+        browser.host.display_request(&tab).map(|request| request.id),
+        Some("req-2".to_owned())
+    );
+}
+
+#[gpui::test]
+fn a_share_the_host_turns_down_is_not_counted_as_picked(cx: &mut TestAppContext) {
+    let sharing = crate::tests::sharing::on("share-picked-refused");
+    let browser = Browser::open(cx);
+    let tab = browser.active();
+    browser.act(
+        cx,
+        Action::UpdatePage {
+            tab: tab.clone(),
+            update: ardia_state::PageUpdate {
+                url: Some("https://example.com/docs/start".into()),
+                ..Default::default()
+            },
+        },
+    );
+    browser.host.set_display_request(&tab, display_request());
+    browser.redraw(cx);
+    browser.keys(cx, "left");
+    browser.redraw(cx);
+    let _ = sharing.taken("shares_picked_tab");
+    browser
+        .host
+        .replace_display_request_unseen(&tab, display_request_as("req-2"));
+    browser.keys(cx, "enter");
+    assert!(answered(&browser, "req-1"));
+    assert_eq!(
+        sharing.taken("shares_picked_tab"),
+        0,
+        "a stale share isn't counted"
+    );
+    browser.redraw(cx);
+    browser.keys(cx, "enter");
+    assert!(answered(&browser, "req-2"));
+    assert_eq!(
+        sharing.taken("shares_picked_tab"),
+        1,
+        "the share the host takes is counted"
+    );
+}
+
 #[gpui::test]
 fn enter_shares_this_tab_which_is_picked_first(cx: &mut TestAppContext) {
     let browser = Browser::open(cx);

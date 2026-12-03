@@ -1082,6 +1082,7 @@ impl AppCoordinator {
             EngineEvent::NotificationRefused { tab, frame_id, id } => {
                 self.refused_page_notification(tab, frame_id, id);
             }
+            EngineEvent::DisplayMediaRefused { .. } => {}
             EngineEvent::ContextMenuCommand {
                 tab,
                 item,

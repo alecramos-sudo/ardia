@@ -41,10 +41,23 @@ globalThis.MediaStream = class MediaStream {
   getVideoTracks() { return [new MediaStreamTrack()]; }
 };
 globalThis.navigator = { mediaDevices: new MediaDevices(), userActivation: new UserActivation() };
+globalThis.PageTransitionEvent = class PageTransitionEvent {
+  #persisted;
+  constructor(type, init) {
+    this.type = type;
+    this.#persisted = init.persisted === true;
+  }
+  get persisted() { return this.#persisted; }
+};
 globalThis.windowListeners = [];
 globalThis.addEventListener = (type, listener) => windowListeners.push({ type, listener });
-globalThis.hidePage = (fields) => {
-  for (const { type, listener } of windowListeners) if (type === "pagehide") listener({ type, isTrusted: true, ...fields });
+globalThis.hidePage = ({ persisted, isTrusted = true }) => {
+  for (const { type, listener } of windowListeners) {
+    if (type !== "pagehide") continue;
+    const event = new PageTransitionEvent(type, { persisted });
+    Object.defineProperty(event, "isTrusted", { value: isTrusted });
+    listener(event);
+  }
 };
 `;
 
@@ -307,10 +320,19 @@ const load = () => {
   await page.tick();
   assert.ok(calls.every((call) => call.state === "pending"), "an unload or a page's own pagehide leaves requests waiting");
   page.run(`
+    Object.defineProperty(PageTransitionEvent.prototype, "persisted", { get() { return true; }, configurable: true });
+    hidePage({ persisted: false });
+  `);
+  await page.tick();
+  assert.ok(calls.every((call) => call.state === "pending"), "a page replacing the persisted getter can't make an unload look cached");
+  page.run(`
     Map.prototype.forEach = function () { throw new Error("page Map forEach"); };
     Map.prototype.clear = function () { throw new Error("page Map clear"); };
   `);
-  page.run(`hidePage({ persisted: true })`);
+  page.run(`
+    Object.defineProperty(PageTransitionEvent.prototype, "persisted", { get() { return false; }, configurable: true });
+    hidePage({ persisted: true });
+  `);
   await page.tick();
   assert.deepEqual(
     calls.map((call) => call.state),
