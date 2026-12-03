@@ -47,6 +47,7 @@
 #include "extensions/browser/user_script_manager.h"
 #include "extensions/browser/disable_reason.h"
 #include "extensions/common/extension.h"
+#include "extensions/common/manifest.h"
 
 namespace ardia {
 namespace {
@@ -308,6 +309,18 @@ bool UserMayModify(Profile* profile, const Extension* extension) {
       ->UserMayModifySettings(extension, nullptr);
 }
 
+void TurnOffDeveloperModeUnlessUnpackedNeedIt(Profile* profile) {
+  const extensions::ExtensionSet installed =
+      extensions::ExtensionRegistry::Get(profile)
+          ->GenerateInstalledExtensionsSet();
+  for (const auto& extension : installed) {
+    if (extensions::Manifest::IsUnpackedLocation(extension->location())) {
+      return;
+    }
+  }
+  extensions::util::SetDeveloperModeForProfile(profile, false);
+}
+
 void LiftPolicyBlockIfAllowed(Profile* profile, const std::string& id) {
   const Extension* extension = Find(profile, id);
   extensions::ExtensionPrefs* prefs = extensions::ExtensionPrefs::Get(profile);
@@ -362,7 +375,9 @@ AC_PROFILE_CALL(ac_extensions_install) {
     load_path = ardia::ScriptsFolder();
     scripts_install = ardia::BeginScriptsInstall();
   }
-  if (!profile->GetPrefs()->GetBoolean(prefs::kExtensionsUIDeveloperMode)) {
+  const bool turned_on_developer_mode =
+      !profile->GetPrefs()->GetBoolean(prefs::kExtensionsUIDeveloperMode);
+  if (turned_on_developer_mode) {
     extensions::util::SetDeveloperModeForProfile(profile, true);
   }
   scoped_refptr<extensions::UnpackedInstaller> installer =
@@ -370,11 +385,15 @@ AC_PROFILE_CALL(ac_extensions_install) {
   installer->set_be_noisy_on_failure(false);
   installer->set_completion_callback(base::BindOnce(
       [](base::WeakPtr<Profile> profile, bool scripts,
+         bool turned_on_developer_mode,
          base::ScopedClosureRunner scripts_install, Reply reply,
          const extensions::Extension* extension, const base::FilePath&,
          const std::u16string& error) {
         scripts_install.RunAndReset();
         if (!extension) {
+          if (turned_on_developer_mode && profile) {
+            ardia::TurnOffDeveloperModeUnlessUnpackedNeedIt(profile.get());
+          }
           return reply.Error(error.empty()
                                  ? std::string("Could not load the extension")
                                  : base::UTF16ToUTF8(error));
@@ -389,6 +408,9 @@ AC_PROFILE_CALL(ac_extensions_install) {
               ->UninstallExtension(profile.get(), id,
                                    extensions::UNINSTALL_REASON_INTERNAL_MANAGEMENT,
                                    &ignored);
+          if (turned_on_developer_mode) {
+            ardia::TurnOffDeveloperModeUnlessUnpackedNeedIt(profile.get());
+          }
           return reply.Error(
               "Ardia Scripts: Scripts/extension changed while it was "
               "installing");
@@ -396,7 +418,8 @@ AC_PROFILE_CALL(ac_extensions_install) {
         ardia::LiftPolicyBlockIfAllowed(profile.get(), id);
         reply.Send(base::DictValue().Set("id", id));
       },
-      profile->GetWeakPtr(), scripts, std::move(scripts_install),
+      profile->GetWeakPtr(), scripts, turned_on_developer_mode,
+      std::move(scripts_install),
       call.TakeReply()));
   installer->Load(load_path);
 }
