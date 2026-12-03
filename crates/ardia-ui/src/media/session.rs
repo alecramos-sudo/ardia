@@ -241,6 +241,14 @@ impl FrameReports {
     }
 
     fn select(&mut self, reported: Option<&str>) {
+        if let Some(routed) = self
+            .routed
+            .as_ref()
+            .filter(|routed| self.frames.contains_key(routed.as_str()))
+        {
+            self.selected = Some(routed.clone());
+            return;
+        }
         let mut holders: Vec<&String> = self
             .frames
             .keys()
@@ -265,6 +273,11 @@ impl FrameReports {
 
     pub fn selected_frame(&self) -> &str {
         self.selected.as_deref().unwrap_or("")
+    }
+
+    pub fn target(&self) -> Option<(&str, bool)> {
+        let frame = self.selected.as_deref()?;
+        Some((frame, self.frames.get(frame)?.is_playing()))
     }
 
     pub fn reset(&mut self) -> bool {
@@ -827,6 +840,26 @@ mod tests {
         assert!(frames.reset());
         assert!(frames.selected().is_none());
         assert!(!frames.reset());
+    }
+
+    #[test]
+    fn the_routed_frame_with_a_report_holds_the_card_over_a_busier_main_frame() {
+        let mut frames = FrameReports::default();
+        frames.note("main", Some(report("playing", true)), true, Some("player"));
+        frames.note(
+            "player",
+            Some(report("paused", false)),
+            false,
+            Some("player"),
+        );
+        assert_eq!(frames.selected_frame(), "player");
+        assert_eq!(frames.target(), Some(("player", false)));
+        assert!(frames.route(None));
+        assert_eq!(frames.target(), Some(("main", true)));
+        let mut empty = FrameReports::default();
+        assert!(empty.target().is_none());
+        empty.note("ad", Some(report("playing", true)), false, None);
+        assert!(empty.target().is_none());
     }
 
     #[test]

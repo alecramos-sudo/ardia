@@ -142,6 +142,14 @@ pub fn autoplay_blocked_count(count: i32) -> u64 {
     count.clamp(0, 20) as u64
 }
 
+pub fn resolved_command(command: MediaCommand, playing: bool) -> MediaCommand {
+    match command {
+        MediaCommand::Toggle if playing => MediaCommand::Pause,
+        MediaCommand::Toggle => MediaCommand::Play,
+        other => other,
+    }
+}
+
 pub const CLOSE_DOCUMENT_PIP: &str = "window.documentPictureInPicture?.window?.close()";
 
 impl AppCoordinator {
@@ -420,15 +428,16 @@ impl AppCoordinator {
             return;
         };
         self.reroute_media(tab);
-        let frame = self
-            .bridge
-            .lock()
-            .media
-            .frames
-            .get(tab)
-            .map(|f| f.selected_frame().to_owned())
-            .unwrap_or_default();
-        if command.starts_playback()
+        let target = self.bridge.lock().media.frames.get(tab).and_then(|f| {
+            f.target()
+                .map(|(frame, playing)| (frame.to_owned(), playing))
+        });
+        let Some((frame, playing)) = target else {
+            log::debug!("{tab} has no media frame to take {command:?} any more");
+            return;
+        };
+        let command = resolved_command(command, playing);
+        if command == MediaCommand::Play
             && let Err(problem) = engine.tab_command(
                 engine_tab,
                 TabCommand::GrantMediaPlay {
@@ -463,6 +472,9 @@ impl AppCoordinator {
             .snapshot()
             .tab(tab.as_str())
             .is_some_and(|t| t.page.is_asleep());
+        if !asleep {
+            self.reroute_media(&tab);
+        }
         let (command, before) = {
             let mut bridge = self.bridge.lock();
             let before = bridge.media.book.session(&tab).cloned();
@@ -713,6 +725,31 @@ impl AppCoordinator {
         if let Err(problem) = engine.tab_command(engine_tab, command) {
             log::debug!("{tab} didn't take a picture-in-picture command: {problem}");
         }
+    }
+}
+
+#[cfg(test)]
+mod command_tests {
+    use super::{MediaCommand, resolved_command};
+
+    #[test]
+    fn toggle_is_resolved_against_the_target_before_anything_is_granted() {
+        assert_eq!(
+            resolved_command(MediaCommand::Toggle, true),
+            MediaCommand::Pause
+        );
+        assert_eq!(
+            resolved_command(MediaCommand::Toggle, false),
+            MediaCommand::Play
+        );
+        assert_eq!(
+            resolved_command(MediaCommand::Pause, false),
+            MediaCommand::Pause
+        );
+        assert_eq!(
+            resolved_command(MediaCommand::Next, true),
+            MediaCommand::Next
+        );
     }
 }
 
