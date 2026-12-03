@@ -289,6 +289,10 @@ pub trait BrowserEngine {
         self.global(GlobalCommand::SetVideoUpscaling { enabled })
     }
 
+    fn set_blocks_autoplay_everywhere(&self, enabled: bool) -> EngineResult<()> {
+        self.global(GlobalCommand::SetBlocksAutoplayEverywhere { enabled })
+    }
+
     fn resolve_permission(
         &self,
         request_id: &str,
@@ -681,6 +685,21 @@ mod tests {
                 .any(|line| line.trim_start().starts_with("//"))
         );
         assert!(!PAGE_SCRIPT.contains("/*"));
+    }
+
+    #[test]
+    fn autoplay_is_refused_in_blink_so_the_page_script_has_no_gate() {
+        for gone in [
+            "blockAutoplay",
+            "autoplayBlocked",
+            "askedToPlay",
+            "didn't interact with the document",
+        ] {
+            assert!(
+                !PAGE_SCRIPT.contains(gone),
+                "{gone} is still in the page script"
+            );
+        }
     }
 
     #[test]

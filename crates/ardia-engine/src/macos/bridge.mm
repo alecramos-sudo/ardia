@@ -1665,6 +1665,10 @@ static void EmitTitle(ArdiaCoreTab *tab, NSString *event) {
   Emit(@{@"event" : @"blockedRequests", @"tab" : @(TabIdent(tab)), @"count" : @(count), @"url" : url ?: @""});
 }
 
+- (void)tab:(ArdiaCoreTab *)tab didBlockAutoplay:(int)count {
+  Emit(@{@"event" : @"autoplayBlocked", @"tab" : @(TabIdent(tab)), @"count" : @(count)});
+}
+
 - (NSArray<NSDictionary<NSString *, NSString *> *> *)tab:(ArdiaCoreTab *)tab contextMenuItemsForSelection:(NSString *)text {
   return MenuItems(Answer(@{@"question" : @"contextMenuItems", @"tab" : @(TabIdent(tab)), @"on" : @"selection", @"value" : text ?: @""}));
 }
@@ -2219,6 +2223,10 @@ NSDictionary<NSString *, EngineOp> *EngineOps() {
         [E setPagesPickDisplayMedia:Flag(a, @"enabled")];
         return nil;
       },
+      @"setBlocksAutoplayEverywhere" : ^id(ArdiaCoreEngine *, NSDictionary *a) {
+        [E setBlocksAutoplayEverywhere:Flag(a, @"enabled")];
+        return nil;
+      },
       @"setAutoPictureInPicture" : ^id(ArdiaCoreEngine *, NSDictionary *a) {
         [E setAutoPictureInPicture:Flag(a, @"enabled")];
         return nil;
@@ -2582,8 +2590,8 @@ NSDictionary<NSString *, TabOp> *TabOps() {
         [tab callFrame:Str(a, @"frame") kind:Str(a, @"kind") json:Str(a, @"json")];
         return nil;
       },
-      @"grantUserActivation" : ^id(ArdiaCoreTab *tab, NSDictionary *a) {
-        [tab grantUserActivationToFrame:Str(a, @"frame")];
+      @"grantMediaPlay" : ^id(ArdiaCoreTab *tab, NSDictionary *a) {
+        [tab grantMediaPlayToFrame:Str(a, @"frame")];
         return nil;
       },
       @"deliverHeldPageMessages" : ^id(ArdiaCoreTab *tab, NSDictionary *) {

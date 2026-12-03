@@ -2,9 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use ardia_engine::{
-    BrowserEngine, EngineEvent, EngineTabId, PageMessage, PipKind, Services, TabCommand,
-};
+use ardia_engine::{BrowserEngine, EngineEvent, EngineTabId, PageMessage, PipKind, TabCommand};
 use ardia_state::actions::{Action, PageUpdate};
 use ardia_state::model::PageKind;
 use ardia_state::tabs::Tab;
@@ -22,33 +20,6 @@ use crate::coordinator::AppCoordinator;
 
 pub(crate) fn can_resume_discarded_page(tab: &Tab) -> bool {
     tab.live.discarded && !matches!(tab.page.kind, PageKind::Asleep | PageKind::Frozen { .. })
-}
-
-fn url_origin(url: &str) -> String {
-    url::Url::parse(url)
-        .ok()
-        .map(|u| u.origin().ascii_serialization())
-        .filter(|o| o != "null")
-        .unwrap_or_default()
-}
-
-pub fn autoplay_blocked(settings: &Value, everywhere: bool) -> bool {
-    let settings = settings
-        .get("settings")
-        .filter(|inner| inner.is_object())
-        .unwrap_or(settings);
-    let autoplay = settings.get("autoplay").filter(|entry| entry.is_object());
-    let blocked = autoplay
-        .and_then(|entry| entry.get("value"))
-        .and_then(Value::as_str)
-        == Some("block");
-    let default = autoplay.is_none_or(|entry| {
-        entry
-            .get("isDefault")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-    });
-    blocked || (everywhere && default)
 }
 
 const WAKE_TO_PLAY: Duration = Duration::from_secs(20);
@@ -70,6 +41,7 @@ pub struct MediaState {
     pub waiting_for_wake: HashSet<TabId>,
     pub auto_pip_applied: Option<bool>,
     pub video_upscaling_applied: Option<bool>,
+    pub block_autoplay_everywhere_applied: Option<bool>,
     pub autoplay_blocked_at: HashMap<TabId, std::time::Instant>,
     pub full_screen_refused_at: HashMap<TabId, std::time::Instant>,
     pub full_screen_pip_hold: FullScreenPipHold,
@@ -168,14 +140,8 @@ pub fn full_screen_refusal_fields(data: Option<&Value>) -> &'static [&'static st
     }
 }
 
-pub fn autoplay_blocked_count(data: Option<&Value>) -> u64 {
-    match data.and_then(|data| data.get("count")) {
-        Some(Value::Number(count)) => count
-            .as_f64()
-            .filter(|count| count.is_finite() && *count >= 1.0)
-            .map_or(0, |count| count.min(20.0) as u64),
-        _ => 0,
-    }
+pub fn autoplay_blocked_count(count: i32) -> u64 {
+    count.clamp(0, 20) as u64
 }
 
 pub const CLOSE_DOCUMENT_PIP: &str = "window.documentPictureInPicture?.window?.close()";
@@ -238,12 +204,41 @@ impl AppCoordinator {
                     }
                 }
             }
+            EngineEvent::AutoplayBlocked { tab, count } => {
+                if let Some(tab) = self.state_tab(*tab) {
+                    self.note_autoplay_blocked(&tab, autoplay_blocked_count(*count));
+                }
+            }
             EngineEvent::LoadingChanged { tab, loading } => {
                 if let Some(tab) = self.state_tab(*tab) {
                     self.waking_load_changed(&tab, *loading);
                 }
             }
             _ => {}
+        }
+    }
+
+    fn note_autoplay_blocked(&self, tab: &TabId, count: u64) {
+        if count == 0 {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let due = {
+            let mut bridge = self.bridge.lock();
+            let last = bridge.media.autoplay_blocked_at.get(tab).copied();
+            let due = last
+                .is_none_or(|last| now.saturating_duration_since(last) >= AUTOPLAY_BLOCKED_EVERY);
+            if due {
+                bridge
+                    .media
+                    .autoplay_blocked_at
+                    .retain(|_, at| now.saturating_duration_since(*at) < AUTOPLAY_BLOCKED_EVERY);
+                bridge.media.autoplay_blocked_at.insert(tab.clone(), now);
+            }
+            due
+        };
+        if due {
+            ardia_telemetry::counts::add("autoplay_plays_blocked", count);
         }
     }
 
@@ -287,30 +282,6 @@ impl AppCoordinator {
                     }
                 }
             }
-            "autoplayBlocked" => {
-                let count = autoplay_blocked_count(message.data().as_ref());
-                if count == 0 {
-                    return;
-                }
-                let now = std::time::Instant::now();
-                let due = {
-                    let mut bridge = self.bridge.lock();
-                    let last = bridge.media.autoplay_blocked_at.get(tab).copied();
-                    let due = last.is_none_or(|last| {
-                        now.saturating_duration_since(last) >= AUTOPLAY_BLOCKED_EVERY
-                    });
-                    if due {
-                        bridge.media.autoplay_blocked_at.retain(|_, at| {
-                            now.saturating_duration_since(*at) < AUTOPLAY_BLOCKED_EVERY
-                        });
-                        bridge.media.autoplay_blocked_at.insert(tab.clone(), now);
-                    }
-                    due
-                };
-                if due {
-                    ardia_telemetry::counts::add("autoplay_plays_blocked", count);
-                }
-            }
             "hello" => {
                 let discarded = self
                     .store
@@ -320,84 +291,8 @@ impl AppCoordinator {
                 if message.main_frame && !discarded {
                     self.reset_page_media(tab);
                 }
-                self.answer_autoplay(tab, message);
             }
             _ => {}
-        }
-    }
-
-    fn answer_autoplay(&self, tab: &TabId, message: &PageMessage) {
-        let state = self.store.snapshot();
-        let Some(listed) = state.tab(tab.as_str()) else {
-            return;
-        };
-        let origin = message
-            .origin
-            .clone()
-            .filter(|origin| message.main_frame && !origin.is_empty())
-            .unwrap_or_else(|| url_origin(&listed.url));
-        if !origin.starts_with("http") {
-            return;
-        }
-        let (Some(engine), Some(dir)) =
-            (self.engine(), self.service_profile_dir(&listed.profile_id))
-        else {
-            return;
-        };
-        let everywhere = state.settings.block_autoplay_everywhere;
-        let reply = Services::new(engine.as_ref(), &dir)
-            .sites()
-            .settings(&origin);
-        let me = self.weak();
-        let tab = tab.clone();
-        let frame = message.frame_id.clone();
-        self.spawn(async move {
-            let settings = match reply.await {
-                Ok(value) => value,
-                Err(problem) => {
-                    log::debug!("autoplay settings didn't load: {problem}");
-                    Value::Null
-                }
-            };
-            if !autoplay_blocked(&settings, everywhere) {
-                return;
-            }
-            if let Some(me) = me.upgrade() {
-                me.send_page_config(&tab, &frame);
-            }
-        });
-    }
-
-    fn send_page_config(&self, tab: &TabId, frame: &str) {
-        let (Some(engine_tab), Some(engine)) = (self.engine_tab(tab), self.engine()) else {
-            return;
-        };
-        let state = self.store.snapshot();
-        let peek: Value =
-            serde_json::from_str(&crate::peek_links::peek_config(&state, tab)).unwrap_or_default();
-        let json = serde_json::json!({
-            "blockAutoplay": true,
-            "displayMediaPicker": true,
-            "peek": peek.get("modifier"),
-            "split": peek.get("split"),
-            "peekTrace": peek.get("trace"),
-            "peekOtherSites": peek.get("otherSites"),
-        })
-        .to_string();
-        let command = if frame.is_empty() {
-            TabCommand::CallPage {
-                kind: "config".into(),
-                json,
-            }
-        } else {
-            TabCommand::CallFrame {
-                frame: frame.into(),
-                kind: "config".into(),
-                json,
-            }
-        };
-        if let Err(problem) = engine.tab_command(engine_tab, command) {
-            log::debug!("{tab} didn't take the page config: {problem}");
         }
     }
 
@@ -527,7 +422,7 @@ impl AppCoordinator {
         if command.starts_playback()
             && let Err(problem) = engine.tab_command(
                 engine_tab,
-                TabCommand::GrantUserActivation {
+                TabCommand::GrantMediaPlay {
                     frame: frame.clone(),
                 },
             )
@@ -784,6 +679,24 @@ impl AppCoordinator {
         }
     }
 
+    pub(crate) fn apply_block_autoplay_everywhere(
+        &self,
+        enabled: bool,
+        engine: &Arc<dyn BrowserEngine>,
+    ) {
+        if self.bridge.lock().media.block_autoplay_everywhere_applied == Some(enabled) {
+            return;
+        }
+        match engine.set_blocks_autoplay_everywhere(enabled) {
+            Ok(()) => self.bridge.lock().media.block_autoplay_everywhere_applied = Some(enabled),
+            Err(problem) => {
+                log::debug!(
+                    "the engine didn't take the block autoplay everywhere setting: {problem}"
+                )
+            }
+        }
+    }
+
     fn with_media_tab(&self, tab: &TabId, command: TabCommand) {
         let (Some(engine_tab), Some(engine)) = (self.engine_tab(tab), self.engine()) else {
             return;
@@ -796,21 +709,14 @@ impl AppCoordinator {
 
 #[cfg(test)]
 mod autoplay_tests {
-    use super::autoplay_blocked;
-    use serde_json::json;
+    use super::autoplay_blocked_count;
 
     #[test]
-    fn a_blocked_site_blocks_autoplay_like_the_old_hello_answer() {
-        let blocked =
-            json!({ "settings": { "autoplay": { "value": "block", "isDefault": false } } });
-        assert!(autoplay_blocked(&blocked, false));
-        let allowed = json!({ "autoplay": { "value": "allow", "isDefault": false } });
-        assert!(!autoplay_blocked(&allowed, true));
-        let default = json!({ "autoplay": { "value": "allow", "isDefault": true } });
-        assert!(autoplay_blocked(&default, true));
-        assert!(!autoplay_blocked(&default, false));
-        assert!(autoplay_blocked(&json!(null), true));
-        assert!(!autoplay_blocked(&json!(null), false));
+    fn an_engine_count_is_held_to_twenty_and_never_negative() {
+        assert_eq!(autoplay_blocked_count(3), 3);
+        assert_eq!(autoplay_blocked_count(400), 20);
+        assert_eq!(autoplay_blocked_count(0), 0);
+        assert_eq!(autoplay_blocked_count(-5), 0);
     }
 }
 

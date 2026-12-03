@@ -195,6 +195,7 @@ impl AppCoordinator {
         self.apply_tab_settings(&state, &engine);
         self.apply_auto_pip_for(&state, &engine);
         self.apply_video_upscaling(state.settings.video_upscaling, &engine);
+        self.apply_block_autoplay_everywhere(state.settings.block_autoplay_everywhere, &engine);
         self.sync_global_hotkey();
         self.apply_command_scroll_zoom(state.settings.command_scroll_zoom);
         self.apply_page_scroll_bars(state.settings.page_scroll_bars);

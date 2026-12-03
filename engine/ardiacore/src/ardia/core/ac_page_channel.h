@@ -60,7 +60,7 @@ class PageChannel : public content::WebContentsObserver,
                          base::TimeTicks press,
                          base::OnceCallback<void(bool)> reply);
   bool HasFrame(const std::string& frame_id);
-  void GrantUserActivation(const std::string& frame_id);
+  void GrantMediaPlay(const std::string& frame_id);
   PictureInPictureRoute EnterPictureInPictureForClick(
       std::optional<base::TimeTicks> click,
       base::OnceCallback<void(bool)> element_opened);

@@ -63,7 +63,7 @@ pub enum TabCommand {
         kind: String,
         json: String,
     },
-    GrantUserActivation {
+    GrantMediaPlay {
         frame: String,
     },
     DeliverHeldPageMessages,
@@ -118,9 +118,7 @@ impl TabCommand {
             Self::CallPage { kind, .. } | Self::CallFrame { kind, .. } if kind.is_empty() => {
                 Err(EngineError::bad_argument("a page call needs a kind"))
             }
-            Self::CallFrame { frame, .. } | Self::GrantUserActivation { frame }
-                if frame.is_empty() =>
-            {
+            Self::CallFrame { frame, .. } | Self::GrantMediaPlay { frame } if frame.is_empty() => {
                 Err(EngineError::bad_argument("a frame call needs a frame"))
             }
             _ => Ok(()),
@@ -153,7 +151,7 @@ impl TabCommand {
             Self::ExecuteJavaScript { .. } => "executeJavaScript",
             Self::CallPage { .. } => "callPage",
             Self::CallFrame { .. } => "callFrame",
-            Self::GrantUserActivation { .. } => "grantUserActivation",
+            Self::GrantMediaPlay { .. } => "grantMediaPlay",
             Self::DeliverHeldPageMessages => "deliverHeldPageMessages",
             Self::ExitPictureInPicture => "exitPictureInPicture",
             Self::ExitFullscreen => "exitFullscreen",
@@ -288,6 +286,9 @@ pub enum GlobalCommand {
         audio: Option<String>,
     },
     SetPagesPickDisplayMedia {
+        enabled: bool,
+    },
+    SetBlocksAutoplayEverywhere {
         enabled: bool,
     },
     SetAutoPictureInPicture {
