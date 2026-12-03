@@ -454,6 +454,43 @@ fn media_artwork_comes_from_the_tab_decoded_out_of_process() {
 }
 
 #[test]
+fn artwork_is_asked_again_when_another_frame_takes_the_card() {
+    let h = Harness::new();
+    let window = h.window();
+    let tab = h.open(&window, "https://music.example/");
+    let artwork = "https://music.example/cover.png";
+    h.engine.set_page_image(
+        artwork,
+        ardia_engine::PageImage {
+            width: 2,
+            height: 2,
+            rgba: vec![90; 16],
+        },
+    );
+    assert!(h.app.artwork_image(&tab, artwork).is_none());
+    h.pump();
+    assert!(h.app.artwork_image(&tab, artwork).is_some());
+    h.engine.emit(EngineEvent::PageMessage {
+        tab: h.live(&tab),
+        message: ardia_engine::PageMessage {
+            kind: "nowPlaying".into(),
+            json: r#"{"title":"Song","playbackState":"playing","controllable":true}"#.into(),
+            frame_id: "main-frame".into(),
+            main_frame: true,
+            origin: Some("https://music.example".into()),
+        },
+    });
+    h.pump();
+    assert!(
+        h.app.artwork_image(&tab, artwork).is_none(),
+        "a frame change voids the artwork the old frame's session declared"
+    );
+    h.pump();
+    assert!(h.app.artwork_image(&tab, artwork).is_some());
+    assert_eq!(h.engine.image_downloads().len(), 2);
+}
+
+#[test]
 fn a_site_icon_with_the_artworks_url_never_stands_in_for_it() {
     let h = Harness::new();
     let window = h.window();

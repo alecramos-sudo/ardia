@@ -44,45 +44,40 @@ impl AppCoordinator {
         if private {
             return None;
         }
-        {
-            let mut bridge = self.bridge.lock();
-            match bridge.media.artwork.get(tab) {
-                Some(known) if known.url == url => return known.image.clone(),
-                _ => {}
-            }
-            bridge.media.artwork.insert(
-                tab.clone(),
-                crate::media::Artwork {
-                    url: url.to_owned(),
-                    image: None,
-                },
-            );
+        let (image, lookup) = self
+            .bridge
+            .lock()
+            .media
+            .artwork
+            .want(tab, url, Instant::now());
+        if let Some(lookup) = lookup {
+            let tab = tab.clone();
+            self.post(move |coordinator| coordinator.fetch_artwork(&tab, lookup));
         }
-        let (tab, url) = (tab.clone(), url.to_owned());
-        self.post(move |coordinator| coordinator.fetch_artwork(&tab, &url));
-        None
+        image
     }
 
-    fn fetch_artwork(&self, tab: &TabId, url: &str) {
+    fn fetch_artwork(&self, tab: &TabId, lookup: crate::media::ArtworkLookup) {
         let listed = self.store.snapshot().tab(tab.as_str()).cloned();
-        let (Some(engine), Some(listed)) = (self.engine(), listed) else {
-            return;
+        let engine = self.engine();
+        let (Some(engine), Some(listed)) =
+            (engine, listed.filter(|t| !t.profile_id.is_incognito()))
+        else {
+            return self.artwork_arrived(tab, lookup.generation, None);
         };
-        if listed.profile_id.is_incognito() {
-            return;
-        }
         let me = self.weak();
-        let (tab, url) = (tab.clone(), url.to_owned());
+        let tab = tab.clone();
+        let generation = lookup.generation;
         if engine.decodes_page_images()
             && let Some(engine_tab) = self.engine_tab(&tab)
         {
-            let reply = engine.download_artwork(engine_tab, &url, ARTWORK_PIXELS);
+            let reply = engine.download_artwork(engine_tab, &lookup.url, ARTWORK_PIXELS);
             self.spawn(async move {
                 let image = reply.await.ok().flatten();
                 if let Some(me) = me.upgrade() {
                     me.artwork_arrived(
                         &tab,
-                        &url,
+                        generation,
                         image.as_ref().and_then(favicons::artwork_image),
                     );
                 }
@@ -90,28 +85,32 @@ impl AppCoordinator {
             return;
         }
         let Some(profile) = self.engine_profile(&listed.profile_id) else {
-            return;
+            return self.artwork_arrived(&tab, generation, None);
         };
-        let reply = engine.fetch_icon(profile, &url, &listed.url, ARTWORK_PIXELS);
+        let reply = engine.fetch_icon(profile, &lookup.url, &listed.url, ARTWORK_PIXELS);
         self.spawn(async move {
             let icon = reply.await.ok().flatten();
             if let Some(me) = me.upgrade() {
-                me.artwork_arrived(&tab, &url, icon.as_ref().and_then(favicons::artwork_from));
+                me.artwork_arrived(
+                    &tab,
+                    generation,
+                    icon.as_ref().and_then(favicons::artwork_from),
+                );
             }
         });
     }
 
-    fn artwork_arrived(&self, tab: &TabId, url: &str, image: Option<Arc<Image>>) {
-        let stored = {
-            let mut bridge = self.bridge.lock();
-            match bridge.media.artwork.get_mut(tab) {
-                Some(known) if known.url == url => {
-                    known.image = image;
-                    true
-                }
-                _ => false,
-            }
-        };
+    fn artwork_arrived(&self, tab: &TabId, generation: u64, image: Option<Arc<Image>>) {
+        let (stored, next) =
+            self.bridge
+                .lock()
+                .media
+                .artwork
+                .done(tab, generation, image, Instant::now());
+        if let Some(next) = next {
+            let tab = tab.clone();
+            self.post(move |coordinator| coordinator.fetch_artwork(&tab, next));
+        }
         if stored {
             for window in self.store.snapshot().window_order.iter() {
                 self.touch(window.clone());

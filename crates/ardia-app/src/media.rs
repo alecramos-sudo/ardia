@@ -32,10 +32,119 @@ pub struct Wake {
     generation: u64,
 }
 
-#[derive(Debug)]
+pub const ARTWORK_RETRY_AFTER: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Debug, Default)]
+pub enum ArtworkState {
+    #[default]
+    Pending,
+    Ready(Arc<gpui::Image>),
+    Failed(std::time::Instant),
+}
+
+#[derive(Debug, Default)]
 pub struct Artwork {
+    url: String,
+    generation: u64,
+    state: ArtworkState,
+    in_flight: Option<u64>,
+}
+
+#[derive(Debug, Default)]
+pub struct ArtworkBook {
+    tabs: HashMap<TabId, Artwork>,
+    generations: u64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct ArtworkLookup {
     pub url: String,
-    pub image: Option<Arc<gpui::Image>>,
+    pub generation: u64,
+}
+
+impl ArtworkBook {
+    fn next_generation(&mut self) -> u64 {
+        self.generations += 1;
+        self.generations
+    }
+
+    pub fn want(
+        &mut self,
+        tab: &TabId,
+        url: &str,
+        now: std::time::Instant,
+    ) -> (Option<Arc<gpui::Image>>, Option<ArtworkLookup>) {
+        let current = self
+            .tabs
+            .get(tab)
+            .filter(|slot| slot.url == url && slot.generation != 0);
+        match current.map(|slot| &slot.state) {
+            Some(ArtworkState::Ready(image)) => return (Some(Arc::clone(image)), None),
+            Some(ArtworkState::Pending) => return (None, None),
+            Some(ArtworkState::Failed(retry)) if now < *retry => return (None, None),
+            _ => {}
+        }
+        let generation = self.next_generation();
+        let slot = self.tabs.entry(tab.clone()).or_default();
+        slot.url = url.to_owned();
+        slot.generation = generation;
+        slot.state = ArtworkState::Pending;
+        if slot.in_flight.is_some() {
+            return (None, None);
+        }
+        slot.in_flight = Some(generation);
+        (
+            None,
+            Some(ArtworkLookup {
+                url: url.to_owned(),
+                generation,
+            }),
+        )
+    }
+
+    pub fn done(
+        &mut self,
+        tab: &TabId,
+        generation: u64,
+        image: Option<Arc<gpui::Image>>,
+        now: std::time::Instant,
+    ) -> (bool, Option<ArtworkLookup>) {
+        let Some(slot) = self.tabs.get_mut(tab) else {
+            return (false, None);
+        };
+        slot.in_flight = None;
+        if generation == slot.generation {
+            slot.state = match image {
+                Some(image) => ArtworkState::Ready(image),
+                None => ArtworkState::Failed(now + ARTWORK_RETRY_AFTER),
+            };
+            return (true, None);
+        }
+        if !matches!(slot.state, ArtworkState::Pending) || slot.url.is_empty() {
+            return (false, None);
+        }
+        slot.in_flight = Some(slot.generation);
+        (
+            false,
+            Some(ArtworkLookup {
+                url: slot.url.clone(),
+                generation: slot.generation,
+            }),
+        )
+    }
+
+    pub fn invalidate(&mut self, tab: &TabId) {
+        let generation = self.next_generation();
+        if let Some(slot) = self.tabs.get_mut(tab) {
+            slot.url.clear();
+            slot.generation = generation;
+            slot.state = ArtworkState::Pending;
+        }
+    }
+
+    pub fn forget(&mut self, tab: &TabId) {
+        self.tabs.remove(tab);
+    }
 }
 
 #[derive(Debug, Default)]
@@ -48,7 +157,7 @@ pub struct MediaState {
     pub auto_pip_applied: Option<bool>,
     pub video_upscaling_applied: Option<bool>,
     pub block_autoplay_everywhere_applied: Option<bool>,
-    pub artwork: HashMap<TabId, Artwork>,
+    pub artwork: ArtworkBook,
     pub full_screen_refused_at: HashMap<TabId, std::time::Instant>,
     pub full_screen_pip_hold: FullScreenPipHold,
     pub webkit_faults: crate::webkit::telemetry::SessionFaults,
@@ -249,12 +358,19 @@ impl AppCoordinator {
                 let routed = self.routed_media_frame(tab);
                 let selected = {
                     let mut bridge = self.bridge.lock();
-                    bridge.media.frames.entry(tab.clone()).or_default().note(
+                    let frames = bridge.media.frames.entry(tab.clone()).or_default();
+                    let before = frames.selected_frame().to_owned();
+                    let selected = frames.note(
                         &message.frame_id,
                         report,
                         message.main_frame,
                         routed.as_deref(),
-                    )
+                    );
+                    let moved = frames.selected_frame() != before;
+                    if moved {
+                        bridge.media.artwork.invalidate(tab);
+                    }
+                    selected
                 };
                 self.set_now_playing(tab, selected);
             }
@@ -301,7 +417,7 @@ impl AppCoordinator {
     pub(crate) fn reset_page_media(&self, tab: &TabId) {
         let had = {
             let mut bridge = self.bridge.lock();
-            bridge.media.artwork.remove(tab);
+            bridge.media.artwork.invalidate(tab);
             bridge
                 .media
                 .frames
@@ -318,7 +434,7 @@ impl AppCoordinator {
             let mut bridge = self.bridge.lock();
             let media = &mut bridge.media;
             media.frames.remove(tab);
-            media.artwork.remove(tab);
+            media.artwork.forget(tab);
             media.waking.remove(tab);
             media.full_screen_refused_at.remove(tab);
             media.pip_kinds.remove(tab);
@@ -425,7 +541,7 @@ impl AppCoordinator {
                     .then(|| frames.selected().cloned())
             });
             if selected.is_some() {
-                bridge.media.artwork.remove(tab);
+                bridge.media.artwork.invalidate(tab);
             }
             selected
         };
@@ -739,6 +855,67 @@ impl AppCoordinator {
         if let Err(problem) = engine.tab_command(engine_tab, command) {
             log::debug!("{tab} didn't take a picture-in-picture command: {problem}");
         }
+    }
+}
+
+#[cfg(test)]
+mod artwork_tests {
+    use super::{ARTWORK_RETRY_AFTER, ArtworkBook, ArtworkLookup};
+    use ardia_state::TabId;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    fn image() -> Arc<gpui::Image> {
+        Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, vec![1]))
+    }
+
+    #[test]
+    fn one_lookup_runs_and_only_the_latest_request_is_kept() {
+        let tab = TabId::new("t");
+        let now = Instant::now();
+        let mut book = ArtworkBook::default();
+        let (none, first) = book.want(&tab, "https://a/1.png", now);
+        assert!(none.is_none());
+        let first = first.expect("a first lookup");
+        let again = book.want(&tab, "https://a/1.png", now);
+        assert!(again.0.is_none() && again.1.is_none());
+        assert_eq!(book.want(&tab, "https://a/2.png", now).1, None);
+        assert_eq!(book.want(&tab, "https://a/3.png", now).1, None);
+        let (stored, next) = book.done(&tab, first.generation, Some(image()), now);
+        assert!(!stored, "a superseded lookup's image is dropped");
+        let next = next.expect("the latest request runs next");
+        assert_eq!(next.url, "https://a/3.png");
+        let (stored, after) = book.done(&tab, next.generation, Some(image()), now);
+        assert!(stored && after.is_none());
+        assert!(book.want(&tab, "https://a/3.png", now).0.is_some());
+    }
+
+    #[test]
+    fn a_document_or_frame_change_voids_a_lookup_in_flight() {
+        let tab = TabId::new("t");
+        let now = Instant::now();
+        let mut book = ArtworkBook::default();
+        let ArtworkLookup { generation, .. } = book.want(&tab, "https://a/1.png", now).1.unwrap();
+        book.invalidate(&tab);
+        assert_eq!(
+            book.done(&tab, generation, Some(image()), now),
+            (false, None)
+        );
+        assert!(book.want(&tab, "https://a/1.png", now).0.is_none());
+        assert!(book.want(&tab, "https://a/1.png", now).1.is_none());
+    }
+
+    #[test]
+    fn a_failure_is_retried_after_a_while_not_cached_forever() {
+        let tab = TabId::new("t");
+        let now = Instant::now();
+        let mut book = ArtworkBook::default();
+        let first = book.want(&tab, "https://a/1.png", now).1.unwrap();
+        assert_eq!(book.done(&tab, first.generation, None, now), (true, None));
+        let soon = book.want(&tab, "https://a/1.png", now);
+        assert!(soon.0.is_none() && soon.1.is_none());
+        let later = now + ARTWORK_RETRY_AFTER + Duration::from_secs(1);
+        assert!(book.want(&tab, "https://a/1.png", later).1.is_some());
     }
 }
 
