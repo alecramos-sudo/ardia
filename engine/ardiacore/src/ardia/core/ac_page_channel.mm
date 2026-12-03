@@ -9,6 +9,8 @@
 #include <vector>
 
 #include "base/functional/bind.h"
+#include "base/json/json_reader.h"
+#include "base/json/json_writer.h"
 #include "base/task/bind_post_task.h"
 #include "base/strings/strcat.h"
 #include "base/strings/string_number_conversions.h"
@@ -67,6 +69,19 @@ mojo::AssociatedRemote<mojom::ACPage> PageOf(content::RenderFrameHost* frame) {
     frame->GetRemoteAssociatedInterfaces()->GetInterface(&page);
   }
   return page;
+}
+
+void RefuseDisplayMedia(content::RenderFrameHost& frame,
+                        const std::string& json) {
+  std::optional<base::DictValue> request =
+      base::JSONReader::ReadDict(json, base::JSON_PARSE_RFC);
+  std::optional<int> id = request ? request->FindInt("id") : std::nullopt;
+  auto page = id ? PageOf(&frame) : mojo::AssociatedRemote<mojom::ACPage>();
+  if (page) {
+    page->CallPage("displayMedia",
+                   base::WriteJson(base::DictValue().Set("id", *id))
+                       .value_or("{}"));
+  }
 }
 
 }
@@ -221,13 +236,16 @@ void PageChannel::Post(const std::string& kind, const std::string& json) {
     return;
   }
   if (!Admit(frame, kind.size() + json.size())) {
+    if (kind == "displayMedia") {
+      RefuseDisplayMedia(frame, json);
+    }
     return;
   }
   if (kind == "notification" && !MayShowNotification(frame)) {
     return;
   }
   if (kind == "displayMedia" && !MayRequestDisplayMedia(frame)) {
-    return;
+    return RefuseDisplayMedia(frame, json);
   }
   if (!Deliver(frame, kind, json)) {
     Hold(frame, kind, json);
