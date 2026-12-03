@@ -386,7 +386,7 @@ with `launch(app, { instance, test, trace })` in `scripts/lib/instance.mjs`. A l
 | | `crawler=on` · `crawlerHeader=<value>` · `crawlerShopifySignatures=<file>` | Crawler mode (`docs/crawler-mode.md`): every profile blocks trackers and is ready only after its self-test; exit 78 without a scratch data dir or when a profile can't get ready. The header defaults to `qa; run=<id>`; the signatures file must be a regular 0600 file. Start it with `scripts/agent/crawler-launch` |
 | `ARDIA_SWITCHES` | `name=on\|off,…` | Kill switches (`platform/killSwitches.ts` `SWITCHES`, at most 8, on by default) and experiments (`EXPERIMENTS`: `serverWindowDragAllOpen`, `dragRegionEveryMount`, off by default). Honoured in every build (`docs/kill-switches.md`) |
 | `ARDIA_TRACE` | `visibility` | Occlusion and each WebView attach/detach, `[ardiacore-vis]` in the system log |
-| | `pip` · `pipZoom` | PiP windows to `/tmp/ac-pip-trace.log` · PiP zoom gestures, `[pip-zoom]` |
+| | `pip` · `pipZoom` | PiP windows to `<data dir>/pip-trace.log` (0600, never through a symlink) · PiP zoom gestures, `[pip-zoom]` |
 | | `trafficLights` | Every traffic-light change to `<data dir>/traffic-lights.log` |
 | | `profileGate` | The browser process's parsed and gated command lines, at startup and after chrome://flags |
 | `ARDIA_TEST` | `keychain=file` (+ `keychainHiddenReads=<n>`, `keychainFail=decode\|denied\|interaction\|entitlement\|io`) | A file-backed keychain in the data dir instead of the login keychain |
