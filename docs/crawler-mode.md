@@ -58,7 +58,10 @@ launch. `--shopify-signatures` with a NetLog is refused (exit 2): Chrome's NetLo
 
 `crates/ardia-app/resources/extensions/ardia-crawler` is a Manifest V3 component extension (`declarativeNetRequest`,
 `declarativeNetRequestFeedback`) with a fixed id from its manifest key, bundled by `scripts/build-gpui-macos.sh` and
-loaded only into crawler profiles. DNR covers scripts, XHR and fetch, `sendBeacon`, pixels, iframes, WebSockets, and
+loaded only into crawler profiles. Before Chromium starts, the bundled copy is copied into `<data dir>/crawler/extension`
+and loaded from there: a component extension is never installed, so Chromium indexes its static rulesets when it
+loads and writes the index into `<extension>/_metadata/generated_indexed_rulesets`, and inside the app bundle that
+write never completes (the rulesets never load and every `declarativeNetRequest` call waits forever). DNR covers scripts, XHR and fetch, `sendBeacon`, pixels, iframes, WebSockets, and
 requests from service workers, popups and new windows, across the whole profile, including targets CDP never attached
 to.
 
@@ -114,7 +117,7 @@ holds navigations until the rulesets are in force.
 
 `crawler.reset` contains a ready profile: the block-everything session rule first (if it can't be confirmed within
 10 s, nothing is closed or cleared), then every tab of the profile closes, the app waits until they're destroyed (6 s),
-clears its site data (20 s) and runs the lifecycle again, with `until-ready` back on. A page that outlives the deadline
+clears its site data (20 s) and runs the lifecycle again, with `until-ready` back on. Windows stay open and keep their tab rows; only the pages are destroyed (checked on a debug build: the window's one web page closed, the window and the instance stayed, and the profile was ready again 200 ms later). A page that outlives the deadline
 or a clear that fails keeps the profile blocked and not ready; with neither the rule nor the containment in place, the
 instance quits (78). An expiring signature is reinstalled without it 60 s before `expires`; if that can't be done on a
 profile with no block rule, the instance quits.
@@ -196,8 +199,9 @@ fails.
 | T4 | `crawlerRulesFail`: status not ready with the reason, the launcher exits non-zero with no port, the instance quits by itself, the fixture saw nothing; a runtime failure (`crawler.test failNextBridge` + `reconfigure`) quits too | same |
 | T5 | Dev store before and after, in ShopifyQL: the crawl's runs have 0 sessions, the control's at least 1 | by hand |
 
-uBlock Origin also runs in crawler profiles; the proof tells it to trust the fixture hosts (`sites.allowAds`) so only
-the crawler ruleset blocks. `node scripts/crawler/run-proof.mjs <Ardia.app>` prints the table and the evidence folder.
+uBlock Origin also runs in crawler profiles; the proof tells it to trust the fixture hosts and google-analytics.com
+(`sites.allowAds`) so only the crawler ruleset blocks. Chrome switches (the fixture's `--host-rules`, `--log-net-log`)
+go to the GPUI app as arguments: it doesn't read `ARDIA_INSTANCE chromiumSwitches`. `node scripts/crawler/run-proof.mjs <Ardia.app>` prints the table and the evidence folder.
 The fork's run (React Native, 2026-11-19) passed 46/46 and a dev-store before/after with no session for the crawler
 runs and one for the control; the GPUI port's run is recorded in its PR.
 

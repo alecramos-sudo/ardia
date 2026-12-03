@@ -11,7 +11,9 @@
 // --shopify-signatures; the signatures file must be a regular 0600 file). --net-log adds Chrome's --log-net-log=FILE.
 // Chrome's NetLog records request headers, so --shopify-signatures with a NetLog (--net-log, or any log-net-log or
 // net-log… switch through --switch, with or without its leading --, as the app adds one to a bare switch) is refused
-// with exit 2: the signatures would be written to disk. --switch adds a Chrome switch.
+// with exit 2: the signatures would be written to disk. --switch adds a Chrome switch: the GPUI app takes Chrome
+// switches as its own arguments (it passes unknown --switches on to Chromium on a scratch data dir), not through
+// ARDIA_INSTANCE chromiumSwitches, which it doesn't read. The instance runs with ARDIA_STRICT=0.
 // It waits (scripts/agent/await, --timeout, default 90 s) until <data dir>/crawler/status.json, written by this launch (its
 // pid and startedAt match the launched app; an old file in a reused --data-dir doesn't count), settles, then prints one
 // JSON line {pid, port, dataDir, netLog, ready: true}. A build that ignores crawler=on never writes that file, so it
@@ -34,7 +36,7 @@ const { isAlive, launch, session } = await import(join(here, "../lib/instance.mj
 const RUNS = join(homedir(), "ardia-scratch/crawler/runs");
 const STATUS_PROBE = join(here, "../crawler/launch-status.mjs");
 const { readStatusFile, verdict } = await import(STATUS_PROBE);
-const { netLogSwitchIn } = await import(join(here, "../crawler/netlog-switches.mjs"));
+const { appSwitches, netLogSwitchIn } = await import(join(here, "../crawler/netlog-switches.mjs"));
 
 const help = () => {
   const lines = readFileSync(fileURLToPath(import.meta.url), "utf8").split("\n").slice(1);
@@ -106,11 +108,11 @@ async function main(argv) {
     if (args.header !== undefined) instance.crawlerHeader = args.header;
     if (args.shopifySignatures) instance.crawlerShopifySignatures = resolve(args.shopifySignatures);
   }
-  const switches = [...args.switch, ...(netLog ? [`--log-net-log=${netLog}`] : [])];
+  const switches = appSwitches([...args.switch, ...(netLog ? [`--log-net-log=${netLog}`] : [])]);
   let launched;
   try {
     launched = await launch(args.app, {
-      data: dataDir, onboarded: true, ready: false, js: "none", instance, test: testEntries(args.test), switches, ...seeded,
+      data: dataDir, onboarded: true, ready: false, js: "none", instance, test: testEntries(args.test), args: switches, env: { ARDIA_STRICT: "0" }, ...seeded,
     });
   } catch (error) {
     fail({ reason: "launch_failed", detail: error.message, dataDir, netLog }, 1);

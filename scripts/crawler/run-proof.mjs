@@ -8,7 +8,15 @@ import { attach, isAlive, launch, session, sleep } from "../lib/instance.mjs";
 import { GpuiControl } from "../benchmarks/desktop/gpui-driver.mjs";
 import { createCrawlerMatcher } from "../../packages/ardiacore/scripts/crawler-rules.mjs";
 import { EXPIRED, FIXTURE_HOSTS, MUST_LOAD, OTHER, SHOP, startFixtureServer } from "./fixture-server.mjs";
-import { checkNetLog } from "./netlog-check.mjs";
+import { checkNetLog as readNetLog } from "./netlog-check.mjs";
+import { appSwitches } from "./netlog-switches.mjs";
+
+function checkNetLog(path, options) {
+  if (!existsSync(path)) {
+    return { requests: 0, trackers: [], vendors: {}, verdict: { pass: false, why: `no NetLog at ${path}: Chrome never got --log-net-log` } };
+  }
+  return readNetLog(path, options);
+}
 
 const USAGE = `usage: scripts/crawler/run-proof.mjs <app> [--out DIR]
 
@@ -19,7 +27,8 @@ Runs the crawler-mode proof (docs/crawler-mode.md, Test plan) on hidden scratch 
   T3  X-Ardia-Crawler and Shopify signature headers as the fixture server saw them, on a separate signed instance with
       no NetLog (Chrome's NetLog records headers), including redirects to another host and to plain http
   T4  fail closed (ARDIA_TEST crawlerRulesFail=1), and the launcher's refusals
-uBlock Origin is told to trust the fixture hosts (sites.allowAds) so only the crawler ruleset blocks. Every instance
+uBlock Origin is told to trust the fixture hosts and google-analytics.com (sites.allowAds) so only the crawler ruleset
+blocks, a top-level google-analytics.com page included. Every instance
 is quit by its pid. Prints a pass/fail table and the evidence folder; exit 0 only when every check passes.`;
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
@@ -133,8 +142,15 @@ async function control(instance) {
 
 async function trustFixtureHosts(ctl) {
   const answers = [];
-  for (const site of FIXTURE_HOSTS) answers.push(await ctl.call("sites.allowAds", { site }, 30000));
-  return answers.every((a) => a.result?.trusted === true) ? true : answers.map((a) => a.error?.message ?? a.result);
+  for (const site of [...FIXTURE_HOSTS, "google-analytics.com"]) {
+    let answer = null;
+    await until(60, async () => {
+      answer = await ctl.call("sites.allowAds", { site }, 30000);
+      return answer.result?.trusted === true;
+    });
+    answers.push(answer);
+  }
+  return answers.every((a) => a?.result?.trusted === true) ? true : answers.map((a) => a?.error?.message ?? a?.result);
 }
 
 async function openTab(cdp, url) {
@@ -171,15 +187,22 @@ function blockedByClient(cdp, sessionIds, matcher) {
   return blocked;
 }
 
-async function webkitAttempt(ctl, port, urlPart) {
-  const windows = (await ctl.call("windows")).result ?? [];
-  const tab = windows.flatMap((w) => w.tabs ?? []).find((t) => (t.url ?? "").includes(urlPart));
-  if (!tab) return { found: false };
+async function windowsNow(ctl) {
+  const answer = await ctl.call("windows");
+  return (answer.result ?? []).map((w) => ({ id: w.id, kind: w.kind, profile: w.profile, tabs: (w.tabs ?? []).map((t) => ({ id: t.id, url: t.url })) }));
+}
+
+async function webkitAttempt(ctl, port, host) {
+  const first = (await windowsNow(ctl)).find((w) => w.kind === "normal")?.tabs[0];
+  const navigated = first ? await ctl.call("navigate", { tab: first.id, url: `https://${host}/?tab=window` }, 30000) : { error: "no window tab" };
+  const tab = await until(15, async () => (await windowsNow(ctl)).flatMap((w) => w.tabs).find((t) => (t.url ?? "").includes(host)));
+  if (!tab) return { found: false, navigated, windows: await windowsNow(ctl) };
   const tried = await ctl.call("run", { command: "togglePageEngine", tab: tab.id }, 30000);
   await sleep(4000);
+  const after = (await windowsNow(ctl)).flatMap((w) => w.tabs).find((t) => t.id === tab.id);
   const targets = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
-  const stillChromium = targets.some((t) => (t.url ?? "").includes(urlPart));
-  return { found: true, tab: tab.id, answer: tried.error ?? tried.result, stillChromium };
+  const stillChromium = !!after && targets.some((t) => t.type === "page" && (t.url ?? "") === after.url);
+  return { found: true, tab: tab.id, url: tab.url, answer: tried.error ?? tried.result, after: after ?? null, stillChromium, windows: await windowsNow(ctl) };
 }
 
 async function drive(launched) {
@@ -266,12 +289,18 @@ async function main() {
       const onDrive = await drive(on);
       started.push(onDrive.instance);
       const e = onDrive.evidence;
-      e.webkit = await webkitAttempt(onDrive.ctl, onDrive.instance.port, `${SHOP}/?tab=unattached`);
+      e.webkit = await webkitAttempt(onDrive.ctl, onDrive.instance.port, SHOP);
       const status = await waitBlockedCounts(on.data, 45);
       copyFileSync(join(on.data, "crawler/status.json"), join(on.dir, "status.json"));
       const profileId = e.crawlerState?.profiles?.[0]?.profileId;
+      e.windowsBeforeReset = await windowsNow(onDrive.ctl);
       e.reset = profileId ? await onDrive.ctl.call("crawler.reset", { profile: profileId }, 90000) : { error: "no crawler profile" };
       e.readyAfterReset = await until(30, async () => (await onDrive.ctl.call("crawler.profile", { profile: profileId })).result?.ready === true);
+      await sleep(1500);
+      e.aliveAfterReset = isAlive(onDrive.instance.pid);
+      e.windowsAfterReset = await windowsNow(onDrive.ctl);
+      e.pagesAfterReset = (await (await fetch(`http://127.0.0.1:${onDrive.instance.port}/json/list`)).json())
+        .filter((t) => t.type === "page").map((t) => t.url);
       const failNext = await onDrive.ctl.call("crawler.test", { action: "failNextBridge" });
       const reconfigure = await onDrive.ctl.call("crawler.test", { action: "reconfigure" });
       e.runtimeFailure = { failNext: failNext.error ?? failNext.result, reconfigure: reconfigure.error ?? reconfigure.result };
@@ -306,6 +335,14 @@ async function main() {
       check("T2", "crawler.state over the socket: instance mode, every profile ready", e.crawlerState?.instanceMode === true && e.crawlerState.profiles.length > 0 && e.crawlerState.profiles.every((p) => p.ready), e.crawlerState);
       check("T2", "crawler.setProfile is refused in a crawler instance", e.setProfile?.code === "refused" && e.setProfile.message.includes(INSTANCE_REFUSAL), e.setProfile);
       check("T2", "crawler.reset clears the profile and it gets ready again", e.reset?.result?.ok === true && e.readyAfterReset, { reset: e.reset, readyAfterReset: e.readyAfterReset });
+      check("T2", "crawler.reset destroys the window's page but keeps the window and the instance", e.aliveAfterReset &&
+        e.windowsBeforeReset.some((w) => w.tabs.some((t) => (t.url ?? "").includes(SHOP))) &&
+        e.windowsAfterReset.some((w) => w.kind === "normal") && !e.pagesAfterReset.some((url) => url.includes(SHOP)), {
+        pagesAfter: e.pagesAfterReset,
+        alive: e.aliveAfterReset,
+        windowsBefore: e.windowsBeforeReset.map((w) => `${w.kind}:${w.tabs.length} tabs`),
+        windowsAfter: e.windowsAfterReset.map((w) => `${w.kind}:${w.tabs.length} tabs`),
+      });
       check("T4", "a runtime configure failure quits the instance by itself, status says why", e.quitItself && e.statusAfterFailure?.ready === false && e.statusAfterFailure?.reason === "configure_failed",
         { runtimeFailure: e.runtimeFailure, quitItself: e.quitItself, status: e.statusAfterFailure });
       check("T2", "instance gone", ["quit", "SIGTERM", "SIGKILL", "gone"].includes(quitHow) && !isAlive(onDrive.instance.pid), quitHow);
@@ -408,7 +445,8 @@ async function main() {
     const directData = join(direct, "data");
     mkdirSync(directData, { recursive: true, mode: 0o700 });
     const held = await launch(args.app, { data: directData, onboarded: true, ready: false, js: "none", instance: { crawler: "on" },
-      session: session({ settings: { cliControl: true } }), test: { crawlerRulesFail: true }, switches: [...directFixture.switches, `--log-net-log=${directNet}`] });
+      session: session({ settings: { cliControl: true } }), test: { crawlerRulesFail: true }, env: { ARDIA_STRICT: "0" },
+      args: appSwitches([...directFixture.switches, `--log-net-log=${directNet}`]) });
     started.push(held);
     const settled = await until(60, () => {
       const p = firstProfile(readJson(join(directData, "crawler/status.json")));
