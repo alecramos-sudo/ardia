@@ -158,6 +158,7 @@ pub struct MediaState {
     pub video_upscaling_applied: Option<bool>,
     pub block_autoplay_everywhere_applied: Option<bool>,
     pub artwork: ArtworkBook,
+    pub playback_intent: HashMap<TabId, (String, MediaCommand)>,
     pub full_screen_refused_at: HashMap<TabId, std::time::Instant>,
     pub full_screen_pip_hold: FullScreenPipHold,
     pub webkit_faults: crate::webkit::telemetry::SessionFaults,
@@ -258,11 +259,17 @@ pub fn autoplay_blocked_count(count: i32) -> u64 {
     count.clamp(0, 20) as u64
 }
 
-pub fn resolved_command(command: MediaCommand, playing: bool) -> MediaCommand {
-    match command {
-        MediaCommand::Toggle if playing => MediaCommand::Pause,
-        MediaCommand::Toggle => MediaCommand::Play,
-        other => other,
+pub fn resolved_command(
+    command: MediaCommand,
+    playing: bool,
+    pending: Option<MediaCommand>,
+) -> MediaCommand {
+    match (command, pending) {
+        (MediaCommand::Toggle, Some(MediaCommand::Play)) => MediaCommand::Pause,
+        (MediaCommand::Toggle, Some(MediaCommand::Pause)) => MediaCommand::Play,
+        (MediaCommand::Toggle, _) if playing => MediaCommand::Pause,
+        (MediaCommand::Toggle, _) => MediaCommand::Play,
+        (other, _) => other,
     }
 }
 
@@ -356,6 +363,7 @@ impl AppCoordinator {
             "nowPlaying" => {
                 let report = message.data().as_ref().and_then(NowPlaying::sanitized);
                 let routed = self.routed_media_frame(tab);
+                let reported_playing = report.as_ref().map(NowPlaying::is_playing);
                 let selected = {
                     let mut bridge = self.bridge.lock();
                     let frames = bridge.media.frames.entry(tab.clone()).or_default();
@@ -367,6 +375,19 @@ impl AppCoordinator {
                         routed.as_deref(),
                     );
                     let moved = frames.selected_frame() != before;
+                    if bridge
+                        .media
+                        .playback_intent
+                        .get(tab)
+                        .is_some_and(|(frame, pending)| {
+                            *frame == message.frame_id
+                                && reported_playing.is_none_or(|playing| {
+                                    playing == (*pending == MediaCommand::Play)
+                                })
+                        })
+                    {
+                        bridge.media.playback_intent.remove(tab);
+                    }
                     if moved {
                         bridge.media.artwork.invalidate(tab);
                     }
@@ -435,6 +456,7 @@ impl AppCoordinator {
             let media = &mut bridge.media;
             media.frames.remove(tab);
             media.artwork.forget(tab);
+            media.playback_intent.remove(tab);
             media.waking.remove(tab);
             media.full_screen_refused_at.remove(tab);
             media.pip_kinds.remove(tab);
@@ -558,15 +580,30 @@ impl AppCoordinator {
             return;
         };
         self.reroute_media(tab);
-        let target = self.bridge.lock().media.frames.get(tab).and_then(|f| {
-            f.target()
-                .map(|(frame, playing)| (frame.to_owned(), playing))
-        });
-        let Some((frame, playing)) = target else {
-            log::debug!("{tab} has no media frame to take {command:?} any more");
-            return;
+        let command = {
+            let mut bridge = self.bridge.lock();
+            let media = &mut bridge.media;
+            let Some((frame, playing)) = media.frames.get(tab).and_then(|f| {
+                f.target()
+                    .map(|(frame, playing)| (frame.to_owned(), playing))
+            }) else {
+                log::debug!("{tab} has no media frame to take {command:?} any more");
+                return;
+            };
+            let pending = media
+                .playback_intent
+                .get(tab)
+                .filter(|(pending_frame, _)| *pending_frame == frame)
+                .map(|(_, pending)| *pending);
+            let resolved = resolved_command(command, playing, pending);
+            if matches!(resolved, MediaCommand::Play | MediaCommand::Pause) {
+                media
+                    .playback_intent
+                    .insert(tab.clone(), (frame.clone(), resolved));
+            }
+            (frame, resolved)
         };
-        let command = resolved_command(command, playing);
+        let (frame, command) = command;
         if command == MediaCommand::Play
             && let Err(problem) = engine.tab_command(
                 engine_tab,
@@ -671,25 +708,30 @@ impl AppCoordinator {
         };
         let tab = tab.clone();
         self.media_after(LOADED_WITHOUT_SESSION, move |me| {
-            let wake = {
-                let mut bridge = me.bridge.lock();
-                let current = bridge
-                    .media
-                    .waking
-                    .get(&tab)
-                    .is_some_and(|w| w.generation == generation);
-                if current {
-                    bridge.media.waking.remove(&tab)
-                } else {
-                    None
-                }
-            };
-            if let Some(wake) = wake {
-                for command in resume_commands(wake.before.as_ref(), None, now_ms()) {
-                    me.send_media_command(&tab, command);
-                }
-            }
+            me.finish_wake_after_load(&tab, generation);
         });
+    }
+
+    pub(crate) fn finish_wake_after_load(&self, tab: &TabId, generation: u64) {
+        let wake = {
+            let mut bridge = self.bridge.lock();
+            let media = &mut bridge.media;
+            let current = media
+                .waking
+                .get(tab)
+                .is_some_and(|w| w.generation == generation);
+            let targeted = media.frames.get(tab).is_some_and(|f| f.target().is_some());
+            if current && targeted {
+                media.waking.remove(tab)
+            } else {
+                None
+            }
+        };
+        if let Some(wake) = wake {
+            for command in resume_commands(wake.before.as_ref(), None, now_ms()) {
+                self.send_media_command(tab, command);
+            }
+        }
     }
 
     fn media_after(&self, delay: Duration, job: impl FnOnce(&AppCoordinator) + Send + 'static) {
@@ -920,25 +962,170 @@ mod artwork_tests {
 }
 
 #[cfg(test)]
+mod playback_tests {
+    use std::sync::Arc;
+
+    use ardia_engine::mock::MockCall;
+    use ardia_engine::{BrowserEngine, EngineEvent, MockBrowserEngine, PageMessage, TabCommand};
+    use ardia_state::actions::{Action, NewTab};
+    use ardia_state::windows::WindowKind;
+    use ardia_ui::media::session::MediaAction;
+
+    use crate::coordinator::AppCoordinator;
+
+    fn playing_tab(
+        launch: &str,
+    ) -> (
+        Arc<MockBrowserEngine>,
+        Arc<AppCoordinator>,
+        ardia_state::TabId,
+    ) {
+        let engine = Arc::new(MockBrowserEngine::started());
+        let store = Arc::new(ardia_state::BrowserStore::in_memory(
+            ardia_state::BrowserState::from_session(
+                ardia_state::persistence::session::SessionData::fresh(
+                    ardia_state::persistence::session::LoadOptions::default(),
+                ),
+                1_795_000_000_000,
+            ),
+            ardia_state::ids::IdGen::with_launch(launch),
+        ));
+        let shared: Arc<dyn BrowserEngine> = engine.clone();
+        let app = AppCoordinator::new(store, shared, crate::CoordinatorConfig::default());
+        app.start();
+        app.pump();
+        let window = app
+            .dispatch_action(Action::OpenWindow {
+                kind: WindowKind::Main,
+                profile: None,
+                url: None,
+                frame: None,
+            })
+            .unwrap()
+            .window
+            .unwrap();
+        let tab = app
+            .dispatch_action(Action::NewTab {
+                window,
+                tab: NewTab {
+                    url: Some("https://media.example/".into()),
+                    ..NewTab::default()
+                },
+            })
+            .unwrap()
+            .tab
+            .unwrap();
+        app.pump();
+        (engine, app, tab)
+    }
+
+    fn report(
+        engine: &MockBrowserEngine,
+        app: &AppCoordinator,
+        tab: &ardia_state::TabId,
+        state: &str,
+    ) {
+        engine.emit(EngineEvent::PageMessage {
+            tab: app.engine_tab(tab).unwrap(),
+            message: PageMessage {
+                kind: "nowPlaying".into(),
+                json: format!(
+                    r#"{{"title":"Song","playbackState":"{state}","position":1,"duration":100,"controllable":true}}"#
+                ),
+                frame_id: "main-frame".into(),
+                main_frame: true,
+                origin: Some("https://media.example".into()),
+            },
+        });
+        app.pump();
+    }
+
+    fn sent(engine: &MockBrowserEngine) -> Vec<String> {
+        engine
+            .take_calls()
+            .into_iter()
+            .filter_map(|call| match call {
+                MockCall::Tab(_, TabCommand::GrantMediaPlay { .. }) => Some("grant".to_owned()),
+                MockCall::Tab(_, TabCommand::CallFrame { kind, json, .. })
+                | MockCall::Tab(_, TabCommand::CallPage { kind, json })
+                    if kind == "media" =>
+                {
+                    serde_json::from_str::<serde_json::Value>(&json)
+                        .ok()
+                        .and_then(|v| v["action"].as_str().map(str::to_owned))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn two_toggles_before_a_report_play_then_pause() {
+        let (engine, app, tab) = playing_tab("two-toggles");
+        report(&engine, &app, &tab, "paused");
+        engine.take_calls();
+        app.run_media_action(tab.clone(), MediaAction::Toggle);
+        app.run_media_action(tab.clone(), MediaAction::Toggle);
+        app.pump();
+        assert_eq!(sent(&engine), vec!["grant", "play", "pause"]);
+        report(&engine, &app, &tab, "paused");
+        app.run_media_action(tab, MediaAction::Toggle);
+        assert_eq!(
+            sent(&engine),
+            vec!["grant", "play"],
+            "once the page reports, a toggle follows its state again"
+        );
+        app.begin_shutdown();
+    }
+
+    #[test]
+    fn a_wake_to_play_waits_for_a_report_that_comes_after_the_load() {
+        let (engine, app, tab) = playing_tab("late-wake");
+        app.wake_to_play(tab.clone(), None);
+        let generation = app.bridge.lock().media.waking[&tab].generation;
+        engine.take_calls();
+        app.finish_wake_after_load(&tab, generation);
+        assert!(
+            sent(&engine).is_empty(),
+            "with nothing to play yet the request waits instead of being dropped"
+        );
+        assert!(app.bridge.lock().media.waking.contains_key(&tab));
+        report(&engine, &app, &tab, "paused");
+        assert_eq!(sent(&engine), vec!["grant", "play"]);
+        assert!(!app.bridge.lock().media.waking.contains_key(&tab));
+        app.begin_shutdown();
+    }
+}
+
+#[cfg(test)]
 mod command_tests {
     use super::{MediaCommand, resolved_command};
 
     #[test]
     fn toggle_is_resolved_against_the_target_before_anything_is_granted() {
         assert_eq!(
-            resolved_command(MediaCommand::Toggle, true),
+            resolved_command(MediaCommand::Toggle, true, None),
             MediaCommand::Pause
         );
         assert_eq!(
-            resolved_command(MediaCommand::Toggle, false),
+            resolved_command(MediaCommand::Toggle, false, None),
             MediaCommand::Play
         );
         assert_eq!(
-            resolved_command(MediaCommand::Pause, false),
+            resolved_command(MediaCommand::Toggle, false, Some(MediaCommand::Play)),
+            MediaCommand::Pause,
+            "a second toggle before the report inverts the first"
+        );
+        assert_eq!(
+            resolved_command(MediaCommand::Toggle, true, Some(MediaCommand::Pause)),
+            MediaCommand::Play
+        );
+        assert_eq!(
+            resolved_command(MediaCommand::Pause, false, None),
             MediaCommand::Pause
         );
         assert_eq!(
-            resolved_command(MediaCommand::Next, true),
+            resolved_command(MediaCommand::Next, true, None),
             MediaCommand::Next
         );
     }
