@@ -1386,6 +1386,9 @@ impl BrowserEngine for MockBrowserEngine {
         }
         state.icon_fetches.push((profile, url.to_owned()));
         state.icon_pages.push(page.to_owned());
+        if let Some(image) = state.page_images.get(url) {
+            return Reply::ok(Some(FetchedIcon::Pixels(image.clone())));
+        }
         if let Some(icon) = state.icons.get(url) {
             return Reply::ok(Some(FetchedIcon::Encoded(icon.clone())));
         }

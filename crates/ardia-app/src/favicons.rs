@@ -366,7 +366,6 @@ pub struct IconCache {
     fetching: usize,
     queued_fetches: VecDeque<crate::counted::Counted<(String, String)>>,
     pages: HashMap<String, String>,
-    live: HashMap<String, ardia_engine::EngineTabId>,
     inked: HashMap<(String, [u8; 4]), Arc<Image>>,
 }
 
@@ -443,26 +442,14 @@ impl IconCache {
         self.pages.get(url).cloned().unwrap_or_default()
     }
 
-    pub fn note_live_tab(&mut self, url: &str, tab: ardia_engine::EngineTabId) {
-        if self.waiting.contains(url) {
-            self.live.insert(url.to_owned(), tab);
-        }
-    }
-
-    pub fn live_tab_of(&self, url: &str) -> Option<ardia_engine::EngineTabId> {
-        self.live.get(url).copied()
-    }
-
     pub fn abandon(&mut self, url: &str) {
         self.waiting.remove(url);
         self.pages.remove(url);
-        self.live.remove(url);
     }
 
     pub fn settle(&mut self, url: &str, entry: Option<IconEntry>, now: Instant) {
         self.waiting.remove(url);
         self.pages.remove(url);
-        self.live.remove(url);
         match entry {
             Some(entry) => {
                 self.failed.remove(url);

@@ -510,7 +510,7 @@ fn remote_favicons_load_once_and_skip_private_windows() {
             .is_some()
     );
     assert!(matches!(
-        h.app.icon_theme_for(tab.clone()),
+        h.app.icon_theme_for(tab),
         Some(IconTheme::Template { .. })
     ));
     let other = h.open(&window, "https://site.example/two");
@@ -528,13 +528,17 @@ fn remote_favicons_load_once_and_skip_private_windows() {
     };
     assert_eq!(
         fetched(icon),
-        0,
-        "a live tab's icon never goes through the profile-level fetch"
+        1,
+        "the icon is fetched once, and shared because no cookie went with it"
+    );
+    assert!(
+        h.engine.image_downloads().is_empty(),
+        "a site icon is never downloaded in the page, with its cookies"
     );
     assert_eq!(
-        h.engine.image_downloads(),
-        vec![(h.live(&tab), String::new(), icon.to_owned(), true)],
-        "it downloads once, as a favicon, in the live tab's main frame"
+        h.engine.icon_pages().first().map(String::as_str),
+        Some("https://site.example/"),
+        "the fetch carries the page that named the icon"
     );
 
     let history_icon = "https://history.example/icon.png";
@@ -552,9 +556,9 @@ fn remote_favicons_load_once_and_skip_private_windows() {
         "a list row's icon arrives after a pump"
     );
     assert_eq!(
-        h.engine.icon_pages(),
-        vec!["https://history.example/".to_owned()],
-        "with no live document the profile fetch carries the page that named the icon"
+        h.engine.icon_pages().last().map(String::as_str),
+        Some("https://history.example/"),
+        "a history row's fetch carries its own page"
     );
 
     h.app
@@ -586,6 +590,12 @@ fn remote_favicons_load_once_and_skip_private_windows() {
     );
     h.pump();
     assert_eq!(fetched(secret_icon), 0, "private windows never fetch icons");
+    assert!(
+        h.app
+            .favicon_image(&private.profile_id, icon, "https://site.example/")
+            .is_none(),
+        "a private window doesn't read the shared cache either"
+    );
     assert_eq!(
         h.app.icon_theme_for(private.id.clone()),
         Some(IconTheme::Default)

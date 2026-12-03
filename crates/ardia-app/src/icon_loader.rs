@@ -13,7 +13,7 @@ const ARTWORK_PIXELS: u32 = 512;
 
 impl AppCoordinator {
     pub fn favicon_image(&self, profile: &ProfileId, url: &str, page: &str) -> Option<Arc<Image>> {
-        if !favicons::is_remote(url) {
+        if profile.is_incognito() || !favicons::is_remote(url) {
             return None;
         }
         {
@@ -21,7 +21,7 @@ impl AppCoordinator {
             if let Some(entry) = bridge.icons.get(url) {
                 return Some(Arc::clone(&entry.image));
             }
-            if profile.is_incognito() || bridge.icons.status(url, Instant::now()).is_some() {
+            if bridge.icons.status(url, Instant::now()).is_some() {
                 return None;
             }
         }
@@ -142,16 +142,6 @@ impl AppCoordinator {
     }
 
     pub(crate) fn request_icon(&self, profile: &ProfileId, url: &str, page: &str) -> IconRequest {
-        self.request_icon_from(profile, url, page, None)
-    }
-
-    pub(crate) fn request_icon_from(
-        &self,
-        profile: &ProfileId,
-        url: &str,
-        page: &str,
-        live: Option<ardia_engine::EngineTabId>,
-    ) -> IconRequest {
         if profile.is_incognito() || !favicons::is_remote(url) {
             return IconRequest::FailedRecently;
         }
@@ -160,15 +150,6 @@ impl AppCoordinator {
             let request = bridge.icons.begin(url, Instant::now());
             if request == IconRequest::Started {
                 bridge.icons.note_page(url, page);
-                let showing = bridge
-                    .icon_urls
-                    .iter()
-                    .find(|(_, wanted)| wanted.as_str() == url)
-                    .map(|(tab, _)| tab.clone());
-                let showing = showing.and_then(|tab| bridge.tabs.by_left(&tab).copied());
-                if let Some(live) = live.or(showing) {
-                    bridge.icons.note_live_tab(url, live);
-                }
             }
             request
         };
@@ -209,35 +190,8 @@ impl AppCoordinator {
             self.next_icon_fetch();
             return;
         };
-        let (page, live) = {
-            let bridge = self.bridge.lock();
-            (bridge.icons.page_of(url), bridge.icons.live_tab_of(url))
-        };
+        let page = self.bridge.lock().icons.page_of(url);
         let me = self.weak();
-        let live = live.filter(|tab| {
-            engine.decodes_page_images()
-                && self
-                    .state_tab(*tab)
-                    .and_then(|state| {
-                        self.store
-                            .snapshot()
-                            .tab(state.as_str())
-                            .map(|t| t.url.clone())
-                    })
-                    .is_some_and(|now| now == page)
-        });
-        if let Some(live) = live {
-            let reply = engine.download_image(live, "", url, true, favicons::FETCHED_ICON_PIXELS);
-            let url = url.to_owned();
-            self.spawn(async move {
-                let icon = reply.await.ok().flatten().map(FetchedIcon::Pixels);
-                if let Some(me) = me.upgrade() {
-                    me.icon_arrived(url, icon);
-                    me.next_icon_fetch();
-                }
-            });
-            return;
-        }
         let reply = engine.fetch_icon(engine_profile, url, &page, favicons::FETCHED_ICON_PIXELS);
         let url = url.to_owned();
         self.spawn(async move {

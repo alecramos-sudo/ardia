@@ -212,7 +212,7 @@ class ArtworkLookup : public media_session::mojom::MediaSessionObserver {
             maxPixels:(NSInteger)maxPixels
               favicon:(BOOL)favicon
            completion:(void (^)(NSData* _Nullable rgba, NSInteger width, NSInteger height))completion {
-  const GURL target(base::SysNSStringToUTF8(url ?: @""));
+  const GURL target(url.length <= kMostInlineURLBytes ? base::SysNSStringToUTF8(url) : std::string());
   content::RenderFrameHost* frame =
       _contents && PageImageURL(target) && maxPixels > 0 ? LiveFrame(_contents, frameId) : nullptr;
   if (!frame) {
@@ -225,7 +225,7 @@ class ArtworkLookup : public media_session::mojom::MediaSessionObserver {
 - (void)downloadArtwork:(NSString*)url
               maxPixels:(NSInteger)maxPixels
              completion:(void (^)(NSData* _Nullable rgba, NSInteger width, NSInteger height))completion {
-  const GURL target(base::SysNSStringToUTF8(url ?: @""));
+  const GURL target(url.length <= kMostInlineURLBytes ? base::SysNSStringToUTF8(url) : std::string());
   content::MediaSession* session =
       _contents && PageImageURL(target) && maxPixels > 0
           ? content::MediaSession::GetIfExists(_contents)

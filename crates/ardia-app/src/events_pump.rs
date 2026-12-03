@@ -2303,18 +2303,24 @@ impl AppCoordinator {
             self.set_icon_theme(&state_tab, Some(ardia_theme::IconTheme::Default));
             return;
         }
-        if let Some(theme) = self.cached_icon_theme(&url) {
-            self.set_icon_theme(&state_tab, Some(theme));
-            return;
-        }
         let listed = self
             .store
             .snapshot()
             .tab(state_tab.as_str())
             .map(|listed| (listed.profile_id.clone(), listed.url.clone()));
-        let live = self.engine_tab(&state_tab);
+        if listed
+            .as_ref()
+            .is_none_or(|(profile, _)| profile.is_incognito())
+        {
+            self.set_icon_theme(&state_tab, Some(ardia_theme::IconTheme::Default));
+            return;
+        }
+        if let Some(theme) = self.cached_icon_theme(&url) {
+            self.set_icon_theme(&state_tab, Some(theme));
+            return;
+        }
         let request = match listed {
-            Some((profile, page)) => self.request_icon_from(&profile, &url, &page, live),
+            Some((profile, page)) => self.request_icon(&profile, &url, &page),
             None => favicons::IconRequest::FailedRecently,
         };
         if request == favicons::IconRequest::FailedRecently {

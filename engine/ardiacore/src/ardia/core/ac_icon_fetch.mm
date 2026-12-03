@@ -51,6 +51,7 @@ using ardiacore::PixelsCompletion;
 constexpr base::TimeDelta kTimeout = base::Seconds(30);
 constexpr base::TimeDelta kDeadline = base::Seconds(45);
 constexpr size_t kMaxBytes = 2 * 1024 * 1024;
+constexpr NSUInteger kMostURLLength = kMaxBytes / 3 * 4 + 1024;
 constexpr uint64_t kMaxDecodedBytes = 4 * 1024 * 1024;
 constexpr NSInteger kMostPixels = 1024;
 
@@ -255,7 +256,7 @@ class IconFetch : public ProfileObserver {
           forPage:(NSString*)page
         maxPixels:(NSInteger)maxPixels
        completion:(void (^)(NSData* _Nullable rgba, NSInteger width, NSInteger height))completion {
-  const GURL target(base::SysNSStringToUTF8(url ?: @""));
+  const GURL target(url.length <= kMostURLLength ? base::SysNSStringToUTF8(url) : std::string());
   const GURL from(base::SysNSStringToUTF8(page ?: @""));
   Profile* profile = self.chromeProfile;
   if (!profile || ardiacore::IsProfileDying(profile) || !AllowedFor(from, target) ||

@@ -1049,11 +1049,10 @@ fn favicons_become_icon_themes() {
     let listed = state.tab(tab.as_str()).unwrap();
     assert_eq!(listed.favicon.as_deref(), Some(flat.as_str()));
     assert!(
-        h.engine
-            .image_downloads()
-            .contains(&(engine_tab, String::new(), flat, true)),
-        "a page's inline icon decodes out of process, in its own main frame"
+        h.engine.icon_fetches().iter().any(|(_, url)| *url == flat),
+        "a page's inline icon goes through the out-of-process fetch"
     );
+    assert!(h.engine.image_downloads().is_empty());
     assert!(matches!(
         listed.live.icon_theme,
         Some(IconTheme::Template { .. })
