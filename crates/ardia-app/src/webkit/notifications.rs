@@ -589,7 +589,14 @@ pub const ICON_SIDE: u32 = 64;
 pub const MAX_FETCHED_ICON_BYTES: usize = 2 * 1024 * 1024;
 
 pub fn is_remote_icon(icon: &str) -> bool {
-    icon.starts_with("https://") || icon.starts_with("http://")
+    icon.starts_with("https://") || icon.starts_with("http://") || is_inline_icon(icon)
+}
+
+pub fn is_inline_icon(icon: &str) -> bool {
+    let head = icon.get(..15).unwrap_or(icon).to_ascii_lowercase();
+    head.starts_with("data:image/")
+        && !head.starts_with("data:image/svg")
+        && icon.len() <= MAX_ICON_DATA_URI
 }
 
 enum IconFetch {
@@ -1325,10 +1332,16 @@ impl AppCoordinator {
                     self.engine_tab(tab),
                     self.engine_profile(&listed.profile_id),
                 ) {
-                    (Some(engine), Some(engine_tab), _) => Some(IconFetch::InFrame(
-                        engine.download_image(engine_tab, &note.frame, &icon, false, ICON_SIDE),
-                    )),
-                    (Some(engine), None, Some(profile)) => Some(IconFetch::ForPage(
+                    (Some(engine), Some(engine_tab), _) if engine.decodes_page_images() => {
+                        Some(IconFetch::InFrame(engine.download_image(
+                            engine_tab,
+                            &note.frame,
+                            &icon,
+                            false,
+                            ICON_SIDE,
+                        )))
+                    }
+                    (Some(engine), _, Some(profile)) => Some(IconFetch::ForPage(
                         engine.fetch_icon(profile, &icon, &listed.url, ICON_SIDE),
                     )),
                     _ => {
@@ -2387,7 +2400,9 @@ mod tests {
         let file = fetched_icon_file("web:d", Some(png_of(128, 128))).unwrap();
         let _ = std::fs::remove_file(file);
         assert!(is_remote_icon("https://a.example/i.png"));
-        assert!(!is_remote_icon("data:image/png;base64,"));
+        assert!(is_remote_icon("data:image/png;base64,"));
+        assert!(!is_remote_icon("data:image/svg+xml,<svg/>"));
+        assert!(!is_remote_icon("file:///etc/icon.png"));
     }
 
     #[test]

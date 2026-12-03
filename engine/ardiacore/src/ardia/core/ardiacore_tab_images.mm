@@ -36,10 +36,14 @@ using media_session::mojom::MediaSessionImageType;
 
 constexpr int kMostPixels = 1024;
 constexpr base::TimeDelta kArtworkDeclaredWithin = base::Seconds(2);
+constexpr base::TimeDelta kDeadline = base::Seconds(20);
+constexpr size_t kMostInlineURLBytes = 3 * 1024 * 1024;
 
 
 bool PageImageURL(const GURL& url) {
-  return url.is_valid() && (url.SchemeIsHTTPOrHTTPS() || url.SchemeIs(url::kDataScheme));
+  return url.is_valid() &&
+         (url.SchemeIsHTTPOrHTTPS() ||
+          (url.SchemeIs(url::kDataScheme) && url.spec().size() <= kMostInlineURLBytes));
 }
 
 content::RenderFrameHost* LiveFrame(content::WebContents* contents, NSString* frameId) {
@@ -72,15 +76,52 @@ SkBitmap LargestBitmap(const std::vector<SkBitmap>& bitmaps) {
   return largest ? *largest : SkBitmap();
 }
 
-void AnswerLargest(PixelsCompletion completion,
-                   int pixels,
-                   int,
-                   int,
-                   const GURL&,
-                   const std::vector<SkBitmap>& bitmaps,
-                   const std::vector<gfx::Size>&) {
-  ardiacore::AnswerPixels(completion, LargestBitmap(bitmaps), pixels);
-}
+class InFrameDownload {
+ public:
+  static void Start(content::WebContents* contents,
+                    content::RenderFrameHost* frame,
+                    const GURL& url,
+                    bool favicon,
+                    int pixels,
+                    PixelsCompletion completion) {
+    auto* download = new InFrameDownload(pixels, completion);
+    contents->DownloadImageInFrame(
+        frame->GetGlobalId(), url, favicon, gfx::Size(pixels, pixels),
+        static_cast<uint32_t>(pixels), false,
+        mojo::WrapCallbackWithDefaultInvokeIfNotRun(
+            base::BindOnce(&InFrameDownload::Downloaded, download->weak_factory_.GetWeakPtr()), 0,
+            0, GURL(), std::vector<SkBitmap>(), std::vector<gfx::Size>()));
+  }
+
+  InFrameDownload(const InFrameDownload&) = delete;
+  InFrameDownload& operator=(const InFrameDownload&) = delete;
+
+ private:
+  InFrameDownload(int pixels, PixelsCompletion completion)
+      : pixels_(pixels), completion_(completion) {
+    deadline_.Start(FROM_HERE, kDeadline,
+                    base::BindOnce(&InFrameDownload::Finish, base::Unretained(this), SkBitmap()));
+  }
+  ~InFrameDownload() = default;
+
+  void Downloaded(int,
+                  int,
+                  const GURL&,
+                  const std::vector<SkBitmap>& bitmaps,
+                  const std::vector<gfx::Size>&) {
+    Finish(LargestBitmap(bitmaps));
+  }
+
+  void Finish(const SkBitmap& bitmap) {
+    ardiacore::AnswerPixels(completion_, bitmap, pixels_);
+    delete this;
+  }
+
+  const int pixels_;
+  PixelsCompletion completion_;
+  base::OneShotTimer deadline_;
+  base::WeakPtrFactory<InFrameDownload> weak_factory_{this};
+};
 
 class ArtworkLookup : public media_session::mojom::MediaSessionObserver {
  public:
@@ -95,6 +136,9 @@ class ArtworkLookup : public media_session::mojom::MediaSessionObserver {
         base::BindOnce(&ArtworkLookup::Finish, base::Unretained(lookup), SkBitmap()));
     lookup->undeclared_.Start(
         FROM_HERE, kArtworkDeclaredWithin,
+        base::BindOnce(&ArtworkLookup::Finish, base::Unretained(lookup), SkBitmap()));
+    lookup->deadline_.Start(
+        FROM_HERE, kDeadline,
         base::BindOnce(&ArtworkLookup::Finish, base::Unretained(lookup), SkBitmap()));
   }
 
@@ -141,7 +185,7 @@ class ArtworkLookup : public media_session::mojom::MediaSessionObserver {
     undeclared_.Stop();
     receiver_.reset();
     session->GetMediaImageBitmap(
-        image, 0, pixels_, base::BindOnce(&ArtworkLookup::Finish, base::Unretained(this)));
+        image, 0, pixels_, base::BindOnce(&ArtworkLookup::Finish, weak_factory_.GetWeakPtr()));
   }
 
   void Finish(const SkBitmap& bitmap) {
@@ -154,7 +198,9 @@ class ArtworkLookup : public media_session::mojom::MediaSessionObserver {
   const int pixels_;
   PixelsCompletion completion_;
   base::OneShotTimer undeclared_;
+  base::OneShotTimer deadline_;
   mojo::Receiver<media_session::mojom::MediaSessionObserver> receiver_{this};
+  base::WeakPtrFactory<ArtworkLookup> weak_factory_{this};
 };
 
 }
@@ -172,13 +218,8 @@ class ArtworkLookup : public media_session::mojom::MediaSessionObserver {
   if (!frame) {
     return ardiacore::AnswerPixels(completion, SkBitmap(), 0);
   }
-  const int pixels = static_cast<int>(std::min<NSInteger>(maxPixels, kMostPixels));
-  _contents->DownloadImageInFrame(
-      frame->GetGlobalId(), target, favicon, gfx::Size(pixels, pixels),
-      static_cast<uint32_t>(pixels), false,
-      mojo::WrapCallbackWithDefaultInvokeIfNotRun(
-          base::BindOnce(&AnswerLargest, completion, pixels), 0, 0, GURL(), std::vector<SkBitmap>(),
-          std::vector<gfx::Size>()));
+  InFrameDownload::Start(_contents, frame, target, favicon,
+                         static_cast<int>(std::min<NSInteger>(maxPixels, kMostPixels)), completion);
 }
 
 - (void)downloadArtwork:(NSString*)url

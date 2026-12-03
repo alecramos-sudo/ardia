@@ -16,6 +16,7 @@
 #include "base/scoped_observation.h"
 #include "base/strings/sys_string_conversions.h"
 #include "base/time/time.h"
+#include "base/timer/timer.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/profiles/profile_observer.h"
 #include "content/public/browser/storage_partition.h"
@@ -48,6 +49,7 @@ namespace {
 using ardiacore::PixelsCompletion;
 
 constexpr base::TimeDelta kTimeout = base::Seconds(30);
+constexpr base::TimeDelta kDeadline = base::Seconds(45);
 constexpr size_t kMaxBytes = 2 * 1024 * 1024;
 constexpr uint64_t kMaxDecodedBytes = 4 * 1024 * 1024;
 constexpr NSInteger kMostPixels = 1024;
@@ -157,10 +159,15 @@ class IconFetch : public ProfileObserver {
   IconFetch(Profile* profile, const GURL& page, int pixels, PixelsCompletion completion)
       : page_(page), pixels_(pixels), completion_(completion) {
     observation_.Observe(profile);
+    deadline_.Start(FROM_HERE, kDeadline,
+                    base::BindOnce(&IconFetch::Finish, base::Unretained(this), SkBitmap()));
   }
   ~IconFetch() override = default;
 
   void DecodeDataURL(const GURL& url) {
+    if (url.spec().size() > kMaxBytes / 3 * 4 + 1024) {
+      return Finish(SkBitmap());
+    }
     std::string mime_type, charset, data;
     if (!net::DataURL::Parse(url, &mime_type, &charset, &data)) {
       return Finish(SkBitmap());
@@ -236,6 +243,7 @@ class IconFetch : public ProfileObserver {
   PixelsCompletion completion_;
   std::unique_ptr<network::SimpleURLLoader> loader_;
   base::ScopedObservation<Profile, ProfileObserver> observation_{this};
+  base::OneShotTimer deadline_;
   base::WeakPtrFactory<IconFetch> weak_factory_{this};
 };
 

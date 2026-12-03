@@ -32,6 +32,12 @@ pub struct Wake {
     generation: u64,
 }
 
+#[derive(Debug)]
+pub struct Artwork {
+    pub url: String,
+    pub image: Option<Arc<gpui::Image>>,
+}
+
 #[derive(Debug, Default)]
 pub struct MediaState {
     pub book: MediaBook,
@@ -42,6 +48,7 @@ pub struct MediaState {
     pub auto_pip_applied: Option<bool>,
     pub video_upscaling_applied: Option<bool>,
     pub block_autoplay_everywhere_applied: Option<bool>,
+    pub artwork: HashMap<TabId, Artwork>,
     pub full_screen_refused_at: HashMap<TabId, std::time::Instant>,
     pub full_screen_pip_hold: FullScreenPipHold,
     pub webkit_faults: crate::webkit::telemetry::SessionFaults,
@@ -292,13 +299,15 @@ impl AppCoordinator {
     }
 
     pub(crate) fn reset_page_media(&self, tab: &TabId) {
-        let had = self
-            .bridge
-            .lock()
-            .media
-            .frames
-            .get_mut(tab)
-            .is_some_and(FrameReports::reset);
+        let had = {
+            let mut bridge = self.bridge.lock();
+            bridge.media.artwork.remove(tab);
+            bridge
+                .media
+                .frames
+                .get_mut(tab)
+                .is_some_and(FrameReports::reset)
+        };
         if had {
             self.set_now_playing(tab, None);
         }
@@ -309,6 +318,7 @@ impl AppCoordinator {
             let mut bridge = self.bridge.lock();
             let media = &mut bridge.media;
             media.frames.remove(tab);
+            media.artwork.remove(tab);
             media.waking.remove(tab);
             media.full_screen_refused_at.remove(tab);
             media.pip_kinds.remove(tab);
@@ -409,11 +419,15 @@ impl AppCoordinator {
         let routed = self.routed_media_frame(tab);
         let selected = {
             let mut bridge = self.bridge.lock();
-            bridge.media.frames.get_mut(tab).and_then(|frames| {
+            let selected = bridge.media.frames.get_mut(tab).and_then(|frames| {
                 frames
                     .route(routed.as_deref())
                     .then(|| frames.selected().cloned())
-            })
+            });
+            if selected.is_some() {
+                bridge.media.artwork.remove(tab);
+            }
+            selected
         };
         if let Some(selected) = selected {
             self.set_now_playing(tab, selected);

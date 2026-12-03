@@ -1027,6 +1027,15 @@ fn favicons_become_icon_themes() {
     let tab = h.open(&window, "https://icons.example");
     let engine_tab = h.live(&tab);
     let flat = data_url(&png(16, 16, |_, _| [220, 20, 20, 255]));
+    let pixels = |side: u32, paint: &dyn Fn(u32, u32) -> [u8; 4]| ardia_engine::PageImage {
+        width: side,
+        height: side,
+        rgba: (0..side * side)
+            .flat_map(|i| paint(i % side, i / side))
+            .collect(),
+    };
+    h.engine
+        .set_page_image(&flat, pixels(16, &|_, _| [220, 20, 20, 255]));
     h.engine.emit(EngineEvent::FaviconChanged {
         tab: engine_tab,
         url: Some(flat.clone()),
@@ -1039,6 +1048,12 @@ fn favicons_become_icon_themes() {
     let state = h.state();
     let listed = state.tab(tab.as_str()).unwrap();
     assert_eq!(listed.favicon.as_deref(), Some(flat.as_str()));
+    assert!(
+        h.engine
+            .image_downloads()
+            .contains(&(engine_tab, String::new(), flat, true)),
+        "a page's inline icon decodes out of process, in its own main frame"
+    );
     assert!(matches!(
         listed.live.icon_theme,
         Some(IconTheme::Template { .. })
@@ -1050,6 +1065,16 @@ fn favicons_become_icon_themes() {
             [0, 0, 255, 255]
         }
     }));
+    h.engine.set_page_image(
+        &colorful,
+        pixels(32, &|x, _| {
+            if x < 16 {
+                [255, 0, 0, 255]
+            } else {
+                [0, 0, 255, 255]
+            }
+        }),
+    );
     h.engine.emit(EngineEvent::FaviconChanged {
         tab: engine_tab,
         url: Some(colorful),

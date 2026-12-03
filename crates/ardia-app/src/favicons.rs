@@ -103,6 +103,9 @@ pub fn data_url_bytes(url: &str) -> Option<Vec<u8>> {
 }
 
 pub fn is_remote(url: &str) -> bool {
+    if ardia_ui::primitives::favicon::is_inline_page_icon(url) {
+        return true;
+    }
     if url.len() > MAX_ICON_URL || url.chars().any(char::is_control) {
         return false;
     }
@@ -191,13 +194,47 @@ fn bounded_raster(bytes: &[u8]) -> Option<image::RgbaImage> {
             image::RgbaImage::from_raw(icon.width as u32, icon.height as u32, icon.rgba)?
         }
     };
+    Some(fitted_to(raster, ICON_RASTER_SIDE))
+}
+
+fn fitted_to(raster: image::RgbaImage, side: u32) -> image::RgbaImage {
     let (width, height) = raster.dimensions();
-    if width <= ICON_RASTER_SIDE && height <= ICON_RASTER_SIDE {
-        return Some(raster);
+    if width <= side && height <= side {
+        return raster;
     }
-    let scale = ICON_RASTER_SIDE as f32 / width.max(height) as f32;
-    let fit = |extent: u32| ((extent as f32 * scale).round() as u32).clamp(1, ICON_RASTER_SIDE);
-    Some(downscaled(&raster, fit(width), fit(height)))
+    let scale = side as f32 / width.max(height) as f32;
+    let fit = |extent: u32| ((extent as f32 * scale).round() as u32).clamp(1, side);
+    downscaled(&raster, fit(width), fit(height))
+}
+
+pub const ARTWORK_SIDE: u32 = 512;
+
+pub fn artwork_image(image: &ardia_engine::PageImage) -> Option<Arc<Image>> {
+    let pixels = decode_rgba(image.width as usize, image.height as usize, &image.rgba)?;
+    let raster =
+        image::RgbaImage::from_raw(pixels.width as u32, pixels.height as u32, pixels.rgba)?;
+    let mut png = Cursor::new(Vec::new());
+    fitted_to(raster, ARTWORK_SIDE)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .ok()?;
+    Some(Arc::new(Image::from_bytes(
+        ImageFormat::Png,
+        png.into_inner(),
+    )))
+}
+
+pub fn artwork_from(icon: &ardia_engine::FetchedIcon) -> Option<Arc<Image>> {
+    match icon {
+        ardia_engine::FetchedIcon::Pixels(image) => artwork_image(image),
+        ardia_engine::FetchedIcon::Encoded(bytes) => {
+            let decoded = decode(bytes)?;
+            artwork_image(&ardia_engine::PageImage {
+                width: decoded.width as u32,
+                height: decoded.height as u32,
+                rgba: decoded.rgba,
+            })
+        }
+    }
 }
 
 pub fn downscaled(raster: &image::RgbaImage, width: u32, height: u32) -> image::RgbaImage {
@@ -278,11 +315,10 @@ pub fn prepare_fetched(icon: &ardia_engine::FetchedIcon) -> Option<IconEntry> {
 
 pub fn prepare_pixels(image: &ardia_engine::PageImage) -> Option<IconEntry> {
     let icon = decode_rgba(image.width as usize, image.height as usize, &image.rgba)?;
-    prepare_raster(image::RgbaImage::from_raw(
-        icon.width as u32,
-        icon.height as u32,
-        icon.rgba,
-    )?)
+    prepare_raster(fitted_to(
+        image::RgbaImage::from_raw(icon.width as u32, icon.height as u32, icon.rgba)?,
+        ICON_RASTER_SIDE,
+    ))
 }
 
 fn prepare_raster(raster: image::RgbaImage) -> Option<IconEntry> {
@@ -330,6 +366,7 @@ pub struct IconCache {
     fetching: usize,
     queued_fetches: VecDeque<crate::counted::Counted<(String, String)>>,
     pages: HashMap<String, String>,
+    live: HashMap<String, ardia_engine::EngineTabId>,
     inked: HashMap<(String, [u8; 4]), Arc<Image>>,
 }
 
@@ -406,14 +443,26 @@ impl IconCache {
         self.pages.get(url).cloned().unwrap_or_default()
     }
 
+    pub fn note_live_tab(&mut self, url: &str, tab: ardia_engine::EngineTabId) {
+        if self.waiting.contains(url) {
+            self.live.insert(url.to_owned(), tab);
+        }
+    }
+
+    pub fn live_tab_of(&self, url: &str) -> Option<ardia_engine::EngineTabId> {
+        self.live.get(url).copied()
+    }
+
     pub fn abandon(&mut self, url: &str) {
         self.waiting.remove(url);
         self.pages.remove(url);
+        self.live.remove(url);
     }
 
     pub fn settle(&mut self, url: &str, entry: Option<IconEntry>, now: Instant) {
         self.waiting.remove(url);
         self.pages.remove(url);
+        self.live.remove(url);
         match entry {
             Some(entry) => {
                 self.failed.remove(url);
@@ -764,13 +813,18 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn data_urls_decode_without_a_fetch() {
+    fn page_data_urls_go_out_of_process_like_remote_icons() {
         let flat = png(4, 4, |_, _| [0, 200, 0, 255]);
         let url = data_url(&flat);
         assert_eq!(data_url_bytes(&url).as_deref(), Some(flat.as_slice()));
         assert_eq!(data_url_bytes("data:image/png,plain"), None);
         assert_eq!(data_url_bytes("https://x/favicon.ico"), None);
-        assert!(is_remote("https://x/favicon.ico") && !is_remote(&url));
+        assert!(is_remote("https://x/favicon.ico") && is_remote(&url));
+        assert!(!is_remote("data:image/svg+xml,<svg/>"));
+        assert!(!is_remote(&format!(
+            "data:image/png;base64,{}",
+            "A".repeat(ardia_ui::primitives::favicon::MAX_INLINE_PAGE_ICON)
+        )));
         assert!(is_remote("HTTP://x/a.png"));
         assert!(!is_remote("chrome://favicon/x") && !is_remote("file:///etc/passwd"));
         assert!(!is_remote(&format!(

@@ -119,6 +119,9 @@ pub trait BrowserEngine {
         page: &str,
         max_pixels: u32,
     ) -> Reply<Option<FetchedIcon>>;
+    fn decodes_page_images(&self) -> bool {
+        false
+    }
     fn download_image(
         &self,
         _tab: EngineTabId,

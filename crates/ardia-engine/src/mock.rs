@@ -1397,6 +1397,10 @@ impl BrowserEngine for MockBrowserEngine {
         Reply::ok(Some(FetchedIcon::Encoded(icon)))
     }
 
+    fn decodes_page_images(&self) -> bool {
+        true
+    }
+
     fn download_image(
         &self,
         tab: EngineTabId,

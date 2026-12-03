@@ -376,8 +376,8 @@ fn payload(completion: Completion) -> EngineResult<Value> {
     completion.into_json()
 }
 
-fn pixels(completion: Completion, max_pixels: u32) -> EngineResult<Option<PageImage>> {
-    let bytes = completion.bytes.clone();
+fn pixels(mut completion: Completion, max_pixels: u32) -> EngineResult<Option<PageImage>> {
+    let bytes = completion.bytes.take();
     let reply = payload(completion)?;
     PageImage::from_reply(
         field(&reply, "bytes")?,
@@ -1121,6 +1121,10 @@ impl BrowserEngine for MacEngine {
             &json!({ "op": "fetchIcon", "url": url, "page": page, "maxPixels": max_pixels }),
             move |completion| Ok(pixels(completion, max_pixels)?.map(FetchedIcon::Pixels)),
         )
+    }
+
+    fn decodes_page_images(&self) -> bool {
+        true
     }
 
     fn download_image(

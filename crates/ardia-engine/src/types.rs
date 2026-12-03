@@ -616,6 +616,8 @@ pub struct PageImage {
 }
 
 impl PageImage {
+    pub const MOST_PIXELS: u32 = 4096;
+
     pub fn from_reply(
         found: bool,
         width: i64,
@@ -626,10 +628,11 @@ impl PageImage {
         if !found {
             return Ok(None);
         }
+        let limit = max_pixels.min(Self::MOST_PIXELS);
         let side = |value: i64| {
             u32::try_from(value)
                 .ok()
-                .filter(|side| *side > 0 && *side <= max_pixels)
+                .filter(|side| *side > 0 && *side <= limit)
         };
         let (Some(width), Some(height)) = (side(width), side(height)) else {
             return Err(format!(
@@ -637,7 +640,10 @@ impl PageImage {
             ));
         };
         let rgba = bytes.unwrap_or_default();
-        if rgba.len() != width as usize * height as usize * 4 {
+        let wanted = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|area| area.checked_mul(4));
+        if wanted != Some(rgba.len()) {
             return Err(format!("{} bytes for a {width}x{height} image", rgba.len()));
         }
         Ok(Some(Self {
@@ -1279,5 +1285,19 @@ mod page_image_tests {
         assert!(PageImage::from_reply(true, 65, 1, Some(vec![0; 260]), 64).is_err());
         assert!(PageImage::from_reply(true, 0, 1, Some(Vec::new()), 64).is_err());
         assert!(PageImage::from_reply(true, -1, 1, Some(Vec::new()), 64).is_err());
+        assert!(
+            PageImage::from_reply(true, 4097, 1, Some(vec![0; 4097 * 4]), u32::MAX).is_err(),
+            "the side limit holds whatever the caller asks for"
+        );
+        assert!(
+            PageImage::from_reply(
+                true,
+                i64::from(u32::MAX),
+                i64::from(u32::MAX),
+                None,
+                u32::MAX
+            )
+            .is_err()
+        );
     }
 }

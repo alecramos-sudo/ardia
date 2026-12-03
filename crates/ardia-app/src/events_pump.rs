@@ -2299,10 +2299,6 @@ impl AppCoordinator {
             .lock()
             .icon_urls
             .insert(state_tab.clone(), url.clone());
-        if let Some(bytes) = favicons::data_url_bytes(&url) {
-            self.set_icon_theme(&state_tab, Some(favicons::theme_for_bytes(&bytes)));
-            return;
-        }
         if !favicons::is_remote(&url) {
             self.set_icon_theme(&state_tab, Some(ardia_theme::IconTheme::Default));
             return;
@@ -2316,8 +2312,9 @@ impl AppCoordinator {
             .snapshot()
             .tab(state_tab.as_str())
             .map(|listed| (listed.profile_id.clone(), listed.url.clone()));
+        let live = self.engine_tab(&state_tab);
         let request = match listed {
-            Some((profile, page)) => self.request_icon(&profile, &url, &page),
+            Some((profile, page)) => self.request_icon_from(&profile, &url, &page, live),
             None => favicons::IconRequest::FailedRecently,
         };
         if request == favicons::IconRequest::FailedRecently {
