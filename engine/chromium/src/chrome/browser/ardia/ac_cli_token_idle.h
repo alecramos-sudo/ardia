@@ -22,22 +22,31 @@ class ControlTokenLife {
   explicit ControlTokenLife(double idle_seconds)
       : idle_seconds_(idle_seconds) {}
 
-  void Issue(std::string token, double now) {
+  void Issue(std::string token) {
     Clear();
     live_ = true;
     current_ = std::move(token);
-    idle_since_ = now;
   }
 
   void Clear() {
     live_ = false;
+    ticking_ = false;
     connections_ = 0;
     current_.clear();
     retiring_.clear();
     republish_delay_ = 0;
   }
 
+  void StartClock(double now) {
+    now = Seen(now);
+    if (live_ && !ticking_) {
+      ticking_ = true;
+      idle_since_ = now;
+    }
+  }
+
   void Connections(size_t count, double now) {
+    now = Seen(now);
     if (count == 0 && connections_ != 0) {
       idle_since_ = now;
     }
@@ -45,21 +54,23 @@ class ControlTokenLife {
   }
 
   std::optional<double> RotateAt() const {
-    if (!live_ || connections_ != 0) {
+    if (!live_ || !ticking_ || connections_ != 0) {
       return std::nullopt;
     }
     return idle_since_ + idle_seconds_;
   }
 
-  bool Due(double now) const {
+  bool Due(double now) {
+    now = Seen(now);
     const std::optional<double> at = RotateAt();
-    return at && (now >= *at || now < idle_since_);
+    return at && now >= *at;
   }
 
   void Rotate(std::string fresh, double now) {
+    now = Seen(now);
     const double retire_until =
         std::min(now, idle_since_ + idle_seconds_) + kRetiringTokenGraceSeconds;
-    if (now <= retire_until && now >= idle_since_) {
+    if (now <= retire_until) {
       retiring_ = std::move(current_);
       retiring_until_ = retire_until;
     } else {
@@ -69,13 +80,16 @@ class ControlTokenLife {
     idle_since_ = now;
   }
 
-  bool Accepts(std::string_view token, double now) const {
+  bool Accepts(std::string_view token, double now) {
+    now = Seen(now);
+    if (!retiring_.empty() && now > retiring_until_) {
+      retiring_.clear();
+    }
     if (!live_ || token.empty()) {
       return false;
     }
     return SameToken(token, current_) ||
-           (!retiring_.empty() && now <= retiring_until_ &&
-            SameToken(token, retiring_));
+           (!retiring_.empty() && SameToken(token, retiring_));
   }
 
   std::optional<double> Published(std::string_view token, bool written) {
@@ -108,8 +122,15 @@ class ControlTokenLife {
     return differ == 0;
   }
 
+  double Seen(double now) {
+    latest_ = std::max(latest_, now);
+    return latest_;
+  }
+
   double idle_seconds_;
   bool live_ = false;
+  bool ticking_ = false;
+  double latest_ = 0;
   size_t connections_ = 0;
   double idle_since_ = 0;
   std::string current_;

@@ -23,7 +23,8 @@ void Expect(bool ok, const char* what) {
 
 ControlTokenLife Issued(double at) {
   ControlTokenLife life(kIdle);
-  life.Issue("first-token-0123456789", at);
+  life.Issue("first-token-0123456789");
+  life.StartClock(at);
   return life;
 }
 
@@ -45,10 +46,10 @@ void AConnectedClientHoldsTheToken() {
   ControlTokenLife life = Issued(0);
   life.Connections(1, 10);
   Expect(!life.RotateAt(), "no rotation is scheduled while a client is connected");
-  Expect(!life.Due(10 * kIdle), "a connected client keeps the token for hours");
-  life.Connections(2, 20);
-  life.Connections(1, 30);
-  Expect(!life.Due(10 * kIdle), "one of two clients leaving keeps the token");
+  Expect(!life.Due(4000), "a connected client keeps the token past the idle time");
+  life.Connections(2, 4100);
+  life.Connections(1, 4200);
+  Expect(!life.Due(4500), "one of two clients leaving keeps the token");
   life.Connections(0, 5000);
   Expect(!life.Due(5000 + kIdle - 1), "time spent connected doesn't count toward the idle time");
   Expect(life.Due(5000 + kIdle), "the idle time after the last disconnect is due");
@@ -65,13 +66,15 @@ void TheOldTokenWorksUntilTheNewFileIsWritten() {
   life.Rotate("second-token-0123456789", kIdle);
   Expect(life.Accepts("second-token-0123456789", kIdle), "the new token works at once");
   Expect(life.Accepts("first-token-0123456789", kIdle + 1), "the old token still works while the file is being written");
-  Expect(!life.Accepts("first-token-0123456789", kIdle + kGrace + 0.001), "the old token ends after the grace even if the write never answers");
   Expect(!life.Published("first-token-0123456789", true), "a write of an older token changes nothing");
   Expect(life.Accepts("first-token-0123456789", kIdle + 1), "an older write doesn't end the new token's grace");
   Expect(!life.Published("second-token-0123456789", true), "a written file needs no retry");
   Expect(!life.Accepts("first-token-0123456789", kIdle + 1), "the old token ends once the new file is written");
   Expect(life.Accepts("second-token-0123456789", kIdle + 1), "the new token keeps working");
   Expect(!life.Due(2 * kIdle - 1) && life.Due(2 * kIdle), "the new token is due one idle time after it was made");
+  ControlTokenLife unanswered = Issued(0);
+  unanswered.Rotate("second-token-0123456789", kIdle);
+  Expect(!unanswered.Accepts("first-token-0123456789", kIdle + kGrace + 0.001), "the old token ends after the grace even if the write never answers");
 }
 
 void AFailedWriteEndsTheOldTokenAndRetriesWithBackoff() {
@@ -98,11 +101,36 @@ void ASleepPastTheDeadlineGivesTheOldTokenNoGrace() {
   Expect(life.Accepts("second-token-0123456789", woke), "the new token works");
 }
 
-void AClockThatGoesBackMakesTheTokenDue() {
-  ControlTokenLife life = Issued(1000);
-  Expect(life.Due(10), "a reading before the token was made rotates it");
-  life.Rotate("second-token-0123456789", 10);
-  Expect(!life.Accepts("first-token-0123456789", 10), "the old token gets no grace when the clock went back");
+void ASmallBackwardCorrectionDoesNotExtendTheToken() {
+  ControlTokenLife life = Issued(0);
+  Expect(life.Due(kIdle + 5), "the token is due");
+  Expect(life.Due(kIdle - 30), "a clock read 35 s earlier afterwards still finds it due");
+  Expect(!life.Accepts("nothing-like-it-0123456", kIdle - 30), "nothing else is accepted");
+  ControlTokenLife early = Issued(0);
+  Expect(!early.Due(kIdle - 1), "not due just before the deadline");
+  Expect(!early.Due(kIdle - 60), "a correction backwards keeps it not due");
+  Expect(early.Due(kIdle), "and it is due at the deadline, not 60 s later");
+}
+
+void AnEndedOldTokenNeverComesBack() {
+  ControlTokenLife life = Issued(0);
+  life.Rotate("second-token-0123456789", kIdle);
+  Expect(life.Accepts("first-token-0123456789", kIdle + 5), "the old token works during its grace");
+  Expect(!life.Accepts("first-token-0123456789", kIdle + kGrace + 1), "the old token ends after its grace");
+  Expect(!life.Accepts("first-token-0123456789", kIdle + 5), "a clock moved back into the grace doesn't revive it");
+  Expect(life.Accepts("second-token-0123456789", kIdle + 5), "the new token keeps working");
+}
+
+void TheClockStartsWhenTheFirstFileIsWritten() {
+  ControlTokenLife life(kIdle);
+  life.Issue("first-token-0123456789");
+  Expect(!life.RotateAt(), "no rotation is scheduled before the first file is written");
+  Expect(!life.Due(10 * kIdle), "a first write slower than the idle time doesn't make the token due");
+  Expect(life.Accepts("first-token-0123456789", 10 * kIdle), "the token being published is accepted");
+  life.StartClock(10 * kIdle);
+  Expect(!life.Due(11 * kIdle - 1) && life.Due(11 * kIdle), "the idle time counts from the first written file");
+  life.StartClock(10.5 * kIdle);
+  Expect(life.Due(11 * kIdle), "a later write doesn't restart the clock");
 }
 
 void AStoppedServerAcceptsAndSchedulesNothing() {
@@ -110,10 +138,11 @@ void AStoppedServerAcceptsAndSchedulesNothing() {
   life.Connections(1, 1);
   life.Clear();
   Expect(!life.RotateAt(), "a stopped server schedules no rotation");
-  Expect(!life.Due(1e9), "a stopped server is never due");
+  Expect(!life.Due(1500), "a stopped server is never due");
   Expect(!life.Accepts("first-token-0123456789", 1), "a stopped server accepts no token");
   Expect(!life.Published("first-token-0123456789", false), "a write that lands after a stop asks for no retry");
-  life.Issue("again-token-0123456789", 2000);
+  life.Issue("again-token-0123456789");
+  life.StartClock(2000);
   Expect(life.RotateAt() == std::optional<double>(2000 + kIdle), "a restarted server starts with no clients");
 }
 
@@ -135,7 +164,9 @@ int main() {
   TheOldTokenWorksUntilTheNewFileIsWritten();
   AFailedWriteEndsTheOldTokenAndRetriesWithBackoff();
   ASleepPastTheDeadlineGivesTheOldTokenNoGrace();
-  AClockThatGoesBackMakesTheTokenDue();
+  ASmallBackwardCorrectionDoesNotExtendTheToken();
+  AnEndedOldTokenNeverComesBack();
+  TheClockStartsWhenTheFirstFileIsWritten();
   AStoppedServerAcceptsAndSchedulesNothing();
   TokensMustMatchExactly();
   if (failures) {

@@ -2,6 +2,16 @@
 
 #include "chrome/browser/ardia/ac_cli_token_rotation.h"
 
+#include "build/build_config.h"
+
+#if BUILDFLAG(IS_APPLE)
+#include <mach/mach_time.h>
+#elif BUILDFLAG(IS_WIN)
+#include <windows.h>
+#else
+#include <time.h>
+#endif
+
 #include <algorithm>
 #include <optional>
 #include <string>
@@ -25,8 +35,22 @@ double IdleTokenSeconds() {
              : kControlTokenIdleSeconds;
 }
 
-double WallSeconds() {
-  return base::Time::Now().InSecondsFSinceUnixEpoch();
+double SecondsCountingSleep() {
+#if BUILDFLAG(IS_APPLE)
+  static const mach_timebase_info_data_t timebase = [] {
+    mach_timebase_info_data_t info;
+    mach_timebase_info(&info);
+    return info;
+  }();
+  return static_cast<double>(mach_continuous_time()) * timebase.numer /
+         timebase.denom / 1e9;
+#elif BUILDFLAG(IS_WIN)
+  return static_cast<double>(GetTickCount64()) / 1e3;
+#else
+  struct timespec now;
+  clock_gettime(CLOCK_BOOTTIME, &now);
+  return static_cast<double>(now.tv_sec) + now.tv_nsec / 1e9;
+#endif
 }
 
 }
@@ -37,9 +61,9 @@ ControlToken::ControlToken(base::RepeatingClosure publish)
 ControlToken::~ControlToken() = default;
 
 void ControlToken::Issue() {
+  idle_timer_.Stop();
   republish_timer_.Stop();
-  life_.Issue(NewControlToken(), WallSeconds());
-  Arm();
+  life_.Issue(NewControlToken());
 }
 
 void ControlToken::Clear() {
@@ -49,12 +73,12 @@ void ControlToken::Clear() {
 }
 
 void ControlToken::Connections(size_t count) {
-  life_.Connections(count, WallSeconds());
+  life_.Connections(count, SecondsCountingSleep());
   Arm();
 }
 
 void ControlToken::ExpireIfDue() {
-  const double now = WallSeconds();
+  const double now = SecondsCountingSleep();
   if (!life_.Due(now)) {
     return Arm();
   }
@@ -65,14 +89,18 @@ void ControlToken::ExpireIfDue() {
 }
 
 void ControlToken::Published(std::string_view token, bool written) {
+  if (written) {
+    life_.StartClock(SecondsCountingSleep());
+    Arm();
+  }
   const std::optional<double> retry = life_.Published(token, written);
   if (retry) {
     republish_timer_.Start(FROM_HERE, base::Seconds(*retry), publish_);
   }
 }
 
-bool ControlToken::Accepts(std::string_view token) const {
-  return life_.Accepts(token, WallSeconds());
+bool ControlToken::Accepts(std::string_view token) {
+  return life_.Accepts(token, SecondsCountingSleep());
 }
 
 void ControlToken::Arm() {
@@ -82,7 +110,7 @@ void ControlToken::Arm() {
     return;
   }
   idle_timer_.Start(
-      FROM_HERE, std::max(base::Seconds(*at - WallSeconds()), base::TimeDelta()),
+      FROM_HERE, std::max(base::Seconds(*at - SecondsCountingSleep()), base::TimeDelta()),
       base::BindOnce(&ControlToken::ExpireIfDue, base::Unretained(this)));
 }
 

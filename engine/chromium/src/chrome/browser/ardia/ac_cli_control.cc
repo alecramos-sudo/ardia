@@ -235,7 +235,7 @@ class ControlServer {
 
   std::optional<TokenGrants::Match> MatchFor(
       const content::DevToolsSocketFactory* factory,
-      std::string_view token) const {
+      std::string_view token) {
     if (!factory || factory != factory_ || state_ != State::kRunning ||
         token.empty()) {
       return std::nullopt;

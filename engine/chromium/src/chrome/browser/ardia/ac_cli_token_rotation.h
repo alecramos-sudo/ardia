@@ -25,7 +25,7 @@ class ControlToken {
   void Connections(size_t count);
   void ExpireIfDue();
   void Published(std::string_view token, bool written);
-  bool Accepts(std::string_view token) const;
+  bool Accepts(std::string_view token);
   const std::string& current() const { return life_.current(); }
 
  private:
