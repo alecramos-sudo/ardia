@@ -195,7 +195,7 @@ impl GrantKeeper {
     }
 }
 
-type GrantJob = Box<dyn FnOnce(&mut GrantKeeper) + Send>;
+type GrantWork = Box<dyn FnOnce(&mut GrantKeeper) + Send>;
 
 #[derive(Default)]
 struct Book {
@@ -210,7 +210,7 @@ struct Book {
 pub struct GuardedSettings {
     launch: Option<Launch>,
     book: Mutex<Book>,
-    worker: Option<mpsc::Sender<GrantJob>>,
+    worker: Option<mpsc::Sender<crate::counted::Counted<GrantWork>>>,
 }
 
 impl GuardedSettings {
@@ -235,11 +235,11 @@ impl GuardedSettings {
         self.book.lock().choices[key.slot()]
     }
 
-    fn send(&self, job: GrantJob) {
+    fn send(&self, job: GrantWork) {
         let reached = self
             .worker
             .as_ref()
-            .is_some_and(|sender| sender.send(job).is_ok());
+            .is_some_and(|sender| sender.send(crate::counted::Counted::new(job)).is_ok());
         if !reached {
             log::warn!("[settings] the record of control settings chosen in Ardia isn't reachable");
         }
@@ -309,18 +309,17 @@ impl GuardedSettings {
     }
 }
 
-fn start_worker(launch: &Launch) -> Option<mpsc::Sender<GrantJob>> {
+fn start_worker(launch: &Launch) -> Option<mpsc::Sender<crate::counted::Counted<GrantWork>>> {
     let secrets = launch.secrets();
-    let (sender, jobs) = mpsc::channel::<GrantJob>();
-    let started = std::thread::Builder::new()
-        .name("ardia-setting-grants".into())
-        .spawn(move || {
+    let (sender, jobs) = mpsc::channel::<crate::counted::Counted<GrantWork>>();
+    let started =
+        crate::counted::thread_under("ardia-setting-grants", crate::counted::token(), move || {
             let mut keeper = GrantKeeper {
                 secrets,
                 known: None,
             };
             for job in jobs {
-                job(&mut keeper);
+                job.run(|job| job(&mut keeper));
             }
         });
     match started {

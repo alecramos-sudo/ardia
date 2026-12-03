@@ -273,6 +273,7 @@ const REVIEWED_QUEUES: &[(&str, &str)] = &[
     ("coordinator.rs page_icon_queue", "no-telemetry"),
     ("coordinator.rs pending_restores", "data"),
     ("download_hooks.rs order", "data"),
+    ("guarded_settings.rs held", "data"),
     ("download_mover.rs record_order", "data"),
     ("events_pump.rs outer", "data"),
     ("favicons.rs order", "data"),
