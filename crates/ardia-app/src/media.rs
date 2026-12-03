@@ -109,7 +109,11 @@ impl ArtworkBook {
         image: Option<Arc<gpui::Image>>,
         now: std::time::Instant,
     ) -> (bool, Option<ArtworkLookup>) {
-        let Some(slot) = self.tabs.get_mut(tab) else {
+        let Some(slot) = self
+            .tabs
+            .get_mut(tab)
+            .filter(|slot| slot.in_flight == Some(generation))
+        else {
             return (false, None);
         };
         slot.in_flight = None;
@@ -966,6 +970,27 @@ mod artwork_tests {
         );
         assert!(book.want(&tab, "https://a/1.png", now).0.is_none());
         assert!(book.want(&tab, "https://a/1.png", now).1.is_none());
+    }
+
+    #[test]
+    fn a_reply_from_before_a_discard_never_doubles_the_lookup_after_the_wake() {
+        let tab = TabId::new("t");
+        let now = Instant::now();
+        let mut book = ArtworkBook::default();
+        let before = book.want(&tab, "https://a/1.png", now).1.unwrap();
+        book.forget(&tab);
+        let after = book.want(&tab, "https://a/1.png", now).1.unwrap();
+        assert_eq!(
+            book.done(&tab, before.generation, Some(image()), now),
+            (false, None),
+            "the old document's reply neither lands nor starts another lookup"
+        );
+        assert!(book.want(&tab, "https://a/1.png", now).1.is_none());
+        assert_eq!(
+            book.done(&tab, after.generation, Some(image()), now),
+            (true, None)
+        );
+        assert!(book.want(&tab, "https://a/1.png", now).0.is_some());
     }
 
     #[test]
