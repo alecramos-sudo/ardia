@@ -160,6 +160,10 @@ git history.
   8 and 16 MB a second (`ac_page_message_budget.h`); the page script's busiest real use measured 12 a second per tab, and
   its continuous posts follow input, which Blink delivers at most once per frame. A tab whose posts get dropped is
   counted as `usage_counts.page_message_throttles`, at most once a second.
+  A frame's `displayMedia` requests are capped in the browser at four at once, then one a second, and a refused one
+  is answered so the page's promise settles. That cap and the budgets are the guarantee: the page script's own check
+  (the same bucket, at most eight outstanding) runs in the page's main world, so it only saves honest pages a round
+  trip and must never leave a promise or request behind (`page_script_display_tests.rs`).
 - **CEF-era code** (removed in 6bdf66ce): `git show 6bdf66ce^:packages/cef/ios/<file>`. Comments citing
   `packages/cef/…` mean: `ACBrowserView.mm`, `ACClient.mm` → `ArdiaWebView*.mm`; `ACChromeWindow.mm`,
   `ACPopupWindow.mm` → `ArdiaWindowController.mm`, `ArdiaPopupWindow.mm`; `ACActivation`, `ACTabStrip`, `ACPictureInPicture`,
