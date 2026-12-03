@@ -1072,6 +1072,7 @@ async fn configure(
             return false;
         }
         if let Some(state) = book.profiles.get_mut(profile) {
+            state.block_all = false;
             state.navigation_header = session_rules == expected;
             state.shopify = shopify_statuses(&plan.entries, &signed, &plan.not_sent);
         }
