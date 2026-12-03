@@ -2311,13 +2311,13 @@ impl AppCoordinator {
             self.set_icon_theme(&state_tab, Some(theme));
             return;
         }
-        let profile = self
+        let listed = self
             .store
             .snapshot()
             .tab(state_tab.as_str())
-            .map(|listed| listed.profile_id.clone());
-        let request = match profile {
-            Some(profile) => self.request_icon(&profile, &url),
+            .map(|listed| (listed.profile_id.clone(), listed.url.clone()));
+        let request = match listed {
+            Some((profile, page)) => self.request_icon(&profile, &url, &page),
             None => favicons::IconRequest::FailedRecently,
         };
         if request == favicons::IconRequest::FailedRecently {

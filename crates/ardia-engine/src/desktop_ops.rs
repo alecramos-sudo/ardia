@@ -363,7 +363,7 @@ impl<T: DesktopTransport> DesktopEngine<T> {
         profile: EngineProfileId,
         url: &str,
         max_bytes: usize,
-    ) -> Reply<Option<Vec<u8>>> {
+    ) -> Reply<Option<FetchedIcon>> {
         let mut payload = op("fetchIcon");
         payload["url"] = json!(url);
         payload["maxBytes"] = json!(max_bytes);
@@ -384,7 +384,7 @@ impl<T: DesktopTransport> DesktopEngine<T> {
                         bytes.len()
                     )));
                 }
-                Ok(Some(bytes))
+                Ok(Some(FetchedIcon::Encoded(bytes)))
             },
         )
     }
@@ -1210,14 +1210,14 @@ mod tests {
         );
         assert_eq!(
             s.engine
-                .fetch_icon(s.profile, "https://a.test/i.png", 8)
+                .fetch_icon_op(s.profile, "https://a.test/i.png", 8)
                 .block()
                 .unwrap(),
-            Some(vec![1, 2, 3])
+            Some(FetchedIcon::Encoded(vec![1, 2, 3]))
         );
         assert!(
             s.engine
-                .fetch_icon(s.profile, "https://a.test/i.png", 2)
+                .fetch_icon_op(s.profile, "https://a.test/i.png", 2)
                 .block()
                 .is_err(),
             "an icon over the limit is refused"

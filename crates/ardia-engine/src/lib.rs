@@ -116,8 +116,27 @@ pub trait BrowserEngine {
         &self,
         profile: EngineProfileId,
         url: &str,
-        max_bytes: usize,
-    ) -> Reply<Option<Vec<u8>>>;
+        page: &str,
+        max_pixels: u32,
+    ) -> Reply<Option<FetchedIcon>>;
+    fn download_image(
+        &self,
+        _tab: EngineTabId,
+        _frame: &str,
+        _url: &str,
+        _favicon: bool,
+        _max_pixels: u32,
+    ) -> Reply<Option<PageImage>> {
+        Reply::ok(None)
+    }
+    fn download_artwork(
+        &self,
+        _tab: EngineTabId,
+        _url: &str,
+        _max_pixels: u32,
+    ) -> Reply<Option<PageImage>> {
+        Reply::ok(None)
+    }
     fn clear_browsing_data(
         &self,
         profile: EngineProfileId,

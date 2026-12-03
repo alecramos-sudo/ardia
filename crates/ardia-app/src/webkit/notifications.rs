@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
-use ardia_engine::{PermissionRequest, PermissionResult};
+use ardia_engine::{FetchedIcon, PermissionRequest, PermissionResult};
 use ardia_state::windows::WindowKind;
 use ardia_state::{Action, TabId};
 use serde_json::{Value, json};
@@ -99,6 +99,7 @@ pub struct WorkerNote {
 #[derive(Clone, Debug, PartialEq)]
 pub struct WebNote {
     pub wire: String,
+    pub frame: String,
     pub title: String,
     pub body: String,
     pub icon: Option<String>,
@@ -591,8 +592,29 @@ pub fn is_remote_icon(icon: &str) -> bool {
     icon.starts_with("https://") || icon.starts_with("http://")
 }
 
+enum IconFetch {
+    InFrame(ardia_engine::Reply<Option<ardia_engine::PageImage>>),
+    ForPage(ardia_engine::Reply<Option<FetchedIcon>>),
+}
+
 pub fn icon_png(bytes: &[u8]) -> Option<Vec<u8>> {
-    let source = ardia_ui::primitives::web_image::thumbnail(bytes, ICON_SIDE)?;
+    icon_png_from(ardia_ui::primitives::web_image::thumbnail(
+        bytes, ICON_SIDE,
+    )?)
+}
+
+pub fn fetched_icon_png(icon: &FetchedIcon) -> Option<Vec<u8>> {
+    match icon {
+        FetchedIcon::Encoded(bytes) => icon_png(bytes),
+        FetchedIcon::Pixels(image) => icon_png_from(image::RgbaImage::from_raw(
+            image.width,
+            image.height,
+            image.rgba.clone(),
+        )?),
+    }
+}
+
+fn icon_png_from(source: image::RgbaImage) -> Option<Vec<u8>> {
     let (width, height) = source.dimensions();
     let longest = width.max(height);
     if longest == 0 {
@@ -703,11 +725,14 @@ pub struct SentWeb {
     pub icon_failure: Option<&'static str>,
 }
 
-pub fn fetched_icon_failure(bytes: Option<&[u8]>) -> Option<&'static str> {
-    match bytes {
+pub fn fetched_icon_failure(icon: Option<&FetchedIcon>) -> Option<&'static str> {
+    match icon {
         None => Some("download_failed"),
-        Some([]) => Some("empty"),
-        Some(bytes) if bytes.len() > MAX_FETCHED_ICON_BYTES => Some("too_large"),
+        Some(FetchedIcon::Encoded(bytes)) if bytes.is_empty() => Some("empty"),
+        Some(FetchedIcon::Encoded(bytes)) if bytes.len() > MAX_FETCHED_ICON_BYTES => {
+            Some("too_large")
+        }
+        Some(FetchedIcon::Pixels(image)) if image.rgba.is_empty() => Some("empty"),
         Some(_) => None,
     }
 }
@@ -837,6 +862,7 @@ pub fn worker_notification(
                 &tab,
                 WebNote {
                     wire,
+                    frame: String::new(),
                     title: note.title,
                     body: note.body,
                     icon: None,
@@ -1057,6 +1083,7 @@ impl AppCoordinator {
                         &tab,
                         WebNote {
                             wire,
+                            frame: String::new(),
                             title: text(&data, "title"),
                             body: text(&data, "body"),
                             icon,
@@ -1291,31 +1318,45 @@ impl AppCoordinator {
         let fetched_done = Arc::clone(&done);
         let fetched_rich = rich.clone();
         let fetched_me = me.clone();
-        let fetch = if is_remote_icon(&icon) {
-            match (self.engine(), self.engine_profile(&listed.profile_id)) {
-                (Some(engine), Some(profile)) => {
-                    Some(engine.fetch_icon(profile, &icon, MAX_FETCHED_ICON_BYTES))
+        let fetch =
+            if is_remote_icon(&icon) {
+                match (
+                    self.engine(),
+                    self.engine_tab(tab),
+                    self.engine_profile(&listed.profile_id),
+                ) {
+                    (Some(engine), Some(engine_tab), _) => Some(IconFetch::InFrame(
+                        engine.download_image(engine_tab, &note.frame, &icon, false, ICON_SIDE),
+                    )),
+                    (Some(engine), None, Some(profile)) => Some(IconFetch::ForPage(
+                        engine.fetch_icon(profile, &icon, &listed.url, ICON_SIDE),
+                    )),
+                    _ => {
+                        self.post_web(
+                            &rich,
+                            TempIcon::new(None),
+                            SentWeb {
+                                icon_failure: Some("download_failed"),
+                                ..sent
+                            },
+                            consent,
+                        );
+                        return;
+                    }
                 }
-                _ => {
-                    self.post_web(
-                        &rich,
-                        TempIcon::new(None),
-                        SentWeb {
-                            icon_failure: Some("download_failed"),
-                            ..sent
-                        },
-                        consent,
-                    );
-                    return;
-                }
-            }
-        } else {
-            None
-        };
-        let (bytes_sent, bytes_arrived) = std::sync::mpsc::channel::<Option<Vec<u8>>>();
-        if let Some(reply) = fetch {
+            } else {
+                None
+            };
+        let (bytes_sent, bytes_arrived) = std::sync::mpsc::channel::<Option<FetchedIcon>>();
+        if let Some(fetch) = fetch {
             self.spawn(async move {
-                let _ = bytes_sent.send(reply.await.ok().flatten());
+                let icon = match fetch {
+                    IconFetch::InFrame(reply) => {
+                        reply.await.ok().flatten().map(FetchedIcon::Pixels)
+                    }
+                    IconFetch::ForPage(reply) => reply.await.ok().flatten(),
+                };
+                let _ = bytes_sent.send(icon);
             });
         } else {
             drop(bytes_sent);
@@ -1328,10 +1369,10 @@ impl AppCoordinator {
             .spawn(move || {
                 let _counting = carried.enter();
                 let (file, failure) = if is_remote_icon(&icon) {
-                    let bytes = bytes_arrived.recv_timeout(ICON_TIMEOUT).ok().flatten();
-                    let failure = fetched_icon_failure(bytes.as_deref());
+                    let icon = bytes_arrived.recv_timeout(ICON_TIMEOUT).ok().flatten();
+                    let failure = fetched_icon_failure(icon.as_ref());
                     let png = if failure.is_none() {
-                        bytes.as_deref().and_then(icon_png)
+                        icon.as_ref().and_then(fetched_icon_png)
                     } else {
                         None
                     };
@@ -1997,6 +2038,7 @@ mod tests {
                 &tab,
                 WebNote {
                     wire: format!("wk-shim-{n}"),
+                    frame: String::new(),
                     title: "Hi".into(),
                     body: "there".into(),
                     icon: None,
@@ -2032,8 +2074,21 @@ mod tests {
     #[test]
     fn icon_failures_are_named_like_the_old_shims() {
         assert_eq!(fetched_icon_failure(None), Some("download_failed"));
-        assert_eq!(fetched_icon_failure(Some(&[])), Some("empty"));
-        assert_eq!(fetched_icon_failure(Some(&[1, 2])), None);
+        assert_eq!(
+            fetched_icon_failure(Some(&FetchedIcon::Encoded(Vec::new()))),
+            Some("empty")
+        );
+        assert_eq!(
+            fetched_icon_failure(Some(&FetchedIcon::Encoded(vec![1, 2]))),
+            None
+        );
+        let pixels = FetchedIcon::Pixels(ardia_engine::PageImage {
+            width: 1,
+            height: 1,
+            rgba: vec![9, 9, 9, 255],
+        });
+        assert_eq!(fetched_icon_failure(Some(&pixels)), None);
+        assert!(fetched_icon_png(&pixels).is_some());
         assert_eq!(local_icon_failure("nonsense"), Some("invalid_url"));
     }
 

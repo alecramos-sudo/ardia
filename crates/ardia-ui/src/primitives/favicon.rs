@@ -81,6 +81,7 @@ pub enum Favicon {
     },
     Remote {
         url: SharedString,
+        page: SharedString,
         letter: Option<char>,
         site: Option<SiteIcon>,
     },
@@ -206,6 +207,7 @@ pub fn favicon_of(
             .unwrap_or(fallback),
         Some(remote) if is_remote_icon(remote) => Favicon::Remote {
             url: SharedString::from(remote.to_owned()),
+            page: SharedString::from(url.to_owned()),
             letter,
             site,
         },
@@ -371,7 +373,12 @@ pub fn is_remote_icon(url: &str) -> bool {
 
 pub fn resolve_favicon(favicon: Favicon, host: &dyn UiHost, profile: &ProfileId) -> Favicon {
     match favicon {
-        Favicon::Remote { url, letter, site } => match host.favicon_image(profile, &url) {
+        Favicon::Remote {
+            url,
+            page,
+            letter,
+            site,
+        } => match host.favicon_image(profile, &url, &page) {
             Some(image) => match host.favicon_inker(&url) {
                 Some(inker) => Favicon::Template { image, inker },
                 None => Favicon::Image(image),
@@ -594,6 +601,7 @@ mod tests {
             ),
             Favicon::Remote {
                 url: "https://abs.twimg.com/favicons/twitter.3.ico".into(),
+                page: "https://x.com".into(),
                 letter: Some('X'),
                 site: None,
             },

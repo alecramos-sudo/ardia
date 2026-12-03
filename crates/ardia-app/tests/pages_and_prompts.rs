@@ -385,6 +385,42 @@ fn open_file_print_and_save_go_through_the_engine() {
 }
 
 #[test]
+fn media_artwork_comes_from_the_tab_decoded_out_of_process() {
+    let h = Harness::new();
+    let window = h.window();
+    let tab = h.open(&window, "https://music.example/");
+    let artwork = "https://music.example/cover.png";
+    h.engine.set_page_image(
+        artwork,
+        ardia_engine::PageImage {
+            width: 2,
+            height: 2,
+            rgba: vec![200; 16],
+        },
+    );
+    assert!(h.app.artwork_image(&tab, artwork).is_none());
+    h.pump();
+    assert!(h.app.artwork_image(&tab, artwork).is_some());
+    let live = h.live(&tab);
+    assert_eq!(
+        h.engine.image_downloads(),
+        vec![(live, "artwork".to_owned(), artwork.to_owned(), false)],
+        "artwork is asked of the tab's media session, not fetched by the browser"
+    );
+    assert!(
+        h.engine
+            .icon_fetches()
+            .iter()
+            .all(|(_, url)| url != artwork),
+        "the no-tab icon fetch never sees artwork"
+    );
+    let missing = "https://music.example/missing.png";
+    assert!(h.app.artwork_image(&tab, missing).is_none());
+    h.pump();
+    assert!(h.app.artwork_image(&tab, missing).is_none());
+}
+
+#[test]
 fn remote_favicons_load_once_and_skip_private_windows() {
     let h = Harness::new();
     let window = h.window();
@@ -392,13 +428,21 @@ fn remote_favicons_load_once_and_skip_private_windows() {
     h.engine.set_icon(icon, png(16, 16, [220, 20, 20, 255]));
     let tab = h.open(&window, "https://site.example/");
     let profile = h.state().tab(tab.as_str()).unwrap().profile_id.clone();
-    assert!(h.app.favicon_image(&profile, icon).is_none());
+    assert!(
+        h.app
+            .favicon_image(&profile, icon, "https://site.example/")
+            .is_none()
+    );
     h.engine.emit(EngineEvent::FaviconChanged {
         tab: h.live(&tab),
         url: Some(icon.into()),
     });
     h.pump();
-    assert!(h.app.favicon_image(&profile, icon).is_some());
+    assert!(
+        h.app
+            .favicon_image(&profile, icon, "https://site.example/")
+            .is_some()
+    );
     assert!(matches!(
         h.app.icon_theme_for(tab),
         Some(IconTheme::Template { .. })
@@ -417,13 +461,24 @@ fn remote_favicons_load_once_and_skip_private_windows() {
             .count()
     };
     assert_eq!(fetched(icon), 1, "the icon is fetched once");
+    assert_eq!(
+        h.engine.icon_pages().first().map(String::as_str),
+        Some("https://site.example/"),
+        "the fetch carries the page that named the icon"
+    );
 
     let history_icon = "https://history.example/icon.png";
     h.engine.set_icon(history_icon, png(8, 8, [0, 0, 200, 255]));
-    assert!(h.app.favicon_image(&profile, history_icon).is_none());
+    assert!(
+        h.app
+            .favicon_image(&profile, history_icon, "https://history.example/")
+            .is_none()
+    );
     h.pump();
     assert!(
-        h.app.favicon_image(&profile, history_icon).is_some(),
+        h.app
+            .favicon_image(&profile, history_icon, "https://history.example/")
+            .is_some(),
         "a list row's icon arrives after a pump"
     );
 
@@ -451,7 +506,7 @@ fn remote_favicons_load_once_and_skip_private_windows() {
     h.pump();
     assert!(
         h.app
-            .favicon_image(&private.profile_id, secret_icon)
+            .favicon_image(&private.profile_id, secret_icon, "https://private.example/")
             .is_none()
     );
     h.pump();
@@ -463,9 +518,17 @@ fn remote_favicons_load_once_and_skip_private_windows() {
 
     let broken = "https://broken.example/x.ico";
     h.engine.set_icon(broken, b"<html>404</html>".to_vec());
-    assert!(h.app.favicon_image(&profile, broken).is_none());
+    assert!(
+        h.app
+            .favicon_image(&profile, broken, "https://broken.example/")
+            .is_none()
+    );
     h.pump();
-    assert!(h.app.favicon_image(&profile, broken).is_none());
+    assert!(
+        h.app
+            .favicon_image(&profile, broken, "https://broken.example/")
+            .is_none()
+    );
     h.pump();
     assert_eq!(
         fetched(broken),

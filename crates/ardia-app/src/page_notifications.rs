@@ -200,6 +200,7 @@ impl AppCoordinator {
                 &tab,
                 WebNote {
                     wire,
+                    frame: sender.frame.clone(),
                     title: note.title,
                     body: note.body,
                     icon: note.icon,

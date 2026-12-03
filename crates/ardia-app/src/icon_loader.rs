@@ -7,9 +7,12 @@ use gpui::Image;
 
 use crate::coordinator::AppCoordinator;
 use crate::favicons::{self, DiskJob, DiskResult, IconEntry, IconRequest};
+use ardia_engine::FetchedIcon;
+
+const ARTWORK_PIXELS: u32 = 512;
 
 impl AppCoordinator {
-    pub fn favicon_image(&self, profile: &ProfileId, url: &str) -> Option<Arc<Image>> {
+    pub fn favicon_image(&self, profile: &ProfileId, url: &str, page: &str) -> Option<Arc<Image>> {
         if !favicons::is_remote(url) {
             return None;
         }
@@ -22,11 +25,61 @@ impl AppCoordinator {
                 return None;
             }
         }
-        let (profile, url) = (profile.clone(), url.to_owned());
+        let (profile, url, page) = (profile.clone(), url.to_owned(), page.to_owned());
         self.post(move |coordinator| {
-            coordinator.request_icon(&profile, &url);
+            coordinator.request_icon(&profile, &url, &page);
         });
         None
+    }
+
+    pub fn artwork_image(&self, tab: &TabId, url: &str) -> Option<Arc<Image>> {
+        if !favicons::is_remote(url) {
+            return None;
+        }
+        {
+            let mut bridge = self.bridge.lock();
+            if let Some(entry) = bridge.icons.get(url) {
+                return Some(Arc::clone(&entry.image));
+            }
+            if bridge.icons.begin(url, Instant::now()) != IconRequest::Started {
+                return None;
+            }
+        }
+        let (tab, url) = (tab.clone(), url.to_owned());
+        self.post(move |coordinator| coordinator.fetch_artwork(&tab, &url));
+        None
+    }
+
+    fn fetch_artwork(&self, tab: &TabId, url: &str) {
+        let listed = self.store.snapshot().tab(tab.as_str()).cloned();
+        let (Some(engine), Some(listed)) = (self.engine(), listed) else {
+            return self.icon_settled(url, None);
+        };
+        if listed.profile_id.is_incognito() {
+            return self.icon_settled(url, None);
+        }
+        let me = self.weak();
+        let url = url.to_owned();
+        if let Some(engine_tab) = self.engine_tab(tab) {
+            let reply = engine.download_artwork(engine_tab, &url, ARTWORK_PIXELS);
+            self.spawn(async move {
+                let image = reply.await.ok().flatten();
+                if let Some(me) = me.upgrade() {
+                    me.icon_settled(&url, image.as_ref().and_then(favicons::prepare_pixels));
+                }
+            });
+            return;
+        }
+        let Some(profile) = self.engine_profile(&listed.profile_id) else {
+            return self.icon_settled(&url, None);
+        };
+        let reply = engine.fetch_icon(profile, &url, &listed.url, ARTWORK_PIXELS);
+        self.spawn(async move {
+            let icon = reply.await.ok().flatten();
+            if let Some(me) = me.upgrade() {
+                me.icon_settled(&url, icon.as_ref().and_then(favicons::prepare_fetched));
+            }
+        });
     }
 
     pub fn favicon_inker(&self, url: &str) -> Option<ardia_ui::primitives::favicon::FaviconInker> {
@@ -50,11 +103,18 @@ impl AppCoordinator {
         self.bridge.lock().icons.get(url).map(|entry| entry.theme)
     }
 
-    pub(crate) fn request_icon(&self, profile: &ProfileId, url: &str) -> IconRequest {
+    pub(crate) fn request_icon(&self, profile: &ProfileId, url: &str, page: &str) -> IconRequest {
         if profile.is_incognito() || !favicons::is_remote(url) {
             return IconRequest::FailedRecently;
         }
-        let request = self.bridge.lock().icons.begin(url, Instant::now());
+        let request = {
+            let mut bridge = self.bridge.lock();
+            let request = bridge.icons.begin(url, Instant::now());
+            if request == IconRequest::Started {
+                bridge.icons.note_page(url, page);
+            }
+            request
+        };
         if request != IconRequest::Started {
             return request;
         }
@@ -92,13 +152,14 @@ impl AppCoordinator {
             self.next_icon_fetch();
             return;
         };
-        let reply = engine.fetch_icon(engine_profile, url, favicons::MAX_ICON_BYTES);
+        let page = self.bridge.lock().icons.page_of(url);
+        let reply = engine.fetch_icon(engine_profile, url, &page, favicons::FETCHED_ICON_PIXELS);
         let me = self.weak();
         let url = url.to_owned();
         self.spawn(async move {
-            let bytes = reply.await.ok().flatten();
+            let icon = reply.await.ok().flatten();
             if let Some(me) = me.upgrade() {
-                me.icon_bytes_arrived(url, bytes);
+                me.icon_arrived(url, icon);
                 me.next_icon_fetch();
             }
         });
@@ -111,23 +172,37 @@ impl AppCoordinator {
         }
     }
 
-    fn icon_bytes_arrived(&self, url: String, bytes: Option<Vec<u8>>) {
+    fn icon_arrived(&self, url: String, icon: Option<FetchedIcon>) {
         ardia_telemetry::counts::count("page_favicon_downloads");
-        let Some(bytes) = bytes.filter(|bytes| !bytes.is_empty()) else {
+        let icon = icon.filter(|icon| match icon {
+            FetchedIcon::Pixels(image) => !image.rgba.is_empty(),
+            FetchedIcon::Encoded(bytes) => !bytes.is_empty(),
+        });
+        let Some(icon) = icon else {
             ardia_telemetry::counts::count("page_favicon_downloads_empty");
             self.icon_settled(&url, None);
             return;
         };
+        if matches!(icon, FetchedIcon::Pixels(_)) {
+            ardia_telemetry::counts::count("page_favicon_downloads_decoded_out_of_process");
+        }
         match self.icon_disk.as_ref() {
             Some(disk) => {
-                if !disk.send(DiskJob::Store {
-                    url: url.clone(),
-                    bytes,
-                }) {
+                let job = match icon {
+                    FetchedIcon::Pixels(image) => DiskJob::StorePixels {
+                        url: url.clone(),
+                        image,
+                    },
+                    FetchedIcon::Encoded(bytes) => DiskJob::Store {
+                        url: url.clone(),
+                        bytes,
+                    },
+                };
+                if !disk.send(job) {
                     self.icon_settled(&url, None);
                 }
             }
-            None => self.icon_settled(&url, favicons::prepare(&bytes)),
+            None => self.icon_settled(&url, favicons::prepare_fetched(&icon)),
         }
     }
 

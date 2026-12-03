@@ -1808,7 +1808,11 @@ impl UiHost for MockUiHost {
         crate::sync_api::answered(answer)
     }
 
-    fn favicon_image(&self, _profile: &ProfileId, url: &str) -> Option<Arc<Image>> {
+    fn favicon_image(&self, _profile: &ProfileId, url: &str, _page: &str) -> Option<Arc<Image>> {
+        self.recorded.lock().favicons.get(url).cloned()
+    }
+
+    fn artwork_image(&self, _tab: &TabId, url: &str) -> Option<Arc<Image>> {
         self.recorded.lock().favicons.get(url).cloned()
     }
 
