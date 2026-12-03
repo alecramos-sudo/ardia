@@ -1233,12 +1233,12 @@ fn holder(data_dir: &Path) -> Option<u32> {
 }
 
 #[cfg(unix)]
-pub fn engine_lock_holder(data_dir: &Path) -> Option<u32> {
+fn engine_lock_holder(data_dir: &Path) -> Option<u32> {
     holder(data_dir)
 }
 
 #[cfg(not(unix))]
-pub fn engine_lock_holder(_: &Path) -> Option<u32> {
+fn engine_lock_holder(_: &Path) -> Option<u32> {
     None
 }
 
@@ -1900,7 +1900,7 @@ impl RefusalHost for SystemHost {
 }
 
 #[cfg(target_os = "macos")]
-pub fn ask(dialog: &Dialog) -> Choice {
+fn ask(dialog: &Dialog) -> Choice {
     use objc2::rc::Retained;
     use objc2::runtime::AnyObject;
     use objc2::{class, msg_send};
@@ -1934,7 +1934,7 @@ pub fn ask(dialog: &Dialog) -> Choice {
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn ask(_: &Dialog) -> Choice {
+fn ask(_: &Dialog) -> Choice {
     Choice::Quit
 }
 

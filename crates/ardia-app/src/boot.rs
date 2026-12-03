@@ -19,9 +19,6 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> i32 {
     crate::telemetry_events::mark_main();
     crate::launch_journey::watch_appkit();
     crate::logging::init();
-    let args: Vec<OsString> = args.into_iter().collect();
-    let data_dir_named =
-        crate::fork_import::names_data_dir(&args, &|name| std::env::var(name).ok());
     let config = match cli::parse(args, &|name| std::env::var(name).ok()) {
         CliOutcome::Run(config) => *config,
         CliOutcome::Exit { code, message } => {
@@ -36,9 +33,6 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> i32 {
     if let Some(refusal) = crate::crawler::launch::scratch_refusal(&config) {
         eprintln!("{refusal}");
         return crate::crawler::NOT_READY_EXIT;
-    }
-    if let Some(exit) = crate::fork_import::run_at_launch(&config, data_dir_named) {
-        return exit;
     }
     let config =
         match crate::scratch_dir::claim_launch(config, &crate::scratch_dir::installed_data_dir()) {

@@ -42,9 +42,6 @@ pub trait KeyStore: Send + Sync {
     fn load(&self, account: &str) -> Option<Zeroizing<Vec<u8>>>;
     fn save(&self, secret: &[u8], account: &str) -> bool;
     fn delete(&self, account: &str);
-    fn insert(&self, _secret: &[u8], _account: &str) -> crate::secrets::Inserted {
-        crate::secrets::Inserted::Failed("this key store can't insert without replacing".to_owned())
-    }
 }
 
 pub struct FileKeyStore {
@@ -113,40 +110,6 @@ impl KeyStore for FileKeyStore {
             let _ = std::fs::remove_file(path);
         }
     }
-
-    #[cfg(unix)]
-    fn insert(&self, secret: &[u8], account: &str) -> crate::secrets::Inserted {
-        use crate::secrets::Inserted;
-        let Some(target) = self.path(account) else {
-            return Inserted::Failed(format!("{account} isn't a plain account name"));
-        };
-        if let Err(problem) = std::fs::create_dir_all(&self.directory) {
-            return Inserted::Failed(problem.to_string());
-        }
-        let staging = self
-            .directory
-            .join(format!(".sync-key-{}", uuid::Uuid::new_v4()));
-        let written = (|| -> std::io::Result<()> {
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                .open(&staging)?;
-            file.write_all(secret)?;
-            file.sync_all()
-        })();
-        let linked = written.and_then(|()| std::fs::hard_link(&staging, &target));
-        let _ = std::fs::remove_file(&staging);
-        match linked {
-            Ok(()) => Inserted::Added,
-            Err(problem) if problem.kind() == std::io::ErrorKind::AlreadyExists => {
-                Inserted::Present
-            }
-            Err(problem) => Inserted::Failed(problem.to_string()),
-        }
-    }
 }
 
 #[cfg(target_os = "macos")]
@@ -190,29 +153,6 @@ impl KeyStore for KeychainKeyStore {
         };
         set_generic_password_options(secret, options(true)).is_ok()
             || set_generic_password_options(secret, options(false)).is_ok()
-    }
-
-    fn insert(&self, secret: &[u8], account: &str) -> crate::secrets::Inserted {
-        use crate::secrets::Inserted;
-        use security_framework::access_control::{ProtectionMode, SecAccessControl};
-        use security_framework::passwords::PasswordOptions;
-        let mut plain = PasswordOptions::new_generic_password(&self.service, account);
-        plain.set_label(&self.service);
-        plain.set_access_synchronized(Some(false));
-        if let Ok(control) = SecAccessControl::create_with_protection(
-            Some(ProtectionMode::AccessibleAfterFirstUnlockThisDeviceOnly),
-            0,
-        ) {
-            let mut protected = PasswordOptions::new_generic_password(&self.service, account);
-            protected.set_label(&self.service);
-            protected.set_access_synchronized(Some(false));
-            protected.set_access_control(control);
-            match crate::secrets::add_generic_password(&protected, secret) {
-                Inserted::Failed(_) => {}
-                done => return done,
-            }
-        }
-        crate::secrets::add_generic_password(&plain, secret)
     }
 
     fn delete(&self, account: &str) {
