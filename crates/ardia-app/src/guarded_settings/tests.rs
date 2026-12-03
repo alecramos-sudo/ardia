@@ -32,6 +32,7 @@ fn launch_config(data: &Path, background: bool) -> crate::cli::LaunchConfig {
         onboarding: false,
         ipc: false,
         force_release_notes: false,
+        crawler: None,
     }
 }
 

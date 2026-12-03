@@ -410,6 +410,7 @@ impl AppCoordinator {
             self.note_share_event(&event);
             self.note_translate_event(&event);
             self.note_blocker_event(&event);
+            self.note_crawler_event(&event);
             self.shelve_blocked_link_peek(&event);
             self.note_engine_event(&event);
             self.note_telemetry_event(&event);

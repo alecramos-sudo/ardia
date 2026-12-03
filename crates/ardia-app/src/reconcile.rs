@@ -1271,6 +1271,7 @@ impl AppCoordinator {
                         .retain(|_, current| *current != id);
                 }
                 self.note_recovered_stale_profile(&wanted);
+                self.crawler_profile_loaded(profile, id);
                 self.content_blocker_profile_loaded(profile, id);
                 self.note_profile_loaded(profile);
                 self.note_profile_reloaded(profile);
@@ -1481,6 +1482,7 @@ impl AppCoordinator {
                     return;
                 }
                 self.note_recovered_stale_profile(&canonical);
+                self.crawler_profile_loaded(profile, id);
                 self.content_blocker_profile_loaded(profile, id);
                 #[cfg(target_os = "macos")]
                 if !profile.is_incognito() {

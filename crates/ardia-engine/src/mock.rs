@@ -117,6 +117,7 @@ struct MockState {
     soft_keeps: BTreeMap<EngineTabId, Vec<i32>>,
     lacks_sleep_if_unused: bool,
     redirects: HashMap<String, String>,
+    failed_loads: HashMap<String, (i32, String)>,
     profile_info_errors: HashMap<EngineProfileId, EngineError>,
     defer_tab_opens: bool,
     opening_tabs: HashMap<EngineTabId, (i32, Vec<EngineEvent>)>,
@@ -263,6 +264,12 @@ impl MockState {
             .and_then(|tab| tab.history.get(tab.index))
             .and_then(|entry| self.redirects.get(&entry.url))
             .cloned();
+        let failed = self
+            .tabs
+            .get(&id)
+            .and_then(|tab| tab.history.get(tab.index))
+            .and_then(|entry| self.failed_loads.get(&entry.url))
+            .cloned();
         let Some(tab) = self.tabs.get_mut(&id) else {
             return;
         };
@@ -297,12 +304,20 @@ impl MockState {
         tab.info.committed_origin = origin.clone();
         tab.info.document_origin = origin;
         tab.info.committed_document_count += 1;
-        tab.info.committed_http_status = 200;
+        tab.info.committed_http_status = if failed.is_some() { 0 } else { 200 };
         out.push(EngineEvent::UrlChanged {
             tab: id,
             url: entry.url.clone(),
         });
         out.push(EngineEvent::DocumentCommitted { tab: id });
+        if let Some((code, description)) = failed {
+            out.push(EngineEvent::LoadFailed {
+                tab: id,
+                url: entry.url.clone(),
+                code,
+                description,
+            });
+        }
         tab.info.title = entry.title.clone();
         out.push(EngineEvent::TitleChanged {
             tab: id,
@@ -697,6 +712,13 @@ impl MockBrowserEngine {
 
     pub fn icon_fetches(&self) -> Vec<(EngineProfileId, String)> {
         self.state.lock().icon_fetches.clone()
+    }
+
+    pub fn fail_loads(&self, url: &str, code: i32, description: &str) {
+        self.state
+            .lock()
+            .failed_loads
+            .insert(url.to_owned(), (code, description.to_owned()));
     }
 
     pub fn redirect(&self, from: &str, to: &str) {

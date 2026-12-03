@@ -50,6 +50,7 @@ pub struct LaunchConfig {
     pub onboarding: bool,
     pub ipc: bool,
     pub force_release_notes: bool,
+    pub crawler: Option<crate::crawler::CrawlerLaunch>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -346,6 +347,10 @@ pub fn parse(
         ardia_engine::launch::instance_flag(instance.as_deref(), "allowOcclusion");
     let force_release_notes = flag_on(env(FORCE_RELEASE_NOTES_ENV))
         || ardia_engine::launch::instance_flag(instance.as_deref(), "releaseNotes");
+    let crawler = crate::crawler::launch::requested(
+        instance.as_deref(),
+        env(crate::control_peer::TEST_ENV).as_deref(),
+    );
     CliOutcome::Run(Box::new(LaunchConfig {
         program,
         data_dir,
@@ -365,6 +370,7 @@ pub fn parse(
         onboarding,
         ipc,
         force_release_notes,
+        crawler,
     }))
 }
 

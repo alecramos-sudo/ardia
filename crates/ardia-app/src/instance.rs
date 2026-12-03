@@ -1643,6 +1643,7 @@ mod tests {
             onboarding: false,
             ipc: true,
             force_release_notes: false,
+            crawler: None,
         };
         assert_eq!(
             leave_for_later(&config(&["https://example.com/a"]), Some(&queue), "Ardia"),

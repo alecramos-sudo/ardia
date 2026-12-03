@@ -13,6 +13,7 @@ pub const LONGEST_RETRY: Duration = Duration::from_secs(30);
 pub enum Purpose {
     Offscreen,
     Blocker,
+    Crawler,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

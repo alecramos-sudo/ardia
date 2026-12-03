@@ -171,6 +171,10 @@ impl AppCoordinator {
             ardia_ui::ProfileFlagKind::PreloadPages => ardia_engine::ProfileFlag::PreloadPages,
         };
         let preload = flag == ardia_engine::ProfileFlag::PreloadPages;
+        if preload && on && self.crawler_instance() {
+            log::info!("preloading stays off in a crawler instance");
+            return;
+        }
         match engine.set_profile_flag(id, flag, on) {
             Err(problem) => log::debug!("profile flag for {profile} wasn't set: {problem}"),
             Ok(_) if preload => ardia_telemetry::counts::count(if on {

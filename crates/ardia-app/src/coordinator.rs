@@ -59,6 +59,7 @@ pub struct CoordinatorConfig {
     pub release_notes_page: Option<String>,
     pub app_version: Option<String>,
     pub guarded: Option<crate::guarded_settings::Launch>,
+    pub crawler: Option<Arc<crate::crawler::CrawlerLaunch>>,
 }
 
 impl Default for CoordinatorConfig {
@@ -79,6 +80,7 @@ impl Default for CoordinatorConfig {
             release_notes_page: None,
             app_version: None,
             guarded: None,
+            crawler: None,
         }
     }
 }
@@ -272,6 +274,7 @@ pub struct Bridge {
     pub site: crate::site::SiteBook,
     pub translate: crate::translate::TranslateBook,
     pub blocker: crate::content_blocker::BlockerBook,
+    pub crawler: crate::crawler::CrawlerBook,
     pub devtools_open: HashSet<TabId>,
     pub closing_windows: HashMap<EngineWindowId, crate::counted::Token>,
     pub closing_tabs: HashSet<EngineTabId>,

@@ -725,7 +725,7 @@ impl AppCoordinator {
         let is_default = self.blocker_default_profile() == Some(id);
         let launching = !self.bridge.lock().blocker.default_settled;
         let engine = self.engine();
-        let hold = !is_default && !launching;
+        let hold = !is_default && !launching && !self.crawler_instance();
         let extension = match self.blocker_load(id) {
             Ok(extension) => extension,
             Err(error) => {
@@ -1553,6 +1553,54 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(2));
         }
+    }
+
+    #[test]
+    fn a_crawler_instance_profile_keeps_the_crawler_hold_and_gets_none_from_the_blocker() {
+        use ardia_engine::mock::MockCall;
+        use ardia_engine::{BrowserEngine, MockBrowserEngine};
+        use ardia_state::{BrowserState, BrowserStore, ids::IdGen};
+
+        let engine = Arc::new(MockBrowserEngine::started());
+        let store = Arc::new(BrowserStore::in_memory(
+            BrowserState::default(),
+            IdGen::new(1),
+        ));
+        let crawler = crate::crawler::launch::requested(Some("crawler=on"), None);
+        let app = AppCoordinator::new(
+            store,
+            engine.clone(),
+            crate::CoordinatorConfig {
+                crawler: crawler.map(Arc::new),
+                ..crate::CoordinatorConfig::default()
+            },
+        );
+        app.set_content_blocker_extension(Some("blocker-fixture".into()));
+        app.start();
+        app.pump();
+        let profile = futures::executor::block_on(engine.load_profile("Profile 1")).unwrap();
+        app.bridge.lock().blocker.default_settled = true;
+        app.content_blocker_profile_loaded(&ProfileId::from("work"), profile);
+        for _ in 0..50 {
+            app.pump();
+            app.poll_parked();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let touched_hold = engine.calls().iter().any(|call| {
+            matches!(
+                call,
+                MockCall::Profile(
+                    id,
+                    ProfileCommand::HoldNavigationsUntilRulesetsOf { .. }
+                        | ProfileCommand::ReleaseNavigationHold { .. }
+                        | ProfileCommand::ReleaseNavigationHoldReady
+                ) if *id == profile
+            )
+        });
+        assert!(
+            !touched_hold,
+            "the content blocker held or released a crawler profile's navigations"
+        );
     }
 
     #[test]

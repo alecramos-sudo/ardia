@@ -30,6 +30,10 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> i32 {
             return code;
         }
     };
+    if let Some(refusal) = crate::crawler::launch::scratch_refusal(&config) {
+        eprintln!("{refusal}");
+        return crate::crawler::NOT_READY_EXIT;
+    }
     let config =
         match crate::scratch_dir::claim_launch(config, &crate::scratch_dir::installed_data_dir()) {
             Ok(config) => config,
@@ -653,6 +657,19 @@ fn launch(mut config: LaunchConfig) -> anyhow::Result<i32> {
     if let Some(pid) = crate::adopt::other_app_holding(&config.data_dir) {
         return Ok(crate::adopt::refuse_beside(pid, config.background));
     }
+    if let Err(refusal) = crate::crawler::launch::prepare(
+        &mut config,
+        test_hooks,
+        std::env::var(ardia_engine::launch::INSTANCE_ENV)
+            .ok()
+            .as_deref(),
+        std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .as_deref(),
+    ) {
+        eprintln!("{refusal}");
+        return Ok(crate::crawler::NOT_READY_EXIT);
+    }
     prepare_environment(&config);
     crate::launch_journey::mark_startup();
     crate::profiling::start(&config.data_dir);
@@ -743,6 +760,7 @@ pub fn hosted_coordinator(
             delays_new_tab_pages: true,
             reads_config_at_launch: true,
             force_release_notes: config.force_release_notes,
+            crawler: config.crawler.clone().map(Arc::new),
             ..CoordinatorConfig::default()
         },
     );
@@ -826,6 +844,7 @@ fn run_standalone(
             delays_new_tab_pages: true,
             reads_config_at_launch: true,
             force_release_notes: config.force_release_notes,
+            crawler: config.crawler.clone().map(Arc::new),
             ..CoordinatorConfig::default()
         },
     );
@@ -1265,6 +1284,7 @@ mod launch_session_counts {
             onboarding: false,
             ipc: false,
             force_release_notes: false,
+            crawler: None,
         }
     }
 

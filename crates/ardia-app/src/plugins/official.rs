@@ -30,7 +30,7 @@ const MANIFEST_LIMIT: u64 = 256 * 1024;
 const MAX_REDIRECTS: usize = 10;
 const CACHES: &str = "__pycache__";
 const RESERVED: [&str; 3] = [".leases", ".after-update", ".after-update-claim"];
-const INSTANCE_KEYS: [&str; 15] = [
+const INSTANCE_KEYS: [&str; 18] = [
     "jsLocation",
     "chromiumSwitches",
     "downloadsDir",
@@ -46,6 +46,9 @@ const INSTANCE_KEYS: [&str; 15] = [
     "importSourceDir",
     "importSafariHome",
     SOURCE_KEY,
+    crate::crawler::launch::INSTANCE_KEY,
+    crate::crawler::launch::HEADER_KEY,
+    crate::crawler::launch::SIGNATURES_KEY,
 ];
 
 #[derive(Clone, Copy, Debug)]
@@ -234,7 +237,7 @@ pub fn sha_of_folder_id(id: &str) -> Option<&str> {
     id.strip_prefix(OFFICIAL_PREFIX).filter(|s| is_sha(s))
 }
 
-const COMMA_KEYS: [&str; 11] = [
+const COMMA_KEYS: [&str; 13] = [
     "chromiumSwitches",
     "downloadsDir",
     "updateFeed",
@@ -246,6 +249,8 @@ const COMMA_KEYS: [&str; 11] = [
     "importSourceDir",
     "importSafariHome",
     SOURCE_KEY,
+    crate::crawler::launch::HEADER_KEY,
+    crate::crawler::launch::SIGNATURES_KEY,
 ];
 
 pub fn instance_value(text: &str, key: &str) -> Option<String> {

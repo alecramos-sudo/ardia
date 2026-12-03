@@ -2948,6 +2948,44 @@
    "count": 1
   },
   {
+   "id": "rust-socket-area:crawler",
+   "source": "socket",
+   "guard": "parse_request caps and parses each line, control_admits refuses a program control isn't on for or that isn't approved, and control_ops::table checks each method's params against its own closed schema (schema::schema_problem; crawler.* schemas are in control_ops/crawler.rs) before it runs, refusing wrong types, out-of-range numbers and unknown fields; crawler.profile and crawler.reset resolve a profile only by an exact id or one unambiguous name, and crawler.test works only in a crawler test instance",
+   "checks": [
+    "crates/ardia-app/src/control_protocol.rs#pub fn parse_request",
+    "crates/ardia-app/src/ipc.rs#pub(crate) fn control_admits",
+    "crates/ardia-app/src/control_ops/table.rs#pub fn checked",
+    "crates/ardia-app/src/control_ops/schema.rs#hostile_inputs_never_panic_the_schema_check",
+    "crates/ardia-app/src/control_ops.rs#pub fn openable_url",
+    "crates/ardia-app/src/control_ops/crawler.rs#every_schema_refuses_unknown_fields"
+   ],
+   "count": 5
+  },
+  {
+   "id": "gpui-crawler-launch-inputs",
+   "source": "other-app",
+   "guard": "ARDIA_INSTANCE crawler=on counts only on a scratch data dir (exit 78 otherwise, before the folder is touched). The crawlerShopifySignatures file must be a regular 0600 file owned by this user, opened without following links, at most 1 MiB, a JSON list of at most 64 {domain, signatureInput, signature} with a bare host and printable-ASCII header values; anything else refuses every signature and fails the profile closed. Signature values never reach Debug output, logs, the status file or the socket.",
+   "checks": [
+    "crates/ardia-app/src/crawler/launch.rs#pub fn scratch_refusal",
+    "crates/ardia-app/src/crawler/signatures.rs#pub fn read_file",
+    "crates/ardia-app/src/crawler/signatures.rs#pub fn parse_entries",
+    "crates/ardia-app/src/crawler/signatures.rs#the_signatures_file_must_be_a_private_regular_file"
+   ],
+   "detected": false
+  },
+  {
+   "id": "gpui-crawler-bridge-replies",
+   "source": "extension",
+   "guard": "Replies from the bundled crawler extension's hidden bridge page are read strictly: configure must answer ok with exactly the session rules it was asked for, the until-ready ruleset counts as off only when trackers is still on, and blocked counts keep only numbers. Any other answer fails the profile closed; the self-test passes only on ERR_BLOCKED_BY_CLIENT from the engine itself.",
+   "checks": [
+    "crates/ardia-app/src/crawler/bridge.rs#pub fn configured",
+    "crates/ardia-app/src/crawler/bridge.rs#pub fn released_until_ready",
+    "crates/ardia-app/src/crawler/bridge.rs#pub fn blocked_counts",
+    "crates/ardia-app/src/crawler/selftest.rs#pub fn on_load_failed"
+   ],
+   "detected": false
+  },
+  {
    "id": "rust-socket-area:files",
    "source": "socket",
    "guard": "parse_request caps and parses each line, control_admits refuses a program control isn't on for or that isn't approved, and control_ops::table checks each method's params against the old app's own schema (schema::schema_problem over old_catalog.json) before it runs, refusing wrong types, out-of-range numbers and unknown fields; ids resolve only to tabs, windows and profiles the ardia command may use (kit::tab_of, window_of, profile_arg) and URLs pass openable_url; files.armUpload and files.armDownload refuse any path that isn't a plain absolute path of at most 1024 bytes (file_arms::paths::path_problem) before anything touches the disk, then resolve it (chosen_path: a readable regular file, never a link or folder; download_target: a new file in a writable folder or an existing folder) and copy uploads into Ardia's own private folder before a page sees them",
