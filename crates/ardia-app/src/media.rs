@@ -23,14 +23,17 @@ pub(crate) fn can_resume_discarded_page(tab: &Tab) -> bool {
 }
 
 const WAKE_TO_PLAY: Duration = Duration::from_secs(20);
-const LOADED_WITHOUT_SESSION: Duration = Duration::from_millis(1500);
 
 #[derive(Clone, Debug)]
 pub struct Wake {
     before: Option<Session>,
     saw_loading: bool,
     generation: u64,
+    dispatches: u32,
+    last_dispatch: Option<std::time::Instant>,
 }
+
+pub const WAKE_RETRY_EVERY: Duration = Duration::from_secs(1);
 
 pub const ARTWORK_RETRY_AFTER: Duration = Duration::from_secs(30);
 
@@ -272,6 +275,13 @@ pub fn autoplay_blocked_count(count: i32) -> u64 {
     count.clamp(0, 20) as u64
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Dispatch {
+    Card,
+    WakeFirst,
+    WakeRetry,
+}
+
 pub fn resolved_command(
     command: MediaCommand,
     playing: bool,
@@ -400,6 +410,11 @@ impl AppCoordinator {
                 };
                 self.set_now_playing(tab, selected);
             }
+            "mediaChanged" => {
+                if self.bridge.lock().media.waking.contains_key(tab) {
+                    self.retry_wake_play(tab);
+                }
+            }
             "fullscreenRefused" => {
                 let fields = full_screen_refusal_fields(message.data().as_ref());
                 if fields.is_empty() {
@@ -526,21 +541,22 @@ impl AppCoordinator {
     fn set_now_playing(&self, tab: &TabId, report: Option<NowPlaying>) {
         let state = self.store.snapshot();
         let now = now_ms();
-        let (changed, resume) = {
+        let (changed, waking) = {
             let mut bridge = self.bridge.lock();
             let media = &mut bridge.media;
-            let resume = media
-                .waking
-                .get(tab)
-                .filter(|_| report.as_ref().is_some_and(NowPlaying::playable))
-                .map(|wake| resume_commands(wake.before.as_ref(), report.as_ref(), now));
-            if resume.is_some() {
+            let playing = report.as_ref().is_some_and(NowPlaying::is_playing);
+            let waking = media.waking.contains_key(tab);
+            if waking && playing {
                 media.waking.remove(tab);
+                ardia_telemetry::counts::count("media_wakes_played");
             }
-            (media.book.apply(&state, tab, report, now), resume)
+            (
+                media.book.apply(&state, tab, report, now),
+                waking && !playing,
+            )
         };
-        for command in resume.unwrap_or_default() {
-            self.send_media_command(tab, command);
+        if waking {
+            self.retry_wake_play(tab);
         }
         if changed {
             self.signal.emit(HostTopics::PAGE);
@@ -574,6 +590,10 @@ impl AppCoordinator {
     }
 
     pub(crate) fn send_media_command(&self, tab: &TabId, command: MediaCommand) {
+        self.dispatch_media_command(tab, command, Dispatch::Card);
+    }
+
+    fn dispatch_media_command(&self, tab: &TabId, command: MediaCommand, dispatch: Dispatch) {
         if self.webkit_media_command(tab, command) {
             return;
         }
@@ -584,10 +604,15 @@ impl AppCoordinator {
         let command = {
             let mut bridge = self.bridge.lock();
             let media = &mut bridge.media;
-            let Some((frame, playing)) = media.frames.get(tab).and_then(|f| {
-                f.target()
-                    .map(|(frame, playing)| (frame.to_owned(), playing))
-            }) else {
+            let target = media
+                .frames
+                .get(tab)
+                .and_then(|f| {
+                    f.target()
+                        .map(|(frame, playing)| (frame.to_owned(), playing))
+                })
+                .or_else(|| (dispatch != Dispatch::Card).then(|| (String::new(), false)));
+            let Some((frame, playing)) = target else {
                 log::debug!("{tab} has no media frame to take {command:?} any more");
                 return;
             };
@@ -615,6 +640,7 @@ impl AppCoordinator {
         };
         let (frame, command, sent_at) = command;
         if command == MediaCommand::Play
+            && dispatch != Dispatch::WakeRetry
             && let Err(problem) = engine.tab_command(
                 engine_tab,
                 TabCommand::GrantMediaPlay {
@@ -692,26 +718,31 @@ impl AppCoordinator {
                     before,
                     saw_loading: false,
                     generation,
+                    dispatches: 0,
+                    last_dispatch: None,
                 },
             );
             generation
         };
         ardia_ui::UiHost::reload(self, tab.clone(), false);
-        self.media_after(WAKE_TO_PLAY, move |me| {
-            let mut bridge = me.bridge.lock();
-            if bridge
-                .media
-                .waking
-                .get(&tab)
-                .is_some_and(|w| w.generation == generation)
-            {
-                bridge.media.waking.remove(&tab);
-            }
-        });
+        self.media_after(WAKE_TO_PLAY, move |me| me.expire_wake(&tab, generation));
+    }
+
+    pub(crate) fn expire_wake(&self, tab: &TabId, generation: u64) {
+        let mut bridge = self.bridge.lock();
+        if bridge
+            .media
+            .waking
+            .get(tab)
+            .is_some_and(|w| w.generation == generation)
+        {
+            bridge.media.waking.remove(tab);
+            ardia_telemetry::counts::count("media_wakes_expired");
+        }
     }
 
     fn waking_load_changed(&self, tab: &TabId, loading: bool) {
-        let generation = {
+        {
             let mut bridge = self.bridge.lock();
             let Some(wake) = bridge.media.waking.get_mut(tab) else {
                 return;
@@ -723,37 +754,38 @@ impl AppCoordinator {
             if !wake.saw_loading {
                 return;
             }
-            wake.generation
-        };
-        let tab = tab.clone();
-        self.media_after(LOADED_WITHOUT_SESSION, move |me| {
-            me.finish_wake_after_load(&tab, generation);
-        });
+        }
+        self.retry_wake_play(tab);
     }
 
-    pub(crate) fn finish_wake_after_load(&self, tab: &TabId, generation: u64) {
-        let wake = {
+    pub(crate) fn retry_wake_play(&self, tab: &TabId) {
+        let now = std::time::Instant::now();
+        let plan = {
             let mut bridge = self.bridge.lock();
-            let media = &mut bridge.media;
-            let current = media
-                .waking
-                .get(tab)
-                .is_some_and(|w| w.generation == generation);
-            let playable = media
-                .frames
-                .get(tab)
-                .and_then(FrameReports::selected)
-                .is_some_and(NowPlaying::playable);
-            if current && playable {
-                media.waking.remove(tab)
+            let Some(wake) = bridge.media.waking.get_mut(tab) else {
+                return;
+            };
+            if !wake.saw_loading
+                || wake
+                    .last_dispatch
+                    .is_some_and(|last| now.saturating_duration_since(last) < WAKE_RETRY_EVERY)
+            {
+                return;
+            }
+            wake.last_dispatch = Some(now);
+            wake.dispatches += 1;
+            if wake.dispatches == 1 {
+                (
+                    resume_commands(wake.before.as_ref(), None, now_ms()),
+                    Dispatch::WakeFirst,
+                )
             } else {
-                None
+                (vec![MediaCommand::Play], Dispatch::WakeRetry)
             }
         };
-        if let Some(wake) = wake {
-            for command in resume_commands(wake.before.as_ref(), None, now_ms()) {
-                self.send_media_command(tab, command);
-            }
+        let (commands, dispatch) = plan;
+        for command in commands {
+            self.dispatch_media_command(tab, command, dispatch);
         }
     }
 
@@ -1103,6 +1135,105 @@ mod playback_tests {
             .collect()
     }
 
+    fn waking(app: &AppCoordinator, tab: &ardia_state::TabId) -> u64 {
+        app.wake_to_play(tab.clone(), None);
+        app.waking_load_changed(tab, true);
+        app.waking_load_changed(tab, false);
+        app.bridge.lock().media.waking[tab].generation
+    }
+
+    fn let_a_retry_through(app: &AppCoordinator, tab: &ardia_state::TabId) {
+        if let Some(wake) = app.bridge.lock().media.waking.get_mut(tab)
+            && let Some(last) = wake.last_dispatch.as_mut()
+        {
+            *last -= super::WAKE_RETRY_EVERY;
+        }
+    }
+
+    #[test]
+    fn a_wake_keeps_asking_until_a_report_shows_it_playing() {
+        let (engine, app, tab) = playing_tab("wake-until-playing");
+        engine.take_calls();
+        waking(&app, &tab);
+        assert_eq!(
+            sent(&engine),
+            vec!["grant", "play"],
+            "the load sends the user's own Play, with its activation"
+        );
+        for _ in 0..3 {
+            let_a_retry_through(&app, &tab);
+            report(&engine, &app, &tab, "paused");
+            assert_eq!(
+                sent(&engine),
+                vec!["play"],
+                "a retry carries no new activation"
+            );
+        }
+        report(&engine, &app, &tab, "playing");
+        assert!(!app.bridge.lock().media.waking.contains_key(&tab));
+        let_a_retry_through(&app, &tab);
+        report(&engine, &app, &tab, "paused");
+        assert!(
+            sent(&engine).is_empty(),
+            "a fulfilled wake asks nothing more"
+        );
+        app.begin_shutdown();
+    }
+
+    #[test]
+    fn wake_retries_come_at_most_once_a_second() {
+        let (engine, app, tab) = playing_tab("wake-retry-cap");
+        engine.take_calls();
+        waking(&app, &tab);
+        assert_eq!(sent(&engine), vec!["grant", "play"]);
+        report(&engine, &app, &tab, "paused");
+        report(&engine, &app, &tab, "paused");
+        app.media_page_message(
+            &tab,
+            &PageMessage {
+                kind: "mediaChanged".into(),
+                json: "{}".into(),
+                frame_id: "main-frame".into(),
+                main_frame: true,
+                origin: Some("https://media.example".into()),
+            },
+        );
+        assert!(
+            sent(&engine).is_empty(),
+            "nothing inside the second after the last ask"
+        );
+        let_a_retry_through(&app, &tab);
+        app.media_page_message(
+            &tab,
+            &PageMessage {
+                kind: "mediaChanged".into(),
+                json: "{}".into(),
+                frame_id: "main-frame".into(),
+                main_frame: true,
+                origin: Some("https://media.example".into()),
+            },
+        );
+        assert_eq!(
+            sent(&engine),
+            vec!["play"],
+            "a late player's report brings a retry"
+        );
+        app.begin_shutdown();
+    }
+
+    #[test]
+    fn a_wake_with_no_playing_report_ends_at_its_deadline() {
+        let (engine, app, tab) = playing_tab("wake-expiry");
+        engine.take_calls();
+        let generation = waking(&app, &tab);
+        assert_eq!(sent(&engine), vec!["grant", "play"]);
+        app.expire_wake(&tab, generation);
+        assert!(!app.bridge.lock().media.waking.contains_key(&tab));
+        report(&engine, &app, &tab, "paused");
+        assert!(sent(&engine).is_empty(), "an expired wake sends nothing");
+        app.begin_shutdown();
+    }
+
     #[test]
     fn two_toggles_before_a_report_play_then_pause() {
         let (engine, app, tab) = playing_tab("two-toggles");
@@ -1120,20 +1251,6 @@ mod playback_tests {
             "once the page reports, a toggle follows its state again"
         );
         app.begin_shutdown();
-    }
-
-    fn metadata_only(engine: &MockBrowserEngine, app: &AppCoordinator, tab: &ardia_state::TabId) {
-        engine.emit(EngineEvent::PageMessage {
-            tab: app.engine_tab(tab).unwrap(),
-            message: PageMessage {
-                kind: "nowPlaying".into(),
-                json: r#"{"title":"Song","playbackState":"paused"}"#.into(),
-                frame_id: "main-frame".into(),
-                main_frame: true,
-                origin: Some("https://media.example".into()),
-            },
-        });
-        app.pump();
     }
 
     #[test]
@@ -1187,70 +1304,6 @@ mod playback_tests {
             vec!["grant", "play", "seekTo", "pause"],
             "the seek leaves the play it followed pending, so the toggle pauses"
         );
-        app.begin_shutdown();
-    }
-
-    #[test]
-    fn a_wake_to_play_takes_a_freshly_loaded_paused_player() {
-        let (engine, app, tab) = playing_tab("fresh-player-wake");
-        app.wake_to_play(tab.clone(), None);
-        let generation = app.bridge.lock().media.waking[&tab].generation;
-        engine.emit(EngineEvent::PageMessage {
-            tab: app.engine_tab(&tab).unwrap(),
-            message: PageMessage {
-                kind: "nowPlaying".into(),
-                json: r#"{"title":"Song","playbackState":"paused","controllable":false,"playable":true}"#.into(),
-                frame_id: "main-frame".into(),
-                main_frame: true,
-                origin: Some("https://media.example".into()),
-            },
-        });
-        app.pump();
-        assert_eq!(
-            sent(&engine),
-            vec!["grant", "play"],
-            "a paused element the page script can start is enough, though nobody heard it yet"
-        );
-        assert!(!app.bridge.lock().media.waking.contains_key(&tab));
-        app.finish_wake_after_load(&tab, generation);
-        assert!(sent(&engine).is_empty());
-        app.begin_shutdown();
-    }
-
-    #[test]
-    fn a_wake_to_play_outlasts_metadata_that_comes_before_a_player() {
-        let (engine, app, tab) = playing_tab("metadata-first-wake");
-        app.wake_to_play(tab.clone(), None);
-        let generation = app.bridge.lock().media.waking[&tab].generation;
-        metadata_only(&engine, &app, &tab);
-        engine.take_calls();
-        app.finish_wake_after_load(&tab, generation);
-        assert!(
-            sent(&engine).is_empty(),
-            "a title with no player or play handler can't take the play yet"
-        );
-        assert!(app.bridge.lock().media.waking.contains_key(&tab));
-        report(&engine, &app, &tab, "paused");
-        assert_eq!(sent(&engine), vec!["grant", "play"]);
-        assert!(!app.bridge.lock().media.waking.contains_key(&tab));
-        app.begin_shutdown();
-    }
-
-    #[test]
-    fn a_wake_to_play_waits_for_a_report_that_comes_after_the_load() {
-        let (engine, app, tab) = playing_tab("late-wake");
-        app.wake_to_play(tab.clone(), None);
-        let generation = app.bridge.lock().media.waking[&tab].generation;
-        engine.take_calls();
-        app.finish_wake_after_load(&tab, generation);
-        assert!(
-            sent(&engine).is_empty(),
-            "with nothing to play yet the request waits instead of being dropped"
-        );
-        assert!(app.bridge.lock().media.waking.contains_key(&tab));
-        report(&engine, &app, &tab, "paused");
-        assert_eq!(sent(&engine), vec!["grant", "play"]);
-        assert!(!app.bridge.lock().media.waking.contains_key(&tab));
         app.begin_shutdown();
     }
 }
