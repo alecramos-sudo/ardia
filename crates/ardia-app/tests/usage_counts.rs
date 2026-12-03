@@ -351,6 +351,7 @@ fn the_engines_kept_frame_and_memory_saver_counts_are_added_under_the_consent_th
             "keptFramesReleasedAtLimit": 1,
             "keptFramesReleasedUnderPressure": 2,
             "memorySaverKeptPageRearms": 4,
+            "pageMessagesThrottled": 6,
             "somethingElse": 9,
         }),
     ));
@@ -364,6 +365,7 @@ fn the_engines_kept_frame_and_memory_saver_counts_are_added_under_the_consent_th
     assert_eq!(field(&sent, "kept_frames_released_at_limit"), 1);
     assert_eq!(field(&sent, "kept_frames_released_under_pressure"), 2);
     assert_eq!(field(&sent, "memory_saver_kept_tab_rearms"), 4);
+    assert_eq!(field(&sent, "page_message_throttles"), 6);
     assert!(!sent.contains_key("somethingElse"));
     engine.emit(engine_counts(
         json!(at),

@@ -8,6 +8,7 @@ enum class EngineCount {
   kKeptFrameReleasedAtLimit,
   kKeptFrameReleasedUnderPressure,
   kMemorySaverKeptPageRearm,
+  kPageMessagesThrottled,
 };
 
 void CountForApp(EngineCount count);

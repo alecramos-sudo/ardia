@@ -156,6 +156,10 @@ git history.
   runs it in every http(s) and file frame; its `post(kind, json)` crosses the page channel (`ac_page_channel.mm`).
   The app's `evaluate` compiles its script with `v8::ScriptCompiler::CompileFunction` in the main world, so it also runs
   where the site's JavaScript is blocked, and that script's `post` delivers only its `result`: any other kind is dropped.
+  The channel admits at most 400 posts a second per frame (bursts of 800) and 800 per tab (1600), with byte budgets of
+  8 and 16 MB a second (`ac_page_message_budget.h`); the page script's busiest real use measured 12 a second per tab, and
+  its continuous posts follow input, which Blink delivers at most once per frame. A tab whose posts get dropped is
+  counted as `usage_counts.page_message_throttles`, at most once a second.
 - **CEF-era code** (removed in 6bdf66ce): `git show 6bdf66ce^:packages/cef/ios/<file>`. Comments citing
   `packages/cef/…` mean: `ACBrowserView.mm`, `ACClient.mm` → `ArdiaWebView*.mm`; `ACChromeWindow.mm`,
   `ACPopupWindow.mm` → `ArdiaWindowController.mm`, `ArdiaPopupWindow.mm`; `ACActivation`, `ACTabStrip`, `ACPictureInPicture`,

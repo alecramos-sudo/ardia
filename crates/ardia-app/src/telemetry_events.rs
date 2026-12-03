@@ -1398,7 +1398,7 @@ pub fn hang_bucket(ms: i64) -> &'static str {
         .map_or("renderer_unresponsive_over_2m", |(_, field)| field)
 }
 
-const ENGINE_COUNTS: [(&str, &str); 4] = [
+const ENGINE_COUNTS: [(&str, &str); 5] = [
     ("keptFramesHeld", "kept_frames_held"),
     ("keptFramesReleasedAtLimit", "kept_frames_released_at_limit"),
     (
@@ -1406,6 +1406,7 @@ const ENGINE_COUNTS: [(&str, &str); 4] = [
         "kept_frames_released_under_pressure",
     ),
     ("memorySaverKeptPageRearms", "memory_saver_kept_tab_rearms"),
+    ("pageMessagesThrottled", "page_message_throttles"),
 ];
 
 const MOST_PER_ENGINE_COUNT: u64 = 10_000;
