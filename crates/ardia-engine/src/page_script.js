@@ -74,6 +74,13 @@
   const displayPromiseThen = Promise.prototype.then;
   const NativeDOMException = DOMException;
   const NativeError = Error;
+  const { get: weakMapGet, set: weakMapSet } = WeakMap.prototype;
+  const loadDevices = window.navigator && navigator.mediaDevices;
+  const loadDevicesProto = loadDevices && Object.getPrototypeOf(loadDevices);
+  const loadGetDisplayMedia = loadDevicesProto && loadDevicesProto.getDisplayMedia;
+  const loadGetUserMedia = loadDevicesProto && loadDevicesProto.getUserMedia;
+  const loadStreamProto = window.MediaStream && window.MediaStream.prototype;
+  const loadVideoTracksOf = loadStreamProto && loadStreamProto.getVideoTracks;
   const domError = (message, name) => {
     try {
       return new NativeDOMException(message, name);
@@ -149,7 +156,7 @@
     if (!readyStateOf || !settingsOf) return;
     if (!nativeZoomLevels) nativeZoomLevels = proto.getSupportedZoomLevels;
     zoomLevelsShim = asNative(nativeZoomLevels, (target, self, args) => {
-      const track = controllerTracks.get(self);
+      const track = apply(weakMapGet, controllerTracks, [self]);
       if (!track || apply(readyStateOf, track, []) !== "live") return apply(target, self, args);
       if (apply(settingsOf, track, []).displaySurface !== "browser") throw new DOMException("Not a supported surface type.", "NotSupportedError");
       return [];
@@ -178,10 +185,10 @@
       installZoomLevels();
       return;
     }
-    nativeGetDisplayMedia = proto.getDisplayMedia;
-    const getUserMedia = proto.getUserMedia;
-    const streamProto = window.MediaStream && window.MediaStream.prototype;
-    const videoTracksOf = streamProto && streamProto.getVideoTracks;
+    if (proto !== loadDevicesProto || !loadGetDisplayMedia || !loadGetUserMedia) return;
+    nativeGetDisplayMedia = loadGetDisplayMedia;
+    const getUserMedia = loadGetUserMedia;
+    const videoTracksOf = loadVideoTracksOf;
     const activation = navigator.userActivation;
     const activationProto = activation && Object.getPrototypeOf(activation);
     const activationState = activationProto && Object.getOwnPropertyDescriptor(activationProto, "isActive");
@@ -250,7 +257,7 @@
     const bindController = (controller, stream) => {
       if (controller === undefined || !videoTracksOf) return stream;
       const track = apply(videoTracksOf, stream, [])[0];
-      if (track) controllerTracks.set(controller, track);
+      if (track) apply(weakMapSet, controllerTracks, [controller, track]);
       return stream;
     };
     handlers.displayMedia = (message) => {

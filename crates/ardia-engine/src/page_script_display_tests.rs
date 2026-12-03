@@ -267,6 +267,18 @@ const load = () => {
   assert.equal(granted.state, "stream", "a grant settles when the picker came back after the page replaced Promise.prototype.then");
 }
 
+{
+  const page = load();
+  page.receive("config", JSON.stringify({ displayMediaPicker: false }));
+  page.run(`MediaDevices.prototype.getUserMedia = () => new Promise(() => {});`);
+  page.receive("config", JSON.stringify({ displayMediaPicker: true }));
+  const granted = page.settled(page.run(`navigator.mediaDevices.getDisplayMedia({ video: true })`));
+  await page.tick();
+  page.receive("displayMedia", JSON.stringify({ id: page.shown()[0].data.id, sourceId: "screen:1:0", audio: false }));
+  await page.tick();
+  assert.equal(granted.state, "stream", "a grant settles when the page replaced getUserMedia before the picker came back");
+}
+
 console.log("display media shim checks passed");
 "#;
 
