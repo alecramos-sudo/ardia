@@ -250,6 +250,9 @@ void PageChannel::Post(const std::string& kind, const std::string& json) {
     return RefuseDisplayMedia(frame, json);
   }
   if (!Deliver(frame, kind, json)) {
+    if (kind == "displayMedia") {
+      return RefuseDisplayMedia(frame, json);
+    }
     Hold(frame, kind, json);
   }
 }
