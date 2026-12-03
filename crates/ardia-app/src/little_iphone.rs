@@ -462,7 +462,7 @@ mod tests {
         );
         assert_eq!(turned_on(), 1);
         let saved = state.settings.little_ardia_size;
-        (lab.app.frame_sink())(window.clone(), Frame::new(10.0, 10.0, 420.0, 921.0), false);
+        (lab.app.frame_sink())(window, Frame::new(10.0, 10.0, 420.0, 921.0), false);
         lab.settle();
         assert_eq!(
             lab.state().settings.little_ardia_size,

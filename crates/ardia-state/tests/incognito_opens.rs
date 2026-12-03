@@ -101,7 +101,7 @@ fn only_web_pages_outside_private_windows_open_in_incognito() {
     let tab = w.open_tab(&main, SHOP);
     assert!(matches!(
         w.try_act(Action::OpenInIncognito {
-            tab: tab.clone(),
+            tab,
             url: "ardia://settings".into(),
             preview: PreviewKept::None,
         }),

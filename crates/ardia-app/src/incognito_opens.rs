@@ -246,7 +246,7 @@ mod tests {
     fn hostile_probe_answers_never_reach_the_opened_url() {
         let mut answers = crate::control_ops::tests::shared_hostile_values();
         for value in crate::control_ops::tests::shared_hostile_values() {
-            answers.push(json!({"id": value.clone(), "role": "unpublished"}));
+            answers.push(json!({"id": value, "role": "unpublished"}));
             answers.push(json!({"id": "42", "role": value}));
         }
         for answer in answers {
