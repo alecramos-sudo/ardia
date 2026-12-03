@@ -127,7 +127,11 @@ impl AppCoordinator {
         self.crawler(|book| {
             book.extension
                 .get_or_insert_with(|| {
-                    super::bundled_extension().map(|path| (path, EXTENSION_ID.to_owned()))
+                    self.config()
+                        .crawler
+                        .as_ref()
+                        .and_then(|launch| launch.extension.clone())
+                        .map(|path| (path, EXTENSION_ID.to_owned()))
                 })
                 .clone()
         })

@@ -4,6 +4,7 @@ mod lifecycle;
 pub mod queue;
 pub mod selftest;
 pub mod signatures;
+pub mod staging;
 pub mod status;
 pub mod storage;
 

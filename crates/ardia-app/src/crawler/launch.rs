@@ -20,6 +20,7 @@ pub struct CrawlerLaunch {
     pub net_log: bool,
     pub signatures: Result<Vec<Signature>, String>,
     pub run_id: String,
+    pub extension: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for CrawlerLaunch {
@@ -73,6 +74,7 @@ pub fn requested(instance: Option<&str>, test: Option<&str>) -> Option<CrawlerLa
         net_log: false,
         signatures: Ok(Vec::new()),
         run_id,
+        extension: None,
     })
 }
 
@@ -116,6 +118,7 @@ pub fn prepare(
 ) -> Result<(), String> {
     let net_log = net_log_on(&config.switches, instance);
     let chromium = config.chromium_data_dir();
+    let data_dir = config.data_dir.clone();
     let Some(launch) = config.crawler.as_mut() else {
         return Ok(());
     };
@@ -132,8 +135,15 @@ pub fn prepare(
         log::error!("[crawler] {problem}");
     }
     super::storage::wipe_before_launch(&chromium, home)
-        .map(|_| ())
-        .map_err(|problem| format!("crawler mode can't start: {problem}"))
+        .map_err(|problem| format!("crawler mode can't start: {problem}"))?;
+    launch.extension = match super::bundled_extension() {
+        Some(bundled) => Some(
+            super::staging::stage(&bundled, &data_dir)
+                .map_err(|problem| format!("crawler mode can't start: {problem}"))?,
+        ),
+        None => None,
+    };
+    Ok(())
 }
 
 #[cfg(test)]
