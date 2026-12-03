@@ -5,13 +5,22 @@
 #import <AppKit/AppKit.h>
 #import <objc/runtime.h>
 
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <deque>
 #include <optional>
 #include <string>
 
+#include "base/command_line.h"
+#include "base/files/file_path.h"
+#include "base/files/file_util.h"
+#include "base/files/scoped_file.h"
 #include "base/functional/bind.h"
 #include "base/memory/weak_ptr.h"
 #include "base/no_destructor.h"
+#include "base/posix/eintr_wrapper.h"
 #include "base/scoped_observation.h"
 #include "base/task/single_thread_task_runner.h"
 #include "base/strings/stringprintf.h"
@@ -259,22 +268,53 @@ bool PictureInPictureTracing() {
   return tracing;
 }
 
+namespace {
+
+int OpenPictureInPictureTrace() {
+  const base::FilePath data_dir =
+      base::CommandLine::ForCurrentProcess()->GetSwitchValuePath(kDataDirSwitch);
+  if (data_dir.empty()) {
+    return -1;
+  }
+  base::ScopedFD dir(HANDLE_EINTR(
+      open(data_dir.value().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)));
+  if (!dir.is_valid()) {
+    return -1;
+  }
+  base::ScopedFD file(HANDLE_EINTR(
+      openat(dir.get(), "pip-trace.log",
+             O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC,
+             0600)));
+  struct stat info;
+  if (!file.is_valid() || fstat(file.get(), &info) != 0 ||
+      !S_ISREG(info.st_mode) || info.st_nlink != 1 ||
+      info.st_uid != geteuid() || (info.st_mode & 077) != 0) {
+    return -1;
+  }
+  return file.release();
+}
+
+int& PictureInPictureTraceFile() {
+  static int file = OpenPictureInPictureTrace();
+  return file;
+}
+
+}
+
 void TracePictureInPicture(const std::string& line) {
   if (!PictureInPictureTracing()) {
     return;
   }
-  NSString* text = [NSString stringWithFormat:@"%.3f %s\n", NSDate.date.timeIntervalSince1970,
-                                               line.c_str()];
-  NSFileHandle* file = [NSFileHandle fileHandleForWritingAtPath:@"/tmp/ac-pip-trace.log"];
-  if (!file) {
-    [NSFileManager.defaultManager createFileAtPath:@"/tmp/ac-pip-trace.log"
-                                          contents:nil
-                                        attributes:nil];
-    file = [NSFileHandle fileHandleForWritingAtPath:@"/tmp/ac-pip-trace.log"];
+  int& file = PictureInPictureTraceFile();
+  if (file < 0) {
+    return;
   }
-  [file seekToEndOfFile];
-  [file writeData:[text dataUsingEncoding:NSUTF8StringEncoding]];
-  [file closeFile];
+  const std::string text =
+      base::StringPrintf("%.3f %s\n", NSDate.date.timeIntervalSince1970, line.c_str());
+  if (!base::WriteFileDescriptor(file, text)) {
+    IGNORE_EINTR(close(file));
+    file = -1;
+  }
 }
 
 namespace {

@@ -67,9 +67,77 @@
   };
 
   const displayRequests = new Map();
+  const { get: mapGet, set: mapSet, delete: mapDelete } = Map.prototype;
+  const { has: weakSetHas, add: weakSetAdd } = WeakSet.prototype;
+  const NativePromise = Promise;
+  const promiseReject = Promise.reject;
+  const displayPromiseThen = Promise.prototype.then;
+  const NativeDOMException = DOMException;
+  const NativeError = Error;
+  const { get: weakMapGet, set: weakMapSet } = WeakMap.prototype;
+  const loadDevices = window.navigator && navigator.mediaDevices;
+  const loadDevicesProto = loadDevices && Object.getPrototypeOf(loadDevices);
+  const loadGetDisplayMedia = loadDevicesProto && loadDevicesProto.getDisplayMedia;
+  const loadGetUserMedia = loadDevicesProto && loadDevicesProto.getUserMedia;
+  const loadStreamProto = window.MediaStream && window.MediaStream.prototype;
+  const loadVideoTracksOf = loadStreamProto && loadStreamProto.getVideoTracks;
+  const domError = (message, name) => {
+    try {
+      return new NativeDOMException(message, name);
+    } catch (error) {
+      return new NativeError(message);
+    }
+  };
+  const rejected = (error) => apply(promiseReject, NativePromise, [error]);
+  const getRequest = (id) => apply(mapGet, displayRequests, [id]);
+  const setRequest = (id, request) => apply(mapSet, displayRequests, [id, request]);
+  const deleteRequest = (id) => apply(mapDelete, displayRequests, [id]);
+  const DISPLAY_BURST = 4;
+  const DISPLAY_PER_SECOND = 1;
+  const DISPLAY_MOST_OUTSTANDING = 8;
+  const DISPLAY_FRAME_RATE = 30;
+  const DISPLAY_MOST_FRAME_RATE = 240;
+  const displayClock = clock && clock.now;
+  const displayNow = () => (displayClock ? apply(displayClock, clock, []) / 1000 : 0);
+  let displayTokens = DISPLAY_BURST;
+  let displayRefilledAt = displayNow();
+  let displayOutstanding = 0;
+  const takeDisplayToken = () => {
+    const now = displayNow();
+    if (now > displayRefilledAt) {
+      displayTokens += (now - displayRefilledAt) * DISPLAY_PER_SECOND;
+      displayRefilledAt = now;
+    }
+    if (displayTokens > DISPLAY_BURST) displayTokens = DISPLAY_BURST;
+    if (!(displayTokens >= 1)) return false;
+    displayTokens -= 1;
+    return true;
+  };
+  const refundDisplayToken = () => {
+    displayTokens += 1;
+    if (displayTokens > DISPLAY_BURST) displayTokens = DISPLAY_BURST;
+  };
+  const frameRateOf = (value) => (typeof value === "number" && value > 0 && value <= DISPLAY_MOST_FRAME_RATE ? value : 0);
+  const readDisplayOptions = (options) => {
+    const audio = !!options.audio;
+    const systemAudio = options.systemAudio !== "exclude";
+    const asked = options.windowAudio;
+    const windowAudio = asked === "exclude" ? "exclude" : asked === "window" ? "window" : "system";
+    const video = options.video;
+    let frameRate = 0;
+    if (typeof video === "object" && video !== null) {
+      const rate = video.frameRate;
+      if (typeof rate === "object" && rate !== null) {
+        const most = rate.max;
+        const ideal = rate.ideal;
+        frameRate = frameRateOf(most) || frameRateOf(ideal);
+      } else frameRate = frameRateOf(rate);
+    }
+    return { audio, systemAudio, windowAudio, frameRate: frameRate || DISPLAY_FRAME_RATE };
+  };
   let displaySeq = 0;
   let displayMediaShim = null;
-  let nativeGetDisplayMedia = null;
+  let displacedGetDisplayMedia = null;
   const controllerTracks = new WeakMap();
   const usedControllers = new WeakSet();
   let zoomLevelsShim = null;
@@ -88,7 +156,7 @@
     if (!readyStateOf || !settingsOf) return;
     if (!nativeZoomLevels) nativeZoomLevels = proto.getSupportedZoomLevels;
     zoomLevelsShim = asNative(nativeZoomLevels, (target, self, args) => {
-      const track = controllerTracks.get(self);
+      const track = apply(weakMapGet, controllerTracks, [self]);
       if (!track || apply(readyStateOf, track, []) !== "live") return apply(target, self, args);
       if (apply(settingsOf, track, []).displaySurface !== "browser") throw new DOMException("Not a supported surface type.", "NotSupportedError");
       return [];
@@ -106,8 +174,9 @@
     const devices = navigator.mediaDevices;
     const proto = devices && Object.getPrototypeOf(devices);
     if (!proto || !displayMediaShim || proto.getDisplayMedia !== displayMediaShim) return;
-    proto.getDisplayMedia = nativeGetDisplayMedia;
+    proto.getDisplayMedia = displacedGetDisplayMedia;
     displayMediaShim = null;
+    displacedGetDisplayMedia = null;
   };
   const installDisplayMedia = () => {
     const devices = navigator.mediaDevices;
@@ -117,10 +186,9 @@
       installZoomLevels();
       return;
     }
-    nativeGetDisplayMedia = proto.getDisplayMedia;
-    const getUserMedia = proto.getUserMedia;
-    const streamProto = window.MediaStream && window.MediaStream.prototype;
-    const videoTracksOf = streamProto && streamProto.getVideoTracks;
+    if (proto !== loadDevicesProto || !loadGetDisplayMedia || !loadGetUserMedia) return;
+    const getUserMedia = loadGetUserMedia;
+    const videoTracksOf = loadVideoTracksOf;
     const activation = navigator.userActivation;
     const activationProto = activation && Object.getPrototypeOf(activation);
     const activationState = activationProto && Object.getOwnPropertyDescriptor(activationProto, "isActive");
@@ -144,58 +212,88 @@
       }
     };
     const badController = () =>
-      Promise.reject(new NativeTypeError("Failed to execute 'getDisplayMedia' on 'MediaDevices': Failed to read the 'controller' property from 'DisplayMediaStreamOptions': Failed to convert value to 'CaptureController'."));
+      rejected(new NativeTypeError("Failed to execute 'getDisplayMedia' on 'MediaDevices': Failed to read the 'controller' property from 'DisplayMediaStreamOptions': Failed to convert value to 'CaptureController'."));
     const nativeRejects = (self, options) =>
       self !== devices ||
       (options !== undefined && options !== null && typeof options !== "object" && typeof options !== "function") ||
       (policy && allowsFeature && !apply(allowsFeature, policy, ["display-capture"]));
-    displayMediaShim = asNative(nativeGetDisplayMedia, (target, self, args) => {
+    displayMediaShim = asNative(loadGetDisplayMedia, (target, self, args) => {
       const constraints = args[0];
       if (nativeRejects(self, constraints)) return apply(target, self, args);
+      const refuse = () => rejected(domError("Permission denied", "NotAllowedError"));
       let controller;
+      let asked;
       try {
-        controller = constraints !== undefined && constraints !== null ? constraints.controller : undefined;
+        const options = constraints !== undefined && constraints !== null ? constraints : {};
+        controller = options.controller;
+        asked = readDisplayOptions(options);
       } catch (error) {
-        return Promise.reject(error);
+        return rejected(error);
       }
       if (controller !== undefined) installZoomLevels();
       if (controller !== undefined && !isController(controller)) return badController();
       if (activation && isActive && !apply(isActive, activation, []))
-        return Promise.reject(new DOMException("getDisplayMedia() requires transient activation (user gesture).", "InvalidStateError"));
-      if (controller !== undefined && usedControllers.has(controller))
-        return Promise.reject(new DOMException("A CaptureController object may only be used with a single getDisplayMedia() invocation.", "InvalidStateError"));
-      if (controller !== undefined) usedControllers.add(controller);
-      return new Promise((resolve, reject) => {
-        const id = ++displaySeq;
-        const options = constraints || {};
-        displayRequests.set(id, { self, resolve, reject, constraints: options, controller });
-        const windowAudio = options.windowAudio === "exclude" || options.windowAudio === "window" ? options.windowAudio : "system";
-        send("displayMedia", { id, audio: !!options.audio, systemAudio: options.systemAudio !== "exclude", windowAudio, controller: controller !== undefined });
-      });
+        return rejected(domError("getDisplayMedia() requires transient activation (user gesture).", "InvalidStateError"));
+      if (controller !== undefined && apply(weakSetHas, usedControllers, [controller]))
+        return rejected(domError("A CaptureController object may only be used with a single getDisplayMedia() invocation.", "InvalidStateError"));
+      if (displayOutstanding >= DISPLAY_MOST_OUTSTANDING || !takeDisplayToken()) return refuse();
+      if (controller !== undefined) apply(weakSetAdd, usedControllers, [controller]);
+      const id = ++displaySeq;
+      let settle;
+      const answer = new NativePromise((resolve, reject) => (settle = { resolve, reject }));
+      setRequest(id, { self, resolve: settle.resolve, reject: settle.reject, frameRate: asked.frameRate, controller });
+      displayOutstanding++;
+      try {
+        send("displayMedia", { id, audio: asked.audio, systemAudio: asked.systemAudio, windowAudio: asked.windowAudio, controller: controller !== undefined });
+      } catch (error) {
+        deleteRequest(id);
+        displayOutstanding--;
+        refundDisplayToken();
+        settle.reject(domError("Permission denied", "NotAllowedError"));
+      }
+      return answer;
     });
+    displacedGetDisplayMedia = proto.getDisplayMedia;
     proto.getDisplayMedia = displayMediaShim;
     const bindController = (controller, stream) => {
       if (controller === undefined || !videoTracksOf) return stream;
       const track = apply(videoTracksOf, stream, [])[0];
-      if (track) controllerTracks.set(controller, track);
+      if (track) apply(weakMapSet, controllerTracks, [controller, track]);
       return stream;
     };
-    handlers.displayMedia = ({ id, sourceId, audio }) => {
-      const request = displayRequests.get(id);
+    handlers.displayMedia = (message) => {
+      if (typeof message !== "object" || message === null) return;
+      setPrototypeOf(message, null);
+      const id = message.id;
+      const request = getRequest(id);
       if (!request) return;
-      displayRequests.delete(id);
-      if (!sourceId) {
-        request.reject(new DOMException("Permission denied", "NotAllowedError"));
-        return;
+      deleteRequest(id);
+      displayOutstanding--;
+      try {
+        const sourceId = typeof message.sourceId === "string" ? message.sourceId : "";
+        if (!sourceId) {
+          request.reject(domError("Permission denied", "NotAllowedError"));
+          return;
+        }
+        const granted = apply(getUserMedia, request.self, [
+          {
+            audio: message.audio === true ? { mandatory: { chromeMediaSource: "desktop" } } : false,
+            video: { mandatory: { chromeMediaSource: "desktop", chromeMediaSourceId: sourceId, maxWidth: 3840, maxHeight: 2160, maxFrameRate: request.frameRate } },
+          },
+        ]);
+        apply(displayPromiseThen, granted, [
+          (stream) => {
+            try {
+              request.resolve(bindController(request.controller, stream));
+            } catch (error) {
+              request.reject(error);
+            }
+          },
+          request.reject,
+        ]);
+      } catch (error) {
+        request.reject(error);
       }
-      const video = request.constraints.video;
-      const frameRate = (video && video.frameRate && (video.frameRate.max || video.frameRate.ideal || video.frameRate)) || 30;
-      apply(getUserMedia, request.self, [
-        {
-          audio: audio === true ? { mandatory: { chromeMediaSource: "desktop" } } : false,
-          video: { mandatory: { chromeMediaSource: "desktop", chromeMediaSourceId: sourceId, maxWidth: 3840, maxHeight: 2160, maxFrameRate: +frameRate || 30 } },
-        },
-      ]).then((stream) => request.resolve(bindController(request.controller, stream)), request.reject);
     };
   };
   installDisplayMedia();

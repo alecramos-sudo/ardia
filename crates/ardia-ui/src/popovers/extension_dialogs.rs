@@ -16,6 +16,8 @@ pub const EXTENSION_ICON: f32 = 36.0;
 pub const PERMISSIONS_MAX_HEIGHT: f32 = 180.0;
 pub const PIN_LIST_MAX_HEIGHT: f32 = 300.0;
 pub const NO_PERMISSIONS: &str = "This extension requires no special permissions.";
+pub const UNPACKED_TURNS_ON_DEVELOPER_MODE: &str =
+    "Adding it turns on developer mode for this profile, which unpacked extensions need.";
 pub const PIN_SUBTITLE: &str = "Pinned extensions appear in the toolbar, next to the address.";
 
 fn dialog(

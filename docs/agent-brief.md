@@ -154,6 +154,16 @@ git history.
   scripts are `crates/ardia-app/assets/webkit/*.js`. Linux's engine copies `packages/ardiacore/ios/page_script.js`
   (`engine/ardiacore-linux/copies.tsv`, an engine-key input), so a change there needs a new Linux engine. The renderer
   runs it in every http(s) and file frame; its `post(kind, json)` crosses the page channel (`ac_page_channel.mm`).
+  The app's `evaluate` compiles its script with `v8::ScriptCompiler::CompileFunction` in the main world, so it also runs
+  where the site's JavaScript is blocked, and that script's `post` delivers only its `result`: any other kind is dropped.
+  The channel admits at most 400 posts a second per frame (bursts of 800) and 800 per tab (1600), with byte budgets of
+  8 and 16 MB a second (`ac_page_message_budget.h`); the page script's busiest real use measured 12 a second per tab, and
+  its continuous posts follow input, which Blink delivers at most once per frame. A tab whose posts get dropped is
+  counted as `usage_counts.page_message_throttles`, at most once a second.
+  A frame's `displayMedia` requests are capped in the browser at four at once, then one a second, and a refused one
+  is answered so the page's promise settles. That cap and the budgets are the guarantee: the page script's own check
+  (the same bucket, at most eight outstanding) runs in the page's main world, so it only saves honest pages a round
+  trip and must never leave a promise or request behind (`page_script_display_tests.rs`).
 - **CEF-era code** (removed in 6bdf66ce): `git show 6bdf66ce^:packages/cef/ios/<file>`. Comments citing
   `packages/cef/…` mean: `ACBrowserView.mm`, `ACClient.mm` → `ArdiaWebView*.mm`; `ACChromeWindow.mm`,
   `ACPopupWindow.mm` → `ArdiaWindowController.mm`, `ArdiaPopupWindow.mm`; `ACActivation`, `ACTabStrip`, `ACPictureInPicture`,
@@ -386,7 +396,7 @@ with `launch(app, { instance, test, trace })` in `scripts/lib/instance.mjs`. A l
 | | `crawler=on` · `crawlerHeader=<value>` · `crawlerShopifySignatures=<file>` | Crawler mode (`docs/crawler-mode.md`): every profile blocks trackers and is ready only after its self-test; exit 78 without a scratch data dir or when a profile can't get ready. The header defaults to `qa; run=<id>`; the signatures file must be a regular 0600 file. Start it with `scripts/agent/crawler-launch` |
 | `ARDIA_SWITCHES` | `name=on\|off,…` | Kill switches (`platform/killSwitches.ts` `SWITCHES`, at most 8, on by default) and experiments (`EXPERIMENTS`: `serverWindowDragAllOpen`, `dragRegionEveryMount`, off by default). Honoured in every build (`docs/kill-switches.md`) |
 | `ARDIA_TRACE` | `visibility` | Occlusion and each WebView attach/detach, `[ardiacore-vis]` in the system log |
-| | `pip` · `pipZoom` | PiP windows to `/tmp/ac-pip-trace.log` · PiP zoom gestures, `[pip-zoom]` |
+| | `pip` · `pipZoom` | PiP windows to `<data dir>/pip-trace.log` (a private 0600 regular file that is never itself a symlink; the data dir's own path may resolve through one) · PiP zoom gestures, `[pip-zoom]` |
 | | `trafficLights` | Every traffic-light change to `<data dir>/traffic-lights.log` |
 | | `profileGate` | The browser process's parsed and gated command lines, at startup and after chrome://flags |
 | `ARDIA_TEST` | `keychain=file` (+ `keychainHiddenReads=<n>`, `keychainFail=decode\|denied\|interaction\|entitlement\|io`) | A file-backed keychain in the data dir instead of the login keychain |

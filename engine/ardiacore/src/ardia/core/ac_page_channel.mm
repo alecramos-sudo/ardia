@@ -9,6 +9,8 @@
 #include <vector>
 
 #include "base/functional/bind.h"
+#include "base/json/json_reader.h"
+#include "base/json/json_writer.h"
 #include "base/task/bind_post_task.h"
 #include "base/strings/strcat.h"
 #include "base/strings/string_number_conversions.h"
@@ -29,7 +31,9 @@
 #include "ardia/core/ac_browser.h"
 #include "ardia/core/ac_content_hooks.h"
 #include "ardia/core/ac_contents_background.h"
+#include "ardia/core/ac_engine_counts.h"
 #include "ardia/core/ac_page_limits.h"
+#include "ardia/core/ac_page_message_budget.h"
 #import "ardia/core/ardiacore_internal.h"
 #include "third_party/blink/public/common/associated_interfaces/associated_interface_provider.h"
 #include "third_party/blink/public/common/associated_interfaces/associated_interface_registry.h"
@@ -65,6 +69,19 @@ mojo::AssociatedRemote<mojom::ACPage> PageOf(content::RenderFrameHost* frame) {
     frame->GetRemoteAssociatedInterfaces()->GetInterface(&page);
   }
   return page;
+}
+
+void RefuseDisplayMedia(content::RenderFrameHost& frame,
+                        const std::string& json) {
+  std::optional<base::DictValue> request =
+      base::JSONReader::ReadDict(json, base::JSON_PARSE_RFC);
+  std::optional<int> id = request ? request->FindInt("id") : std::nullopt;
+  auto page = id ? PageOf(&frame) : mojo::AssociatedRemote<mojom::ACPage>();
+  if (page) {
+    page->CallPage("displayMedia",
+                   base::WriteJson(base::DictValue().Set("id", *id))
+                       .value_or("{}"));
+  }
 }
 
 }
@@ -218,15 +235,49 @@ void PageChannel::Post(const std::string& kind, const std::string& json) {
       json.size() > MaxPageMessageBytes(kind)) {
     return;
   }
+  if (!Admit(frame, kind.size() + json.size())) {
+    if (kind == "displayMedia") {
+      RefuseDisplayMedia(frame, json);
+    }
+    return;
+  }
   if (kind == "notification" && !MayShowNotification(frame)) {
     return;
   }
-  if (kind == "displayMedia" && !MayRequestDisplayMedia(frame)) {
-    return;
+  if (kind == "displayMedia" &&
+      (!AdmitDisplayMedia(frame, json.size()) ||
+       !MayRequestDisplayMedia(frame))) {
+    return RefuseDisplayMedia(frame, json);
   }
   if (!Deliver(frame, kind, json)) {
+    if (kind == "displayMedia") {
+      return RefuseDisplayMedia(frame, json);
+    }
     Hold(frame, kind, json);
   }
+}
+
+bool PageChannel::Admit(content::RenderFrameHost& frame, size_t bytes) {
+  const double now = base::TimeTicks::Now().since_origin().InSecondsF();
+  auto budget =
+      frame_budgets_.try_emplace(frame.GetGlobalId(), kFramePageMessageRate)
+          .first;
+  if (AdmitPageMessage(budget->second, tab_budget_, now, bytes)) {
+    return true;
+  }
+  if (throttle_reports_.ShouldReport(now)) {
+    CountForApp(EngineCount::kPageMessagesThrottled);
+  }
+  return false;
+}
+
+bool PageChannel::AdmitDisplayMedia(content::RenderFrameHost& frame,
+                                    size_t bytes) {
+  auto budget = display_media_budgets_
+                    .try_emplace(frame.GetGlobalId(), kFrameDisplayMediaRate)
+                    .first;
+  return AdmitOne(budget->second,
+                  base::TimeTicks::Now().since_origin().InSecondsF(), bytes);
 }
 
 bool PageChannel::Deliver(content::RenderFrameHost& frame,
@@ -253,6 +304,8 @@ bool PageChannel::Deliver(content::RenderFrameHost& frame,
 
 void PageChannel::RenderFrameDeleted(content::RenderFrameHost* frame) {
   document_at_.erase(frame->GetGlobalId());
+  frame_budgets_.erase(frame->GetGlobalId());
+  display_media_budgets_.erase(frame->GetGlobalId());
   if (frame->IsInPrimaryMainFrame()) {
     MainDocumentChanged();
   }

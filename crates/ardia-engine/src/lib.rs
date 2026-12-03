@@ -664,6 +664,9 @@ pub trait BrowserEngine {
 }
 
 #[cfg(test)]
+mod page_script_display_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

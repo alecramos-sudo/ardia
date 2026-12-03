@@ -44,13 +44,17 @@
 #include "third_party/blink/public/web/web_script_source.h"
 #include "url/gurl.h"
 #include "v8/include/v8-context.h"
+#include "v8/include/v8-exception.h"
 #include "v8/include/v8-function.h"
 #include "v8/include/v8-isolate.h"
 #include "v8/include/v8-local-handle.h"
+#include "v8/include/v8-message.h"
 #include "v8/include/v8-persistent-handle.h"
 #include "v8/include/v8-primitive.h"
+#include "v8/include/v8-script.h"
 
 namespace blink {
+BLINK_EXPORT bool ArdiaBeginMainWorldEvaluation(WebLocalFrame& frame);
 BLINK_EXPORT bool ArdiaAllowsPageWindowDrag(const WebNode& hit,
                                             v8::Isolate* isolate,
                                             int app_script_id,
@@ -93,6 +97,18 @@ bool FitsUtf8(v8::Isolate* isolate, v8::Local<v8::String> text, size_t limit) {
 blink::WebScriptSource Source(const std::string& code, const char* url) {
   return blink::WebScriptSource(blink::WebString::FromUtf8(code),
                                 blink::WebURL(GURL(url)));
+}
+
+v8::MaybeLocal<v8::Function> CompileEvaluation(v8::Isolate* isolate,
+                                               v8::Local<v8::Context> context,
+                                               const std::string& code) {
+  v8::TryCatch compile_errors(isolate);
+  v8::ScriptCompiler::Source source(
+      gin::StringToV8(isolate, "'use strict';\n" + code),
+      v8::ScriptOrigin(gin::StringToV8(isolate, "ardia://evaluate")));
+  v8::Local<v8::String> parameters[] = {gin::StringToV8(isolate, "post")};
+  return v8::ScriptCompiler::CompileFunction(context, &source,
+                                             std::size(parameters), parameters);
 }
 
 class ACPageObserver : public content::RenderFrameObserver,
@@ -325,15 +341,13 @@ class ACPageObserver : public content::RenderFrameObserver,
     v8::Isolate* isolate = frame->GetAgentGroupScheduler()->Isolate();
     v8::HandleScope handle_scope(isolate);
     v8::Local<v8::Context> context = frame->MainWorldScriptContext();
-    if (context.IsEmpty()) {
+    if (context.IsEmpty() || !blink::ArdiaBeginMainWorldEvaluation(*frame)) {
       std::move(callback).Run(std::nullopt);
       return;
     }
     v8::Context::Scope context_scope(context);
-    v8::Local<v8::Value> fn = frame->ExecuteScriptAndReturnValue(
-        Source("(function(post){'use strict';\n" + code + "\n})",
-               "ardia://evaluate"));
-    if (fn.IsEmpty() || !fn->IsFunction()) {
+    v8::Local<v8::Function> fn;
+    if (!CompileEvaluation(isolate, context, code).ToLocal(&fn)) {
       std::move(callback).Run(std::nullopt);
       return;
     }
@@ -344,8 +358,7 @@ class ACPageObserver : public content::RenderFrameObserver,
     base::WeakPtr<ACPageObserver> alive = weak_factory_.GetWeakPtr();
     const bool ran = frame
                          ->CallFunctionEvenIfScriptDisabled(
-                             fn.As<v8::Function>(), v8::Undefined(isolate), 1,
-                             &post)
+                             fn, v8::Undefined(isolate), 1, &post)
                          .ToLocal(&result);
     if (alive && !ran) {
       Answer(id, std::nullopt);
@@ -415,7 +428,10 @@ class ACPageObserver : public content::RenderFrameObserver,
       return;
     }
     const std::string kind = gin::V8ToString(isolate, kind_value);
-    const bool result = evaluation && kind == "result";
+    if (evaluation && kind != "result") {
+      return;
+    }
+    const bool result = evaluation.has_value();
     const size_t limit =
         result ? kMaxEvaluationResultBytes : MaxPageMessageBytes(kind);
     std::string json = "null";

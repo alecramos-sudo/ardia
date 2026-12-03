@@ -22,10 +22,11 @@ constexpr const char* kKeys[] = {
     "keptFramesReleasedAtLimit",
     "keptFramesReleasedUnderPressure",
     "memorySaverKeptPageRearms",
+    "pageMessagesThrottled",
 };
 
 static_assert(std::size(kKeys) ==
-              static_cast<size_t>(EngineCount::kMemorySaverKeptPageRearm) +
+              static_cast<size_t>(EngineCount::kPageMessagesThrottled) +
                   1);
 
 void SendCount(EngineCount count, double at_ms) {

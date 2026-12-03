@@ -19,6 +19,7 @@
 #include "base/task/sequenced_task_runner.h"
 #include "chrome/browser/ardia/ac_extension_sites_internal.h"
 #include "chrome/browser/ardia/ac_scripts_policy.h"
+#include "chrome/browser/ardia/ac_unpacked_installs.h"
 #include "chrome/browser/extensions/api/developer_private/extension_info_generator.h"
 #include "chrome/browser/extensions/extension_install_prompt.h"
 #include "chrome/browser/extensions/extension_management.h"
@@ -28,6 +29,8 @@
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
 #include "chrome/browser/ui/toolbar/toolbar_actions_model.h"
 #include "chrome/common/extensions/api/developer_private.h"
+#include "chrome/common/pref_names.h"
+#include "components/prefs/pref_service.h"
 #include "content/public/browser/web_contents.h"
 #include "extensions/browser/install_prompt_data.h"
 #include "extensions/browser/api/management/management_api.h"
@@ -360,13 +363,13 @@ AC_PROFILE_CALL(ac_extensions_install) {
     load_path = ardia::ScriptsFolder();
     scripts_install = ardia::BeginScriptsInstall();
   }
-  extensions::util::SetDeveloperModeForProfile(profile, true);
   scoped_refptr<extensions::UnpackedInstaller> installer =
       extensions::UnpackedInstaller::Create(profile);
   installer->set_be_noisy_on_failure(false);
   installer->set_completion_callback(base::BindOnce(
       [](base::WeakPtr<Profile> profile, bool scripts,
-         base::ScopedClosureRunner scripts_install, Reply reply,
+         base::ScopedClosureRunner scripts_install,
+         base::ScopedClosureRunner settle, Reply reply,
          const extensions::Extension* extension, const base::FilePath&,
          const std::u16string& error) {
         scripts_install.RunAndReset();
@@ -393,6 +396,7 @@ AC_PROFILE_CALL(ac_extensions_install) {
         reply.Send(base::DictValue().Set("id", id));
       },
       profile->GetWeakPtr(), scripts, std::move(scripts_install),
+      ardia::BeginUnpackedInstall(profile),
       call.TakeReply()));
   installer->Load(load_path);
 }

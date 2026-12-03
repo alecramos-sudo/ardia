@@ -28,8 +28,10 @@ chromium-linux-action-popup-hook.patch
 chromium-linux-settings-overrides.patch
 chromium-linux-extension-keybindings.patch
 chromium-webstore-direct.patch
+chromium-extension-content-verification.patch
 chromium-extension-updates.patch
 chromium-component-updater-security-only.patch
+chromium-static-key-pins.patch
 chromium-extension-omaha-attributes.patch
 chromium-extension-management-policy-hook.patch
 chromium-extension-sync-installer-hook.patch

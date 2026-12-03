@@ -132,6 +132,7 @@ fn loading_unpacked_asks_then_installs_into_the_profile(cx: &mut TestAppContext)
     click(cx, handle.into(), "settings-pane:Profiles");
     send(cx, handle, "settings:sub:ext:more");
     assert!(shown(cx, handle.into(), "extension-install-path"));
+    assert!(shown(cx, handle.into(), "extension-install-developer-mode"));
     assert!(matches!(
         sheet(cx, handle),
         Some(Sheet::ExtensionInstall { ref name, ref warnings, .. })

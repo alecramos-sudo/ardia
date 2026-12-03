@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <string_view>
 
 #include "base/files/file_path.h"
 
@@ -16,6 +17,11 @@ class DevToolsSocketFactory;
 namespace ardia {
 
 base::FilePath ControlFilePath();
+std::string NewControlToken();
+std::string ControlFileContents(int port,
+                                std::string_view browser_path,
+                                std::string_view token,
+                                uint64_t generation);
 void SetLiveGeneration(uint64_t generation);
 std::string WriteControlFile(const base::FilePath& path,
                              const std::string& contents,
