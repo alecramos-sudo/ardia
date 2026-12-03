@@ -7,6 +7,13 @@ pub const KEYCHAIN_SERVICE: &str = "Ardia Connected Accounts";
 pub const ISOLATED_FILE: &str = "Connected Accounts.json";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Inserted {
+    Added,
+    Present,
+    Failed(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SecretRead {
     Found(String),
     Missing,
@@ -113,6 +120,29 @@ impl SecretStore {
     }
 
     #[cfg_attr(debug_assertions, track_caller)]
+    pub fn insert(&self, account: &str, secret: &str) -> Inserted {
+        let _guard = ardia_profile::strict::lock(|| self.lock.lock());
+        ardia_profile::strict::blocking(self.strict_kind());
+        match &self.isolated {
+            Some(path) => {
+                let Some(mut all) = self.load(path) else {
+                    return Inserted::Failed(format!("{} isn't readable", path.display()));
+                };
+                if all.contains_key(account) {
+                    return Inserted::Present;
+                }
+                all.insert(account.to_owned(), secret.to_owned());
+                if self.save(path, &all) {
+                    Inserted::Added
+                } else {
+                    Inserted::Failed(format!("{} couldn't be saved", path.display()))
+                }
+            }
+            None => keychain::insert(account, secret),
+        }
+    }
+
+    #[cfg_attr(debug_assertions, track_caller)]
     pub fn delete(&self, account: &str) -> bool {
         let _guard = ardia_profile::strict::lock(|| self.lock.lock());
         ardia_profile::strict::blocking(self.strict_kind());
@@ -155,11 +185,45 @@ mod keychain {
         set_generic_password(KEYCHAIN_SERVICE, account, secret.as_bytes()).is_ok()
     }
 
+    pub fn insert(account: &str, secret: &str) -> super::Inserted {
+        let options = security_framework::passwords::PasswordOptions::new_generic_password(
+            KEYCHAIN_SERVICE,
+            account,
+        );
+        super::add_generic_password(&options, secret.as_bytes())
+    }
+
     pub fn delete(account: &str) -> bool {
         match delete_generic_password(KEYCHAIN_SERVICE, account) {
             Ok(()) => true,
             Err(e) => e.code() == NOT_FOUND,
         }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn add_generic_password(
+    options: &security_framework::passwords::PasswordOptions,
+    secret: &[u8],
+) -> Inserted {
+    use core_foundation::base::{CFType, TCFType};
+    use core_foundation::data::CFData;
+    use core_foundation::dictionary::CFDictionary;
+    use core_foundation::string::CFString;
+    use security_framework_sys::base::errSecDuplicateItem;
+    use security_framework_sys::item::kSecValueData;
+    use security_framework_sys::keychain_item::SecItemAdd;
+    #[allow(deprecated)]
+    let mut pairs: Vec<(CFString, CFType)> = options.query.clone();
+    pairs.push((
+        unsafe { CFString::wrap_under_get_rule(kSecValueData) },
+        CFData::from_buffer(secret).into_CFType(),
+    ));
+    let query = CFDictionary::from_CFType_pairs(&pairs);
+    match unsafe { SecItemAdd(query.as_concrete_TypeRef(), std::ptr::null_mut()) } {
+        0 => Inserted::Added,
+        status if status == errSecDuplicateItem => Inserted::Present,
+        status => Inserted::Failed(format!("the keychain refused the item ({status})")),
     }
 }
 
@@ -189,6 +253,10 @@ mod keychain {
                 log::warn!("[secrets] a connected account couldn't be saved: {failure}")
             })
             .is_ok()
+    }
+
+    pub fn insert(_account: &str, _secret: &str) -> super::Inserted {
+        super::Inserted::Failed("insert-only writes aren't supported on this platform".to_owned())
     }
 
     pub fn delete(account: &str) -> bool {
@@ -233,6 +301,10 @@ mod keychain {
             .is_ok()
     }
 
+    pub fn insert(_account: &str, _secret: &str) -> super::Inserted {
+        super::Inserted::Failed("insert-only writes aren't supported on this platform".to_owned())
+    }
+
     pub fn delete(account: &str) -> bool {
         folder()
             .delete(account)
@@ -253,6 +325,10 @@ mod keychain {
 
     pub fn set(_account: &str, _secret: &str) -> bool {
         false
+    }
+
+    pub fn insert(_account: &str, _secret: &str) -> super::Inserted {
+        super::Inserted::Failed("there's no keychain on this platform".to_owned())
     }
 
     pub fn delete(_account: &str) -> bool {

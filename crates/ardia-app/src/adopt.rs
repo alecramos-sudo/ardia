@@ -1900,7 +1900,7 @@ impl RefusalHost for SystemHost {
 }
 
 #[cfg(target_os = "macos")]
-fn ask(dialog: &Dialog) -> Choice {
+pub fn ask(dialog: &Dialog) -> Choice {
     use objc2::rc::Retained;
     use objc2::runtime::AnyObject;
     use objc2::{class, msg_send};
@@ -1934,7 +1934,7 @@ fn ask(dialog: &Dialog) -> Choice {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn ask(_: &Dialog) -> Choice {
+pub fn ask(_: &Dialog) -> Choice {
     Choice::Quit
 }
 
@@ -1958,7 +1958,7 @@ fn copy_text(text: &str) {
 fn copy_text(_: &str) {}
 
 #[cfg(target_os = "macos")]
-pub fn alert(title: &str, detail: &str) {
+fn alert(title: &str, detail: &str) {
     use objc2::rc::Retained;
     use objc2::runtime::AnyObject;
     use objc2::{class, msg_send};
@@ -1978,7 +1978,7 @@ pub fn alert(title: &str, detail: &str) {
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn alert(_: &str, _: &str) {}
+fn alert(_: &str, _: &str) {}
 
 #[cfg(test)]
 mod tests {
