@@ -522,6 +522,50 @@ fn a_site_icon_with_the_artworks_url_never_stands_in_for_it() {
 }
 
 #[test]
+fn a_regular_tabs_icon_never_themes_a_private_tab_with_the_same_icon() {
+    let h = Harness::new();
+    let window = h.window();
+    let icon = "https://shared.example/favicon.png";
+    h.engine.set_icon(icon, png(16, 16, [220, 20, 20, 255]));
+    let regular = h.open(&window, "https://shared.example/");
+    h.app
+        .dispatch_action(Action::OpenWindow {
+            kind: WindowKind::Incognito,
+            profile: None,
+            url: Some("https://shared.example/private".into()),
+            frame: None,
+        })
+        .unwrap();
+    h.pump();
+    let private_window = h.windows(WindowKind::Incognito)[0].clone();
+    let private = h
+        .state()
+        .active_tab(private_window.as_str())
+        .unwrap()
+        .id
+        .clone();
+    h.engine.emit(EngineEvent::FaviconChanged {
+        tab: h.live(&private),
+        url: Some(icon.into()),
+    });
+    h.pump();
+    h.engine.emit(EngineEvent::FaviconChanged {
+        tab: h.live(&regular),
+        url: Some(icon.into()),
+    });
+    h.pump();
+    assert!(matches!(
+        h.app.icon_theme_for(regular),
+        Some(IconTheme::Template { .. })
+    ));
+    assert_eq!(
+        h.app.icon_theme_for(private),
+        Some(IconTheme::Default),
+        "the regular tab's fetch settles after the private tab saw the icon, and never reaches it"
+    );
+}
+
+#[test]
 fn remote_favicons_load_once_and_skip_private_windows() {
     let h = Harness::new();
     let window = h.window();

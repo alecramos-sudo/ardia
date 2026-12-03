@@ -257,13 +257,19 @@ impl AppCoordinator {
         let theme = entry
             .as_ref()
             .map_or(IconTheme::Default, |entry| entry.theme);
+        let state = self.store.snapshot();
         let tabs: Vec<TabId> = {
             let mut bridge = self.bridge.lock();
             bridge.icons.settle(url, entry, Instant::now());
             bridge
                 .icon_urls
                 .iter()
-                .filter(|(_, wanted)| wanted.as_str() == url)
+                .filter(|(tab, wanted)| {
+                    wanted.as_str() == url
+                        && state
+                            .tab(tab.as_str())
+                            .is_some_and(|listed| !listed.profile_id.is_incognito())
+                })
                 .map(|(tab, _)| tab.clone())
                 .collect()
         };

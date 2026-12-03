@@ -2291,18 +2291,6 @@ impl AppCoordinator {
             self.set_icon_theme(&state_tab, None);
             return;
         };
-        let already = self.bridge.lock().icon_urls.get(&state_tab) == Some(&url);
-        if already {
-            return;
-        }
-        self.bridge
-            .lock()
-            .icon_urls
-            .insert(state_tab.clone(), url.clone());
-        if !favicons::is_remote(&url) {
-            self.set_icon_theme(&state_tab, Some(ardia_theme::IconTheme::Default));
-            return;
-        }
         let listed = self
             .store
             .snapshot()
@@ -2312,6 +2300,19 @@ impl AppCoordinator {
             .as_ref()
             .is_none_or(|(profile, _)| profile.is_incognito())
         {
+            self.bridge.lock().icon_urls.remove(&state_tab);
+            self.set_icon_theme(&state_tab, Some(ardia_theme::IconTheme::Default));
+            return;
+        }
+        let already = self.bridge.lock().icon_urls.get(&state_tab) == Some(&url);
+        if already {
+            return;
+        }
+        self.bridge
+            .lock()
+            .icon_urls
+            .insert(state_tab.clone(), url.clone());
+        if !favicons::is_remote(&url) {
             self.set_icon_theme(&state_tab, Some(ardia_theme::IconTheme::Default));
             return;
         }
