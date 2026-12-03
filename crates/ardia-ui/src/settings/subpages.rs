@@ -3713,7 +3713,7 @@ fn install_dialog(
     busy: bool,
 ) -> AnyElement {
     use crate::popovers::extension_dialogs::{
-        EXTENSION_ICON, NO_PERMISSIONS, PERMISSIONS_MAX_HEIGHT,
+        EXTENSION_ICON, NO_PERMISSIONS, PERMISSIONS_MAX_HEIGHT, UNPACKED_TURNS_ON_DEVELOPER_MODE,
     };
     use crate::popovers::panel::{pill, primary_pill};
     use crate::primitives::sheets::{Dialog, dialog_actions, dialog_title};
@@ -3824,8 +3824,16 @@ fn install_dialog(
         .child(body)
         .child(
             div()
-                .debug_selector(|| "extension-install-path".into())
+                .debug_selector(|| "extension-install-developer-mode".into())
                 .mt(px(space::ML))
+                .text_size(px(TypeSize::Caption.points()))
+                .text_color(p.text_secondary)
+                .child(UNPACKED_TURNS_ON_DEVELOPER_MODE),
+        )
+        .child(
+            div()
+                .debug_selector(|| "extension-install-path".into())
+                .mt(px(space::XS))
                 .text_size(px(TypeSize::Caption.points()))
                 .text_color(p.text_tertiary)
                 .line_clamp(2)
