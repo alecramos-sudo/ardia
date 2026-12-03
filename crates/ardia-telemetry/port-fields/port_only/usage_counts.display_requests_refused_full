@@ -1,0 +1,1 @@
+Screen share requests turned down because too many tabs were already waiting for the share picker, so the page got a refusal instead of waiting forever.

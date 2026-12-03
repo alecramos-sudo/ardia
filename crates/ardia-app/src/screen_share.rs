@@ -170,27 +170,29 @@ impl AppCoordinator {
                 let page_origin = Some(origin_of(&page_url))
                     .filter(|o| !o.is_empty())
                     .unwrap_or_else(|| sender.clone());
+                let request = Pending {
+                    view: DisplayRequest {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        origin: page_origin,
+                        frame_origin: sender,
+                        audio: audio_offer(&data, &support),
+                        controller: data.get("controller").and_then(Value::as_bool) == Some(true),
+                    },
+                    frame: message.frame_id.clone(),
+                    page_id: page_id as u32,
+                    page_url,
+                    webkit: false,
+                };
                 let stale = {
                     let mut bridge = self.bridge.lock();
                     if bridge.share.requests.len() >= MAX_PENDING
                         && !bridge.share.requests.contains_key(tab)
                     {
+                        drop(bridge);
+                        ardia_telemetry::counts::count("display_requests_refused_full");
+                        self.answer_page(tab, &request, None, false);
                         return;
                     }
-                    let request = Pending {
-                        view: DisplayRequest {
-                            id: uuid::Uuid::new_v4().to_string(),
-                            origin: page_origin,
-                            frame_origin: sender,
-                            audio: audio_offer(&data, &support),
-                            controller: data.get("controller").and_then(Value::as_bool)
-                                == Some(true),
-                        },
-                        frame: message.frame_id.clone(),
-                        page_id: page_id as u32,
-                        page_url,
-                        webkit: false,
-                    };
                     bridge.share.requests.insert(tab.clone(), request)
                 };
                 if let Some(stale) = stale {
@@ -508,6 +510,62 @@ impl AppCoordinator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn request_screen(lab: &crate::race_lab::Lab, tab: &TabId, page: &str) {
+        let live = lab.app.engine_tab(tab).expect("a Chromium page");
+        lab.engine.emit(EngineEvent::PageMessage {
+            tab: live,
+            message: PageMessage {
+                kind: "displayMedia".into(),
+                json: json!({ "id": 1, "audio": false }).to_string(),
+                frame_id: "frame".into(),
+                main_frame: true,
+                origin: Some(page.into()),
+            },
+        });
+    }
+
+    fn display_answers(lab: &crate::race_lab::Lab, tab: &TabId) -> Vec<Value> {
+        let live = lab.app.engine_tab(tab).expect("a Chromium page");
+        lab.engine
+            .page_calls(live)
+            .into_iter()
+            .filter(|(kind, _, _)| kind == "displayMedia")
+            .filter_map(|(_, _, answer)| serde_json::from_str(&answer).ok())
+            .collect()
+    }
+
+    #[test]
+    fn a_display_request_past_the_pending_limit_is_refused_not_left_waiting() {
+        let lab = crate::race_lab::Lab::new(crate::race_lab::LabOptions::default());
+        let pages: Vec<String> = (0..=MAX_PENDING)
+            .map(|n| format!("https://site{n}.example"))
+            .collect();
+        let tabs: Vec<TabId> = pages
+            .iter()
+            .map(|page| lab.open(&format!("{page}/")))
+            .collect();
+        lab.settle();
+        for (tab, page) in tabs.iter().zip(&pages) {
+            request_screen(&lab, tab, page);
+        }
+        lab.settle();
+        let (waiting, past_limit) = tabs.split_at(MAX_PENDING);
+        assert!(
+            waiting
+                .iter()
+                .all(|tab| display_answers(&lab, tab).is_empty()),
+            "requests within the limit wait for the picker"
+        );
+        let refused = display_answers(&lab, &past_limit[0]);
+        assert_eq!(
+            refused.len(),
+            1,
+            "the request past the limit gets one answer"
+        );
+        assert_eq!(refused[0]["id"], json!(1));
+        assert_eq!(refused[0]["sourceId"], Value::Null);
+    }
 
     #[test]
     fn audio_offers_follow_what_the_engine_can_capture() {
