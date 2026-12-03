@@ -1,13 +1,16 @@
-A site whose Autoplay is Block, or any site without its own setting while Block autoplay everywhere is on, plays
-media only after its user asked, enforced in Blink rather than in the page's world. The Mac port of
+A site whose Autoplay is Block, or any site without its own setting while Block autoplay everywhere is on, plays media
+only after its user asked, enforced in Blink rather than in the page's world. The Mac port of
 scripts/windows/engine/patches/chromium-win-autoplay-policy.patch: ArdiaCore (ac_autoplay.cc) decides from the tab's
-top-level origin and sends it with each commit and on live changes (ACPage SetAutoplayBlocked); Ardia's media
-control marks its frame's document asked (ACPage NoteMediaCommand). A refused start, or a play a live block pauses,
-reaches the browser as LocalFrameHost.ArdiaAutoplayRefused (at most 20 a document), as on Windows, and
-g_ardia_autoplay_refused counts it. Web Audio, which the Windows patch leaves out, follows the same answer: an
-AudioContext doesn't start, resume, start from a source node or come back from an interruption until its document's
-user asked, and one running when the answer turns to Block is suspended; a resume() that was already completing then
-leaves it suspended, with its promise pending.
+top-level origin and sends it with each commit and on live changes (ACPage SetAutoplayBlocked); Ardia's media control
+marks its frame's document asked (ACPage NoteMediaCommand). A refused start, or a play a live block pauses, reaches
+the browser as LocalFrameHost.ArdiaAutoplayRefused (at most 20 a document), as on Windows, and
+g_ardia_autoplay_refused counts it; a refused AudioContext start, or a running one the block suspends, counts too. Web
+Audio, which the Windows patch leaves out, follows the same answer: an AudioContext doesn't start, resume, start from
+a source node or come back from an interruption until its document's user asked, and one running when the answer turns
+to Block is suspended; a resume() that was already completing then leaves it suspended, with its promise pending, and
+a resume completion on a blocking tab reports running only while the graph is being pulled. Trusted input is recorded
+where it enters, before Blink filters listeners: touch and pen pointerdown and the finger lift that activates, gesture
+taps and long presses, and an accessibility click.
 
 --- a/content/browser/renderer_host/navigation_controller_impl.cc
 +++ b/content/browser/renderer_host/navigation_controller_impl.cc
@@ -348,7 +351,7 @@ leaves it suspended, with its promise pending.
  
  // Return true if and only if the document settings specifies media playback
  // requires user gesture on the element.
-@@ -162,8 +261,84 @@
+@@ -162,6 +261,86 @@
        autoplay_uma_helper_(MakeGarbageCollected<AutoplayUmaHelper>(element)) {
    locked_pending_user_gesture_ =
        ComputeLockPendingUserGestureRequired(element->GetDocument());
@@ -394,8 +397,8 @@ leaves it suspended, with its promise pending.
 +  if (creator) {
 +    ArdiaFrameAutoplay::From(frame).blocked = ArdiaFrameBlocked(creator);
 +  }
- }
- 
++}
++
 +void AutoplayPolicy::ArdiaNoteUsedHere(LocalFrame* frame) {
 +  if (frame && frame->GetDocument()) {
 +    ArdiaDocumentAutoplay::From(*frame->GetDocument()).used_here = true;
@@ -410,6 +413,10 @@ leaves it suspended, with its promise pending.
 +
 +bool AutoplayPolicy::ArdiaBlocks(const Document& document) {
 +  return ArdiaFrameBlocked(document.GetFrame());
++}
++
++void AutoplayPolicy::ArdiaReportRefused(Document& document) {
++  ArdiaReportRefusal(document);
 +}
 +
 +bool AutoplayPolicy::ArdiaRefusesStart(const Document& document) {
@@ -428,12 +435,10 @@ leaves it suspended, with its promise pending.
 +  }
 +  ArdiaReportRefusal(document);
 +  return true;
-+}
-+
- void AutoplayPolicy::VideoWillBeDrawnToCanvas() const {
-   autoplay_uma_helper_->VideoWillBeDrawnToCanvas();
  }
-@@ -179,6 +354,7 @@
+ 
+ void AutoplayPolicy::VideoWillBeDrawnToCanvas() const {
+@@ -179,6 +358,7 @@
      locked_pending_user_gesture_ = true;
  
    autoplay_uma_helper_->DidMoveToNewDocument(old_document);
@@ -441,7 +446,7 @@ leaves it suspended, with its promise pending.
  }
  
  bool AutoplayPolicy::IsEligibleForAutoplayMuted() const {
-@@ -248,6 +424,10 @@
+@@ -248,6 +428,10 @@
    if (!ShouldAutoplay())
      return false;
  
@@ -452,7 +457,7 @@ leaves it suspended, with its promise pending.
    autoplay_uma_helper_->OnAutoplayInitiated(AutoplaySource::kAttribute);
  
    if (IsGestureNeededForPlayback())
-@@ -287,6 +467,10 @@
+@@ -287,6 +471,10 @@
  }
  
  std::optional<DOMExceptionCode> AutoplayPolicy::RequestPlay() {
@@ -463,7 +468,7 @@ leaves it suspended, with its promise pending.
    // Block autoplay only if the media element's visibility state is known.
    if (!element_->CanPlayWhileHidden() && element_->IsFrameHidden()) {
      return DOMExceptionCode::kNotAllowedError;
-@@ -397,7 +581,7 @@
+@@ -397,7 +585,7 @@
      if (!self)
        return;
  
@@ -490,7 +495,7 @@ leaves it suspended, with its promise pending.
  // AutoplayPolicy is the class for handles autoplay logics.
  class CORE_EXPORT AutoplayPolicy final
      : public GarbageCollected<AutoplayPolicy> {
-@@ -59,6 +65,22 @@
+@@ -59,6 +65,24 @@
    // Returns true if the given |document| is capturing user media.
    static bool DocumentIsCapturingUserMedia(const Document&);
  
@@ -508,12 +513,14 @@ leaves it suspended, with its promise pending.
 +
 +  static bool ArdiaRefusesStart(const Document& document);
 +
++  static void ArdiaReportRefused(Document& document);
++
 +  static void ArdiaAddClient(Document& document, ArdiaAutoplayClient* client);
 +
    explicit AutoplayPolicy(HTMLMediaElement*);
    AutoplayPolicy(const AutoplayPolicy&) = delete;
    AutoplayPolicy& operator=(const AutoplayPolicy&) = delete;
-@@ -68,6 +90,8 @@
+@@ -68,6 +92,8 @@
    // Called when the media element is moved to a new document.
    void DidMoveToNewDocument(Document& old_document);
  
@@ -561,6 +568,34 @@ leaves it suspended, with its promise pending.
  
    if (RuntimeEnabledFeatures::MiddleClickAutoscrollEnabled()) {
      // We store whether middle click autoscroll is in progress before calling
+--- a/third_party/blink/renderer/core/input/gesture_manager.cc
++++ b/third_party/blink/renderer/core/input/gesture_manager.cc
+@@ -2,6 +2,7 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
++#include "third_party/blink/renderer/core/html/media/autoplay_policy.h"
+ #include "third_party/blink/renderer/core/input/gesture_manager.h"
+ 
+ #include "third_party/blink/public/common/input/web_input_event.h"
+@@ -298,6 +299,8 @@
+   LocalFrame::NotifyUserActivation(
+       tapped_node ? tapped_node->GetDocument().GetFrame() : nullptr,
+       mojom::blink::UserActivationNotificationType::kInteraction);
++  AutoplayPolicy::ArdiaNoteUsedHere(
++      tapped_node ? tapped_node->GetDocument().GetFrame() : nullptr);
+ 
+   mouse_event_manager_->SetMouseDownElement(tapped_element);
+ 
+@@ -563,6 +566,8 @@
+   LocalFrame::NotifyUserActivation(
+       inner_node ? inner_node->GetDocument().GetFrame() : nullptr,
+       mojom::blink::UserActivationNotificationType::kInteraction);
++  AutoplayPolicy::ArdiaNoteUsedHere(
++      inner_node ? inner_node->GetDocument().GetFrame() : nullptr);
+   return SendContextMenuEventForGesture(targeted_event);
+ }
+ 
 --- a/third_party/blink/renderer/core/input/keyboard_event_manager.cc
 +++ b/third_party/blink/renderer/core/input/keyboard_event_manager.cc
 @@ -22,6 +22,7 @@
@@ -591,18 +626,27 @@ leaves it suspended, with its promise pending.
  #include "third_party/blink/renderer/core/frame/local_frame_view.h"
  #include "third_party/blink/renderer/core/html/canvas/html_canvas_element.h"
  #include "third_party/blink/renderer/core/html/html_dialog_element.h"
-@@ -223,6 +224,11 @@
-       !check_for_listener || target->HasEventListeners(event_type);
- 
-   if (!should_filter || listeners_exist) {
-+    if (event_type == event_type_names::kPointerdown &&
-+        pointer_event->pointerType() != "mouse" && target->ToNode()) {
-+      AutoplayPolicy::ArdiaNoteUsedHere(
-+          target->ToNode()->GetDocument().GetFrame());
-+    }
-     DispatchEventResult dispatch_result = target->DispatchEvent(*pointer_event);
-     return event_handling_util::ToWebInputEventResult(dispatch_result);
+@@ -205,6 +206,12 @@
+          event_type == event_type_names::kPointerout)) {
+       target_element->HandlePointerEventsForInterestFor(event_type);
+     }
++  }
++
++  if (event_type == event_type_names::kPointerdown &&
++      pointer_event->isTrusted() && pointer_event->pointerType() != "mouse" &&
++      target_node) {
++    AutoplayPolicy::ArdiaNoteUsedHere(target_node->GetDocument().GetFrame());
    }
+ 
+   if (should_filter &&
+@@ -849,6 +856,7 @@
+     LocalFrame::NotifyUserActivation(
+         pointer_event_target.target_frame,
+         mojom::blink::UserActivationNotificationType::kInteraction);
++    AutoplayPolicy::ArdiaNoteUsedHere(pointer_event_target.target_frame);
+   }
+ 
+   if (!event.hovering && !IsAnyTouchActive()) {
 --- a/third_party/blink/renderer/core/loader/document_loader.cc
 +++ b/third_party/blink/renderer/core/loader/document_loader.cc
 @@ -107,6 +107,7 @@
@@ -644,6 +688,34 @@ leaves it suspended, with its promise pending.
  
    std::vector<WebHistoryItem> navigation_api_back_entries_
        ALLOW_DISCOURAGED_TYPE("Matches WebNavigationParams");
+--- a/third_party/blink/renderer/core/testing/fake_local_frame_host.h
++++ b/third_party/blink/renderer/core/testing/fake_local_frame_host.h
+@@ -91,6 +91,7 @@
+       mojom::blink::UserActivationUpdateType update_type,
+       mojom::UserActivationNotificationType notification_type) override;
+   void DidConsumeHistoryUserActivation() override {}
++  void ArdiaAutoplayRefused() override {}
+   void HandleAccessibilityFindInPageResult(
+       mojom::blink::FindInPageResultAXParamsPtr params) override;
+   void HandleAccessibilityFindInPageTermination() override;
+--- a/third_party/blink/renderer/modules/accessibility/ax_object.cc
++++ b/third_party/blink/renderer/modules/accessibility/ax_object.cc
+@@ -46,6 +46,7 @@
+ #include "third_party/blink/public/mojom/scroll/scroll_into_view_params.mojom-blink.h"
+ #include "third_party/blink/renderer/bindings/core/v8/frozen_array.h"
+ #include "third_party/blink/renderer/bindings/core/v8/v8_highlight_type.h"
++#include "third_party/blink/renderer/core/html/media/autoplay_policy.h"
+ #include "third_party/blink/renderer/core/accessibility/ax_object_cache.h"
+ #include "third_party/blink/renderer/core/accessibility/ax_utilities_generated.h"
+ #include "third_party/blink/renderer/core/accessibility/axid.h"
+@@ -8191,6 +8192,7 @@
+   LocalFrame::NotifyUserActivation(
+       document->GetFrame(),
+       mojom::blink::UserActivationNotificationType::kInteraction);
++  AutoplayPolicy::ArdiaNoteUsedHere(document->GetFrame());
+ 
+   // Text elements activate IME on focus
+   if (IsTextField()) {
 --- a/third_party/blink/renderer/modules/mediasession/media_session.cc
 +++ b/third_party/blink/renderer/modules/mediasession/media_session.cc
 @@ -19,6 +19,7 @@
@@ -664,10 +736,12 @@ leaves it suspended, with its promise pending.
    auto v8_action = MojomActionToActionEnum(action);
 --- a/third_party/blink/renderer/modules/webaudio/audio_context.cc
 +++ b/third_party/blink/renderer/modules/webaudio/audio_context.cc
-@@ -181,6 +181,16 @@
+@@ -179,6 +179,16 @@
+       NOTREACHED();
+   }
    NOTREACHED();
- }
- 
++}
++
 +bool ArdiaBlocksWindow(const LocalDOMWindow* window) {
 +  return window && window->document() &&
 +         AutoplayPolicy::ArdiaBlocks(*window->document());
@@ -676,11 +750,9 @@ leaves it suspended, with its promise pending.
 +bool ArdiaRefusesWindow(const LocalDOMWindow* window) {
 +  return window && window->document() &&
 +         AutoplayPolicy::ArdiaRefusesStart(*window->document());
-+}
-+
- }  // namespace
+ }
  
- // Helper class that decides if the AudioPlaybackStats should be updated.
+ }  // namespace
 @@ -669,6 +679,10 @@
      UpdateAutoplayRequirement();
    }
@@ -701,37 +773,41 @@ leaves it suspended, with its promise pending.
      return;
    }
  
-@@ -1445,7 +1459,18 @@
-     SetContextState(V8AudioContextState::Enum::kRunning);
+@@ -1448,6 +1462,21 @@
+   }
+ }
  
-     ResolvePendingResumeResolvers();
-+  }
-+}
-+
 +void AudioContext::ArdiaSuspendForAutoplayBlock() {
 +  DCHECK_CALLED_ON_VALID_SEQUENCE(main_thread_sequence_checker_);
 +  if (ContextState() == V8AudioContextState::Enum::kClosed ||
 +      !destinationNode()) {
 +    return;
-   }
++  }
++  if (ContextState() == V8AudioContextState::Enum::kRunning &&
++      GetWindow() && GetWindow()->document()) {
++    AutoplayPolicy::ArdiaReportRefused(*GetWindow()->document());
++  }
 +  pending_initial_transition_to_running_ = false;
 +  sink_transition_flag_was_running_ = false;
 +  SuspendRendering();
- }
- 
- AutoplayPolicy::Type AudioContext::GetAutoplayPolicy() const {
-@@ -1512,6 +1537,10 @@
-   if (blocked_by_prerendering_) {
-     // In prerendering, the AudioContext will not start rendering. See:
-     // https://wicg.github.io/nav-speculation/prerendering.html#web-audio-patch
-+    return false;
-+  }
++}
 +
-+  if (ArdiaRefusesWindow(GetWindow())) {
+ AutoplayPolicy::Type AudioContext::GetAutoplayPolicy() const {
+   LocalDOMWindow* window = GetWindow();
+   DCHECK(window);
+@@ -1515,6 +1544,11 @@
      return false;
    }
  
-@@ -2249,6 +2278,11 @@
++  if (ArdiaRefusesWindow(GetWindow())) {
++    AutoplayPolicy::ArdiaReportRefused(*GetWindow()->document());
++    return false;
++  }
++
+   if (!user_gesture_required_) {
+     return true;
+   }
+@@ -2249,6 +2283,11 @@
    }
  
    if (should_transition_to_running_after_interruption_) {
@@ -743,12 +819,12 @@ leaves it suspended, with its promise pending.
      destinationNode()->GetAudioDestinationHandler().StartRendering();
      should_transition_to_running_after_interruption_ = false;
      SetContextState(V8AudioContextState::Enum::kRunning);
-@@ -2401,7 +2435,7 @@
+@@ -2401,7 +2440,7 @@
      if (ContextState() == V8AudioContextState::Enum::kClosed) {
        RejectPendingResumeResolversWithException(
            GetResumeErrorMessage(ResumeError::kClosed));
 -    } else {
-+    } else if (IsPullingAudioGraph() || !ArdiaRefusesWindow(GetWindow())) {
++    } else if (IsPullingAudioGraph() || !ArdiaBlocksWindow(GetWindow())) {
        SetContextState(V8AudioContextState::Enum::kRunning);
        ResolvePendingResumeResolvers();
      }

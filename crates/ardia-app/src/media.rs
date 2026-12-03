@@ -42,14 +42,12 @@ pub struct MediaState {
     pub auto_pip_applied: Option<bool>,
     pub video_upscaling_applied: Option<bool>,
     pub block_autoplay_everywhere_applied: Option<bool>,
-    pub autoplay_blocked_at: HashMap<TabId, std::time::Instant>,
     pub full_screen_refused_at: HashMap<TabId, std::time::Instant>,
     pub full_screen_pip_hold: FullScreenPipHold,
     pub webkit_faults: crate::webkit::telemetry::SessionFaults,
     generation: u64,
 }
 
-pub const AUTOPLAY_BLOCKED_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
 pub const FULL_SCREEN_REFUSED_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
 
 pub const AUTO_PIP_FULL_SCREEN_TAIL: std::time::Duration = std::time::Duration::from_secs(2);
@@ -210,8 +208,8 @@ impl AppCoordinator {
                 }
             }
             EngineEvent::AutoplayBlocked { tab, count } => {
-                if let Some(tab) = self.state_tab(*tab) {
-                    self.note_autoplay_blocked(&tab, autoplay_blocked_count(*count));
+                if self.state_tab(*tab).is_some() {
+                    self.note_autoplay_blocked(autoplay_blocked_count(*count));
                 }
             }
             EngineEvent::LoadingChanged { tab, loading } => {
@@ -223,26 +221,8 @@ impl AppCoordinator {
         }
     }
 
-    fn note_autoplay_blocked(&self, tab: &TabId, count: u64) {
-        if count == 0 {
-            return;
-        }
-        let now = std::time::Instant::now();
-        let due = {
-            let mut bridge = self.bridge.lock();
-            let last = bridge.media.autoplay_blocked_at.get(tab).copied();
-            let due = last
-                .is_none_or(|last| now.saturating_duration_since(last) >= AUTOPLAY_BLOCKED_EVERY);
-            if due {
-                bridge
-                    .media
-                    .autoplay_blocked_at
-                    .retain(|_, at| now.saturating_duration_since(*at) < AUTOPLAY_BLOCKED_EVERY);
-                bridge.media.autoplay_blocked_at.insert(tab.clone(), now);
-            }
-            due
-        };
-        if due {
+    fn note_autoplay_blocked(&self, count: u64) {
+        if count > 0 {
             ardia_telemetry::counts::add("autoplay_plays_blocked", count);
         }
     }
@@ -322,7 +302,6 @@ impl AppCoordinator {
             let media = &mut bridge.media;
             media.frames.remove(tab);
             media.waking.remove(tab);
-            media.autoplay_blocked_at.remove(tab);
             media.full_screen_refused_at.remove(tab);
             media.pip_kinds.remove(tab);
             let pip = media.book.pip_open.contains(tab);

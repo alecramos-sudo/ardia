@@ -184,7 +184,7 @@ fn a_closed_window_counts_the_tabs_its_heir_keeps_under_the_consent_it_closed_in
 }
 
 #[test]
-fn blocked_autoplay_is_counted_at_most_once_a_second_per_tab() {
+fn blocked_autoplay_counts_every_engine_report() {
     let sharing = sharing_on("autoplay-blocked");
     let engine = Arc::new(MockBrowserEngine::started());
     let store = Arc::new(BrowserStore::in_memory(
@@ -234,14 +234,12 @@ fn blocked_autoplay_is_counted_at_most_once_a_second_per_tab() {
     pump(&app);
     assert_eq!(
         field(&taken(), "autoplay_plays_blocked"),
-        3,
-        "a second report within a second is dropped"
+        8,
+        "the engine already batches and caps per page, so the app adds every report"
     );
-    std::thread::sleep(ardia_app::media::AUTOPLAY_BLOCKED_EVERY);
     engine.emit(blocked(400));
     pump(&app);
     assert_eq!(field(&taken(), "autoplay_plays_blocked"), 20);
-    std::thread::sleep(ardia_app::media::AUTOPLAY_BLOCKED_EVERY);
     engine.emit(blocked(-1));
     engine.emit(blocked(0));
     pump(&app);

@@ -241,7 +241,10 @@ class AutoplayFollower : public content::WebContentsObserver,
     }
   }
 
-  void WebContentsDestroyed() override { StopObserving(); }
+  void WebContentsDestroyed() override {
+    SendCount();
+    StopObserving();
+  }
 
   void StopObserving() {
     if (settings_) {
