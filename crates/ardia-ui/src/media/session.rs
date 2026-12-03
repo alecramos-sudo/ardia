@@ -36,6 +36,7 @@ pub struct NowPlaying {
     pub has_video: bool,
     pub actions: Vec<String>,
     pub controllable: bool,
+    pub ready_to_play: bool,
     pub looping: bool,
 }
 
@@ -90,6 +91,10 @@ impl NowPlaying {
                 .get("controllable")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
+            ready_to_play: fields
+                .get("playable")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
             looping: fields.get("loop").and_then(Value::as_bool).unwrap_or(false),
         })
     }
@@ -99,7 +104,9 @@ impl NowPlaying {
     }
 
     pub fn playable(&self) -> bool {
-        self.controllable || self.actions.iter().any(|action| action == "play")
+        self.ready_to_play
+            || self.controllable
+            || self.actions.iter().any(|action| action == "play")
     }
 
     fn controllably_playing(&self) -> bool {

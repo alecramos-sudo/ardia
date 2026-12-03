@@ -396,6 +396,7 @@
         hasVideo: !!el && el.tagName === "VIDEO" && el.videoWidth > 0,
         actions: [...actions.keys()],
         controllable: !!el && heard.has(el) && (sessionState !== "none" || !oneShot(el)),
+        playable: playTargetReady(actions.has("play"), el, [...apply(queryAll, document, ["video,audio"])]),
         loop: !positionState && !!el && el.loop,
       };
       if (!state.title && !el) state = null;
@@ -438,6 +439,7 @@
   for (const e of mediaEvents) document.addEventListener(e, onMediaEvent, true);
   const detachedMediaWatchers = [];
   const play = HTMLMediaElement.prototype.play;
+  const queryAll = Document.prototype.querySelectorAll;
   const pausedState = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, "paused").get;
   const connectedState = Object.getOwnPropertyDescriptor(Node.prototype, "isConnected").get;
   HTMLMediaElement.prototype.play = asNative(play, (target, self, args) => {
@@ -498,6 +500,7 @@
     };
   }
   const playableMedia = (all) => all.find((m) => m.currentSrc || m.srcObject || m.src || m.querySelector("source[src]")) || null;
+  const playTargetReady = (hasPlayHandler, picked, all) => hasPlayHandler || !!picked || !!playableMedia(all);
   const pictureInPictureMedia = (root) => {
     let el = root.pictureInPictureElement || null;
     while (el?.shadowRoot?.pictureInPictureElement) el = el.shadowRoot.pictureInPictureElement;

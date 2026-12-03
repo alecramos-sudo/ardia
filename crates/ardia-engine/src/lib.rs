@@ -800,6 +800,43 @@ assert.equal(listeners.size, 0);
     }
 
     #[test]
+    fn a_fresh_paused_player_counts_as_a_play_target_before_it_is_heard() {
+        let script_path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/page_script.js");
+        let harness = r#"
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { runInNewContext } from "node:vm";
+const script = readFileSync(process.argv[1], "utf8");
+const line = (name) => {
+  const start = script.indexOf(`  const ${name} = `);
+  const end = script.indexOf(";\n", start);
+  assert.ok(start > 0 && end > start, name);
+  return script.slice(start, end + 1);
+};
+assert.ok(script.includes('playable: playTargetReady(actions.has("play"), el, [...apply(queryAll, document, ["video,audio"])])'));
+assert.ok(script.includes("const queryAll = Document.prototype.querySelectorAll;"));
+const ready = runInNewContext(line("playableMedia") + "\n" + line("playTargetReady") + "\nplayTargetReady;", {});
+const element = (src) => ({ currentSrc: src, srcObject: null, src, paused: true, querySelector: () => null });
+assert.equal(ready(false, null, [element("https://a.example/song.mp3")]), true, "a fresh paused <audio src>");
+assert.equal(ready(false, null, [element("")]), false, "an element with nothing to play");
+assert.equal(ready(false, null, []), false, "no player and no handler");
+assert.equal(ready(true, null, []), true, "a play handler");
+assert.equal(ready(false, element(""), []), true, "the element the command would pick");
+"#;
+        let output = std::process::Command::new("node")
+            .args(["--input-type=module", "-e", harness])
+            .arg(&script_path)
+            .output()
+            .expect("node runs the page script's play-target check");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
     fn site_peeks_treat_a_subdomain_or_parent_domain_as_the_same_site() {
         let script_path =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/page_script.js");

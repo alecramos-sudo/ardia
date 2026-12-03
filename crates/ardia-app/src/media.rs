@@ -1177,6 +1177,33 @@ mod playback_tests {
     }
 
     #[test]
+    fn a_wake_to_play_takes_a_freshly_loaded_paused_player() {
+        let (engine, app, tab) = playing_tab("fresh-player-wake");
+        app.wake_to_play(tab.clone(), None);
+        let generation = app.bridge.lock().media.waking[&tab].generation;
+        engine.emit(EngineEvent::PageMessage {
+            tab: app.engine_tab(&tab).unwrap(),
+            message: PageMessage {
+                kind: "nowPlaying".into(),
+                json: r#"{"title":"Song","playbackState":"paused","controllable":false,"playable":true}"#.into(),
+                frame_id: "main-frame".into(),
+                main_frame: true,
+                origin: Some("https://media.example".into()),
+            },
+        });
+        app.pump();
+        assert_eq!(
+            sent(&engine),
+            vec!["grant", "play"],
+            "a paused element the page script can start is enough, though nobody heard it yet"
+        );
+        assert!(!app.bridge.lock().media.waking.contains_key(&tab));
+        app.finish_wake_after_load(&tab, generation);
+        assert!(sent(&engine).is_empty());
+        app.begin_shutdown();
+    }
+
+    #[test]
     fn a_wake_to_play_outlasts_metadata_that_comes_before_a_player() {
         let (engine, app, tab) = playing_tab("metadata-first-wake");
         app.wake_to_play(tab.clone(), None);
