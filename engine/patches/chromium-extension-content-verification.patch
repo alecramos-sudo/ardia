@@ -1,5 +1,6 @@
 Extension content verification as Chrome ships it: ChromeContentVerifierDelegate's default mode is ENFORCE_STRICT,
-Chrome's compiled default for branded builds (unbranded Chromium's is NONE), and no field trial group can lower it.
+Chrome's compiled default for branded builds (unbranded Chromium's is NONE). The field trial is no longer read, so
+none can lower it, and its --force-fieldtrials guard went with it; --extension-content-verification can't lower it.
 A Web Store extension whose files don't match the store's signed hashes, or whose hashes can't be had, is turned off
 as corrupted, and chrome://extensions offers Repair, as in Chrome. Extensions ComponentLoader loads (kComponent: the
 bundled uBlock Origin, which carries no signed hashes) are not verified; external components and policy installs
@@ -7,7 +8,17 @@ Chrome repairs keep the default mode.
 
 --- a/chrome/browser/extensions/chrome_content_verifier_delegate.cc
 +++ b/chrome/browser/extensions/chrome_content_verifier_delegate.cc
-@@ -102,22 +102,7 @@
+@@ -59,9 +59,6 @@
+   return testing_mode;
+ }
+ 
+-const char kContentVerificationExperimentName[] =
+-    "ExtensionContentVerification";
+-
+ ChromeContentVerifierDelegate::GetVerifyInfoTestOverride::VerifyInfoCallback*
+     g_verify_info_test_callback = nullptr;
+ 
+@@ -102,37 +99,8 @@
    }
  #endif  // BUILDFLAG(PLATFORM_CFM)
  
@@ -29,9 +40,24 @@ Chrome repairs keep the default mode.
 -    experiment_value = VerifyInfo::Mode::NONE;
 +  VerifyInfo::Mode experiment_value = VerifyInfo::Mode::ENFORCE_STRICT;
  
-   // The field trial value that normally comes from the server can be
-   // overridden on the command line, which we don't want to allow since
-@@ -344,6 +329,9 @@
+-  // The field trial value that normally comes from the server can be
+-  // overridden on the command line, which we don't want to allow since
+-  // malware can set chrome command line flags. There isn't currently a way
+-  // to find out what the server-provided value is in this case, so we
+-  // conservatively default to the strictest mode if we detect our experiment
+-  // name being overridden.
+-  if (command_line->HasSwitch(::switches::kForceFieldTrials)) {
+-    std::string forced_trials =
+-        command_line->GetSwitchValueASCII(::switches::kForceFieldTrials);
+-    if (forced_trials.find(kContentVerificationExperimentName) !=
+-        std::string::npos)
+-      experiment_value = VerifyInfo::Mode::ENFORCE_STRICT;
+-  }
+-
+   VerifyInfo::Mode cmdline_value = VerifyInfo::Mode::NONE;
+   if (command_line->HasSwitch(::switches::kExtensionContentVerification)) {
+     std::string switch_value = command_line->GetSwitchValueASCII(
+@@ -344,6 +312,9 @@
    }
  #endif
  
