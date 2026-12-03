@@ -118,7 +118,7 @@ impl TabCommand {
             Self::CallPage { kind, .. } | Self::CallFrame { kind, .. } if kind.is_empty() => {
                 Err(EngineError::bad_argument("a page call needs a kind"))
             }
-            Self::CallFrame { frame, .. } | Self::GrantMediaPlay { frame } if frame.is_empty() => {
+            Self::CallFrame { frame, .. } if frame.is_empty() => {
                 Err(EngineError::bad_argument("a frame call needs a frame"))
             }
             _ => Ok(()),

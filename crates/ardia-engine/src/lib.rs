@@ -218,6 +218,10 @@ pub trait BrowserEngine {
         false
     }
 
+    fn media_session_frame(&self, _tab: EngineTabId) -> Option<String> {
+        None
+    }
+
     fn page_window_drag_hit(&self, _tab: EngineTabId, _press: f64, _code: &str) -> Reply<bool> {
         Reply::ok(false)
     }

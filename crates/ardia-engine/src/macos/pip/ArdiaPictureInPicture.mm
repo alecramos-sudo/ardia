@@ -174,12 +174,12 @@ void InstallZoomMonitor() {
   FollowPinchesFromOtherApps();
 }
 
-bool Attach(ACPiPSource *view, NSString *host, ACPiPStamp *stamp) {
-  for (NSWindow *window in NSApp.windows) {
+bool Attach(ACPiPSource *view, NSString *host, ACPiPStamp *stamp, NSWindow *window) {
+  if (window) {
     ArdiaPiPController *controller = [ArdiaPiPController forWindow:window];
-    if (!IsChromeVideoPictureInPicture(window) && !(controller && window.visible)) continue;
-    if (!window.hasShadow) continue;
-    if (controller.view && controller.view.browserId != view.browserId) continue;
+    if (!IsChromeVideoPictureInPicture(window) && !(controller && window.visible)) return false;
+    if (!window.hasShadow) return false;
+    if (controller.view && controller.view.browserId != view.browserId) return false;
     BOOL fresh = !controller;
     if (fresh) controller = [[ArdiaPiPController alloc] initWithWindow:window];
     controller.view = view;
@@ -339,11 +339,13 @@ BOOL SessionLive(ACPiPSource *view, NSUInteger session) {
   return view && view.inPictureInPicture && view.pictureInPictureSession == session;
 }
 
-void LookForVideoWindow(__weak ACPiPSource *weakView, NSUInteger session, NSString *host, ACPiPStamp *stamp, int tries) {
+void LookForVideoWindow(__weak ACPiPSource *weakView, NSUInteger session, NSString *host, ACPiPStamp *stamp, __weak NSWindow *weakWindow,
+                        int tries) {
   ACPiPSource *strongView = weakView;
-  if (!SessionLive(strongView, session) || Attach(strongView, host, stamp) || tries >= 19) return;
+  NSWindow *window = weakWindow;
+  if (!window || !SessionLive(strongView, session) || Attach(strongView, host, stamp, window) || tries >= 19) return;
   dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-    LookForVideoWindow(weakView, session, host, stamp, tries + 1);
+    LookForVideoWindow(weakView, session, host, stamp, weakWindow, tries + 1);
   });
 }
 
@@ -367,8 +369,8 @@ void LookForDocumentWindow(__weak ACPiPSource *weakView, NSUInteger session, ACP
 
 }
 
-void VideoEntered(ACPiPSource *view, NSString *host, ACPiPStamp *stamp) {
-  LookForVideoWindow(view, view.pictureInPictureSession, host, stamp, 0);
+void VideoEntered(ACPiPSource *view, NSString *host, ACPiPStamp *stamp, NSWindow *window) {
+  LookForVideoWindow(view, view.pictureInPictureSession, host, stamp, window, 0);
 }
 
 void DocumentEntered(ACPiPSource *view, ACPiPStamp *stamp) {

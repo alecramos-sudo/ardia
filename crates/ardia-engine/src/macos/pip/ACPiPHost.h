@@ -83,7 +83,7 @@ namespace ardia_pip {
 void WatchZoom();
 void RefreshPinchesFromOtherApps();
 NSWindow *_Nullable GrabbedWindow();
-void VideoEntered(ACPiPSource *_Nonnull view, NSString *_Nonnull host, ACPiPStamp *_Nonnull stamp);
+void VideoEntered(ACPiPSource *_Nonnull view, NSString *_Nonnull host, ACPiPStamp *_Nonnull stamp, NSWindow *_Nullable window);
 void DocumentEntered(ACPiPSource *_Nonnull view, ACPiPStamp *_Nonnull stamp);
 BOOL TabRequestedActivation(ACPiPSource *_Nonnull view, BOOL *_Nonnull fromOtherApp);
 void Install();

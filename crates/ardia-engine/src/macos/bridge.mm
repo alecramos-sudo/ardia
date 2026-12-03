@@ -1653,7 +1653,9 @@ static void EmitTitle(ArdiaCoreTab *tab, NSString *event) {
 }
 
 - (void)tab:(ArdiaCoreTab *)tab didChangePictureInPicture:(NSDictionary<NSString *, id> *)state {
-  Emit(@{@"event" : @"pip", @"tab" : @(TabIdent(tab)), @"state" : state ?: @{}});
+  NSMutableDictionary *reported = [(state ?: @{}) mutableCopy];
+  [reported removeObjectForKey:@"window"];
+  Emit(@{@"event" : @"pip", @"tab" : @(TabIdent(tab)), @"state" : reported});
   ardia_pip::TabChangedPictureInPicture(tab, state ?: @{});
 }
 
@@ -2490,6 +2492,7 @@ NSDictionary<NSString *, TabOp> *TabOps() {
                  [tab pageWindowDragDocumentCurrentAt:Num(a, @"press")]);
       },
       @"navigationEntries" : ^id(ArdiaCoreTab *tab, NSDictionary *) { return tab.navigationEntries ?: @[]; },
+      @"mediaSessionFrame" : ^id(ArdiaCoreTab *tab, NSDictionary *) { return tab.mediaSessionFrame ?: NSNull.null; },
       @"securityInfo" : ^id(ArdiaCoreTab *tab, NSDictionary *) { return tab.securityInfo ?: @{}; },
       @"passwordPrompt" : ^id(ArdiaCoreTab *tab, NSDictionary *) { return tab.passwordPrompt; },
       @"autofillPrompt" : ^id(ArdiaCoreTab *tab, NSDictionary *) { return tab.autofillPrompt; },

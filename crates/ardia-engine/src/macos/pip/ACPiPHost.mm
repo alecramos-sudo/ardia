@@ -339,7 +339,8 @@ void TabChangedPictureInPicture(ArdiaCoreTab *tab, NSDictionary *state) {
   }
   if (document) return DocumentEntered(source, stamp);
   WatchZoom();
-  VideoEntered(source, [NSURL URLWithString:tab.url ?: @""].host ?: @"", stamp);
+  id window = state[@"window"];
+  VideoEntered(source, [NSURL URLWithString:tab.url ?: @""].host ?: @"", stamp, [window isKindOfClass:NSWindow.class] ? window : nil);
 }
 
 ACPiPStamp *BeginPictureInPictureRequest(ArdiaCoreTab *tab) {

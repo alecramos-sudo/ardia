@@ -187,10 +187,15 @@ pub fn format_time(seconds: f64) -> String {
 pub struct FrameReports {
     frames: HashMap<String, NowPlaying>,
     main_frames: HashSet<String>,
+    routed: Option<String>,
     selected: Option<String>,
 }
 
 impl FrameReports {
+    fn may_hold(&self, frame: &str) -> bool {
+        self.main_frames.contains(frame) || self.routed.as_deref() == Some(frame)
+    }
+
     fn rank(&self, frame: Option<&String>) -> i32 {
         let Some(state) = frame.and_then(|f| self.frames.get(f)) else {
             return -1;
@@ -206,7 +211,9 @@ impl FrameReports {
         frame: &str,
         page: Option<NowPlaying>,
         main: bool,
+        routed: Option<&str>,
     ) -> Option<NowPlaying> {
+        self.routed = routed.map(str::to_owned);
         let reported = page.is_some();
         match page {
             Some(state) => {
@@ -222,20 +229,34 @@ impl FrameReports {
                 self.main_frames.remove(frame);
             }
         }
-        let mut best = if reported {
-            Some(frame.to_owned())
-        } else {
-            self.frames.keys().min().cloned()
-        };
-        let mut others: Vec<&String> = self.frames.keys().collect();
-        others.sort();
-        for other in others {
+        self.select(reported.then_some(frame));
+        self.selected().cloned()
+    }
+
+    pub fn route(&mut self, routed: Option<&str>) -> bool {
+        let before = self.selected.clone();
+        self.routed = routed.map(str::to_owned);
+        self.select(None);
+        self.selected != before
+    }
+
+    fn select(&mut self, reported: Option<&str>) {
+        let mut holders: Vec<&String> = self
+            .frames
+            .keys()
+            .filter(|frame| self.may_hold(frame))
+            .collect();
+        holders.sort();
+        let mut best = reported
+            .filter(|frame| self.may_hold(frame))
+            .map(str::to_owned)
+            .or_else(|| holders.first().map(|frame| (*frame).clone()));
+        for other in holders {
             if self.rank(Some(other)) > self.rank(best.as_ref()) {
                 best = Some(other.clone());
             }
         }
         self.selected = best;
-        self.selected().cloned()
     }
 
     pub fn selected(&self) -> Option<&NowPlaying> {
@@ -250,6 +271,7 @@ impl FrameReports {
         let had = !self.frames.is_empty();
         self.frames.clear();
         self.main_frames.clear();
+        self.routed = None;
         self.selected = None;
         had
     }
@@ -788,18 +810,40 @@ mod tests {
     }
 
     #[test]
-    fn the_playing_controllable_frame_wins() {
+    fn the_playing_controllable_frame_wins_among_main_and_routed_frames() {
         let mut frames = FrameReports::default();
-        frames.note("main", Some(report("paused", false)), true);
-        frames.note("ad", Some(report("playing", true)), false);
-        assert_eq!(frames.selected_frame(), "ad");
-        frames.note("main", Some(report("paused", false)), true);
-        assert_eq!(frames.selected_frame(), "ad");
-        frames.note("ad", None, false);
+        frames.note("main", Some(report("paused", false)), true, Some("player"));
+        frames.note(
+            "player",
+            Some(report("playing", true)),
+            false,
+            Some("player"),
+        );
+        assert_eq!(frames.selected_frame(), "player");
+        frames.note("main", Some(report("paused", false)), true, Some("player"));
+        assert_eq!(frames.selected_frame(), "player");
+        frames.note("player", None, false, Some("player"));
         assert_eq!(frames.selected_frame(), "main");
         assert!(frames.reset());
         assert!(frames.selected().is_none());
         assert!(!frames.reset());
+    }
+
+    #[test]
+    fn a_subframe_the_media_session_doesnt_route_to_never_holds_the_card() {
+        let mut frames = FrameReports::default();
+        frames.note("main", Some(report("paused", false)), true, None);
+        frames.note("ad", Some(report("playing", true)), false, None);
+        assert_eq!(frames.selected_frame(), "main");
+        assert!(frames.route(Some("ad")));
+        assert_eq!(frames.selected_frame(), "ad");
+        assert!(frames.route(Some("other")));
+        assert_eq!(frames.selected_frame(), "main");
+        assert!(!frames.route(None));
+        let mut lone = FrameReports::default();
+        lone.note("ad", Some(report("playing", true)), false, None);
+        assert!(lone.selected().is_none());
+        assert_eq!(lone.selected_frame(), "");
     }
 
     #[test]

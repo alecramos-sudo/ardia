@@ -1403,6 +1403,13 @@ impl BrowserEngine for MacEngine {
         )?)
     }
 
+    fn media_session_frame(&self, tab: EngineTabId) -> Option<String> {
+        self.tab_call(tab, &json!({ "op": "mediaSessionFrame" }), false)
+            .ok()
+            .and_then(|value| value.as_str().map(str::to_owned))
+            .filter(|frame| !frame.is_empty())
+    }
+
     fn page_window_drag_document_current(&self, tab: EngineTabId, press: f64) -> bool {
         self.tab_call(
             tab,

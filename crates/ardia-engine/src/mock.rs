@@ -103,6 +103,7 @@ struct MockState {
     unlistable_windows: HashSet<EngineWindowId>,
     video_upscaling: bool,
     pages_pick_display_media: bool,
+    media_session_frames: HashMap<EngineTabId, String>,
     tracing: bool,
     extension_popups: BTreeMap<String, String>,
     leave_prompts: BTreeMap<EngineTabId, LeaveAsker>,
@@ -704,6 +705,14 @@ impl MockBrowserEngine {
                 true
             }
         }
+    }
+
+    pub fn set_media_session_frame(&self, tab: EngineTabId, frame: Option<&str>) {
+        let mut state = self.state.lock();
+        match frame {
+            Some(frame) => state.media_session_frames.insert(tab, frame.to_owned()),
+            None => state.media_session_frames.remove(&tab),
+        };
     }
 
     pub fn set_icon(&self, url: &str, bytes: Vec<u8>) {
@@ -2183,6 +2192,10 @@ impl BrowserEngine for MockBrowserEngine {
                 )
             })
             .collect())
+    }
+
+    fn media_session_frame(&self, tab: EngineTabId) -> Option<String> {
+        self.state.lock().media_session_frames.get(&tab).cloned()
     }
 
     fn side_panel_url(&self, tab: EngineTabId, extension_id: &str) -> EngineResult<Option<String>> {

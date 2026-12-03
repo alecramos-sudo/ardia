@@ -204,6 +204,11 @@ impl AppCoordinator {
                     }
                 }
             }
+            EngineEvent::AudioChanged { tab, .. } => {
+                if let Some(tab) = self.state_tab(*tab) {
+                    self.reroute_media(&tab);
+                }
+            }
             EngineEvent::AutoplayBlocked { tab, count } => {
                 if let Some(tab) = self.state_tab(*tab) {
                     self.note_autoplay_blocked(&tab, autoplay_blocked_count(*count));
@@ -246,12 +251,14 @@ impl AppCoordinator {
         match message.kind.as_str() {
             "nowPlaying" => {
                 let report = message.data().as_ref().and_then(NowPlaying::sanitized);
+                let routed = self.routed_media_frame(tab);
                 let selected = {
                     let mut bridge = self.bridge.lock();
                     bridge.media.frames.entry(tab.clone()).or_default().note(
                         &message.frame_id,
                         report,
                         message.main_frame,
+                        routed.as_deref(),
                     )
                 };
                 self.set_now_playing(tab, selected);
@@ -404,6 +411,28 @@ impl AppCoordinator {
         }
     }
 
+    fn routed_media_frame(&self, tab: &TabId) -> Option<String> {
+        let (Some(engine_tab), Some(engine)) = (self.engine_tab(tab), self.engine()) else {
+            return None;
+        };
+        engine.media_session_frame(engine_tab)
+    }
+
+    pub(crate) fn reroute_media(&self, tab: &TabId) {
+        let routed = self.routed_media_frame(tab);
+        let selected = {
+            let mut bridge = self.bridge.lock();
+            bridge.media.frames.get_mut(tab).and_then(|frames| {
+                frames
+                    .route(routed.as_deref())
+                    .then(|| frames.selected().cloned())
+            })
+        };
+        if let Some(selected) = selected {
+            self.set_now_playing(tab, selected);
+        }
+    }
+
     pub(crate) fn send_media_command(&self, tab: &TabId, command: MediaCommand) {
         if self.webkit_media_command(tab, command) {
             return;
@@ -411,6 +440,7 @@ impl AppCoordinator {
         let (Some(engine_tab), Some(engine)) = (self.engine_tab(tab), self.engine()) else {
             return;
         };
+        self.reroute_media(tab);
         let frame = self
             .bridge
             .lock()
