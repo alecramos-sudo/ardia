@@ -279,6 +279,17 @@ const load = () => {
   assert.equal(granted.state, "stream", "a grant settles when the page replaced getUserMedia before the picker came back");
 }
 
+{
+  const page = load();
+  page.receive("config", JSON.stringify({ displayMediaPicker: false }));
+  page.run(`globalThis.siteWrapper = function getDisplayMedia() { return Promise.reject(new Error("site wrapper")); };
+    MediaDevices.prototype.getDisplayMedia = siteWrapper;`);
+  page.receive("config", JSON.stringify({ displayMediaPicker: true }));
+  assert.notEqual(page.run(`MediaDevices.prototype.getDisplayMedia`), page.run(`siteWrapper`), "the picker replaces the site's wrapper while it's on");
+  page.receive("config", JSON.stringify({ displayMediaPicker: false }));
+  assert.equal(page.run(`MediaDevices.prototype.getDisplayMedia === siteWrapper`), true, "turning the picker off gives the site its own wrapper back");
+}
+
 console.log("display media shim checks passed");
 "#;
 

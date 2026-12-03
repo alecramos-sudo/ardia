@@ -137,7 +137,7 @@
   };
   let displaySeq = 0;
   let displayMediaShim = null;
-  let nativeGetDisplayMedia = null;
+  let displacedGetDisplayMedia = null;
   const controllerTracks = new WeakMap();
   const usedControllers = new WeakSet();
   let zoomLevelsShim = null;
@@ -174,8 +174,9 @@
     const devices = navigator.mediaDevices;
     const proto = devices && Object.getPrototypeOf(devices);
     if (!proto || !displayMediaShim || proto.getDisplayMedia !== displayMediaShim) return;
-    proto.getDisplayMedia = nativeGetDisplayMedia;
+    proto.getDisplayMedia = displacedGetDisplayMedia;
     displayMediaShim = null;
+    displacedGetDisplayMedia = null;
   };
   const installDisplayMedia = () => {
     const devices = navigator.mediaDevices;
@@ -186,7 +187,6 @@
       return;
     }
     if (proto !== loadDevicesProto || !loadGetDisplayMedia || !loadGetUserMedia) return;
-    nativeGetDisplayMedia = loadGetDisplayMedia;
     const getUserMedia = loadGetUserMedia;
     const videoTracksOf = loadVideoTracksOf;
     const activation = navigator.userActivation;
@@ -217,7 +217,7 @@
       self !== devices ||
       (options !== undefined && options !== null && typeof options !== "object" && typeof options !== "function") ||
       (policy && allowsFeature && !apply(allowsFeature, policy, ["display-capture"]));
-    displayMediaShim = asNative(nativeGetDisplayMedia, (target, self, args) => {
+    displayMediaShim = asNative(loadGetDisplayMedia, (target, self, args) => {
       const constraints = args[0];
       if (nativeRejects(self, constraints)) return apply(target, self, args);
       const refuse = () => rejected(domError("Permission denied", "NotAllowedError"));
@@ -253,6 +253,7 @@
       }
       return answer;
     });
+    displacedGetDisplayMedia = proto.getDisplayMedia;
     proto.getDisplayMedia = displayMediaShim;
     const bindController = (controller, stream) => {
       if (controller === undefined || !videoTracksOf) return stream;
