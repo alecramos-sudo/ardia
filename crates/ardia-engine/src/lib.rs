@@ -800,7 +800,7 @@ assert.equal(listeners.size, 0);
     }
 
     #[test]
-    fn play_targets_a_sourced_element_and_a_new_player_is_reported() {
+    fn play_targets_an_element_with_a_non_empty_source() {
         let script_path =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/page_script.js");
         let harness = r#"
@@ -814,27 +814,33 @@ const statement = (name) => {
   assert.ok(start > 0 && end > start, name);
   return script.slice(start, end + 1);
 };
-for (const wired of [
-  "const MediaObserver = window.MutationObserver;",
-  "const observeMutations = MediaObserver.prototype.observe;",
-  "commandMedia(pickMedia(), [...apply(queryAll, document, [\"video,audio\"])])",
-  "apply(observeMutations, observer, [document, { childList: true, subtree: true, attributes: true, attributeFilter: [\"src\"] }]);",
-]) assert.ok(script.includes(wired), wired);
-const code = ["hasSource", "playableMedia", "commandMedia", "mediaMutation"].map(statement).join("\n");
-const { commandMedia, mediaMutation } = runInNewContext(code + "\n({ commandMedia, mediaMutation });", {});
-const media = (name, src) => ({ name, nodeName: "AUDIO", nodeType: 1, currentSrc: src, srcObject: null, src, querySelector: () => null });
-const empty = media("stale", "");
-const sourced = media("song", "https://a.example/song.mp3");
-assert.equal(commandMedia(empty, [empty, sourced]).name, "song", "an empty picked element gives way to one with a source");
-assert.equal(commandMedia(sourced, [empty]).name, "song");
-assert.equal(commandMedia(empty, [empty]).name, "stale", "with nothing better the picked one stays");
+assert.ok(script.includes("const queryAll = Document.prototype.querySelectorAll;"));
+assert.ok(script.includes("commandMedia(pickMedia(), [...apply(queryAll, document, [\"video,audio\"])])"));
+assert.ok(!script.includes("mediaChanged"), "no media insertion reports");
+const code = ["hasSource", "playableMedia", "commandMedia"].map(statement).join("\n");
+const { commandMedia } = runInNewContext(code + "\n({ commandMedia });", {});
+const media = (name, { current = "", attribute = null, source = null } = {}) => ({
+  name,
+  currentSrc: current,
+  srcObject: null,
+  getAttribute: (key) => (key === "src" ? attribute : null),
+  querySelector: (selector) => {
+    if (source === null) return null;
+    if (selector === 'source[src]:not([src=""])') return source === "" ? null : { src: source };
+    return { src: source };
+  },
+});
+const stale = media("stale");
+const emptySrc = media("empty-attribute", { attribute: "" });
+const emptySource = media("empty-source", { source: "" });
+const song = media("song", { attribute: "https://a.example/song.mp3" });
+const sourced = media("sourced", { source: "https://a.example/song.mp3" });
+assert.equal(commandMedia(stale, [stale, song]).name, "song", "an empty picked element gives way to one with a source");
+assert.equal(commandMedia(emptySrc, [emptySrc, song]).name, "song", "src=\"\" is no source");
+assert.equal(commandMedia(emptySource, [emptySource, sourced]).name, "sourced", "<source src=\"\"> is no source");
+assert.equal(commandMedia(sourced, [song]).name, "sourced", "a <source> child with a src counts");
+assert.equal(commandMedia(stale, [stale]).name, "stale", "with nothing better the picked one stays");
 assert.equal(commandMedia(null, []), null);
-const div = (inner) => ({ nodeName: "DIV", nodeType: 1, querySelector: () => inner });
-assert.equal(mediaMutation([{ type: "childList", addedNodes: [sourced] }]), true, "an inserted <audio src>");
-assert.equal(mediaMutation([{ type: "childList", addedNodes: [div(sourced)] }]), true, "a subtree holding one");
-assert.equal(mediaMutation([{ type: "childList", addedNodes: [div(null)] }]), false);
-assert.equal(mediaMutation([{ type: "attributes", target: { nodeName: "VIDEO" } }]), true, "a changed src");
-assert.equal(mediaMutation([{ type: "attributes", target: { nodeName: "IMG" } }]), false);
 "#;
         let output = std::process::Command::new("node")
             .args(["--input-type=module", "-e", harness])

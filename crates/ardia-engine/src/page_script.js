@@ -439,8 +439,6 @@
   const detachedMediaWatchers = [];
   const play = HTMLMediaElement.prototype.play;
   const queryAll = Document.prototype.querySelectorAll;
-  const MediaObserver = window.MutationObserver;
-  const observeMutations = MediaObserver.prototype.observe;
   const pausedState = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, "paused").get;
   const connectedState = Object.getOwnPropertyDescriptor(Node.prototype, "isConnected").get;
   HTMLMediaElement.prototype.play = asNative(play, (target, self, args) => {
@@ -500,20 +498,9 @@
       return result;
     };
   }
-  const hasSource = (m) => !!(m.currentSrc || m.srcObject || m.src || m.querySelector("source[src]"));
+  const hasSource = (m) => !!(m.currentSrc || m.srcObject || m.getAttribute("src") || m.querySelector('source[src]:not([src=""])'));
   const playableMedia = (all) => all.find(hasSource) || null;
   const commandMedia = (picked, all) => (picked && hasSource(picked) ? picked : playableMedia(all) || picked || null);
-  const mediaMutation = (records) =>
-    records.some((r) =>
-      r.type === "attributes"
-        ? r.target.nodeName === "AUDIO" || r.target.nodeName === "VIDEO" || r.target.nodeName === "SOURCE"
-        : [...r.addedNodes].some((n) => n.nodeName === "AUDIO" || n.nodeName === "VIDEO" || n.nodeName === "SOURCE" || (n.nodeType === 1 && !!n.querySelector("video,audio,source"))),
-    );
-  const reportMediaChanged = later(() => send("mediaChanged", {}), 1000);
-  try {
-    const observer = new MediaObserver(guard((records) => mediaMutation(records) && reportMediaChanged()));
-    apply(observeMutations, observer, [document, { childList: true, subtree: true, attributes: true, attributeFilter: ["src"] }]);
-  } catch (e) {}
   const pictureInPictureMedia = (root) => {
     let el = root.pictureInPictureElement || null;
     while (el?.shadowRoot?.pictureInPictureElement) el = el.shadowRoot.pictureInPictureElement;
