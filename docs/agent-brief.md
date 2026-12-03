@@ -154,6 +154,8 @@ git history.
   scripts are `crates/ardia-app/assets/webkit/*.js`. Linux's engine copies `packages/ardiacore/ios/page_script.js`
   (`engine/ardiacore-linux/copies.tsv`, an engine-key input), so a change there needs a new Linux engine. The renderer
   runs it in every http(s) and file frame; its `post(kind, json)` crosses the page channel (`ac_page_channel.mm`).
+  The app's `evaluate` compiles its script with `v8::ScriptCompiler::CompileFunction` in the main world, so it also runs
+  where the site's JavaScript is blocked, and that script's `post` delivers only its `result`: any other kind is dropped.
 - **CEF-era code** (removed in 6bdf66ce): `git show 6bdf66ce^:packages/cef/ios/<file>`. Comments citing
   `packages/cef/…` mean: `ACBrowserView.mm`, `ACClient.mm` → `ArdiaWebView*.mm`; `ACChromeWindow.mm`,
   `ACPopupWindow.mm` → `ArdiaWindowController.mm`, `ArdiaPopupWindow.mm`; `ACActivation`, `ACTabStrip`, `ACPictureInPicture`,
