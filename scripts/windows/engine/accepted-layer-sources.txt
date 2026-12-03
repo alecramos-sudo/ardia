@@ -70,5 +70,8 @@ ac_tab_restore.h
 ac_tab_restore_history.cc
 ac_tab_restore_internal.h
 ac_tabs.cc
+ac_unpacked_developer_mode.h
+ac_unpacked_installs.cc
+ac_unpacked_installs.h
 ac_zoom.cc
 public/ac_engine.h
