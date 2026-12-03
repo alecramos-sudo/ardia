@@ -11,7 +11,6 @@
 #include "ardia/core/ac_content_hooks.h"
 #include "ardia/core/ac_launch_switches.h"
 #include "base/command_line.h"
-#include "base/containers/span.h"
 #include "base/files/file_path.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback.h"
@@ -41,7 +40,6 @@
 #include "content/public/browser/devtools_socket_factory.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/common/content_switches.h"
-#include "crypto/secure_util.h"
 
 namespace ardia {
 namespace {
@@ -107,7 +105,7 @@ class ControlServer {
     ++generation_;
     SetLiveGeneration(generation_);
     error_.clear();
-    token_ = NewControlToken();
+    token_.Issue();
     auto factory = MakeLoopbackSocketFactory();
     factory_ = factory.get();
     state_ = State::kStarting;
@@ -209,6 +207,7 @@ class ControlServer {
       content::DevToolsAgentHost* host,
       base::RepeatingClosure close) {
     ControlServer& self = Get();
+    self.token_.ExpireIfDue();
     std::optional<TokenGrants::Match> match = self.MatchFor(factory, token);
     if (!match) {
       return nullptr;
@@ -225,6 +224,7 @@ class ControlServer {
 
   static bool Accepts(const content::DevToolsSocketFactory* factory,
                       std::string_view token) {
+    Get().token_.ExpireIfDue();
     return Get().MatchFor(factory, token).has_value();
   }
 
@@ -240,9 +240,7 @@ class ControlServer {
         token.empty()) {
       return std::nullopt;
     }
-    if (!token_.empty() && token.size() == token_.size() &&
-        crypto::SecureMemEqual(base::as_byte_span(token),
-                               base::as_byte_span(token_))) {
+    if (token_.Accepts(token)) {
       return TokenGrants::Match{std::string(), 0};
     }
     return grants_.MatchFor(token, Now());
@@ -252,13 +250,10 @@ class ControlServer {
     return base::Time::Now().InSecondsFSinceUnixEpoch();
   }
 
-  void RotateToken() {
-    if (state_ != State::kRunning) {
-      return;
+  void PublishCurrentToken() {
+    if (state_ == State::kRunning) {
+      PublishControlFile();
     }
-    token_ = NewControlToken();
-    rotation_.Issued();
-    PublishControlFile();
   }
 
   void ArmGrantExpiry() {
@@ -291,7 +286,8 @@ class ControlServer {
     if (ServerStartedBySwitch() || state_ != State::kRunning || !port_) {
       return reply.Send(base::DictValue().Set("state", "off"));
     }
-    std::string token = token_;
+    token_.ExpireIfDue();
+    std::string token = token_.current();
     std::string issued_grant;
     const base::Value* grant_value = args.Find("grant");
     const base::Value* until_value = args.Find("until");
@@ -419,7 +415,7 @@ class ControlServer {
     }
     if (state_ == State::kRunning && connections_ != connections) {
       connections_ = connections;
-      rotation_.Connections(connections);
+      token_.Connections(connections);
       Announce();
     }
   }
@@ -428,34 +424,40 @@ class ControlServer {
     FileRunner()->PostTaskAndReplyWithResult(
         FROM_HERE,
         base::BindOnce(&WriteControlFile, file_path_,
-                       ControlFileContents(port_, browser_path_, token_,
-                                           generation_),
+                       ControlFileContents(port_, browser_path_,
+                                           token_.current(), generation_),
                        generation_),
         base::BindOnce(&ControlServer::Published, base::Unretained(this),
-                       generation_));
+                       generation_, token_.current()));
   }
 
-  void Published(uint64_t generation, const std::string& error) {
-    if (generation != generation_ ||
-        (state_ != State::kPublishing && state_ != State::kRunning)) {
+  void Published(uint64_t generation,
+                 const std::string& token,
+                 const std::string& error) {
+    if (generation != generation_) {
+      return;
+    }
+    if (state_ == State::kRunning) {
+      return token_.Published(token, error.empty());
+    }
+    if (state_ != State::kPublishing) {
       return;
     }
     if (!error.empty()) {
       error_ = error;
       return Stop();
     }
-    if (std::exchange(state_, State::kRunning) == State::kPublishing) {
-      deadline_.Stop();
-      rotation_.Issued();
-      Settle();
-    }
+    state_ = State::kRunning;
+    deadline_.Stop();
+    token_.Published(token, true);
+    Settle();
   }
 
   void Stop() {
     DropGrants();
     if (Active()) {
       state_ = State::kStopping;
-      token_.clear();
+      token_.Clear();
       factory_ = nullptr;
       SetLiveGeneration(0);
       content::DevToolsAgentHost::StopRemoteDebuggingServer();
@@ -466,10 +468,9 @@ class ControlServer {
 
   void Reset() {
     deadline_.Stop();
-    rotation_.Stop();
     DropGrants();
     state_ = State::kStopped;
-    token_.clear();
+    token_.Clear();
     factory_ = nullptr;
     SetLiveGeneration(0);
     port_ = 0;
@@ -539,7 +540,6 @@ class ControlServer {
 
   State state_ = State::kStopped;
   uint64_t generation_ = 0;
-  std::string token_;
   raw_ptr<const content::DevToolsSocketFactory> factory_ = nullptr;
   int port_ = 0;
   std::string browser_path_;
@@ -551,8 +551,8 @@ class ControlServer {
   base::OneShotTimer deadline_;
   TokenGrants grants_;
   base::OneShotTimer grant_expiry_;
-  ControlTokenRotation rotation_{base::BindRepeating(
-      &ControlServer::RotateToken, base::Unretained(this))};
+  ControlToken token_{base::BindRepeating(&ControlServer::PublishCurrentToken,
+                                          base::Unretained(this))};
   base::WeakPtr<content::WebContents> active_;
   PrefChangeRegistrar policy_;
   base::CallbackListSubscription terminating_;

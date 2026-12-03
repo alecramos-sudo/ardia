@@ -11,6 +11,7 @@
 #include "base/functional/bind.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/time/time.h"
+#include "chrome/browser/ardia/ac_cli_control_file.h"
 
 namespace ardia {
 namespace {
@@ -24,50 +25,65 @@ double IdleTokenSeconds() {
              : kControlTokenIdleSeconds;
 }
 
-double Uptime() {
-  return base::TimeTicks::Now().since_origin().InSecondsF();
+double WallSeconds() {
+  return base::Time::Now().InSecondsFSinceUnixEpoch();
 }
 
 }
 
-ControlTokenRotation::ControlTokenRotation(base::RepeatingClosure rotate)
-    : clock_(IdleTokenSeconds()), rotate_(std::move(rotate)) {}
+ControlToken::ControlToken(base::RepeatingClosure publish)
+    : life_(IdleTokenSeconds()), publish_(std::move(publish)) {}
 
-ControlTokenRotation::~ControlTokenRotation() = default;
+ControlToken::~ControlToken() = default;
 
-void ControlTokenRotation::Issued() {
-  clock_.Issued(Uptime());
+void ControlToken::Issue() {
+  republish_timer_.Stop();
+  life_.Issue(NewControlToken(), WallSeconds());
   Arm();
 }
 
-void ControlTokenRotation::Connections(size_t count) {
-  clock_.Connections(count, Uptime());
+void ControlToken::Clear() {
+  idle_timer_.Stop();
+  republish_timer_.Stop();
+  life_.Clear();
+}
+
+void ControlToken::Connections(size_t count) {
+  life_.Connections(count, WallSeconds());
   Arm();
 }
 
-void ControlTokenRotation::Stop() {
-  timer_.Stop();
-  clock_.Stopped();
+void ControlToken::ExpireIfDue() {
+  const double now = WallSeconds();
+  if (!life_.Due(now)) {
+    return Arm();
+  }
+  republish_timer_.Stop();
+  life_.Rotate(NewControlToken(), now);
+  Arm();
+  publish_.Run();
 }
 
-void ControlTokenRotation::Arm() {
-  timer_.Stop();
-  const std::optional<double> at = clock_.RotateAt();
+void ControlToken::Published(std::string_view token, bool written) {
+  const std::optional<double> retry = life_.Published(token, written);
+  if (retry) {
+    republish_timer_.Start(FROM_HERE, base::Seconds(*retry), publish_);
+  }
+}
+
+bool ControlToken::Accepts(std::string_view token) const {
+  return life_.Accepts(token, WallSeconds());
+}
+
+void ControlToken::Arm() {
+  idle_timer_.Stop();
+  const std::optional<double> at = life_.RotateAt();
   if (!at) {
     return;
   }
-  timer_.Start(FROM_HERE,
-               std::max(base::Seconds(*at - Uptime()), base::TimeDelta()),
-               base::BindOnce(&ControlTokenRotation::Fire,
-                              base::Unretained(this)));
-}
-
-void ControlTokenRotation::Fire() {
-  if (clock_.Due(Uptime())) {
-    rotate_.Run();
-    return;
-  }
-  Arm();
+  idle_timer_.Start(
+      FROM_HERE, std::max(base::Seconds(*at - WallSeconds()), base::TimeDelta()),
+      base::BindOnce(&ControlToken::ExpireIfDue, base::Unretained(this)));
 }
 
 }

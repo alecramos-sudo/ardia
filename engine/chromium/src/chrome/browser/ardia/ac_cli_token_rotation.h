@@ -4,6 +4,8 @@
 #define CHROME_BROWSER_ARDIA_AC_CLI_TOKEN_ROTATION_H_
 
 #include <cstddef>
+#include <string>
+#include <string_view>
 
 #include "base/functional/callback.h"
 #include "base/timer/timer.h"
@@ -11,24 +13,28 @@
 
 namespace ardia {
 
-class ControlTokenRotation {
+class ControlToken {
  public:
-  explicit ControlTokenRotation(base::RepeatingClosure rotate);
-  ~ControlTokenRotation();
-  ControlTokenRotation(const ControlTokenRotation&) = delete;
-  ControlTokenRotation& operator=(const ControlTokenRotation&) = delete;
+  explicit ControlToken(base::RepeatingClosure publish);
+  ~ControlToken();
+  ControlToken(const ControlToken&) = delete;
+  ControlToken& operator=(const ControlToken&) = delete;
 
-  void Issued();
+  void Issue();
+  void Clear();
   void Connections(size_t count);
-  void Stop();
+  void ExpireIfDue();
+  void Published(std::string_view token, bool written);
+  bool Accepts(std::string_view token) const;
+  const std::string& current() const { return life_.current(); }
 
  private:
   void Arm();
-  void Fire();
 
-  ControlTokenIdleClock clock_;
-  base::OneShotTimer timer_;
-  base::RepeatingClosure rotate_;
+  ControlTokenLife life_;
+  base::OneShotTimer idle_timer_;
+  base::OneShotTimer republish_timer_;
+  base::RepeatingClosure publish_;
 };
 
 }

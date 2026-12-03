@@ -83,7 +83,8 @@ reaches Ardia two ways (`docs/automation.md`, `docs/control-socket.md`):
   you may do: the token (32 random bytes per start, compared in constant time, kept in the 0600 `ArdiaControl.json` and handed by
   the control socket's `control.devtoolsEndpoint` to programs it admitted, which keep it until the token connection
   restarts; after 15 minutes with no client connected the server's own token is replaced and the file rewritten with the
-  same port, pid and generation, so a copy of an old file opens nothing, while tokens bound to an approval stay as they
+  same port, pid and generation (the old token works until that write lands, at most 10 s past its deadline, and a
+  sleep counts as idle time), so a copy of an old file opens nothing, while tokens bound to an approval stay as they
   are),
   loopback only, and nothing a browser sends: a request with an `Origin`, `Sec-Fetch-Site` or `Sec-Fetch-Dest` header, or
   a `Host` other than `127.0.0.1:<port>` or `localhost:<port>`, is refused before the token is read. So no web page,

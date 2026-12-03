@@ -12,7 +12,7 @@ SCENARIOS = TESTS / "token_idle" / "scenarios.cc"
 
 @unittest.skipUnless(shutil.which("clang++"), "clang++ is required")
 class TokenIdleTests(unittest.TestCase):
-    def test_an_idle_token_rotates_and_a_connected_one_stays(self):
+    def test_the_file_token_rotates_when_idle_and_never_fails_open(self):
         with tempfile.TemporaryDirectory(prefix="ardia-token-idle-") as directory:
             executable = pathlib.Path(directory) / "token-idle"
             build = subprocess.run([

@@ -3,21 +3,38 @@
 #ifndef CHROME_BROWSER_ARDIA_AC_CLI_TOKEN_IDLE_H_
 #define CHROME_BROWSER_ARDIA_AC_CLI_TOKEN_IDLE_H_
 
+#include <algorithm>
 #include <cstddef>
 #include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
 
 namespace ardia {
 
 inline constexpr double kControlTokenIdleSeconds = 15 * 60;
+inline constexpr double kRetiringTokenGraceSeconds = 10;
+inline constexpr double kRepublishFirstDelaySeconds = 1;
+inline constexpr double kRepublishMostDelaySeconds = 5 * 60;
 
-class ControlTokenIdleClock {
+class ControlTokenLife {
  public:
-  explicit ControlTokenIdleClock(double idle_seconds)
+  explicit ControlTokenLife(double idle_seconds)
       : idle_seconds_(idle_seconds) {}
 
-  void Issued(double now) {
+  void Issue(std::string token, double now) {
+    Clear();
     live_ = true;
+    current_ = std::move(token);
     idle_since_ = now;
+  }
+
+  void Clear() {
+    live_ = false;
+    connections_ = 0;
+    current_.clear();
+    retiring_.clear();
+    republish_delay_ = 0;
   }
 
   void Connections(size_t count, double now) {
@@ -25,11 +42,6 @@ class ControlTokenIdleClock {
       idle_since_ = now;
     }
     connections_ = count;
-  }
-
-  void Stopped() {
-    live_ = false;
-    connections_ = 0;
   }
 
   std::optional<double> RotateAt() const {
@@ -41,14 +53,69 @@ class ControlTokenIdleClock {
 
   bool Due(double now) const {
     const std::optional<double> at = RotateAt();
-    return at && now >= *at;
+    return at && (now >= *at || now < idle_since_);
   }
 
+  void Rotate(std::string fresh, double now) {
+    const double retire_until =
+        std::min(now, idle_since_ + idle_seconds_) + kRetiringTokenGraceSeconds;
+    if (now <= retire_until && now >= idle_since_) {
+      retiring_ = std::move(current_);
+      retiring_until_ = retire_until;
+    } else {
+      retiring_.clear();
+    }
+    current_ = std::move(fresh);
+    idle_since_ = now;
+  }
+
+  bool Accepts(std::string_view token, double now) const {
+    if (!live_ || token.empty()) {
+      return false;
+    }
+    return SameToken(token, current_) ||
+           (!retiring_.empty() && now <= retiring_until_ &&
+            SameToken(token, retiring_));
+  }
+
+  std::optional<double> Published(std::string_view token, bool written) {
+    if (!live_ || token != current_) {
+      return std::nullopt;
+    }
+    retiring_.clear();
+    if (written) {
+      republish_delay_ = 0;
+      return std::nullopt;
+    }
+    republish_delay_ =
+        republish_delay_ == 0
+            ? kRepublishFirstDelaySeconds
+            : std::min(republish_delay_ * 2, kRepublishMostDelaySeconds);
+    return republish_delay_;
+  }
+
+  const std::string& current() const { return current_; }
+
  private:
+  static bool SameToken(std::string_view a, std::string_view b) {
+    if (a.size() != b.size() || b.empty()) {
+      return false;
+    }
+    unsigned char differ = 0;
+    for (size_t i = 0; i < a.size(); i++) {
+      differ |= static_cast<unsigned char>(a[i] ^ b[i]);
+    }
+    return differ == 0;
+  }
+
   double idle_seconds_;
   bool live_ = false;
   size_t connections_ = 0;
   double idle_since_ = 0;
+  std::string current_;
+  std::string retiring_;
+  double retiring_until_ = 0;
+  double republish_delay_ = 0;
 };
 
 }
