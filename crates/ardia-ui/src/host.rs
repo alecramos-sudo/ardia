@@ -240,9 +240,16 @@ pub trait UiHost: Send + Sync + 'static {
         None
     }
 
-    fn answer_display_request(&self, _tab_id: TabId, _source: Option<String>, _audio: bool) {}
+    fn answer_display_request(
+        &self,
+        _tab_id: TabId,
+        _request: String,
+        _source: Option<String>,
+        _audio: bool,
+    ) {
+    }
 
-    fn share_tab_with(&self, _tab_id: TabId, _shared: TabId, _audio: bool) {}
+    fn share_tab_with(&self, _tab_id: TabId, _request: String, _shared: TabId, _audio: bool) {}
 
     fn display_sources(&self) -> Vec<crate::media::share::DisplaySource> {
         Vec::new()

@@ -41,6 +41,11 @@ globalThis.MediaStream = class MediaStream {
   getVideoTracks() { return [new MediaStreamTrack()]; }
 };
 globalThis.navigator = { mediaDevices: new MediaDevices(), userActivation: new UserActivation() };
+globalThis.windowListeners = [];
+globalThis.addEventListener = (type, listener) => windowListeners.push({ type, listener });
+globalThis.hidePage = (fields) => {
+  for (const { type, listener } of windowListeners) if (type === "pagehide") listener({ type, isTrusted: true, ...fields });
+};
 `;
 
 const load = () => {
@@ -288,6 +293,37 @@ const load = () => {
   assert.notEqual(page.run(`MediaDevices.prototype.getDisplayMedia`), page.run(`siteWrapper`), "the picker replaces the site's wrapper while it's on");
   page.receive("config", JSON.stringify({ displayMediaPicker: false }));
   assert.equal(page.run(`MediaDevices.prototype.getDisplayMedia === siteWrapper`), true, "turning the picker off gives the site its own wrapper back");
+}
+
+{
+  const page = load();
+  const calls = [];
+  for (let n = 0; n < 8; n++) {
+    calls.push(page.settled(page.run(`clockMs += 1000; navigator.mediaDevices.getDisplayMedia({ video: true })`)));
+  }
+  await page.tick();
+  assert.equal(page.shown().length, 8);
+  page.run(`hidePage({ persisted: false }); hidePage({ persisted: true, isTrusted: false });`);
+  await page.tick();
+  assert.ok(calls.every((call) => call.state === "pending"), "an unload or a page's own pagehide leaves requests waiting");
+  page.run(`
+    Map.prototype.forEach = function () { throw new Error("page Map forEach"); };
+    Map.prototype.clear = function () { throw new Error("page Map clear"); };
+  `);
+  page.run(`hidePage({ persisted: true })`);
+  await page.tick();
+  assert.deepEqual(
+    calls.map((call) => call.state),
+    Array(8).fill("NotAllowedError"),
+    "a page going into the back/forward cache refuses every request still waiting for the picker",
+  );
+  page.receive("displayMedia", JSON.stringify({ id: page.shown()[0].data.id, sourceId: "screen:1:0" }));
+  await page.tick();
+  assert.equal(page.run(`userMediaAsked.length`), 0, "a late answer for a cached request starts no capture");
+  const next = page.settled(page.run(`clockMs += 60000; navigator.mediaDevices.getDisplayMedia({ video: true })`));
+  await page.tick();
+  assert.equal(page.shown().length, 9, "the page restored from the cache can ask again");
+  assert.equal(next.state, "pending");
 }
 
 console.log("display media shim checks passed");

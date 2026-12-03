@@ -67,7 +67,7 @@
   };
 
   const displayRequests = new Map();
-  const { get: mapGet, set: mapSet, delete: mapDelete } = Map.prototype;
+  const { get: mapGet, set: mapSet, delete: mapDelete, forEach: mapForEach, clear: mapClear } = Map.prototype;
   const { has: weakSetHas, add: weakSetAdd } = WeakSet.prototype;
   const NativePromise = Promise;
   const promiseReject = Promise.reject;
@@ -297,6 +297,20 @@
     };
   };
   installDisplayMedia();
+  const abandonDisplayRequests = guard((event) => {
+    if (event.isTrusted !== true || event.persisted !== true) return;
+    apply(mapForEach, displayRequests, [
+      (request) => {
+        try {
+          request.reject(domError("Permission denied", "NotAllowedError"));
+        } catch (error) {}
+      },
+    ]);
+    apply(mapClear, displayRequests, []);
+    displayOutstanding = 0;
+  });
+  const addWindowListener = window.addEventListener;
+  if (typeof addWindowListener === "function") apply(addWindowListener, window, ["pagehide", abandonDisplayRequests, true]);
 
   const receive = (kind, json) => {
     const handler = handlers[kind];

@@ -208,11 +208,13 @@ pub enum HostCall {
     DismissPlayer(TabId),
     AnswerDisplay {
         tab: TabId,
+        request: String,
         source: Option<String>,
         audio: bool,
     },
     ShareTabWith {
         tab: TabId,
+        request: String,
         shared: TabId,
         audio: bool,
     },
@@ -501,6 +503,16 @@ impl MockUiHost {
 
     pub fn refuse_unlock(&self, refused: bool) {
         *self.unlock_refused.lock() = refused;
+    }
+
+    fn take_display(&self, tab: &TabId, request: &str) {
+        let mut display = self.display.lock();
+        if display
+            .get(tab)
+            .is_some_and(|pending| pending.id == request)
+        {
+            display.remove(tab);
+        }
     }
 
     pub fn set_display_request(&self, tab: &TabId, request: crate::media::share::DisplayRequest) {
@@ -1116,10 +1128,17 @@ impl UiHost for MockUiHost {
         self.display.lock().get(tab_id).cloned()
     }
 
-    fn answer_display_request(&self, tab_id: TabId, source: Option<String>, audio: bool) {
-        self.display.lock().remove(&tab_id);
+    fn answer_display_request(
+        &self,
+        tab_id: TabId,
+        request: String,
+        source: Option<String>,
+        audio: bool,
+    ) {
+        self.take_display(&tab_id, &request);
         self.record(HostCall::AnswerDisplay {
             tab: tab_id,
+            request,
             source,
             audio,
         });
@@ -1132,10 +1151,11 @@ impl UiHost for MockUiHost {
         });
     }
 
-    fn share_tab_with(&self, tab_id: TabId, shared: TabId, audio: bool) {
-        self.display.lock().remove(&tab_id);
+    fn share_tab_with(&self, tab_id: TabId, request: String, shared: TabId, audio: bool) {
+        self.take_display(&tab_id, &request);
         self.record(HostCall::ShareTabWith {
             tab: tab_id,
+            request,
             shared,
             audio,
         });

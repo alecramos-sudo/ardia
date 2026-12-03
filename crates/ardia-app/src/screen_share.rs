@@ -9,6 +9,8 @@ use serde_json::{Value, json};
 use crate::coordinator::AppCoordinator;
 
 const MAX_PENDING: usize = 16;
+pub const ANSWERS_FOR_ENDED_REQUESTS: &str = "display_answers_for_ended_requests";
+pub const REQUESTS_DROPPED_WITH_PAGE: &str = "display_requests_dropped_with_their_page";
 
 #[derive(Clone, Debug)]
 struct Pending {
@@ -94,6 +96,13 @@ impl AppCoordinator {
             EngineEvent::UrlChanged { tab, .. } => {
                 if let Some(tab) = self.state_tab(*tab) {
                     self.cancel_on_navigation(&tab);
+                }
+            }
+            EngineEvent::DocumentCommitted { tab }
+            | EngineEvent::RendererGone { tab, .. }
+            | EngineEvent::TabWillClose { tab } => {
+                if let Some(tab) = self.state_tab(*tab) {
+                    self.drop_page_request(&tab);
                 }
             }
             _ => {}
@@ -322,15 +331,56 @@ impl AppCoordinator {
             .map(|p| p.view.clone())
     }
 
+    fn take_display_request(&self, tab: &TabId, request_id: &str) -> Option<Pending> {
+        let mut bridge = self.bridge.lock();
+        if bridge
+            .share
+            .requests
+            .get(tab)
+            .is_some_and(|pending| pending.view.id == request_id)
+        {
+            return bridge.share.requests.remove(tab);
+        }
+        drop(bridge);
+        ardia_telemetry::counts::count(ANSWERS_FOR_ENDED_REQUESTS);
+        None
+    }
+
+    fn drop_page_request(&self, tab: &TabId) {
+        let dropped = {
+            let mut bridge = self.bridge.lock();
+            bridge
+                .share
+                .requests
+                .get(tab)
+                .is_some_and(|pending| !pending.webkit)
+                && bridge.share.requests.remove(tab).is_some()
+        };
+        if dropped {
+            ardia_telemetry::counts::count(REQUESTS_DROPPED_WITH_PAGE);
+            self.signal.emit(HostTopics::PAGE);
+        }
+    }
+
     pub(crate) fn answer_display_request(
         &self,
         tab: &TabId,
+        request_id: &str,
         source: Option<String>,
         share_audio: bool,
     ) {
-        let Some(request) = self.bridge.lock().share.requests.remove(tab) else {
-            return;
-        };
+        if let Some(request) = self.take_display_request(tab, request_id) {
+            self.settle_display_request(tab, request, source, share_audio);
+        }
+    }
+
+    fn settle_display_request(
+        &self,
+        tab: &TabId,
+        request: Pending,
+        source: Option<String>,
+        share_audio: bool,
+    ) {
         let source = source
             .filter(|s| !s.is_empty())
             .filter(|s| crate::screen_capture::may_capture(s));
@@ -359,37 +409,44 @@ impl AppCoordinator {
         self.signal.emit(HostTopics::PAGE);
     }
 
-    pub(crate) fn share_tab_with(&self, tab: &TabId, shared: &TabId, audio: bool) {
-        let Some((origin, webkit)) = self
+    pub(crate) fn share_tab_with(
+        &self,
+        tab: &TabId,
+        request_id: &str,
+        shared: &TabId,
+        audio: bool,
+    ) {
+        let webkit = self
             .bridge
             .lock()
             .share
             .requests
             .get(tab)
-            .map(|p| (p.view.origin.clone(), p.webkit))
-        else {
-            return;
-        };
-        if webkit {
+            .filter(|p| p.view.id == request_id)
+            .map(|p| p.webkit);
+        if webkit == Some(true) {
             ardia_telemetry::counts::count("webkit_tab_shares_refused");
-            self.answer_display_request(tab, None, false);
+            self.answer_display_request(tab, request_id, None, false);
             return;
         }
-        let source = self
-            .engine_tab(shared)
+        let source = webkit
+            .and_then(|_| self.engine_tab(shared))
             .and_then(|engine_tab| self.engine()?.tab_info(engine_tab).ok())
             .and_then(|info| info.media_capture_source_id);
+        let Some(request) = self.take_display_request(tab, request_id) else {
+            return;
+        };
         if source.is_some() {
             self.bridge.lock().share.shares.insert(
                 tab.clone(),
                 TabShare {
                     captured: shared.clone(),
-                    origin,
+                    origin: request.view.origin.clone(),
                     dismissed: HashSet::new(),
                 },
             );
         }
-        self.answer_display_request(tab, source, audio);
+        self.settle_display_request(tab, request, source, audio);
     }
 
     fn cancel_on_navigation(&self, tab: &TabId) {
@@ -398,12 +455,16 @@ impl AppCoordinator {
             .snapshot()
             .tab(tab.as_str())
             .map(|t| t.url.clone());
-        let moved = self.bridge.lock().share.requests.get(tab).is_some_and(|p| {
-            url.as_deref()
-                .is_some_and(|u| without_fragment(u) != without_fragment(&p.page_url))
-        });
-        if moved {
-            self.answer_display_request(tab, None, false);
+        let moved = {
+            let mut bridge = self.bridge.lock();
+            let moved = bridge.share.requests.get(tab).is_some_and(|p| {
+                url.as_deref()
+                    .is_some_and(|u| without_fragment(u) != without_fragment(&p.page_url))
+            });
+            moved.then(|| bridge.share.requests.remove(tab)).flatten()
+        };
+        if let Some(request) = moved {
+            self.settle_display_request(tab, request, None, false);
         }
     }
 
@@ -512,12 +573,16 @@ mod tests {
     use super::*;
 
     fn request_screen(lab: &crate::race_lab::Lab, tab: &TabId, page: &str) {
+        request_screen_as(lab, tab, page, 1);
+    }
+
+    fn request_screen_as(lab: &crate::race_lab::Lab, tab: &TabId, page: &str, page_id: u32) {
         let live = lab.app.engine_tab(tab).expect("a Chromium page");
         lab.engine.emit(EngineEvent::PageMessage {
             tab: live,
             message: PageMessage {
                 kind: "displayMedia".into(),
-                json: json!({ "id": 1, "audio": false }).to_string(),
+                json: json!({ "id": page_id, "audio": false }).to_string(),
                 frame_id: "frame".into(),
                 main_frame: true,
                 origin: Some(page.into()),
@@ -565,6 +630,106 @@ mod tests {
         );
         assert_eq!(refused[0]["id"], json!(1));
         assert_eq!(refused[0]["sourceId"], Value::Null);
+    }
+
+    fn answered_ids(lab: &crate::race_lab::Lab, tab: &TabId) -> Vec<Value> {
+        display_answers(lab, tab)
+            .into_iter()
+            .map(|answer| answer["id"].clone())
+            .collect()
+    }
+
+    fn replaced_request(lab: &crate::race_lab::Lab) -> (TabId, TabId, String, String) {
+        let page = "https://meet.example";
+        let tab = lab.open(&format!("{page}/room"));
+        let other = lab.open("https://docs.example/");
+        lab.settle();
+        request_screen_as(lab, &tab, page, 1);
+        lab.settle();
+        let first = lab.app.display_request_for(&tab).expect("a picker").id;
+        request_screen_as(lab, &tab, page, 2);
+        lab.settle();
+        let second = lab.app.display_request_for(&tab).expect("a picker").id;
+        assert_ne!(first, second);
+        assert_eq!(
+            answered_ids(lab, &tab),
+            vec![json!(1)],
+            "the replaced request is refused"
+        );
+        (tab, other, first, second)
+    }
+
+    #[test]
+    fn a_cancel_for_a_replaced_request_leaves_the_new_one_waiting() {
+        let lab = crate::race_lab::Lab::new(crate::race_lab::LabOptions::default());
+        let (tab, _, first, second) = replaced_request(&lab);
+        let host: &dyn ardia_ui::UiHost = lab.app.as_ref();
+
+        host.answer_display_request(tab.clone(), first, None, false);
+        lab.settle();
+
+        assert_eq!(answered_ids(&lab, &tab), vec![json!(1)]);
+        assert_eq!(
+            lab.app.display_request_for(&tab).map(|r| r.id),
+            Some(second.clone())
+        );
+        host.answer_display_request(tab.clone(), second, None, false);
+        lab.settle();
+        assert_eq!(answered_ids(&lab, &tab), vec![json!(1), json!(2)]);
+        assert!(lab.app.display_request_for(&tab).is_none());
+    }
+
+    #[test]
+    fn a_share_for_a_replaced_request_shares_nothing_and_leaves_the_new_one_waiting() {
+        let lab = crate::race_lab::Lab::new(crate::race_lab::LabOptions::default());
+        let (tab, other, first, second) = replaced_request(&lab);
+        let host: &dyn ardia_ui::UiHost = lab.app.as_ref();
+
+        host.share_tab_with(tab.clone(), first.clone(), other, false);
+        host.answer_display_request(tab.clone(), first, Some("screen:1:0".into()), false);
+        lab.settle();
+
+        assert_eq!(answered_ids(&lab, &tab), vec![json!(1)]);
+        assert!(lab.app.bridge.lock().share.shares.is_empty());
+        assert_eq!(
+            lab.app.display_request_for(&tab).map(|r| r.id),
+            Some(second)
+        );
+    }
+
+    #[test]
+    fn a_new_document_drops_the_request_its_old_page_left_waiting() {
+        let lab = crate::race_lab::Lab::new(crate::race_lab::LabOptions::default());
+        let page = "https://meet.example";
+        let tab = lab.open(&format!("{page}/room"));
+        lab.settle();
+        request_screen(&lab, &tab, page);
+        lab.settle();
+        assert!(lab.app.display_request_for(&tab).is_some());
+
+        lab.engine.emit(EngineEvent::DocumentCommitted {
+            tab: lab.app.engine_tab(&tab).expect("a Chromium page"),
+        });
+        lab.settle();
+
+        assert!(
+            lab.app.display_request_for(&tab).is_none(),
+            "the picker closes when the page that asked is gone"
+        );
+        request_screen(&lab, &tab, page);
+        lab.settle();
+        let fresh = lab
+            .app
+            .display_request_for(&tab)
+            .expect("the new page's picker");
+        let host: &dyn ardia_ui::UiHost = lab.app.as_ref();
+        host.answer_display_request(tab.clone(), fresh.id, None, false);
+        lab.settle();
+        assert_eq!(
+            answered_ids(&lab, &tab),
+            vec![json!(1)],
+            "only the new page's request is answered"
+        );
     }
 
     #[test]

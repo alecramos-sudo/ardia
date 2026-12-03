@@ -256,6 +256,7 @@ fn a_page_asking_to_share_shows_the_picker_and_cancel_refuses(cx: &mut TestAppCo
     browser.click(cx, "share-cancel");
     assert!(browser.host.calls().contains(&HostCall::AnswerDisplay {
         tab,
+        request: "req-1".into(),
         source: None,
         audio: false,
     }));
@@ -431,6 +432,7 @@ fn escape_refuses_the_share_request(cx: &mut TestAppContext) {
     browser.keys(cx, "escape");
     assert!(browser.host.calls().contains(&HostCall::AnswerDisplay {
         tab,
+        request: "req-1".into(),
         source: None,
         audio: false,
     }));
@@ -458,7 +460,7 @@ fn enter_shares_this_tab_which_is_picked_first(cx: &mut TestAppContext) {
             .host
             .calls()
             .iter()
-            .any(|call| matches!(call, HostCall::ShareTabWith { shared, .. } if *shared == tab))
+            .any(|call| matches!(call, HostCall::ShareTabWith { shared, request, .. } if *shared == tab && request == "req-1"))
     );
 }
 

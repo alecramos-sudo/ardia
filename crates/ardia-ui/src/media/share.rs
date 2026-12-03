@@ -389,7 +389,7 @@ fn share(host: &Arc<dyn UiHost>, tab: &TabId, request: &str, picked: Option<(Str
     let Some((id, kind)) = picked else {
         return;
     };
-    let request_info = host.display_request(tab);
+    let request_info = host.display_request(tab).filter(|info| info.id == request);
     ardia_telemetry::counts::count(match kind {
         SourceKind::Tab => "shares_picked_tab",
         SourceKind::Window => "shares_picked_window",
@@ -404,8 +404,10 @@ fn share(host: &Arc<dyn UiHost>, tab: &TabId, request: &str, picked: Option<(Str
             state.audio.get(&kind).copied().unwrap_or(false)
         });
     match id.strip_prefix(TAB_PREFIX) {
-        Some(shared) => host.share_tab_with(tab.clone(), TabId::from(shared), audio),
-        None => host.answer_display_request(tab.clone(), Some(id), audio),
+        Some(shared) => {
+            host.share_tab_with(tab.clone(), request.to_owned(), TabId::from(shared), audio)
+        }
+        None => host.answer_display_request(tab.clone(), request.to_owned(), Some(id), audio),
     }
 }
 
@@ -434,7 +436,7 @@ pub fn picker_key(host: &Arc<dyn UiHost>, tab: &TabId, key: &str) -> bool {
     };
     let next = match key {
         "escape" => {
-            host.answer_display_request(tab.clone(), None, false);
+            host.answer_display_request(tab.clone(), request.id, None, false);
             return true;
         }
         "enter" => {
@@ -559,6 +561,7 @@ pub fn share_picker(c: &Chrome, tab: &TabId) -> Option<AnyElement> {
     };
     let cancel_host = Arc::clone(c.host);
     let cancel_tab = tab.clone();
+    let cancel_request = request.id.clone();
     let share_host = Arc::clone(c.host);
     let share_tab = tab.clone();
     let share_request = request.id.clone();
@@ -726,7 +729,12 @@ pub fn share_picker(c: &Chrome, tab: &TabId) -> Option<AnyElement> {
                     "Cancel",
                     p,
                     move |_, _, _| {
-                        cancel_host.answer_display_request(cancel_tab.clone(), None, false)
+                        cancel_host.answer_display_request(
+                            cancel_tab.clone(),
+                            cancel_request.clone(),
+                            None,
+                            false,
+                        )
                     },
                 )))
                 .child(
