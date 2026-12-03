@@ -15,10 +15,19 @@ class UnpackedInstallsDeveloperMode {
   }
 
   bool Settle(bool unpacked_installed) {
-    if (pending_ > 0) {
-      pending_--;
+    if (pending_ == 0) {
+      return false;
     }
+    pending_--;
     return pending_ == 0 && restore_off_ && !unpacked_installed;
+  }
+
+  bool Abandon(bool unpacked_installed) {
+    if (pending_ == 0) {
+      return false;
+    }
+    pending_ = 0;
+    return restore_off_ && !unpacked_installed;
   }
 
   bool idle() const { return pending_ == 0; }

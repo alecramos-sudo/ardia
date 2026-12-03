@@ -56,6 +56,27 @@ void ASettleWithNothingPendingIsHarmless() {
   UnpackedInstallsDeveloperMode mode;
   Expect(!mode.Settle(false), "a stray settle turns nothing off");
   Expect(mode.idle(), "and leaves nothing pending");
+  mode.Begin(false);
+  Expect(mode.Settle(false), "a failed add turns the mode back off");
+  Expect(!mode.Settle(false), "a second settle after that turns nothing off again");
+}
+
+void AProfileClosingMidAddSettlesThenIgnoresLateCompletions() {
+  UnpackedInstallsDeveloperMode mode;
+  Expect(mode.Begin(false), "an add turns the mode on");
+  mode.Begin(true);
+  Expect(mode.Abandon(false), "closing the profile with adds pending and nothing unpacked installed restores off");
+  Expect(mode.idle(), "nothing is pending after the close");
+  Expect(!mode.Settle(false), "a completion arriving after the close does nothing");
+  Expect(!mode.Settle(true), "nor does a late success");
+  UnpackedInstallsDeveloperMode kept;
+  kept.Begin(false);
+  Expect(!kept.Abandon(true), "closing with an unpacked extension installed keeps the mode on");
+  UnpackedInstallsDeveloperMode idle;
+  Expect(!idle.Abandon(false), "closing a profile with no add pending changes nothing");
+  UnpackedInstallsDeveloperMode user;
+  user.Begin(true);
+  Expect(!user.Abandon(false), "closing keeps a mode the user had on");
 }
 
 }
@@ -67,6 +88,7 @@ int main() {
   OverlappingAddsSettleTogether();
   OverlappingFailuresRestoreOnlyAtTheEnd();
   ASettleWithNothingPendingIsHarmless();
+  AProfileClosingMidAddSettlesThenIgnoresLateCompletions();
   if (failures) {
     std::printf("%d failures\n", failures);
     return EXIT_FAILURE;
