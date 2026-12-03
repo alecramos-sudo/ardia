@@ -46,6 +46,7 @@ const OLD_TRACE = { visibility: "ARDIA_TRACE_VISIBILITY", pip: "ARDIA_TRACE_PIP"
 export const INSTANCE_KEYS = [
   "jsLocation", "chromiumSwitches", "downloadsDir", "updateFeed", "allowAudio", "allowOcclusion", "releaseNotes",
   "cliHome", "cliBinDir", "cliUrl", "syncFolder", "sharedFolders", "importSourceDir", "importSafariHome", "officialPluginsFrom",
+  "crawler", "crawlerHeader", "crawlerShopifySignatures",
 ];
 export const TEST_KEYS = [
   "keychain", "keychainHiddenReads", "keychainFail", "safeStorageAnswer", "reauth", "bluetoothChooser",
@@ -54,11 +55,12 @@ export const TEST_KEYS = [
   "pipSelfTest", "pipHover", "fakeFullScreenMs", "shadersKeyWindow", "peekStrict", "peekMesh", "peekReady", "peekReduceMotion", "peekSlow", "importSecret", "importDiaBundleId", "importDiaWindows",
   "cliInstallScript", "legacySource", "legacyCrashAfter", "bangsUrl", "onboarding", "whatsNew", "telemetry",
   "liveMock", "calendarFixture", "appMenu", "appDialog", "loginsTimeout", "screenRecording", "systemLocationPermission", "officialPin",
-  "applePasswordsPanel", "systemPanelRace", "controlDoorbell",
+  "applePasswordsPanel", "systemPanelRace", "controlDoorbell", "crawlerRulesFail",
 ];
 export const COMMA_KEYS = [
   "chromiumSwitches", "downloadsDir", "updateFeed", "cliHome", "cliBinDir", "cliUrl", "syncFolder", "sharedFolders", "importSourceDir",
   "importSafariHome", "importSecret", "cliInstallScript", "legacySource", "bangsUrl", "liveMock", "officialPin", "officialPluginsFrom",
+  "crawlerHeader", "crawlerShopifySignatures",
 ];
 
 const knownKeys = { instance: INSTANCE_KEYS, test: TEST_KEYS };

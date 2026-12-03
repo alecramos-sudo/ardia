@@ -41,3 +41,14 @@ test("a scratch instance downloads into its own data folder unless the launch na
   assert.equal(scratchInstance("/tmp/x/data", { downloadsDir: "/tmp/elsewhere" }).downloadsDir, "/tmp/elsewhere");
   assert.match(launchVariables({ instance: scratchInstance("/tmp/x/data") }).ARDIA_INSTANCE, /^downloadsDir=\/tmp\/x\/data\/Downloads$/);
 });
+
+test("crawler keys: a header or signatures path holding commas stays one value", () => {
+  const merged = mergeLaunchEnv(
+    launchVariables({ instance: { crawler: "on", crawlerHeader: "qa; run=7,b", crawlerShopifySignatures: "/tmp/a,b.json" }, test: { crawlerRulesFail: true } }),
+    { ARDIA_INSTANCE: "chromiumSwitches=--x" },
+  );
+  assert.equal(merged.ARDIA_INSTANCE, "crawler=on,crawlerHeader=qa; run=7,b,crawlerShopifySignatures=/tmp/a,b.json,chromiumSwitches=--x");
+  assert.equal(merged.ARDIA_TEST, "crawlerRulesFail");
+  const replaced = mergeLaunchEnv(launchVariables({ instance: { crawlerHeader: "qa; run=1,stray" } }), { ARDIA_INSTANCE: "crawlerHeader=qa; run=2" });
+  assert.equal(replaced.ARDIA_INSTANCE, "crawlerHeader=qa; run=2");
+});
