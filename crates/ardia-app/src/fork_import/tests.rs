@@ -373,6 +373,29 @@ fn what_the_new_app_made_before_the_import_is_kept() {
 }
 
 #[test]
+fn a_cut_off_import_finishes_after_the_old_folder_is_gone() {
+    let home = tempfile::tempdir().unwrap();
+    let source = old_fork_folder(home.path());
+    let target = new_folder(home.path());
+    stage(&source, &target.join(STAGING_DIR), &RealFs).unwrap();
+    write_marker(
+        &RealFs,
+        &target,
+        &json!({"version": MARKER_VERSION, "phase": "publishing"}),
+    )
+    .unwrap();
+    std::fs::remove_dir_all(&source).unwrap();
+
+    let Ok(Outcome::Imported(imported)) = run(&source, &target) else {
+        panic!("the cut-off import didn't finish");
+    };
+
+    assert_eq!((imported.accounts, imported.sync_keys), (0, 0));
+    assert_eq!(std::fs::read(target.join("session.json")).unwrap(), SESSION);
+    assert_eq!(marker_phase(&target), Some(Phase::Done));
+}
+
+#[test]
 fn an_import_cut_off_while_publishing_finishes_on_the_next_launch() {
     let home = tempfile::tempdir().unwrap();
     let source = old_fork_folder(home.path());

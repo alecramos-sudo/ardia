@@ -311,7 +311,12 @@ fn import_accounts(source: &Path, accounts: &SecretStore) -> io::Result<usize> {
 fn import_sync_keys(source: &Path, keys: &dyn KeyStore) -> io::Result<usize> {
     let old = FileKeyStore::new(source);
     let mut imported = 0;
-    for entry in std::fs::read_dir(source)? {
+    let entries = match std::fs::read_dir(source) {
+        Ok(entries) => entries,
+        Err(problem) if problem.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(problem) => return Err(problem),
+    };
+    for entry in entries {
         let entry = entry?;
         let name = entry.file_name();
         let Some(account) = name
