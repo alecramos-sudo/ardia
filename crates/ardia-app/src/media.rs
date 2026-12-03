@@ -147,6 +147,15 @@ impl ArtworkBook {
     }
 }
 
+pub const PLAYBACK_INTENT_LASTS: Duration = Duration::from_millis(500);
+
+#[derive(Clone, Debug)]
+pub struct PlaybackIntent {
+    frame: String,
+    command: MediaCommand,
+    at: std::time::Instant,
+}
+
 #[derive(Debug, Default)]
 pub struct MediaState {
     pub book: MediaBook,
@@ -158,7 +167,7 @@ pub struct MediaState {
     pub video_upscaling_applied: Option<bool>,
     pub block_autoplay_everywhere_applied: Option<bool>,
     pub artwork: ArtworkBook,
-    pub playback_intent: HashMap<TabId, (String, MediaCommand)>,
+    pub playback_intent: HashMap<TabId, PlaybackIntent>,
     pub full_screen_refused_at: HashMap<TabId, std::time::Instant>,
     pub full_screen_pip_hold: FullScreenPipHold,
     pub webkit_faults: crate::webkit::telemetry::SessionFaults,
@@ -361,7 +370,6 @@ impl AppCoordinator {
             "nowPlaying" => {
                 let report = message.data().as_ref().and_then(NowPlaying::sanitized);
                 let routed = self.routed_media_frame(tab);
-                let reported_playing = report.as_ref().map(NowPlaying::is_playing);
                 let selected = {
                     let mut bridge = self.bridge.lock();
                     let frames = bridge.media.frames.entry(tab.clone()).or_default();
@@ -377,12 +385,7 @@ impl AppCoordinator {
                         .media
                         .playback_intent
                         .get(tab)
-                        .is_some_and(|(frame, pending)| {
-                            *frame == message.frame_id
-                                && reported_playing.is_none_or(|playing| {
-                                    playing == (*pending == MediaCommand::Play)
-                                })
-                        })
+                        .is_some_and(|intent| intent.frame == message.frame_id)
                     {
                         bridge.media.playback_intent.remove(tab);
                     }
@@ -584,20 +587,31 @@ impl AppCoordinator {
                 log::debug!("{tab} has no media frame to take {command:?} any more");
                 return;
             };
+            let now = std::time::Instant::now();
             let pending = media
                 .playback_intent
                 .get(tab)
-                .filter(|(pending_frame, _)| *pending_frame == frame)
-                .map(|(_, pending)| *pending);
+                .filter(|intent| {
+                    intent.frame == frame
+                        && now.saturating_duration_since(intent.at) < PLAYBACK_INTENT_LASTS
+                })
+                .map(|intent| intent.command);
             let resolved = resolved_command(command, playing, pending);
             if matches!(resolved, MediaCommand::Play | MediaCommand::Pause) {
-                media
-                    .playback_intent
-                    .insert(tab.clone(), (frame.clone(), resolved));
+                media.playback_intent.insert(
+                    tab.clone(),
+                    PlaybackIntent {
+                        frame: frame.clone(),
+                        command: resolved,
+                        at: now,
+                    },
+                );
+            } else {
+                media.playback_intent.remove(tab);
             }
-            (frame, resolved)
+            (frame, resolved, now)
         };
-        let (frame, command) = command;
+        let (frame, command, sent_at) = command;
         if command == MediaCommand::Play
             && let Err(problem) = engine.tab_command(
                 engine_tab,
@@ -624,6 +638,15 @@ impl AppCoordinator {
         };
         if let Err(problem) = engine.tab_command(engine_tab, call) {
             log::debug!("{tab} didn't take the media command {action}: {problem}");
+            let mut bridge = self.bridge.lock();
+            if bridge
+                .media
+                .playback_intent
+                .get(tab)
+                .is_some_and(|intent| intent.at == sent_at)
+            {
+                bridge.media.playback_intent.remove(tab);
+            }
         }
     }
 
@@ -1088,6 +1111,44 @@ mod playback_tests {
             },
         });
         app.pump();
+    }
+
+    #[test]
+    fn a_failed_play_leaves_the_next_click_a_play() {
+        let (engine, app, tab) = playing_tab("failed-play");
+        report(&engine, &app, &tab, "paused");
+        engine.take_calls();
+        engine.refuse_page_calls(true);
+        app.run_media_action(tab.clone(), MediaAction::Toggle);
+        app.pump();
+        engine.refuse_page_calls(false);
+        engine.take_calls();
+        app.run_media_action(tab, MediaAction::Toggle);
+        assert_eq!(
+            sent(&engine),
+            vec!["grant", "play"],
+            "a play the page never took leaves nothing to invert"
+        );
+        app.begin_shutdown();
+    }
+
+    #[test]
+    fn a_toggle_after_the_intent_window_follows_the_last_report() {
+        let (engine, app, tab) = playing_tab("stale-intent");
+        report(&engine, &app, &tab, "paused");
+        engine.take_calls();
+        app.run_media_action(tab.clone(), MediaAction::Toggle);
+        assert_eq!(sent(&engine), vec!["grant", "play"]);
+        if let Some(intent) = app.bridge.lock().media.playback_intent.get_mut(&tab) {
+            intent.at -= super::PLAYBACK_INTENT_LASTS;
+        }
+        app.run_media_action(tab, MediaAction::Toggle);
+        assert_eq!(
+            sent(&engine),
+            vec!["grant", "play"],
+            "past 500 ms only the page's own report counts, and it said paused"
+        );
+        app.begin_shutdown();
     }
 
     #[test]

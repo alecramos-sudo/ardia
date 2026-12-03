@@ -112,6 +112,7 @@ struct MockState {
     leave_prompts: BTreeMap<EngineTabId, LeaveAsker>,
     chosen_files: Vec<PathBuf>,
     refuses_popup_windows: bool,
+    refuses_page_calls: bool,
     refuses_terminate_answers: bool,
     refuses_prompt_answers: bool,
     refuses_download_answers: bool,
@@ -758,6 +759,10 @@ impl MockBrowserEngine {
         entry.info.url = url.to_owned();
         entry.info.loading = loading;
         Ok(())
+    }
+
+    pub fn refuse_page_calls(&self, refuse: bool) {
+        self.state.lock().refuses_page_calls = refuse;
     }
 
     pub fn refuse_popup_windows(&self, refuse: bool) {
@@ -1982,6 +1987,11 @@ impl BrowserEngine for MockBrowserEngine {
                     frame.clone().unwrap_or_default(),
                     code.clone(),
                 )),
+                TabCommand::CallPage { .. } | TabCommand::CallFrame { .. }
+                    if state.refuses_page_calls =>
+                {
+                    return Err(EngineError::Failed("the page refused the call".into()));
+                }
                 TabCommand::CallPage { kind, json } => {
                     state
                         .tab(tab)?
