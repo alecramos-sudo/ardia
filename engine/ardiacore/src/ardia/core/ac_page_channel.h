@@ -89,6 +89,7 @@ class PageChannel : public content::WebContentsObserver,
   mojom::ACPage* MainPage();
   content::RenderFrameHost* FindFrame(const std::string& frame_id);
   bool Admit(content::RenderFrameHost& frame, size_t bytes);
+  bool AdmitDisplayMedia(content::RenderFrameHost& frame, size_t bytes);
   bool Deliver(content::RenderFrameHost& frame,
                const std::string& kind,
                const std::string& json);
@@ -124,6 +125,8 @@ class PageChannel : public content::WebContentsObserver,
   std::map<int64_t, content::FrameTreeNodeId> commits_pending_;
   PageMessageBudget tab_budget_{kTabPageMessageRate};
   std::map<content::GlobalRenderFrameHostId, PageMessageBudget> frame_budgets_;
+  std::map<content::GlobalRenderFrameHostId, PageMessageBudget>
+      display_media_budgets_;
   ThrottleReports throttle_reports_;
   base::WeakPtrFactory<PageChannel> weak_factory_{this};
   WEB_CONTENTS_USER_DATA_KEY_DECL();

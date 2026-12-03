@@ -67,7 +67,9 @@
   };
 
   const displayRequests = new Map();
+  const MAX_DISPLAY_REQUESTS = 4;
   let displaySeq = 0;
+  let displayPending = 0;
   let displayMediaShim = null;
   let nativeGetDisplayMedia = null;
   const controllerTracks = new WeakMap();
@@ -164,11 +166,13 @@
         return Promise.reject(new DOMException("getDisplayMedia() requires transient activation (user gesture).", "InvalidStateError"));
       if (controller !== undefined && usedControllers.has(controller))
         return Promise.reject(new DOMException("A CaptureController object may only be used with a single getDisplayMedia() invocation.", "InvalidStateError"));
+      if (displayPending >= MAX_DISPLAY_REQUESTS) return Promise.reject(new DOMException("Permission denied", "NotAllowedError"));
       if (controller !== undefined) usedControllers.add(controller);
       return new Promise((resolve, reject) => {
         const id = ++displaySeq;
         const options = constraints || {};
         displayRequests.set(id, { self, resolve, reject, constraints: options, controller });
+        displayPending++;
         const windowAudio = options.windowAudio === "exclude" || options.windowAudio === "window" ? options.windowAudio : "system";
         send("displayMedia", { id, audio: !!options.audio, systemAudio: options.systemAudio !== "exclude", windowAudio, controller: controller !== undefined });
       });
@@ -184,6 +188,7 @@
       const request = displayRequests.get(id);
       if (!request) return;
       displayRequests.delete(id);
+      displayPending--;
       if (!sourceId) {
         request.reject(new DOMException("Permission denied", "NotAllowedError"));
         return;

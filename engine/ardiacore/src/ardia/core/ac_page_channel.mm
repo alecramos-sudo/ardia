@@ -244,7 +244,9 @@ void PageChannel::Post(const std::string& kind, const std::string& json) {
   if (kind == "notification" && !MayShowNotification(frame)) {
     return;
   }
-  if (kind == "displayMedia" && !MayRequestDisplayMedia(frame)) {
+  if (kind == "displayMedia" &&
+      (!AdmitDisplayMedia(frame, json.size()) ||
+       !MayRequestDisplayMedia(frame))) {
     return RefuseDisplayMedia(frame, json);
   }
   if (!Deliver(frame, kind, json)) {
@@ -264,6 +266,15 @@ bool PageChannel::Admit(content::RenderFrameHost& frame, size_t bytes) {
     CountForApp(EngineCount::kPageMessagesThrottled);
   }
   return false;
+}
+
+bool PageChannel::AdmitDisplayMedia(content::RenderFrameHost& frame,
+                                    size_t bytes) {
+  auto budget = display_media_budgets_
+                    .try_emplace(frame.GetGlobalId(), kFrameDisplayMediaRate)
+                    .first;
+  return AdmitOne(budget->second,
+                  base::TimeTicks::Now().since_origin().InSecondsF(), bytes);
 }
 
 bool PageChannel::Deliver(content::RenderFrameHost& frame,
@@ -291,6 +302,7 @@ bool PageChannel::Deliver(content::RenderFrameHost& frame,
 void PageChannel::RenderFrameDeleted(content::RenderFrameHost* frame) {
   document_at_.erase(frame->GetGlobalId());
   frame_budgets_.erase(frame->GetGlobalId());
+  display_media_budgets_.erase(frame->GetGlobalId());
   if (frame->IsInPrimaryMainFrame()) {
     MainDocumentChanged();
   }

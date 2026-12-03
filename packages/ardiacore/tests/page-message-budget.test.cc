@@ -115,6 +115,17 @@ static void AFloodAfterTheBurstIsHeldToTheRate() {
   CHECK(admitted >= expected - 1 && admitted <= expected + 1);
 }
 
+static void DisplayMediaRequestsGetFourAtOnceThenOneASecond() {
+  current_case = "a frame's display-capture requests get four at once, then one a second";
+  PageMessageBudget display(kFrameDisplayMediaRate);
+  int admitted = 0;
+  for (int i = 0; i < 1000; i++) admitted += AdmitOne(display, 5, 80) ? 1 : 0;
+  CHECK(admitted == 4);
+  CHECK(!AdmitOne(display, 5.5, 80));
+  CHECK(AdmitOne(display, 6, 80));
+  CHECK(!AdmitOne(display, 6, 80));
+}
+
 int main() {
   AFrameGetsItsBurstAtOnceThenNothingMoreInTheSameInstant();
   AFrameRefillsAtItsRateUpToItsBurst();
@@ -125,6 +136,7 @@ int main() {
   TimeGoingBackwardsAddsNothing();
   ThrottlesAreReportedAtMostOncePerSecond();
   AFloodAfterTheBurstIsHeldToTheRate();
+  DisplayMediaRequestsGetFourAtOnceThenOneASecond();
   if (failures) {
     std::printf("%d failure(s)\n", failures);
     return 1;

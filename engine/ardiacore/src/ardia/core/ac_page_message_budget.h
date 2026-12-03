@@ -28,6 +28,13 @@ inline constexpr PageMessageRate kTabPageMessageRate = {
     .byte_burst = 32.0 * 1024 * 1024,
 };
 
+inline constexpr PageMessageRate kFrameDisplayMediaRate = {
+    .messages_per_second = 1,
+    .message_burst = 4,
+    .bytes_per_second = 64.0 * 1024,
+    .byte_burst = 64.0 * 1024,
+};
+
 class PageMessageBudget {
  public:
   explicit PageMessageBudget(const PageMessageRate& rate)
@@ -74,6 +81,16 @@ inline bool AdmitPageMessage(PageMessageBudget& frame,
   }
   frame.Spend(bytes);
   tab.Spend(bytes);
+  return true;
+}
+
+inline bool AdmitOne(PageMessageBudget& budget,
+                     double now_seconds,
+                     size_t bytes) {
+  if (!budget.Allows(now_seconds, bytes)) {
+    return false;
+  }
+  budget.Spend(bytes);
   return true;
 }
 

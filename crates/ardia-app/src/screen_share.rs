@@ -175,6 +175,13 @@ impl AppCoordinator {
                     if bridge.share.requests.len() >= MAX_PENDING
                         && !bridge.share.requests.contains_key(tab)
                     {
+                        drop(bridge);
+                        self.call_frame(
+                            tab,
+                            &message.frame_id,
+                            "displayMedia",
+                            json!({ "id": page_id as u32 }).to_string(),
+                        );
                         return;
                     }
                     let request = Pending {
@@ -532,5 +539,96 @@ mod tests {
             Some("tab")
         );
         assert_eq!(audio_for(None, "screen:1:0"), None);
+    }
+
+    #[test]
+    fn a_display_request_with_no_room_is_answered_with_no_source() {
+        use ardia_engine::mock::MockCall;
+        use ardia_engine::{BrowserEngine, MockBrowserEngine, PageMessage, TabCommand};
+        use ardia_state::actions::{Action, NewTab};
+        use std::sync::Arc;
+        let store = Arc::new(ardia_state::BrowserStore::in_memory(
+            ardia_state::BrowserState::from_session(
+                ardia_state::persistence::session::SessionData::fresh(
+                    ardia_state::persistence::session::LoadOptions::default(),
+                ),
+                1_795_000_000_000,
+            ),
+            ardia_state::ids::IdGen::with_launch("share-room"),
+        ));
+        let engine = Arc::new(MockBrowserEngine::started());
+        let shared: Arc<dyn BrowserEngine> = engine.clone();
+        let app = AppCoordinator::new(store, shared, crate::CoordinatorConfig::default());
+        app.set_waker(|| {});
+        app.start();
+        let pump = || {
+            for _ in 0..12 {
+                app.poll_parked();
+                if app.pump().rounds == 0 && app.poll_parked() == 0 {
+                    break;
+                }
+            }
+        };
+        pump();
+        let window = app.store().snapshot().window_order[0].clone();
+        let tab = app
+            .dispatch_action(Action::NewTab {
+                window,
+                tab: NewTab {
+                    url: Some("https://share.example/".into()),
+                    ..NewTab::default()
+                },
+            })
+            .unwrap()
+            .tab
+            .unwrap();
+        pump();
+        let engine_tab = app.engine_tab(&tab).expect("the tab is live");
+        {
+            let mut bridge = app.bridge.lock();
+            for n in 0..MAX_PENDING {
+                bridge.share.requests.insert(
+                    TabId::new(format!("other-{n}")),
+                    Pending {
+                        view: DisplayRequest {
+                            id: format!("held-{n}"),
+                            origin: "https://other.example".into(),
+                            frame_origin: "https://other.example".into(),
+                            audio: None,
+                            controller: false,
+                        },
+                        frame: "F".into(),
+                        page_id: 1,
+                        page_url: "https://other.example/".into(),
+                        webkit: false,
+                    },
+                );
+            }
+        }
+        engine.take_calls();
+        app.note_share_event(&EngineEvent::PageMessage {
+            tab: engine_tab,
+            message: PageMessage {
+                kind: "displayMedia".into(),
+                json: json!({ "id": 7, "audio": false }).to_string(),
+                frame_id: "frame-1".into(),
+                main_frame: true,
+                origin: Some("https://share.example".into()),
+            },
+        });
+        let answers: Vec<_> = engine
+            .calls()
+            .into_iter()
+            .filter_map(|call| match call {
+                MockCall::Tab(to, TabCommand::CallFrame { frame, kind, json })
+                    if to == engine_tab && kind == "displayMedia" =>
+                {
+                    Some((frame, serde_json::from_str::<Value>(&json).unwrap()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(answers, [("frame-1".to_owned(), json!({ "id": 7 }))]);
+        assert!(!app.bridge.lock().share.requests.contains_key(&tab));
     }
 }
