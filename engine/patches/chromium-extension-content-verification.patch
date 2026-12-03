@@ -1,6 +1,14 @@
+Extension content verification as Chrome enforces it, with a floor: ChromeContentVerifierDelegate's default mode is
+ENFORCE (unbranded Chromium's is NONE), so a Web Store extension whose files don't match the store's signed hashes is
+turned off as corrupted. Hashes that can't be had (verified_contents.json missing and the store unreachable) don't
+turn it off: the fetch is tried again at the next launch, and a mismatch found then still does. The field trial and
+--extension-content-verification can only raise the mode (EnforceStrict); the groups that would lower it are gone.
+Extensions ComponentLoader loads (kComponent: the bundled uBlock Origin, which carries no signed hashes) are not
+verified; external components and policy installs Chrome repairs keep the default mode.
+
 --- a/chrome/browser/extensions/chrome_content_verifier_delegate.cc
 +++ b/chrome/browser/extensions/chrome_content_verifier_delegate.cc
-@@ -102,12 +102,7 @@
+@@ -102,22 +102,11 @@
    }
  #endif  // BUILDFLAG(PLATFORM_CFM)
  
@@ -10,15 +18,25 @@
 -#else
 -  experiment_value = VerifyInfo::Mode::NONE;
 -#endif
-+  VerifyInfo::Mode experiment_value = VerifyInfo::Mode::ENFORCE_STRICT;
++  VerifyInfo::Mode experiment_value = VerifyInfo::Mode::ENFORCE;
    const std::string group =
        base::FieldTrialList::FindFullName(kContentVerificationExperimentName);
    if (group == "EnforceStrict")
-@@ -344,6 +339,9 @@
+     experiment_value = VerifyInfo::Mode::ENFORCE_STRICT;
+-  else if (group == "Enforce")
+-    experiment_value = VerifyInfo::Mode::ENFORCE;
+-  else if (group == "Bootstrap")
+-    experiment_value = VerifyInfo::Mode::BOOTSTRAP;
+-  else if (group == "None")
+-    experiment_value = VerifyInfo::Mode::NONE;
+ 
+   // The field trial value that normally comes from the server can be
+   // overridden on the command line, which we don't want to allow since
+@@ -344,6 +333,9 @@
    }
  #endif
  
-+  if (Manifest::IsComponentLocation(extension.location()))
++  if (extension.location() == mojom::ManifestLocation::kComponent)
 +    return VerifyInfo(VerifyInfo::Mode::NONE, is_from_webstore, should_repair);
 +
    if (should_repair)
