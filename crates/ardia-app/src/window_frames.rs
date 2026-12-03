@@ -144,6 +144,31 @@ pub fn little_frame(visible: Rect, wanted: [f64; 2], minimum: [f64; 2]) -> Rect 
     }
 }
 
+pub const SMALLEST_DEVICE_SCALE: f64 = 0.25;
+
+pub fn device_frame(visible: Rect, current: Rect, page: [f64; 2], chrome: [f64; 2]) -> (Rect, f64) {
+    let room = [
+        (visible.w - chrome[0]).max(1.0),
+        (visible.h - chrome[1]).max(1.0),
+    ];
+    let scale = (room[0] / page[0])
+        .min(room[1] / page[1])
+        .clamp(SMALLEST_DEVICE_SCALE, 1.0);
+    let w = (page[0] * scale + chrome[0]).round();
+    let h = (page[1] * scale + chrome[1]).round();
+    let top = current.y + current.h;
+    let x = current
+        .x
+        .min(visible.x + visible.w - w)
+        .max(visible.x)
+        .round();
+    let y = (top - h)
+        .min(visible.y + visible.h - h)
+        .max(visible.y)
+        .round();
+    (Rect { x, y, w, h }, scale)
+}
+
 pub fn frame_of(rect: Rect) -> Frame {
     Frame::new(rect.x, rect.y, rect.w, rect.h)
 }
@@ -621,6 +646,54 @@ mod mac {
             } else {
                 let _: () = msg_send![window, center];
             }
+        }
+    }
+
+    pub fn refit(handle: NativeWindowHandle, size: [f64; 2]) {
+        if !on_main_thread() {
+            return;
+        }
+        let key = handle.0 as usize;
+        BOOK.with(|book| {
+            if let Some(watched) = book.borrow_mut().watched.get_mut(&key) {
+                watched.fit = Some(size);
+            }
+        });
+    }
+
+    pub fn shown_frame(handle: NativeWindowHandle) -> Option<(Rect, Rect)> {
+        if !crate::acted_full_screen::plausible_object(handle) || !on_main_thread() {
+            return None;
+        }
+        let window = handle.0.cast::<AnyObject>();
+        unsafe {
+            let style: usize = msg_send![window, styleMask];
+            if style & FULL_SCREEN_MASK != 0 {
+                return None;
+            }
+            let mut screen: *mut AnyObject = msg_send![window, screen];
+            if screen.is_null() {
+                screen = main_screen();
+            }
+            if screen.is_null() {
+                return None;
+            }
+            let frame: NSRect = msg_send![window, frame];
+            let visible: NSRect = msg_send![screen, visibleFrame];
+            Some((rect(frame), rect(visible)))
+        }
+    }
+
+    pub fn set_frame(handle: NativeWindowHandle, frame: Rect) -> Option<[f64; 2]> {
+        if !crate::acted_full_screen::plausible_object(handle) || !on_main_thread() {
+            return None;
+        }
+        let window = handle.0.cast::<AnyObject>();
+        unsafe {
+            let visible: bool = msg_send![window, isVisible];
+            let _: () = msg_send![window, setFrame: ns(frame), display: visible];
+            let now: NSRect = msg_send![window, frame];
+            Some([now.size.width, now.size.height])
         }
     }
 
@@ -1260,6 +1333,33 @@ pub fn watch(
     let _ = (handle, window, kind, fit, sink);
 }
 
+pub fn refit(handle: NativeWindowHandle, size: [f64; 2]) {
+    #[cfg(target_os = "macos")]
+    mac::refit(handle, size);
+    #[cfg(not(target_os = "macos"))]
+    let _ = (handle, size);
+}
+
+pub fn shown_frame(handle: NativeWindowHandle) -> Option<(Rect, Rect)> {
+    #[cfg(target_os = "macos")]
+    return mac::shown_frame(handle);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = handle;
+        None
+    }
+}
+
+pub fn set_frame(handle: NativeWindowHandle, frame: Rect) -> Option<[f64; 2]> {
+    #[cfg(target_os = "macos")]
+    return mac::set_frame(handle, frame);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (handle, frame);
+        None
+    }
+}
+
 #[cfg(not(target_os = "macos"))]
 pub fn flush(_window: &WindowId) -> bool {
     false
@@ -1300,6 +1400,35 @@ mod tests {
         assert!(reportable(false, false));
         assert!(!reportable(true, false));
         assert!(!reportable(false, true));
+    }
+
+    #[test]
+    fn a_device_frame_keeps_its_top_left_and_scales_down_only_to_fit_the_screen() {
+        let chrome = [18.0, 47.0];
+        let tall = rect(0.0, 0.0, 1728.0, 1080.0);
+        let (frame, scale) = device_frame(
+            tall,
+            rect(300.0, 200.0, 900.0, 640.0),
+            [402.0, 874.0],
+            chrome,
+        );
+        assert_eq!(scale, 1.0);
+        assert_eq!(frame, rect(300.0, 0.0, 420.0, 921.0));
+        let short = rect(0.0, 25.0, 1470.0, 831.0);
+        let (frame, scale) = device_frame(
+            short,
+            rect(1200.0, 100.0, 600.0, 500.0),
+            [402.0, 874.0],
+            chrome,
+        );
+        assert!((scale - 784.0 / 874.0).abs() < 1e-9);
+        assert_eq!(frame.h, 831.0);
+        assert_eq!(frame.y, 25.0);
+        assert_eq!(frame.x + frame.w, 1470.0);
+        assert_eq!(frame.w, (402.0 * scale + 18.0).round());
+        let tiny = rect(0.0, 0.0, 200.0, 100.0);
+        let (_, scale) = device_frame(tiny, tiny, [402.0, 874.0], chrome);
+        assert_eq!(scale, SMALLEST_DEVICE_SCALE);
     }
 
     #[test]

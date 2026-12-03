@@ -1059,6 +1059,11 @@ pub trait UiHost: Send + Sync + 'static {
         false
     }
 
+    fn shows_as_iphone(&self, window_id: &WindowId) -> bool {
+        let _ = window_id;
+        false
+    }
+
     fn settings_value(
         &self,
         query: &crate::settings::data::SettingsQuery,

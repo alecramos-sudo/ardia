@@ -160,6 +160,13 @@ pub fn can_switch_engine(url: &str) -> bool {
     !url.is_empty() && is_web_page_url(url) && !web_store_page(url)
 }
 
+pub fn shows_as_iphone(url: &str) -> bool {
+    can_switch_engine(url)
+        && ["http:", "https:"]
+            .iter()
+            .any(|scheme| starts_with_ignore_case(url, scheme))
+}
+
 pub fn engine_mode(settings: &Settings) -> EngineMode {
     settings.engine_mode
 }

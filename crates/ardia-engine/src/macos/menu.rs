@@ -644,6 +644,7 @@ pub fn dia_menu_bar(context: &MenuContext) -> MenuBar {
             sep(),
             command("Cast…", "cast").item(),
             command("Open Page in WebKit", "togglePageEngine").item(),
+            command("Show as iPhone", "showAsIphone").item(),
             command("Show Reader", "toggleReader")
                 .key("r", OPT | CMD)
                 .item(),

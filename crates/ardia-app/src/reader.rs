@@ -251,6 +251,9 @@ impl AppCoordinator {
         if webkit {
             titles.push(("togglePageEngine", "Open Page in Chromium"));
         }
+        if self.little_iphone_shown(&window) {
+            titles.push(("showAsIphone", "Show as Desktop"));
+        }
         if let Some(tab) = page {
             let mute = ardia_state::mute::mute_state(state, tab);
             if mute.is_some() {

@@ -116,6 +116,7 @@ const AUTOMATION: &[(&str, Decision)] = &[
     ("restoreArcFolders", Decision::NeedsArgument),
     ("toggleMute", Decision::Run),
     ("togglePageEngine", Decision::ChangesEngine),
+    ("showAsIphone", Decision::ChangesEngine),
     ("toggleReader", Decision::Run),
     ("downloads", Decision::Run),
     ("mergeAllWindows", Decision::Run),

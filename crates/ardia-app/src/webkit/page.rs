@@ -28,8 +28,15 @@ pub struct PageSpec {
     pub zoom: f64,
     pub muted: bool,
     pub inspectable: bool,
+    pub device: Option<DeviceLook>,
     pub generation: u64,
     pub sink: WebKitSink,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeviceLook {
+    pub user_agent: String,
+    pub scale: f64,
 }
 
 static NEXT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -352,6 +359,7 @@ mod mac {
         fullscreen_exit_waiters: RefCell<Vec<Box<dyn FnOnce() + Send>>>,
         find: RefCell<FindState>,
         muted: Cell<bool>,
+        device_scale: Cell<f64>,
         committed_document: Cell<i32>,
         committed_origin: RefCell<Option<String>>,
         held_decisions: RefCell<Vec<HeldDecision>>,
@@ -403,6 +411,7 @@ mod mac {
                 fullscreen_exit_waiters: RefCell::new(Vec::new()),
                 find: RefCell::new(FindState::default()),
                 muted: Cell::new(false),
+                device_scale: Cell::new(1.0),
                 committed_document: Cell::new(0),
                 committed_origin: RefCell::new(None),
                 held_decisions: RefCell::new(Vec::new()),
@@ -999,8 +1008,8 @@ mod mac {
             if !host.is_empty() {
                 let profile = self.ivars().profile.borrow().clone();
                 let zoom = stored_zoom(&profile, &host);
-                if (unsafe { web.pageZoom() } - zoom).abs() > 0.001 {
-                    unsafe { web.setPageZoom(zoom) };
+                if (shown_zoom(web, self) - zoom).abs() > 0.001 {
+                    show_zoom(web, self, zoom);
                 }
             }
             self.ivars().find.borrow_mut().active = 0;
@@ -1017,7 +1026,7 @@ mod mac {
                 url: committed_url(web),
                 finished_pending,
             });
-            self.emit(WebKitEvent::Zoom(unsafe { web.pageZoom() }));
+            self.emit(WebKitEvent::Zoom(shown_zoom(web, self)));
             self.queue_navigation();
         }
 
@@ -1667,6 +1676,31 @@ mod mac {
         stamp_history(delegate);
     }
 
+    fn shown_zoom(web: &WKWebView, delegate: &PageDelegate) -> f64 {
+        let zoom = unsafe { web.pageZoom() };
+        zoom / delegate.ivars().device_scale.get()
+    }
+
+    fn show_zoom(web: &WKWebView, delegate: &PageDelegate, zoom: f64) {
+        unsafe { web.setPageZoom(zoom * delegate.ivars().device_scale.get()) };
+    }
+
+    fn apply_device(web: &WKWebView, delegate: &PageDelegate, device: Option<&DeviceLook>) {
+        let zoom = shown_zoom(web, delegate);
+        let agent = device.map(|device| NSString::from_str(&device.user_agent));
+        unsafe { web.setCustomUserAgent(agent.as_deref()) };
+        let scale = device
+            .map(|device| device.scale)
+            .filter(|scale| scale.is_finite() && *scale > 0.0)
+            .unwrap_or(1.0);
+        delegate.ivars().device_scale.set(scale);
+        show_zoom(web, delegate, zoom);
+    }
+
+    pub fn set_device(tab: &TabId, device: Option<&DeviceLook>) {
+        with_page(tab, |page| apply_device(&page.web, &page.delegate, device));
+    }
+
     fn apply_mute(web: &WKWebView, on: bool) {
         if !responds(web, sel!(_setPageMuted:)) || !responds(web, sel!(_mediaMutedState)) {
             return;
@@ -2044,11 +2078,12 @@ mod mac {
         *delegate.ivars().web.borrow_mut() = Some(Weak::from_retained(&web));
         bind(&delegate, &spec);
         prepare(&web, &delegate, spec.inspectable && !spec.private);
+        apply_device(&web, &delegate, spec.device.as_ref());
         apply_mute(&web, spec.muted);
         let host = host_of(&spec.url);
         if spec.zoom.is_finite() && spec.zoom > 0.0 {
             store_zoom(&spec.profile, &host, spec.zoom);
-            unsafe { web.setPageZoom(spec.zoom) };
+            show_zoom(&web, &delegate, spec.zoom);
         }
         let restored = restore_history(&web, &delegate, &spec);
         let handle = handle_of(&web);
@@ -2097,6 +2132,7 @@ mod mac {
         }
         bind(&page.delegate, &spec);
         unsafe { page.web.setInspectable(spec.inspectable && !spec.private) };
+        apply_device(&page.web, &page.delegate, spec.device.as_ref());
         apply_mute(&page.web, spec.muted);
         let handle = handle_of(&page.web);
         let delegate = page.delegate.clone();
@@ -2568,14 +2604,14 @@ mod mac {
 
     fn apply_zoom(page: &Page, zoom: f64) {
         let profile = page.delegate.ivars().profile.borrow().clone();
-        unsafe { page.web.setPageZoom(zoom) };
+        show_zoom(&page.web, &page.delegate, zoom);
         store_zoom(&profile, &host_of(&current_url(&page.web)), zoom);
         page.delegate.emit(WebKitEvent::Zoom(zoom));
     }
 
     pub fn zoom_step(tab: &TabId, direction: i32) {
         with_page(tab, |page| {
-            let next = next_zoom(unsafe { page.web.pageZoom() }, direction);
+            let next = next_zoom(shown_zoom(&page.web, &page.delegate), direction);
             apply_zoom(page, next);
         });
     }
@@ -2585,7 +2621,7 @@ mod mac {
             return;
         }
         with_page(tab, |page| {
-            if (unsafe { page.web.pageZoom() } - zoom).abs() > 0.001 {
+            if (shown_zoom(&page.web, &page.delegate) - zoom).abs() > 0.001 {
                 apply_zoom(page, zoom);
             }
         });
@@ -3005,8 +3041,8 @@ mod mac {
 #[cfg(target_os = "macos")]
 pub use mac::{
     adopt_held, close, count, drop_held, end_private_session, evaluate, find, focus, go_back,
-    go_forward, has, held_count, load, open, reload, set_muted, set_visible, set_zoom, stop,
-    stop_capture, stop_finding, view, zoom_step,
+    go_forward, has, held_count, load, open, reload, set_device, set_muted, set_visible, set_zoom,
+    stop, stop_capture, stop_finding, view, zoom_step,
 };
 #[cfg(target_os = "macos")]
 pub use mac::{
@@ -3156,6 +3192,10 @@ mod stub {
 
     pub fn set_zoom(tab: &TabId, zoom: f64) {
         let _ = (tab, zoom);
+    }
+
+    pub fn set_device(tab: &TabId, device: Option<&DeviceLook>) {
+        let _ = (tab, device);
     }
 
     pub fn set_muted(tab: &TabId, muted: bool) {

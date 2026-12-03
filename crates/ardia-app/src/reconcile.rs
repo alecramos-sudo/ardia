@@ -175,6 +175,7 @@ impl AppCoordinator {
         }
         let search = state.default_search_engine();
         crate::webkit::context_menu::set_search_engine(&search.id, &search.name);
+        self.settle_little_iphones(&self.store().snapshot());
         self.reconcile_webkit(&self.store().snapshot());
         let state = self.store().snapshot();
         self.bridge.lock().lifecycle.begin_pass();
@@ -367,6 +368,7 @@ impl AppCoordinator {
         let coordinator = self.weak();
         std::rc::Rc::new(move |window, frame, fitted| {
             if let Some(coordinator) = coordinator.upgrade() {
+                let fitted = fitted || coordinator.little_iphone_shown(&window);
                 coordinator.dispatch_quietly(Action::SetWindowFrame {
                     window,
                     frame: Some(frame),
