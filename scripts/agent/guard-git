@@ -1311,6 +1311,24 @@ GENERATED_COPIES = (
         "package": "apps/phone",
         "modules": (),
     },
+    {
+        "what": "the crawler extension's generated rulesets and manifest in crates/ardia-app/resources/extensions/ardia-crawler",
+        "generator": "packages/ardiacore/scripts/crawler-rules.mjs",
+        "check": ("node", "packages/ardiacore/scripts/crawler-rules.mjs", "--check"),
+        "regenerate": "node packages/ardiacore/scripts/crawler-rules.mjs",
+        "inputs": (
+            "crates/ardia-app/resources/extensions/ardia-crawler",
+            "packages/ardiacore/scripts/crawler-rules.mjs",
+            "packages/ardiacore/scripts/dnr-matcher.mjs",
+        ),
+        "reads": (
+            "crates/ardia-app/resources/extensions/ardia-crawler",
+            "packages/ardiacore/scripts/crawler-rules.mjs",
+            "packages/ardiacore/scripts/dnr-matcher.mjs",
+        ),
+        "package": "packages/ardiacore",
+        "modules": (),
+    },
 )
 COPY_CHECK_TIMEOUT_SECONDS = 45
 

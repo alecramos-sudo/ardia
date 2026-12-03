@@ -126,3 +126,13 @@ test("when actool fails, release packaging keeps the flat AppIcon.icns and drops
   assert.equal(plistValue(app, "CFBundleIconName"), null);
   assert.match(stderr, /AppIcon\.icon could not be compiled/);
 });
+
+test("packaging bundles the crawler extension with its generated rules, leaving out its source list", onMac, (t) => {
+  const { app } = realPackage(t, []);
+  const crawler = join(app, "Contents/Resources/Extensions/ardia-crawler");
+  for (const file of ["manifest.json", "bridge.html", "bridge.js", "session-rules.js", "rules/trackers.json", "rules/until-ready.json", "rules/vendors.json"]) {
+    assert.ok(existsSync(join(crawler, file)), file);
+  }
+  assert.ok(!existsSync(join(crawler, "trackers.source.json")));
+  assert.ok(!existsSync(join(crawler, "package.json")));
+});

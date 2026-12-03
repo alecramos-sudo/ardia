@@ -9,7 +9,8 @@ Builds the GPUI Ardia (crates/ardia-app) and packages it as a macOS app:
   <out>/Ardia.app/Contents/{MacOS/ardia, Helpers/ardia-plugin-host,
                             Frameworks/Chromium Framework.framework,
                             Resources/{AppIcon.icns, Ardia.sdef, Extensions/ublock,
-                                       Extensions/ublock-lite-settings, ContentRules, HSTS},
+                                       Extensions/ublock-lite-settings, Extensions/ardia-crawler,
+                                       ContentRules, HSTS},
                             Info.plist, PkgInfo}
 uBlock Origin is downloaded once at the pinned version, checked against its SHA-256 and
 patched (crates/ardia-app/resources/ubo.sh); without network the app is built without it.
@@ -280,6 +281,7 @@ ubo_vendor="$target_dir/gpui-ubo"
 ubol_vendor="$target_dir/gpui-ubol-webkit"
 hsts_vendor="$target_dir/gpui-hsts-preload"
 ubo_settings="$crate/resources/extensions/ublock-lite-settings"
+crawler_extension="$crate/resources/extensions/ardia-crawler"
 
 run() {
   if [[ $dry -eq 1 ]]; then
@@ -461,6 +463,8 @@ if [[ $dry -eq 1 ]]; then
 else
   embed_ublock
 fi
+run mkdir -p "$contents/Resources/Extensions"
+run rsync -a --delete --exclude trackers.source.json --exclude package.json "$crawler_extension/" "$contents/Resources/Extensions/ardia-crawler/"
 
 if [[ $bundle_framework -eq 1 ]]; then
   if [[ $link -eq 1 ]]; then
