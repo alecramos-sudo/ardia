@@ -10,16 +10,12 @@
 
 #include "ardia/core/ac_content_hooks.h"
 #include "ardia/core/ac_launch_switches.h"
-#include "base/base64url.h"
 #include "base/command_line.h"
 #include "base/containers/span.h"
 #include "base/files/file_path.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback.h"
-#include "base/json/json_writer.h"
 #include "base/no_destructor.h"
-#include "base/process/process_handle.h"
-#include "base/rand_util.h"
 #include "base/task/sequenced_task_runner.h"
 #include "base/task/single_thread_task_runner.h"
 #include "base/task/thread_pool.h"
@@ -33,6 +29,7 @@
 #include "chrome/browser/ardia/ac_cli_page_signals.h"
 #include "chrome/browser/ardia/ac_cli_token_grants.h"
 #include "chrome/browser/ardia/ac_cli_token_policy.h"
+#include "chrome/browser/ardia/ac_cli_token_rotation.h"
 #include "chrome/browser/ardia/ac_engine.h"
 #include "chrome/browser/browser_process.h"
 #include "chrome/browser/lifetime/termination_notification.h"
@@ -110,10 +107,7 @@ class ControlServer {
     ++generation_;
     SetLiveGeneration(generation_);
     error_.clear();
-    std::vector<uint8_t> secret = base::RandBytesAsVector(32);
-    token_.clear();
-    base::Base64UrlEncode(secret, base::Base64UrlEncodePolicy::OMIT_PADDING,
-                          &token_);
+    token_ = NewControlToken();
     auto factory = MakeLoopbackSocketFactory();
     factory_ = factory.get();
     state_ = State::kStarting;
@@ -258,12 +252,13 @@ class ControlServer {
     return base::Time::Now().InSecondsFSinceUnixEpoch();
   }
 
-  static std::string FreshToken() {
-    std::vector<uint8_t> secret = base::RandBytesAsVector(32);
-    std::string token;
-    base::Base64UrlEncode(secret, base::Base64UrlEncodePolicy::OMIT_PADDING,
-                          &token);
-    return token;
+  void RotateToken() {
+    if (state_ != State::kRunning) {
+      return;
+    }
+    token_ = NewControlToken();
+    rotation_.Issued();
+    PublishControlFile();
   }
 
   void ArmGrantExpiry() {
@@ -327,7 +322,7 @@ class ControlServer {
         return reply.SendSecret(base::DictValue().Set("updated", updated));
       }
       std::optional<TokenGrants::Issued> issued =
-          grants_.IssueInstance(*grant, until, Now(), FreshToken());
+          grants_.IssueInstance(*grant, until, Now(), NewControlToken());
       if (!issued) {
         return reply.Error("no grant");
       }
@@ -418,39 +413,42 @@ class ControlServer {
     if (state_ == State::kStarting) {
       state_ = State::kPublishing;
       port_ = port;
+      browser_path_ = std::string(browser_path);
       connections_ = 0;
-      base::DictValue file;
-      file.Set("port", port);
-      file.Set("browser", std::string(browser_path));
-      file.Set("token", token_);
-      file.Set("pid", static_cast<int>(base::GetCurrentProcId()));
-      file.Set("generation", static_cast<int>(generation_));
-      FileRunner()->PostTaskAndReplyWithResult(
-          FROM_HERE,
-          base::BindOnce(&WriteControlFile, file_path_,
-                         base::WriteJson(file).value_or("{}"), generation_),
-          base::BindOnce(&ControlServer::Published, base::Unretained(this),
-                         generation_));
-      return;
+      return PublishControlFile();
     }
     if (state_ == State::kRunning && connections_ != connections) {
       connections_ = connections;
+      rotation_.Connections(connections);
       Announce();
     }
   }
 
+  void PublishControlFile() {
+    FileRunner()->PostTaskAndReplyWithResult(
+        FROM_HERE,
+        base::BindOnce(&WriteControlFile, file_path_,
+                       ControlFileContents(port_, browser_path_, token_,
+                                           generation_),
+                       generation_),
+        base::BindOnce(&ControlServer::Published, base::Unretained(this),
+                       generation_));
+  }
+
   void Published(uint64_t generation, const std::string& error) {
-    if (generation != generation_ || state_ != State::kPublishing) {
+    if (generation != generation_ ||
+        (state_ != State::kPublishing && state_ != State::kRunning)) {
       return;
     }
     if (!error.empty()) {
       error_ = error;
-      Stop();
-      return;
+      return Stop();
     }
-    deadline_.Stop();
-    state_ = State::kRunning;
-    Settle();
+    if (std::exchange(state_, State::kRunning) == State::kPublishing) {
+      deadline_.Stop();
+      rotation_.Issued();
+      Settle();
+    }
   }
 
   void Stop() {
@@ -468,12 +466,14 @@ class ControlServer {
 
   void Reset() {
     deadline_.Stop();
+    rotation_.Stop();
     DropGrants();
     state_ = State::kStopped;
     token_.clear();
     factory_ = nullptr;
     SetLiveGeneration(0);
     port_ = 0;
+    browser_path_.clear();
     connections_ = 0;
     FileRunner()->PostTask(FROM_HERE,
                            base::BindOnce(&DeleteControlFile, file_path_));
@@ -542,6 +542,7 @@ class ControlServer {
   std::string token_;
   raw_ptr<const content::DevToolsSocketFactory> factory_ = nullptr;
   int port_ = 0;
+  std::string browser_path_;
   size_t connections_ = 0;
   std::string error_;
   bool quitting_ = false;
@@ -550,6 +551,8 @@ class ControlServer {
   base::OneShotTimer deadline_;
   TokenGrants grants_;
   base::OneShotTimer grant_expiry_;
+  ControlTokenRotation rotation_{base::BindRepeating(
+      &ControlServer::RotateToken, base::Unretained(this))};
   base::WeakPtr<content::WebContents> active_;
   PrefChangeRegistrar policy_;
   base::CallbackListSubscription terminating_;

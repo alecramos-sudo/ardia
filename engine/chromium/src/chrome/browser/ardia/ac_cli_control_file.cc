@@ -20,18 +20,22 @@
 #include <utility>
 #include <vector>
 
+#include "base/base64url.h"
 #include "base/files/file_util.h"
 #include "base/files/scoped_file.h"
+#include "base/json/json_writer.h"
 #include "base/logging.h"
 #include "base/no_destructor.h"
 #include "base/path_service.h"
 #include "base/posix/eintr_wrapper.h"
+#include "base/process/process_handle.h"
 #include "base/rand_util.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/strcat.h"
 #include "base/strings/string_split.h"
 #include "base/strings/string_util.h"
 #include "base/synchronization/lock.h"
+#include "base/values.h"
 #include "build/build_config.h"
 #include "chrome/common/chrome_paths.h"
 
@@ -242,6 +246,26 @@ base::FilePath ControlFilePath() {
     return base::FilePath();
   }
   return dir.Append(kControlFileName);
+}
+
+std::string NewControlToken() {
+  std::string token;
+  base::Base64UrlEncode(base::RandBytesAsVector(32),
+                        base::Base64UrlEncodePolicy::OMIT_PADDING, &token);
+  return token;
+}
+
+std::string ControlFileContents(int port,
+                                std::string_view browser_path,
+                                std::string_view token,
+                                uint64_t generation) {
+  base::DictValue file;
+  file.Set("port", port);
+  file.Set("browser", browser_path);
+  file.Set("token", token);
+  file.Set("pid", static_cast<int>(base::GetCurrentProcId()));
+  file.Set("generation", static_cast<int>(generation));
+  return base::WriteJson(file).value_or("{}");
 }
 
 void SetLiveGeneration(uint64_t generation) {
