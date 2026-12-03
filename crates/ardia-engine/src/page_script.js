@@ -71,6 +71,7 @@
   const { has: weakSetHas, add: weakSetAdd } = WeakSet.prototype;
   const NativePromise = Promise;
   const promiseReject = Promise.reject;
+  const displayPromiseThen = Promise.prototype.then;
   const NativeDOMException = DOMException;
   const NativeError = Error;
   const domError = (message, name) => {
@@ -179,7 +180,6 @@
     }
     nativeGetDisplayMedia = proto.getDisplayMedia;
     const getUserMedia = proto.getUserMedia;
-    const promiseThen = Promise.prototype.then;
     const streamProto = window.MediaStream && window.MediaStream.prototype;
     const videoTracksOf = streamProto && streamProto.getVideoTracks;
     const activation = navigator.userActivation;
@@ -205,7 +205,7 @@
       }
     };
     const badController = () =>
-      Promise.reject(new NativeTypeError("Failed to execute 'getDisplayMedia' on 'MediaDevices': Failed to read the 'controller' property from 'DisplayMediaStreamOptions': Failed to convert value to 'CaptureController'."));
+      rejected(new NativeTypeError("Failed to execute 'getDisplayMedia' on 'MediaDevices': Failed to read the 'controller' property from 'DisplayMediaStreamOptions': Failed to convert value to 'CaptureController'."));
     const nativeRejects = (self, options) =>
       self !== devices ||
       (options !== undefined && options !== null && typeof options !== "object" && typeof options !== "function") ||
@@ -273,7 +273,7 @@
             video: { mandatory: { chromeMediaSource: "desktop", chromeMediaSourceId: sourceId, maxWidth: 3840, maxHeight: 2160, maxFrameRate: request.frameRate } },
           },
         ]);
-        apply(promiseThen, granted, [
+        apply(displayPromiseThen, granted, [
           (stream) => {
             try {
               request.resolve(bindController(request.controller, stream));

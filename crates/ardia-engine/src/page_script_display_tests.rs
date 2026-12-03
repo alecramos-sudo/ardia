@@ -50,9 +50,10 @@ const load = () => {
   const receive = runInContext(source, context)((kind, json) => posts.push({ kind, json, data: JSON.parse(json) }));
   const run = (code) => runInContext(code, context);
   const shown = () => posts.filter((post) => post.kind === "displayMedia");
+  const nativeThen = runInContext("Promise.prototype.then", context);
   const settled = (promise) => {
     const outcome = { state: "pending" };
-    promise.then(
+    nativeThen.call(promise,
       () => (outcome.state = "stream"),
       (error) => {
         outcome.state = error.name === "Error" ? error.message : error.name;
@@ -245,6 +246,27 @@ const load = () => {
   assert.equal(next.state, "pending");
   assert.equal(refused.state, "NotAllowedError", "a refusal at the call is built without the page's constructors");
 }
+{
+  const page = load();
+  page.run(`Promise.reject = () => new Promise(() => {});`);
+  const bad = page.settled(page.run(`navigator.mediaDevices.getDisplayMedia({ controller: {} })`));
+  await page.tick();
+  assert.equal(bad.state, "TypeError", "an invalid controller rejects with the page's Promise.reject replaced");
+  assert.equal(page.shown().length, 0, "and posts nothing");
+}
+
+{
+  const page = load();
+  page.receive("config", JSON.stringify({ displayMediaPicker: false }));
+  page.run(`Promise.prototype.then = function () { return this; };`);
+  page.receive("config", JSON.stringify({ displayMediaPicker: true }));
+  const granted = page.settled(page.run(`navigator.mediaDevices.getDisplayMedia({ video: true })`));
+  await page.tick();
+  page.receive("displayMedia", JSON.stringify({ id: page.shown()[0].data.id, sourceId: "screen:1:0", audio: false }));
+  await page.tick();
+  assert.equal(granted.state, "stream", "a grant settles when the picker came back after the page replaced Promise.prototype.then");
+}
+
 console.log("display media shim checks passed");
 "#;
 
