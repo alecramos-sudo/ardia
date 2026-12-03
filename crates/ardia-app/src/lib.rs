@@ -61,6 +61,7 @@ pub mod file_arms;
 pub mod file_coordination;
 pub mod find_replace;
 pub mod folder_watch;
+pub mod fork_import;
 pub(crate) mod fs_modes;
 pub mod global_hotkey;
 pub mod guarded_settings;

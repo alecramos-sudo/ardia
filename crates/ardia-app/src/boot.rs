@@ -657,6 +657,9 @@ fn launch(mut config: LaunchConfig) -> anyhow::Result<i32> {
     if let Some(pid) = crate::adopt::other_app_holding(&config.data_dir) {
         return Ok(crate::adopt::refuse_beside(pid, config.background));
     }
+    if let Some(exit) = crate::fork_import::run_at_launch(&config, adopts, test_hooks) {
+        return Ok(exit);
+    }
     if let Err(refusal) = crate::crawler::launch::prepare(
         &mut config,
         test_hooks,

@@ -1233,12 +1233,12 @@ fn holder(data_dir: &Path) -> Option<u32> {
 }
 
 #[cfg(unix)]
-fn engine_lock_holder(data_dir: &Path) -> Option<u32> {
+pub fn engine_lock_holder(data_dir: &Path) -> Option<u32> {
     holder(data_dir)
 }
 
 #[cfg(not(unix))]
-fn engine_lock_holder(_: &Path) -> Option<u32> {
+pub fn engine_lock_holder(_: &Path) -> Option<u32> {
     None
 }
 
@@ -1958,7 +1958,7 @@ fn copy_text(text: &str) {
 fn copy_text(_: &str) {}
 
 #[cfg(target_os = "macos")]
-fn alert(title: &str, detail: &str) {
+pub fn alert(title: &str, detail: &str) {
     use objc2::rc::Retained;
     use objc2::runtime::AnyObject;
     use objc2::{class, msg_send};
@@ -1978,7 +1978,7 @@ fn alert(title: &str, detail: &str) {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn alert(_: &str, _: &str) {}
+pub fn alert(_: &str, _: &str) {}
 
 #[cfg(test)]
 mod tests {
