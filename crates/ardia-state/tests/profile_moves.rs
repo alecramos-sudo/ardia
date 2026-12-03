@@ -200,7 +200,7 @@ fn tabs_moved_together_keep_a_split_that_lies_wholly_among_them() {
         assert_eq!(w.state.tabs[t].profile_id, work);
     }
     let kept = w.state.split_of(b.as_str()).expect("the split moves whole");
-    assert_eq!(kept.tab_ids(), vec![b.clone(), c.clone()]);
+    assert_eq!(kept.tab_ids(), vec![b.clone(), c]);
     assert_eq!(kept.orientation, Orientation::Horizontal);
     assert_eq!(kept.window_id, win);
     assert!(
