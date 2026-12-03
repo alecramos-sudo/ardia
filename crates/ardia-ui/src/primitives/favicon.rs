@@ -81,6 +81,7 @@ pub enum Favicon {
     },
     Remote {
         url: SharedString,
+        page: SharedString,
         letter: Option<char>,
         site: Option<SiteIcon>,
     },
@@ -201,11 +202,9 @@ pub fn favicon_of(
     let site = site_icon(url);
     let fallback = fallback_favicon(site, letter);
     match favicon.map(str::trim).filter(|f| !f.is_empty()) {
-        Some(data) if data.starts_with("data:") => cached_data_uri(data)
-            .map(Favicon::Image)
-            .unwrap_or(fallback),
         Some(remote) if is_remote_icon(remote) => Favicon::Remote {
             url: SharedString::from(remote.to_owned()),
+            page: SharedString::from(url.to_owned()),
             letter,
             site,
         },
@@ -364,14 +363,29 @@ pub fn host_initial(url: &str) -> Option<char> {
     first.to_uppercase().next()
 }
 
+pub const MAX_INLINE_PAGE_ICON: usize = 64 * 1024;
+
+pub fn is_inline_page_icon(url: &str) -> bool {
+    let head = url.get(..15).unwrap_or(url).to_ascii_lowercase();
+    head.starts_with("data:image/")
+        && !head.starts_with("data:image/svg")
+        && url.len() <= MAX_INLINE_PAGE_ICON
+        && !url.chars().any(char::is_control)
+}
+
 pub fn is_remote_icon(url: &str) -> bool {
     let scheme = url.get(..8).unwrap_or(url).to_ascii_lowercase();
-    scheme.starts_with("https://") || scheme.starts_with("http://")
+    scheme.starts_with("https://") || scheme.starts_with("http://") || is_inline_page_icon(url)
 }
 
 pub fn resolve_favicon(favicon: Favicon, host: &dyn UiHost, profile: &ProfileId) -> Favicon {
     match favicon {
-        Favicon::Remote { url, letter, site } => match host.favicon_image(profile, &url) {
+        Favicon::Remote {
+            url,
+            page,
+            letter,
+            site,
+        } => match host.favicon_image(profile, &url, &page) {
             Some(image) => match host.favicon_inker(&url) {
                 Some(inker) => Favicon::Template { image, inker },
                 None => Favicon::Image(image),
@@ -594,6 +608,7 @@ mod tests {
             ),
             Favicon::Remote {
                 url: "https://abs.twimg.com/favicons/twitter.3.ico".into(),
+                page: "https://x.com".into(),
                 letter: Some('X'),
                 site: None,
             },
@@ -630,10 +645,13 @@ mod tests {
             favicon_of("ardia://newtab", None, None, "New Tab"),
             Favicon::NewTab
         );
-        assert!(matches!(
-            favicon_of("https://x.com", Some(DOT), None, "x.com"),
-            Favicon::Image(_)
-        ));
+        assert!(
+            matches!(
+                favicon_of("https://x.com", Some(DOT), None, "x.com"),
+                Favicon::Remote { url, .. } if url.as_ref() == DOT
+            ),
+            "a page's inline icon is fetched and decoded out of process like a remote one"
+        );
         assert_eq!(
             favicon_of("https://x.com", None, Some("🚀"), "x.com"),
             Favicon::Emoji("🚀".into())

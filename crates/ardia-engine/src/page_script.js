@@ -407,104 +407,6 @@
     lastNowPlaying = { key, position: state ? state.position : 0, at: now, playing: !!state && state.playbackState === "playing", rate: (state && state.playbackRate) || 1 };
     send("nowPlaying", state && { ...state, timestamp: now });
   }, 100);
-  let blockAutoplay = false;
-  let usedHere = false;
-  const noteUse = (e) => {
-    if (e.isTrusted && !(e.type === "keydown" && (e.key === "Escape" || e.metaKey))) usedHere = true;
-  };
-  for (const type of ["pointerdown", "keydown"]) window.addEventListener(type, noteUse, true);
-  const INHERITED_ACTIVATION_WINDOW_MS = 1000;
-  const INHERITED_ACTIVATION_SETTLED_MS = 7000;
-  const INHERITED_ACTIVATION_POLL_MS = 100;
-  const TRUSTED_INPUT_LIFESPAN_MS = 5000;
-  const embedInputAge = (age) => (typeof age === "number" && isFinite(age) && age >= 0 && age < TRUSTED_INPUT_LIFESPAN_MS ? age : null);
-  const judgeFrameActivation = (guarded, isActive, inputInEmbed, now, embedStartedAt, schedule) => {
-    if (!guarded) return isActive;
-    let cleared = false;
-    const observe = () => {
-      const active = isActive();
-      const age = now() - embedStartedAt;
-      if (age >= INHERITED_ACTIVATION_SETTLED_MS || (age >= INHERITED_ACTIVATION_WINDOW_MS && !active)) cleared = true;
-      return active;
-    };
-    const poll = () => {
-      observe();
-      if (!cleared) schedule(poll, INHERITED_ACTIVATION_POLL_MS);
-    };
-    poll();
-    return () => observe() && (cleared || inputInEmbed());
-  };
-  let noteEmbedInputAge = () => {};
-  const frameActivated = (() => {
-    if (isTop) return () => false;
-    const nativeDateNow = Date.now;
-    const nativeSetTimeout = window.setTimeout;
-    const listenOn = EventTarget.prototype.addEventListener;
-    const listenOff = EventTarget.prototype.removeEventListener;
-    const userActivationGet = Object.getOwnPropertyDescriptor(Navigator.prototype, "userActivation")?.get;
-    const isActiveGet = window.UserActivation && Object.getOwnPropertyDescriptor(UserActivation.prototype, "isActive")?.get;
-    const now = () => apply(nativeDateNow, Date, []);
-    const startedAt = now();
-    const isActive = () => {
-      if (!userActivationGet || !isActiveGet) return false;
-      const activation = apply(userActivationGet, navigator, []);
-      return !!activation && !!apply(isActiveGet, activation, []);
-    };
-    const chain = [window];
-    try {
-      while (chain[chain.length - 1] !== window.top && chain[chain.length - 1].parent.document) chain.push(chain[chain.length - 1].parent);
-    } catch (e) {}
-    const embed = chain[chain.length - 1];
-    if (embed === window.top) return isActive;
-    let embedStartedAt = startedAt;
-    if (embed !== window) {
-      try {
-        const [entry] = embed.performance.getEntriesByType("navigation");
-        const began = embed.performance.timeOrigin + (entry ? entry.responseStart : 0);
-        if (isFinite(began) && began <= startedAt) embedStartedAt = began;
-      } catch (e) {}
-    }
-    let inputAt = -Infinity;
-    let reportedAt = -Infinity;
-    const noteInput = guard((e) => {
-      if (!e.isTrusted || (e.type === "keydown" && (e.key === "Escape" || e.metaKey))) return;
-      inputAt = now();
-      if (inputAt - reportedAt < 1000) return;
-      reportedAt = inputAt;
-      send("trustedInput", {});
-    });
-    const inputTypes = ["pointerdown", "mousedown", "touchstart", "keydown"];
-    const listenChain = (method) => {
-      for (const w of chain)
-        for (const type of inputTypes)
-          try {
-            apply(method, w, [type, noteInput, true]);
-          } catch (e) {}
-    };
-    listenChain(listenOn);
-    if (chain.length > 1) {
-      apply(listenOn, window, ["pagehide", guard(() => listenChain(listenOff)), true]);
-      apply(listenOn, window, ["pageshow", guard((e) => e.persisted && listenChain(listenOn)), true]);
-    }
-    noteEmbedInputAge = (value) => {
-      const age = embedInputAge(value);
-      if (age !== null) inputAt = Math.max(inputAt, now() - age);
-    };
-    const inputInEmbed = () => now() - inputAt < TRUSTED_INPUT_LIFESPAN_MS;
-    return judgeFrameActivation(true, isActive, inputInEmbed, now, embedStartedAt, (fn, ms) => apply(nativeSetTimeout, window, [guard(fn), ms]));
-  })();
-  const askedToPlay = () => usedHere || frameActivated();
-  let autoplayBlocks = 0;
-  const reportAutoplayBlocks = later(() => {
-    const count = autoplayBlocks;
-    autoplayBlocks = 0;
-    if (count > 0) send("autoplayBlocked", { count });
-  }, 1000);
-  const noteAutoplayBlocked = (count) => {
-    if (count <= 0) return;
-    autoplayBlocks += count;
-    reportAutoplayBlocks();
-  };
   let pipTrace = false;
   let pipHandlerSet = null;
   const playingMedia = new Set();
@@ -513,10 +415,6 @@
     if (!(m instanceof HTMLMediaElement)) return;
     if (e.type === "play" || e.type === "playing") playingMedia.add(m);
     else if (e.type === "pause" || e.type === "ended" || e.type === "emptied") playingMedia.delete(m);
-    if (blockAutoplay && e.type === "play" && !askedToPlay()) {
-      noteAutoplayBlocked(pauseUnasked([m], false));
-      return;
-    }
     if (e.type === "emptied") timeline?.mediaTimes.delete(m);
     if (e.type === "play" || e.type === "playing") {
       active = m;
@@ -540,8 +438,8 @@
   for (const e of mediaEvents) document.addEventListener(e, onMediaEvent, true);
   const detachedMediaWatchers = [];
   const play = HTMLMediaElement.prototype.play;
+  const queryAll = Document.prototype.querySelectorAll;
   const pausedState = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, "paused").get;
-  const pauseMedia = HTMLMediaElement.prototype.pause;
   const connectedState = Object.getOwnPropertyDescriptor(Node.prototype, "isConnected").get;
   HTMLMediaElement.prototype.play = asNative(play, (target, self, args) => {
     let media = false;
@@ -553,10 +451,6 @@
       tracked.add(self);
       for (const e of mediaEvents) self.addEventListener(e, onMediaEvent);
       for (const watch of detachedMediaWatchers) guard(watch)(self);
-    }
-    if (media && blockAutoplay && !askedToPlay()) {
-      noteAutoplayBlocked(1);
-      return Promise.reject(new DOMException("play() failed because the user didn't interact with the document first.", "NotAllowedError"));
     }
     return apply(target, self, args);
   });
@@ -604,7 +498,9 @@
       return result;
     };
   }
-  const playableMedia = (all) => all.find((m) => m.currentSrc || m.srcObject || m.src || m.querySelector("source[src]")) || null;
+  const hasSource = (m) => !!(m.currentSrc || m.srcObject || m.getAttribute("src") || m.querySelector('source[src]:not([src=""])'));
+  const playableMedia = (all) => all.find(hasSource) || null;
+  const commandMedia = (picked, all) => (picked && hasSource(picked) ? picked : playableMedia(all) || picked || null);
   const pictureInPictureMedia = (root) => {
     let el = root.pictureInPictureElement || null;
     while (el?.shadowRoot?.pictureInPictureElement) el = el.shadowRoot.pictureInPictureElement;
@@ -658,7 +554,7 @@
   };
   handlers.media = ({ action: asked, seconds }) => {
     if (asked === "report") return refreshNowPlaying();
-    const target = mediaCommandTarget(asked, pictureInPictureMedia(document), () => pickMedia() || playableMedia([...document.querySelectorAll("video,audio")]));
+    const target = mediaCommandTarget(asked, pictureInPictureMedia(document), () => commandMedia(pickMedia(), [...apply(queryAll, document, ["video,audio"])]));
     if (!target) return;
     const { action, el } = target;
     const call = (name, details) => {
@@ -674,7 +570,6 @@
       return true;
     };
     const playing = session?.playbackState === "playing" || (el && !el.paused);
-    if (action === "play" || action === "toggle") usedHere = true;
     switch (action) {
       case "play":
         call("play") || el?.play();
@@ -1594,21 +1489,6 @@
   };
   handlers.wakeFrames = () => apply(raf, window, [() => {}]);
 
-  const pauseUnasked = (media, activated) => {
-    if (activated) return 0;
-    let paused = 0;
-    for (const m of media) {
-      let playing = false;
-      try {
-        playing = !!m && !apply(pausedState, m, []);
-      } catch (e) {}
-      if (!playing) continue;
-      apply(pauseMedia, m, []);
-      paused++;
-    }
-    return paused;
-  };
-
   let peekKey = null;
   let splitKey = null;
   let peekTrace = false;
@@ -2152,13 +2032,9 @@
 
   handlers.config = (config) => {
     handlers.peekConfig({ modifier: config.peek, split: config.split, trace: config.peekTrace, otherSites: config.peekOtherSites });
-    blockAutoplay = !!config.blockAutoplay;
-    noteEmbedInputAge(config.embedInputAgeMs);
     pipTrace = !!config.pipTrace;
     if (pipTrace && pipHandlerSet !== null)
       send("pipTrace", { event: "setActionHandler", action: "enterpictureinpicture", set: pipHandlerSet });
-    if (blockAutoplay)
-      noteAutoplayBlocked(pauseUnasked([...playingMedia, ...document.querySelectorAll("video, audio")], askedToPlay()));
     if (config.displayMediaPicker) installDisplayMedia();
     else restoreDisplayMedia();
     if (config.fieldTiming) setFieldTiming(true);

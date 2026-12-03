@@ -4101,8 +4101,17 @@ impl UiHost for AppCoordinator {
         self.dispatch(Action::CloseWindow { window: window_id });
     }
 
-    fn favicon_image(&self, profile: &ProfileId, url: &str) -> Option<Arc<gpui::Image>> {
-        AppCoordinator::favicon_image(self, profile, url)
+    fn favicon_image(
+        &self,
+        profile: &ProfileId,
+        url: &str,
+        page: &str,
+    ) -> Option<Arc<gpui::Image>> {
+        AppCoordinator::favicon_image(self, profile, url, page)
+    }
+
+    fn artwork_image(&self, tab: &TabId, url: &str) -> Option<Arc<gpui::Image>> {
+        AppCoordinator::artwork_image(self, tab, url)
     }
 
     fn pinned_backdrop(

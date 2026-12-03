@@ -3001,6 +3001,9 @@ pub(crate) mod tests {
             .tab_command(live, ardia_engine::TabCommand::LoadIfNeeded)
             .unwrap();
         overflow_engine_feed(&world);
+        world
+            .engine
+            .set_media_session_frame(live, Some("resumed-frame"));
 
         let report = resumed_frame_media(live);
         world.engine.emit(report.clone());
@@ -3044,6 +3047,9 @@ pub(crate) mod tests {
             ardia_engine::EngineEvent::EventsDropped { resync: true, .. }
         )));
         world.app.apply_counted_events(overflow);
+        world
+            .engine
+            .set_media_session_frame(live, Some("resumed-frame"));
         world.engine.emit(resumed_frame_media(live));
         world.pump();
 

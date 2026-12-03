@@ -365,6 +365,14 @@ class ACPageObserver : public content::RenderFrameObserver,
     }
   }
 
+  void SetAutoplayBlocked(bool blocked) override {
+    render_frame()->GetWebFrame()->SetArdiaAutoplayBlocked(blocked);
+  }
+
+  void NoteMediaCommand() override {
+    render_frame()->GetWebFrame()->NoteArdiaMediaCommand();
+  }
+
   void SetPageColor(const std::string& color) override {
     const bool valid = color.size() <= 16 &&
                        std::all_of(color.begin(), color.end(), [](char c) {

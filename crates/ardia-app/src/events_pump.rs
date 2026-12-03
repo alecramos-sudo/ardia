@@ -1112,6 +1112,7 @@ impl AppCoordinator {
             | EngineEvent::StatusText { .. }
             | EngineEvent::FocusGained { .. }
             | EngineEvent::PipChanged { .. }
+            | EngineEvent::AutoplayBlocked { .. }
             | EngineEvent::PipActivity { .. }
             | EngineEvent::AutofillSuggestionsShown { .. }
             | EngineEvent::ContextMenuShown { .. }
@@ -2290,6 +2291,19 @@ impl AppCoordinator {
             self.set_icon_theme(&state_tab, None);
             return;
         };
+        let listed = self
+            .store
+            .snapshot()
+            .tab(state_tab.as_str())
+            .map(|listed| (listed.profile_id.clone(), listed.url.clone()));
+        if listed
+            .as_ref()
+            .is_none_or(|(profile, _)| profile.is_incognito())
+        {
+            self.bridge.lock().icon_urls.remove(&state_tab);
+            self.set_icon_theme(&state_tab, Some(ardia_theme::IconTheme::Default));
+            return;
+        }
         let already = self.bridge.lock().icon_urls.get(&state_tab) == Some(&url);
         if already {
             return;
@@ -2298,10 +2312,6 @@ impl AppCoordinator {
             .lock()
             .icon_urls
             .insert(state_tab.clone(), url.clone());
-        if let Some(bytes) = favicons::data_url_bytes(&url) {
-            self.set_icon_theme(&state_tab, Some(favicons::theme_for_bytes(&bytes)));
-            return;
-        }
         if !favicons::is_remote(&url) {
             self.set_icon_theme(&state_tab, Some(ardia_theme::IconTheme::Default));
             return;
@@ -2310,13 +2320,8 @@ impl AppCoordinator {
             self.set_icon_theme(&state_tab, Some(theme));
             return;
         }
-        let profile = self
-            .store
-            .snapshot()
-            .tab(state_tab.as_str())
-            .map(|listed| listed.profile_id.clone());
-        let request = match profile {
-            Some(profile) => self.request_icon(&profile, &url),
+        let request = match listed {
+            Some((profile, page)) => self.request_icon(&profile, &url, &page),
             None => favicons::IconRequest::FailedRecently,
         };
         if request == favicons::IconRequest::FailedRecently {

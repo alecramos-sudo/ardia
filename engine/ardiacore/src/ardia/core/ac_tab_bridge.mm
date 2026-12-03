@@ -21,6 +21,7 @@
 #include "content/public/browser/render_widget_host.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/common/result_codes.h"
+#include "ardia/core/ac_autoplay.h"
 #include "ardia/core/ac_browser_internal.h"
 #include "ardia/core/ac_hooks.h"
 #include "ardia/core/ac_page_channel.h"
@@ -46,6 +47,7 @@ TabBridge::TabBridge(content::WebContents* contents)
   content::g_ardia_opacity_from_default_color = true;
   tab_ = [[ArdiaCoreTab alloc] initWithContents:contents];
   PageChannel::GetOrCreate(contents);
+  WatchAutoplay(contents);
   WatchTabDiagnostics(contents);
 }
 
@@ -225,6 +227,7 @@ void TabBridge::ReportWillClose() {
     return;
   }
   will_close_reported_ = true;
+  FlushAutoplayCount(web_contents());
   [tab_ notify:@selector(tabWillClose:)];
 }
 

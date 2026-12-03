@@ -452,6 +452,10 @@ fn decode_tab_event(name: &str, tab: EngineTabId, event: &Value) -> Option<Engin
             count: integer(event, "count"),
             last_url: text(event, "url"),
         },
+        "autoplayBlocked" => EngineEvent::AutoplayBlocked {
+            tab,
+            count: integer(event, "count"),
+        },
         "contextMenuCommand" => EngineEvent::ContextMenuCommand {
             tab,
             item: text(event, "item"),

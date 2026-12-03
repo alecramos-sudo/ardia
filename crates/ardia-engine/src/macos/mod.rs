@@ -376,6 +376,19 @@ fn payload(completion: Completion) -> EngineResult<Value> {
     completion.into_json()
 }
 
+fn pixels(mut completion: Completion, max_pixels: u32) -> EngineResult<Option<PageImage>> {
+    let bytes = completion.bytes.take();
+    let reply = payload(completion)?;
+    PageImage::from_reply(
+        field(&reply, "bytes")?,
+        field(&reply, "width")?,
+        field(&reply, "height")?,
+        bytes,
+        max_pixels,
+    )
+    .map_err(|problem| EngineError::BadReply(format!("page image: {problem}")))
+}
+
 fn page_window_drag_eligible(reply: &Value) -> EngineResult<bool> {
     field(reply, "eligible")
 }
@@ -1100,20 +1113,51 @@ impl BrowserEngine for MacEngine {
         &self,
         profile: EngineProfileId,
         url: &str,
-        max_bytes: usize,
-    ) -> Reply<Option<Vec<u8>>> {
+        page: &str,
+        max_pixels: u32,
+    ) -> Reply<Option<FetchedIcon>> {
         self.profile_async(
             profile,
-            &json!({ "op": "fetchIcon", "url": url, "maxBytes": max_bytes }),
-            |completion| {
-                let bytes = completion.bytes.clone();
-                let found: bool = field(&payload(completion)?, "bytes")?;
-                Ok(if found {
-                    Some(bytes.unwrap_or_default())
-                } else {
-                    None
-                })
-            },
+            &json!({ "op": "fetchIcon", "url": url, "page": page, "maxPixels": max_pixels }),
+            move |completion| Ok(pixels(completion, max_pixels)?.map(FetchedIcon::Pixels)),
+        )
+    }
+
+    fn decodes_page_images(&self) -> bool {
+        true
+    }
+
+    fn download_image(
+        &self,
+        tab: EngineTabId,
+        frame: &str,
+        url: &str,
+        favicon: bool,
+        max_pixels: u32,
+    ) -> Reply<Option<PageImage>> {
+        self.tab_async(
+            tab,
+            &json!({
+                "op": "downloadImage",
+                "url": url,
+                "frame": frame,
+                "favicon": favicon,
+                "maxPixels": max_pixels,
+            }),
+            move |completion| pixels(completion, max_pixels),
+        )
+    }
+
+    fn download_artwork(
+        &self,
+        tab: EngineTabId,
+        url: &str,
+        max_pixels: u32,
+    ) -> Reply<Option<PageImage>> {
+        self.tab_async(
+            tab,
+            &json!({ "op": "downloadArtwork", "url": url, "maxPixels": max_pixels }),
+            move |completion| pixels(completion, max_pixels),
         )
     }
 
@@ -1401,6 +1445,13 @@ impl BrowserEngine for MacEngine {
             &json!({ "op": "sidePanelUrl", "extensionId": extension_id }),
             false,
         )?)
+    }
+
+    fn media_session_frame(&self, tab: EngineTabId) -> Option<String> {
+        self.tab_call(tab, &json!({ "op": "mediaSessionFrame" }), false)
+            .ok()
+            .and_then(|value| value.as_str().map(str::to_owned))
+            .filter(|frame| !frame.is_empty())
     }
 
     fn page_window_drag_document_current(&self, tab: EngineTabId, press: f64) -> bool {

@@ -48,6 +48,7 @@ pub enum HostPayload<'a> {
 pub type Sink = Arc<dyn Fn(&str, HostPayload<'_>) + Send + Sync>;
 
 pub const MAX_HOST_EVENT_BYTES: usize = 4 * 1024 * 1024;
+const DESKTOP_MAX_ICON_BYTES: usize = 2 * 1024 * 1024;
 pub const PENDING_CONFIRMATION_LIMIT: usize = 16;
 pub const WAITING_CONFIRMATION_LIMIT: usize = 256;
 pub const MAX_PROMPT_EVENT_BYTES: usize = 64 * 1024;
@@ -2361,9 +2362,10 @@ impl<T: DesktopTransport> BrowserEngine for DesktopEngine<T> {
         &self,
         profile: EngineProfileId,
         url: &str,
-        max_bytes: usize,
-    ) -> Reply<Option<Vec<u8>>> {
-        self.fetch_icon_op(profile, url, max_bytes)
+        _page: &str,
+        _max_pixels: u32,
+    ) -> Reply<Option<FetchedIcon>> {
+        self.fetch_icon_op(profile, url, DESKTOP_MAX_ICON_BYTES)
     }
 
     fn clear_browsing_data(

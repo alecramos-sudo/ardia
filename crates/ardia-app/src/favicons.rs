@@ -10,6 +10,7 @@ use gpui::{Image, ImageFormat};
 
 pub const MAX_ICON_BYTES: usize = 512 * 1024;
 pub const MAX_ICON_SIDE: u32 = 1024;
+pub const FETCHED_ICON_PIXELS: u32 = 256;
 pub const MAX_ICON_URL: usize = 2048;
 pub const MAX_CACHED_ICONS: usize = 512;
 pub const MAX_FAILED_ICONS: usize = 1024;
@@ -102,6 +103,9 @@ pub fn data_url_bytes(url: &str) -> Option<Vec<u8>> {
 }
 
 pub fn is_remote(url: &str) -> bool {
+    if ardia_ui::primitives::favicon::is_inline_page_icon(url) {
+        return true;
+    }
     if url.len() > MAX_ICON_URL || url.chars().any(char::is_control) {
         return false;
     }
@@ -190,13 +194,47 @@ fn bounded_raster(bytes: &[u8]) -> Option<image::RgbaImage> {
             image::RgbaImage::from_raw(icon.width as u32, icon.height as u32, icon.rgba)?
         }
     };
+    Some(fitted_to(raster, ICON_RASTER_SIDE))
+}
+
+fn fitted_to(raster: image::RgbaImage, side: u32) -> image::RgbaImage {
     let (width, height) = raster.dimensions();
-    if width <= ICON_RASTER_SIDE && height <= ICON_RASTER_SIDE {
-        return Some(raster);
+    if width <= side && height <= side {
+        return raster;
     }
-    let scale = ICON_RASTER_SIDE as f32 / width.max(height) as f32;
-    let fit = |extent: u32| ((extent as f32 * scale).round() as u32).clamp(1, ICON_RASTER_SIDE);
-    Some(downscaled(&raster, fit(width), fit(height)))
+    let scale = side as f32 / width.max(height) as f32;
+    let fit = |extent: u32| ((extent as f32 * scale).round() as u32).clamp(1, side);
+    downscaled(&raster, fit(width), fit(height))
+}
+
+pub const ARTWORK_SIDE: u32 = 512;
+
+pub fn artwork_image(image: &ardia_engine::PageImage) -> Option<Arc<Image>> {
+    let pixels = decode_rgba(image.width as usize, image.height as usize, &image.rgba)?;
+    let raster =
+        image::RgbaImage::from_raw(pixels.width as u32, pixels.height as u32, pixels.rgba)?;
+    let mut png = Cursor::new(Vec::new());
+    fitted_to(raster, ARTWORK_SIDE)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .ok()?;
+    Some(Arc::new(Image::from_bytes(
+        ImageFormat::Png,
+        png.into_inner(),
+    )))
+}
+
+pub fn artwork_from(icon: &ardia_engine::FetchedIcon) -> Option<Arc<Image>> {
+    match icon {
+        ardia_engine::FetchedIcon::Pixels(image) => artwork_image(image),
+        ardia_engine::FetchedIcon::Encoded(bytes) => {
+            let decoded = decode(bytes)?;
+            artwork_image(&ardia_engine::PageImage {
+                width: decoded.width as u32,
+                height: decoded.height as u32,
+                rgba: decoded.rgba,
+            })
+        }
+    }
 }
 
 pub fn downscaled(raster: &image::RgbaImage, width: u32, height: u32) -> image::RgbaImage {
@@ -265,7 +303,25 @@ pub fn prepare(bytes: &[u8]) -> Option<IconEntry> {
         return None;
     }
     let _span = ardia_profile::span(ardia_profile::Span::FaviconDecode);
-    let raster = bounded_raster(bytes)?;
+    prepare_raster(bounded_raster(bytes)?)
+}
+
+pub fn prepare_fetched(icon: &ardia_engine::FetchedIcon) -> Option<IconEntry> {
+    match icon {
+        ardia_engine::FetchedIcon::Pixels(image) => prepare_pixels(image),
+        ardia_engine::FetchedIcon::Encoded(bytes) => prepare(bytes),
+    }
+}
+
+pub fn prepare_pixels(image: &ardia_engine::PageImage) -> Option<IconEntry> {
+    let icon = decode_rgba(image.width as usize, image.height as usize, &image.rgba)?;
+    prepare_raster(fitted_to(
+        image::RgbaImage::from_raw(icon.width as u32, icon.height as u32, icon.rgba)?,
+        ICON_RASTER_SIDE,
+    ))
+}
+
+fn prepare_raster(raster: image::RgbaImage) -> Option<IconEntry> {
     let theme = classify_icon(IconPixels {
         width: raster.width() as usize,
         height: raster.height() as usize,
@@ -309,6 +365,7 @@ pub struct IconCache {
     failed: HashMap<String, Instant>,
     fetching: usize,
     queued_fetches: VecDeque<crate::counted::Counted<(String, String)>>,
+    pages: HashMap<String, String>,
     inked: HashMap<(String, [u8; 4]), Arc<Image>>,
 }
 
@@ -375,12 +432,24 @@ impl IconCache {
         Some(next)
     }
 
+    pub fn note_page(&mut self, url: &str, page: &str) {
+        if self.waiting.contains(url) && !self.pages.contains_key(url) {
+            self.pages.insert(url.to_owned(), page.to_owned());
+        }
+    }
+
+    pub fn page_of(&self, url: &str) -> String {
+        self.pages.get(url).cloned().unwrap_or_default()
+    }
+
     pub fn abandon(&mut self, url: &str) {
         self.waiting.remove(url);
+        self.pages.remove(url);
     }
 
     pub fn settle(&mut self, url: &str, entry: Option<IconEntry>, now: Instant) {
         self.waiting.remove(url);
+        self.pages.remove(url);
         match entry {
             Some(entry) => {
                 self.failed.remove(url);
@@ -509,8 +578,18 @@ pub fn write_cached(dir: &Path, url: &str, bytes: &[u8]) -> io::Result<()> {
 
 #[derive(Debug)]
 pub enum DiskJob {
-    Load { url: String, profile: String },
-    Store { url: String, bytes: Vec<u8> },
+    Load {
+        url: String,
+        profile: String,
+    },
+    Store {
+        url: String,
+        bytes: Vec<u8>,
+    },
+    StorePixels {
+        url: String,
+        image: ardia_engine::PageImage,
+    },
 }
 
 #[derive(Debug)]
@@ -537,16 +616,18 @@ pub fn run_disk_job(dir: &Path, job: DiskJob) -> DiskResult {
                 None => DiskResult::Miss { url, profile },
             }
         }
-        DiskJob::Store { url, bytes } => {
-            let entry = prepare(&bytes);
-            if let Some(entry) = entry.as_ref()
-                && let Err(problem) = write_cached(dir, &url, &entry.image.bytes)
-            {
-                log::debug!("a favicon wasn't cached on disk: {problem}");
-            }
-            DiskResult::Stored { url, entry }
-        }
+        DiskJob::Store { url, bytes } => store_entry(dir, url, prepare(&bytes)),
+        DiskJob::StorePixels { url, image } => store_entry(dir, url, prepare_pixels(&image)),
     }
+}
+
+fn store_entry(dir: &Path, url: String, entry: Option<IconEntry>) -> DiskResult {
+    if let Some(entry) = entry.as_ref()
+        && let Err(problem) = write_cached(dir, &url, &entry.image.bytes)
+    {
+        log::debug!("a favicon wasn't cached on disk: {problem}");
+    }
+    DiskResult::Stored { url, entry }
 }
 
 pub struct DiskCache {
@@ -563,7 +644,7 @@ impl DiskCache {
                 let mut stores = 0u32;
                 for (job, carried) in inbox {
                     let _counting = carried.enter();
-                    let stored = matches!(job, DiskJob::Store { .. });
+                    let stored = matches!(job, DiskJob::Store { .. } | DiskJob::StorePixels { .. });
                     deliver(run_disk_job(&dir, job));
                     if stored {
                         stores += 1;
@@ -719,13 +800,18 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn data_urls_decode_without_a_fetch() {
+    fn page_data_urls_go_out_of_process_like_remote_icons() {
         let flat = png(4, 4, |_, _| [0, 200, 0, 255]);
         let url = data_url(&flat);
         assert_eq!(data_url_bytes(&url).as_deref(), Some(flat.as_slice()));
         assert_eq!(data_url_bytes("data:image/png,plain"), None);
         assert_eq!(data_url_bytes("https://x/favicon.ico"), None);
-        assert!(is_remote("https://x/favicon.ico") && !is_remote(&url));
+        assert!(is_remote("https://x/favicon.ico") && is_remote(&url));
+        assert!(!is_remote("data:image/svg+xml,<svg/>"));
+        assert!(!is_remote(&format!(
+            "data:image/png;base64,{}",
+            "A".repeat(ardia_ui::primitives::favicon::MAX_INLINE_PAGE_ICON)
+        )));
         assert!(is_remote("HTTP://x/a.png"));
         assert!(!is_remote("chrome://favicon/x") && !is_remote("file:///etc/passwd"));
         assert!(!is_remote(&format!(

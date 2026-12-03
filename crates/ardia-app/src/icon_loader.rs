@@ -7,10 +7,13 @@ use gpui::Image;
 
 use crate::coordinator::AppCoordinator;
 use crate::favicons::{self, DiskJob, DiskResult, IconEntry, IconRequest};
+use ardia_engine::FetchedIcon;
+
+const ARTWORK_PIXELS: u32 = 512;
 
 impl AppCoordinator {
-    pub fn favicon_image(&self, profile: &ProfileId, url: &str) -> Option<Arc<Image>> {
-        if !favicons::is_remote(url) {
+    pub fn favicon_image(&self, profile: &ProfileId, url: &str, page: &str) -> Option<Arc<Image>> {
+        if profile.is_incognito() || !favicons::is_remote(url) {
             return None;
         }
         {
@@ -18,15 +21,102 @@ impl AppCoordinator {
             if let Some(entry) = bridge.icons.get(url) {
                 return Some(Arc::clone(&entry.image));
             }
-            if profile.is_incognito() || bridge.icons.status(url, Instant::now()).is_some() {
+            if bridge.icons.status(url, Instant::now()).is_some() {
                 return None;
             }
         }
-        let (profile, url) = (profile.clone(), url.to_owned());
+        let (profile, url, page) = (profile.clone(), url.to_owned(), page.to_owned());
         self.post(move |coordinator| {
-            coordinator.request_icon(&profile, &url);
+            coordinator.request_icon(&profile, &url, &page);
         });
         None
+    }
+
+    pub fn artwork_image(&self, tab: &TabId, url: &str) -> Option<Arc<Image>> {
+        if !favicons::is_remote(url) {
+            return None;
+        }
+        let private = self
+            .store
+            .snapshot()
+            .tab(tab.as_str())
+            .is_none_or(|listed| listed.profile_id.is_incognito());
+        if private {
+            return None;
+        }
+        let (image, lookup) = self
+            .bridge
+            .lock()
+            .media
+            .artwork
+            .want(tab, url, Instant::now());
+        if let Some(lookup) = lookup {
+            let tab = tab.clone();
+            self.post(move |coordinator| coordinator.fetch_artwork(&tab, lookup));
+        }
+        image
+    }
+
+    fn fetch_artwork(&self, tab: &TabId, lookup: crate::media::ArtworkLookup) {
+        let listed = self.store.snapshot().tab(tab.as_str()).cloned();
+        let engine = self.engine();
+        let (Some(engine), Some(listed)) =
+            (engine, listed.filter(|t| !t.profile_id.is_incognito()))
+        else {
+            return self.artwork_arrived(tab, lookup.generation, None);
+        };
+        let me = self.weak();
+        let tab = tab.clone();
+        let generation = lookup.generation;
+        if engine.decodes_page_images()
+            && let Some(engine_tab) = self.engine_tab(&tab)
+        {
+            let reply = engine.download_artwork(engine_tab, &lookup.url, ARTWORK_PIXELS);
+            self.spawn(async move {
+                let image = reply.await.ok().flatten();
+                if let Some(me) = me.upgrade() {
+                    me.artwork_arrived(
+                        &tab,
+                        generation,
+                        image.as_ref().and_then(favicons::artwork_image),
+                    );
+                }
+            });
+            return;
+        }
+        let Some(profile) = self.engine_profile(&listed.profile_id) else {
+            return self.artwork_arrived(&tab, generation, None);
+        };
+        let reply = engine.fetch_icon(profile, &lookup.url, &listed.url, ARTWORK_PIXELS);
+        self.spawn(async move {
+            let icon = reply.await.ok().flatten();
+            if let Some(me) = me.upgrade() {
+                me.artwork_arrived(
+                    &tab,
+                    generation,
+                    icon.as_ref().and_then(favicons::artwork_from),
+                );
+            }
+        });
+    }
+
+    fn artwork_arrived(&self, tab: &TabId, generation: u64, image: Option<Arc<Image>>) {
+        let (stored, next) =
+            self.bridge
+                .lock()
+                .media
+                .artwork
+                .done(tab, generation, image, Instant::now());
+        if let Some(next) = next {
+            let tab = tab.clone();
+            self.post(move |coordinator| coordinator.fetch_artwork(&tab, next));
+        }
+        if stored {
+            for window in self.store.snapshot().window_order.iter() {
+                self.touch(window.clone());
+            }
+            self.wake();
+        }
     }
 
     pub fn favicon_inker(&self, url: &str) -> Option<ardia_ui::primitives::favicon::FaviconInker> {
@@ -50,11 +140,18 @@ impl AppCoordinator {
         self.bridge.lock().icons.get(url).map(|entry| entry.theme)
     }
 
-    pub(crate) fn request_icon(&self, profile: &ProfileId, url: &str) -> IconRequest {
+    pub(crate) fn request_icon(&self, profile: &ProfileId, url: &str, page: &str) -> IconRequest {
         if profile.is_incognito() || !favicons::is_remote(url) {
             return IconRequest::FailedRecently;
         }
-        let request = self.bridge.lock().icons.begin(url, Instant::now());
+        let request = {
+            let mut bridge = self.bridge.lock();
+            let request = bridge.icons.begin(url, Instant::now());
+            if request == IconRequest::Started {
+                bridge.icons.note_page(url, page);
+            }
+            request
+        };
         if request != IconRequest::Started {
             return request;
         }
@@ -92,13 +189,14 @@ impl AppCoordinator {
             self.next_icon_fetch();
             return;
         };
-        let reply = engine.fetch_icon(engine_profile, url, favicons::MAX_ICON_BYTES);
+        let page = self.bridge.lock().icons.page_of(url);
         let me = self.weak();
+        let reply = engine.fetch_icon(engine_profile, url, &page, favicons::FETCHED_ICON_PIXELS);
         let url = url.to_owned();
         self.spawn(async move {
-            let bytes = reply.await.ok().flatten();
+            let icon = reply.await.ok().flatten();
             if let Some(me) = me.upgrade() {
-                me.icon_bytes_arrived(url, bytes);
+                me.icon_arrived(url, icon);
                 me.next_icon_fetch();
             }
         });
@@ -111,23 +209,37 @@ impl AppCoordinator {
         }
     }
 
-    fn icon_bytes_arrived(&self, url: String, bytes: Option<Vec<u8>>) {
+    fn icon_arrived(&self, url: String, icon: Option<FetchedIcon>) {
         ardia_telemetry::counts::count("page_favicon_downloads");
-        let Some(bytes) = bytes.filter(|bytes| !bytes.is_empty()) else {
+        let icon = icon.filter(|icon| match icon {
+            FetchedIcon::Pixels(image) => !image.rgba.is_empty(),
+            FetchedIcon::Encoded(bytes) => !bytes.is_empty(),
+        });
+        let Some(icon) = icon else {
             ardia_telemetry::counts::count("page_favicon_downloads_empty");
             self.icon_settled(&url, None);
             return;
         };
+        if matches!(icon, FetchedIcon::Pixels(_)) {
+            ardia_telemetry::counts::count("page_favicon_downloads_decoded_out_of_process");
+        }
         match self.icon_disk.as_ref() {
             Some(disk) => {
-                if !disk.send(DiskJob::Store {
-                    url: url.clone(),
-                    bytes,
-                }) {
+                let job = match icon {
+                    FetchedIcon::Pixels(image) => DiskJob::StorePixels {
+                        url: url.clone(),
+                        image,
+                    },
+                    FetchedIcon::Encoded(bytes) => DiskJob::Store {
+                        url: url.clone(),
+                        bytes,
+                    },
+                };
+                if !disk.send(job) {
                     self.icon_settled(&url, None);
                 }
             }
-            None => self.icon_settled(&url, favicons::prepare(&bytes)),
+            None => self.icon_settled(&url, favicons::prepare_fetched(&icon)),
         }
     }
 
@@ -145,13 +257,19 @@ impl AppCoordinator {
         let theme = entry
             .as_ref()
             .map_or(IconTheme::Default, |entry| entry.theme);
+        let state = self.store.snapshot();
         let tabs: Vec<TabId> = {
             let mut bridge = self.bridge.lock();
             bridge.icons.settle(url, entry, Instant::now());
             bridge
                 .icon_urls
                 .iter()
-                .filter(|(_, wanted)| wanted.as_str() == url)
+                .filter(|(tab, wanted)| {
+                    wanted.as_str() == url
+                        && state
+                            .tab(tab.as_str())
+                            .is_some_and(|listed| !listed.profile_id.is_incognito())
+                })
                 .map(|(tab, _)| tab.clone())
                 .collect()
         };

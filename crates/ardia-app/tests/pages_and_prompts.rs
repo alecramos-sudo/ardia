@@ -385,20 +385,211 @@ fn open_file_print_and_save_go_through_the_engine() {
 }
 
 #[test]
+fn media_artwork_comes_from_the_tab_decoded_out_of_process() {
+    let h = Harness::new();
+    let window = h.window();
+    let tab = h.open(&window, "https://music.example/");
+    let artwork = "https://music.example/cover.png";
+    h.engine.set_page_image(
+        artwork,
+        ardia_engine::PageImage {
+            width: 2,
+            height: 2,
+            rgba: vec![200; 16],
+        },
+    );
+    assert!(h.app.artwork_image(&tab, artwork).is_none());
+    h.pump();
+    assert!(h.app.artwork_image(&tab, artwork).is_some());
+    let live = h.live(&tab);
+    assert_eq!(
+        h.engine.image_downloads(),
+        vec![(live, "artwork".to_owned(), artwork.to_owned(), false)],
+        "artwork is asked of the tab's media session, not fetched by the browser"
+    );
+    assert!(
+        h.engine
+            .icon_fetches()
+            .iter()
+            .all(|(_, url)| url != artwork),
+        "the no-tab icon fetch never sees artwork"
+    );
+    let missing = "https://music.example/missing.png";
+    assert!(h.app.artwork_image(&tab, missing).is_none());
+    h.pump();
+    assert!(h.app.artwork_image(&tab, missing).is_none());
+
+    let other = h.open(&window, "https://music.example/two");
+    assert!(
+        h.app.artwork_image(&other, artwork).is_none(),
+        "another tab's document never reuses this tab's artwork"
+    );
+    h.pump();
+    assert!(h.app.artwork_image(&other, artwork).is_some());
+    assert_eq!(h.engine.image_downloads().len(), 3);
+
+    h.app
+        .dispatch_action(Action::OpenWindow {
+            kind: WindowKind::Incognito,
+            profile: None,
+            url: Some("https://music.example/".into()),
+            frame: None,
+        })
+        .unwrap();
+    h.pump();
+    let private_window = h.windows(WindowKind::Incognito)[0].clone();
+    let private = h
+        .state()
+        .active_tab(private_window.as_str())
+        .unwrap()
+        .id
+        .clone();
+    assert!(h.app.artwork_image(&private, artwork).is_none());
+    h.pump();
+    assert!(
+        h.app.artwork_image(&private, artwork).is_none(),
+        "a private tab neither reads nor fills the artwork cache"
+    );
+    assert_eq!(h.engine.image_downloads().len(), 3);
+}
+
+#[test]
+fn artwork_is_asked_again_when_another_frame_takes_the_card() {
+    let h = Harness::new();
+    let window = h.window();
+    let tab = h.open(&window, "https://music.example/");
+    let artwork = "https://music.example/cover.png";
+    h.engine.set_page_image(
+        artwork,
+        ardia_engine::PageImage {
+            width: 2,
+            height: 2,
+            rgba: vec![90; 16],
+        },
+    );
+    assert!(h.app.artwork_image(&tab, artwork).is_none());
+    h.pump();
+    assert!(h.app.artwork_image(&tab, artwork).is_some());
+    h.engine.emit(EngineEvent::PageMessage {
+        tab: h.live(&tab),
+        message: ardia_engine::PageMessage {
+            kind: "nowPlaying".into(),
+            json: r#"{"title":"Song","playbackState":"playing","controllable":true}"#.into(),
+            frame_id: "main-frame".into(),
+            main_frame: true,
+            origin: Some("https://music.example".into()),
+        },
+    });
+    h.pump();
+    assert!(
+        h.app.artwork_image(&tab, artwork).is_none(),
+        "a frame change voids the artwork the old frame's session declared"
+    );
+    h.pump();
+    assert!(h.app.artwork_image(&tab, artwork).is_some());
+    assert_eq!(h.engine.image_downloads().len(), 2);
+}
+
+#[test]
+fn a_site_icon_with_the_artworks_url_never_stands_in_for_it() {
+    let h = Harness::new();
+    let window = h.window();
+    let tab = h.open(&window, "https://music.example/");
+    let profile = h.state().tab(tab.as_str()).unwrap().profile_id.clone();
+    let shared = "https://music.example/cover.png";
+    h.engine.set_icon(shared, png(16, 16, [10, 200, 10, 255]));
+    assert!(
+        h.app
+            .favicon_image(&profile, shared, "https://elsewhere.example/")
+            .is_none()
+    );
+    h.pump();
+    assert!(
+        h.app
+            .favicon_image(&profile, shared, "https://elsewhere.example/")
+            .is_some()
+    );
+    assert!(h.app.artwork_image(&tab, shared).is_none());
+    h.pump();
+    assert!(
+        h.app.artwork_image(&tab, shared).is_none(),
+        "the media session declared nothing, so there is no artwork"
+    );
+    assert_eq!(
+        h.engine.image_downloads(),
+        vec![(h.live(&tab), "artwork".to_owned(), shared.to_owned(), false)]
+    );
+}
+
+#[test]
+fn a_regular_tabs_icon_never_themes_a_private_tab_with_the_same_icon() {
+    let h = Harness::new();
+    let window = h.window();
+    let icon = "https://shared.example/favicon.png";
+    h.engine.set_icon(icon, png(16, 16, [220, 20, 20, 255]));
+    let regular = h.open(&window, "https://shared.example/");
+    h.app
+        .dispatch_action(Action::OpenWindow {
+            kind: WindowKind::Incognito,
+            profile: None,
+            url: Some("https://shared.example/private".into()),
+            frame: None,
+        })
+        .unwrap();
+    h.pump();
+    let private_window = h.windows(WindowKind::Incognito)[0].clone();
+    let private = h
+        .state()
+        .active_tab(private_window.as_str())
+        .unwrap()
+        .id
+        .clone();
+    h.engine.emit(EngineEvent::FaviconChanged {
+        tab: h.live(&private),
+        url: Some(icon.into()),
+    });
+    h.pump();
+    h.engine.emit(EngineEvent::FaviconChanged {
+        tab: h.live(&regular),
+        url: Some(icon.into()),
+    });
+    h.pump();
+    assert!(matches!(
+        h.app.icon_theme_for(regular),
+        Some(IconTheme::Template { .. })
+    ));
+    assert_eq!(
+        h.app.icon_theme_for(private),
+        Some(IconTheme::Default),
+        "the regular tab's fetch settles after the private tab saw the icon, and never reaches it"
+    );
+}
+
+#[test]
 fn remote_favicons_load_once_and_skip_private_windows() {
     let h = Harness::new();
     let window = h.window();
     let icon = "https://cdn.example/favicon.png";
-    h.engine.set_icon(icon, png(16, 16, [220, 20, 20, 255]));
+    h.engine.set_page_image(
+        icon,
+        ardia_engine::PageImage {
+            width: 16,
+            height: 16,
+            rgba: [220, 20, 20, 255].repeat(256),
+        },
+    );
     let tab = h.open(&window, "https://site.example/");
     let profile = h.state().tab(tab.as_str()).unwrap().profile_id.clone();
-    assert!(h.app.favicon_image(&profile, icon).is_none());
     h.engine.emit(EngineEvent::FaviconChanged {
         tab: h.live(&tab),
         url: Some(icon.into()),
     });
     h.pump();
-    assert!(h.app.favicon_image(&profile, icon).is_some());
+    assert!(
+        h.app
+            .favicon_image(&profile, icon, "https://site.example/")
+            .is_some()
+    );
     assert!(matches!(
         h.app.icon_theme_for(tab),
         Some(IconTheme::Template { .. })
@@ -416,15 +607,39 @@ fn remote_favicons_load_once_and_skip_private_windows() {
             .filter(|(_, fetched)| fetched == url)
             .count()
     };
-    assert_eq!(fetched(icon), 1, "the icon is fetched once");
+    assert_eq!(
+        fetched(icon),
+        1,
+        "the icon is fetched once, and shared because no cookie went with it"
+    );
+    assert!(
+        h.engine.image_downloads().is_empty(),
+        "a site icon is never downloaded in the page, with its cookies"
+    );
+    assert_eq!(
+        h.engine.icon_pages().first().map(String::as_str),
+        Some("https://site.example/"),
+        "the fetch carries the page that named the icon"
+    );
 
     let history_icon = "https://history.example/icon.png";
     h.engine.set_icon(history_icon, png(8, 8, [0, 0, 200, 255]));
-    assert!(h.app.favicon_image(&profile, history_icon).is_none());
+    assert!(
+        h.app
+            .favicon_image(&profile, history_icon, "https://history.example/")
+            .is_none()
+    );
     h.pump();
     assert!(
-        h.app.favicon_image(&profile, history_icon).is_some(),
+        h.app
+            .favicon_image(&profile, history_icon, "https://history.example/")
+            .is_some(),
         "a list row's icon arrives after a pump"
+    );
+    assert_eq!(
+        h.engine.icon_pages().last().map(String::as_str),
+        Some("https://history.example/"),
+        "a history row's fetch carries its own page"
     );
 
     h.app
@@ -451,11 +666,17 @@ fn remote_favicons_load_once_and_skip_private_windows() {
     h.pump();
     assert!(
         h.app
-            .favicon_image(&private.profile_id, secret_icon)
+            .favicon_image(&private.profile_id, secret_icon, "https://private.example/")
             .is_none()
     );
     h.pump();
     assert_eq!(fetched(secret_icon), 0, "private windows never fetch icons");
+    assert!(
+        h.app
+            .favicon_image(&private.profile_id, icon, "https://site.example/")
+            .is_none(),
+        "a private window doesn't read the shared cache either"
+    );
     assert_eq!(
         h.app.icon_theme_for(private.id.clone()),
         Some(IconTheme::Default)
@@ -463,9 +684,17 @@ fn remote_favicons_load_once_and_skip_private_windows() {
 
     let broken = "https://broken.example/x.ico";
     h.engine.set_icon(broken, b"<html>404</html>".to_vec());
-    assert!(h.app.favicon_image(&profile, broken).is_none());
+    assert!(
+        h.app
+            .favicon_image(&profile, broken, "https://broken.example/")
+            .is_none()
+    );
     h.pump();
-    assert!(h.app.favicon_image(&profile, broken).is_none());
+    assert!(
+        h.app
+            .favicon_image(&profile, broken, "https://broken.example/")
+            .is_none()
+    );
     h.pump();
     assert_eq!(
         fetched(broken),

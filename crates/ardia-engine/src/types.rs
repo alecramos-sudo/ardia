@@ -608,6 +608,58 @@ pub struct TabInfo {
     pub has_dev_tools: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PageImage {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+impl PageImage {
+    pub const MOST_PIXELS: u32 = 4096;
+
+    pub fn from_reply(
+        found: bool,
+        width: i64,
+        height: i64,
+        bytes: Option<Vec<u8>>,
+        max_pixels: u32,
+    ) -> Result<Option<Self>, String> {
+        if !found {
+            return Ok(None);
+        }
+        let limit = max_pixels.min(Self::MOST_PIXELS);
+        let side = |value: i64| {
+            u32::try_from(value)
+                .ok()
+                .filter(|side| *side > 0 && *side <= limit)
+        };
+        let (Some(width), Some(height)) = (side(width), side(height)) else {
+            return Err(format!(
+                "an image of {width}x{height}, over the {max_pixels} asked for"
+            ));
+        };
+        let rgba = bytes.unwrap_or_default();
+        let wanted = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|area| area.checked_mul(4));
+        if wanted != Some(rgba.len()) {
+            return Err(format!("{} bytes for a {width}x{height} image", rgba.len()));
+        }
+        Ok(Some(Self {
+            width,
+            height,
+            rgba,
+        }))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FetchedIcon {
+    Pixels(PageImage),
+    Encoded(Vec<u8>),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OpenTab {
@@ -1214,6 +1266,38 @@ mod tests {
                 b: 0.0,
                 a: 0.5
             }
+        );
+    }
+}
+
+#[cfg(test)]
+mod page_image_tests {
+    use super::PageImage;
+
+    #[test]
+    fn a_reply_is_taken_only_when_its_size_and_bytes_agree() {
+        assert_eq!(PageImage::from_reply(false, 0, 0, None, 64), Ok(None));
+        let image = PageImage::from_reply(true, 2, 1, Some(vec![0; 8]), 64)
+            .unwrap()
+            .unwrap();
+        assert_eq!((image.width, image.height, image.rgba.len()), (2, 1, 8));
+        assert!(PageImage::from_reply(true, 2, 1, Some(vec![0; 7]), 64).is_err());
+        assert!(PageImage::from_reply(true, 65, 1, Some(vec![0; 260]), 64).is_err());
+        assert!(PageImage::from_reply(true, 0, 1, Some(Vec::new()), 64).is_err());
+        assert!(PageImage::from_reply(true, -1, 1, Some(Vec::new()), 64).is_err());
+        assert!(
+            PageImage::from_reply(true, 4097, 1, Some(vec![0; 4097 * 4]), u32::MAX).is_err(),
+            "the side limit holds whatever the caller asks for"
+        );
+        assert!(
+            PageImage::from_reply(
+                true,
+                i64::from(u32::MAX),
+                i64::from(u32::MAX),
+                None,
+                u32::MAX
+            )
+            .is_err()
         );
     }
 }

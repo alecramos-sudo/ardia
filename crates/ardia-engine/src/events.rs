@@ -241,6 +241,10 @@ pub enum EngineEvent {
         count: i32,
         last_url: String,
     },
+    AutoplayBlocked {
+        tab: EngineTabId,
+        count: i32,
+    },
     ContextMenuCommand {
         tab: EngineTabId,
         item: String,
@@ -373,6 +377,7 @@ impl EngineEvent {
             | PipChanged { tab, .. }
             | AutofillSuggestionsShown { tab, .. }
             | RequestsBlocked { tab, .. }
+            | AutoplayBlocked { tab, .. }
             | ContextMenuCommand { tab, .. }
             | ShareFromContextMenu { tab, .. }
             | NotificationRefused { tab, .. }

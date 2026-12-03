@@ -116,8 +116,30 @@ pub trait BrowserEngine {
         &self,
         profile: EngineProfileId,
         url: &str,
-        max_bytes: usize,
-    ) -> Reply<Option<Vec<u8>>>;
+        page: &str,
+        max_pixels: u32,
+    ) -> Reply<Option<FetchedIcon>>;
+    fn decodes_page_images(&self) -> bool {
+        false
+    }
+    fn download_image(
+        &self,
+        _tab: EngineTabId,
+        _frame: &str,
+        _url: &str,
+        _favicon: bool,
+        _max_pixels: u32,
+    ) -> Reply<Option<PageImage>> {
+        Reply::ok(None)
+    }
+    fn download_artwork(
+        &self,
+        _tab: EngineTabId,
+        _url: &str,
+        _max_pixels: u32,
+    ) -> Reply<Option<PageImage>> {
+        Reply::ok(None)
+    }
     fn clear_browsing_data(
         &self,
         profile: EngineProfileId,
@@ -218,6 +240,10 @@ pub trait BrowserEngine {
         false
     }
 
+    fn media_session_frame(&self, _tab: EngineTabId) -> Option<String> {
+        None
+    }
+
     fn page_window_drag_hit(&self, _tab: EngineTabId, _press: f64, _code: &str) -> Reply<bool> {
         Reply::ok(false)
     }
@@ -287,6 +313,10 @@ pub trait BrowserEngine {
 
     fn set_video_upscaling(&self, enabled: bool) -> EngineResult<()> {
         self.global(GlobalCommand::SetVideoUpscaling { enabled })
+    }
+
+    fn set_blocks_autoplay_everywhere(&self, enabled: bool) -> EngineResult<()> {
+        self.global(GlobalCommand::SetBlocksAutoplayEverywhere { enabled })
     }
 
     fn resolve_permission(
@@ -684,6 +714,21 @@ mod tests {
     }
 
     #[test]
+    fn autoplay_is_refused_in_blink_so_the_page_script_has_no_gate() {
+        for gone in [
+            "blockAutoplay",
+            "autoplayBlocked",
+            "askedToPlay",
+            "didn't interact with the document",
+        ] {
+            assert!(
+                !PAGE_SCRIPT.contains(gone),
+                "{gone} is still in the page script"
+            );
+        }
+    }
+
+    #[test]
     fn command_wheel_passes_through_zero_delta_y_without_cancelling_or_disarming() {
         let script_path =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/page_script.js");
@@ -747,6 +792,61 @@ assert.equal(listeners.size, 0);
             .arg(&script_path)
             .output()
             .expect("node runs page_script commandWheel check");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn play_targets_an_element_with_a_non_empty_source() {
+        let script_path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/page_script.js");
+        let harness = r#"
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { runInNewContext } from "node:vm";
+const script = readFileSync(process.argv[1], "utf8");
+const statement = (name) => {
+  const start = script.indexOf(`  const ${name} = `);
+  const end = script.indexOf(";\n  const ", start);
+  assert.ok(start > 0 && end > start, name);
+  return script.slice(start, end + 1);
+};
+assert.ok(script.includes("const queryAll = Document.prototype.querySelectorAll;"));
+assert.ok(script.includes("commandMedia(pickMedia(), [...apply(queryAll, document, [\"video,audio\"])])"));
+assert.ok(!script.includes("mediaChanged"), "no media insertion reports");
+const code = ["hasSource", "playableMedia", "commandMedia"].map(statement).join("\n");
+const { commandMedia } = runInNewContext(code + "\n({ commandMedia });", {});
+const media = (name, { current = "", attribute = null, source = null } = {}) => ({
+  name,
+  currentSrc: current,
+  srcObject: null,
+  getAttribute: (key) => (key === "src" ? attribute : null),
+  querySelector: (selector) => {
+    if (source === null) return null;
+    if (selector === 'source[src]:not([src=""])') return source === "" ? null : { src: source };
+    return { src: source };
+  },
+});
+const stale = media("stale");
+const emptySrc = media("empty-attribute", { attribute: "" });
+const emptySource = media("empty-source", { source: "" });
+const song = media("song", { attribute: "https://a.example/song.mp3" });
+const sourced = media("sourced", { source: "https://a.example/song.mp3" });
+assert.equal(commandMedia(stale, [stale, song]).name, "song", "an empty picked element gives way to one with a source");
+assert.equal(commandMedia(emptySrc, [emptySrc, song]).name, "song", "src=\"\" is no source");
+assert.equal(commandMedia(emptySource, [emptySource, sourced]).name, "sourced", "<source src=\"\"> is no source");
+assert.equal(commandMedia(sourced, [song]).name, "sourced", "a <source> child with a src counts");
+assert.equal(commandMedia(stale, [stale]).name, "stale", "with nothing better the picked one stays");
+assert.equal(commandMedia(null, []), null);
+"#;
+        let output = std::process::Command::new("node")
+            .args(["--input-type=module", "-e", harness])
+            .arg(&script_path)
+            .output()
+            .expect("node runs the page script's play-target check");
         assert!(
             output.status.success(),
             "{}",

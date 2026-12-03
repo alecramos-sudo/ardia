@@ -359,8 +359,13 @@ pub trait UiHost: Send + Sync + 'static {
     }
 
     fn haptic_alignment(&self) {}
-    fn favicon_image(&self, profile: &ProfileId, url: &str) -> Option<Arc<Image>> {
-        let _ = (profile, url);
+    fn favicon_image(&self, profile: &ProfileId, url: &str, page: &str) -> Option<Arc<Image>> {
+        let _ = (profile, url, page);
+        None
+    }
+
+    fn artwork_image(&self, tab: &TabId, url: &str) -> Option<Arc<Image>> {
+        let _ = (tab, url);
         None
     }
 

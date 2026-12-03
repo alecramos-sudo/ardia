@@ -998,6 +998,7 @@ bool SameHooks(const ArdiaHostedWindowHooks &a, const ArdiaHostedWindowHooks &b)
 - (instancetype)initWithRequest:(uint64_t)request;
 - (void)finish:(nullable NSDictionary *)payload;
 - (void)finishBytes:(nullable NSData *)bytes;
+- (void)finishPixels:(nullable NSData *)rgba width:(NSInteger)width height:(NSInteger)height;
 - (void)fail:(NSString *)message;
 @end
 
@@ -1025,6 +1026,10 @@ bool SameHooks(const ArdiaHostedWindowHooks &a, const ArdiaHostedWindowHooks &b)
 
 - (void)finishBytes:(NSData *)bytes {
   if ([self claim]) Complete(_request, ARDIA_COMPLETION_OK, @{@"bytes" : @(bytes != nil)}, bytes);
+}
+
+- (void)finishPixels:(NSData *)rgba width:(NSInteger)width height:(NSInteger)height {
+  if ([self claim]) Complete(_request, ARDIA_COMPLETION_OK, @{@"bytes" : @(rgba != nil), @"width" : @(width), @"height" : @(height)}, rgba);
 }
 
 - (void)fail:(NSString *)message {
@@ -1653,7 +1658,9 @@ static void EmitTitle(ArdiaCoreTab *tab, NSString *event) {
 }
 
 - (void)tab:(ArdiaCoreTab *)tab didChangePictureInPicture:(NSDictionary<NSString *, id> *)state {
-  Emit(@{@"event" : @"pip", @"tab" : @(TabIdent(tab)), @"state" : state ?: @{}});
+  NSMutableDictionary *reported = [(state ?: @{}) mutableCopy];
+  [reported removeObjectForKey:@"window"];
+  Emit(@{@"event" : @"pip", @"tab" : @(TabIdent(tab)), @"state" : reported});
   ardia_pip::TabChangedPictureInPicture(tab, state ?: @{});
 }
 
@@ -1663,6 +1670,10 @@ static void EmitTitle(ArdiaCoreTab *tab, NSString *event) {
 
 - (void)tab:(ArdiaCoreTab *)tab didBlockRequests:(int)count lastURL:(NSString *)url {
   Emit(@{@"event" : @"blockedRequests", @"tab" : @(TabIdent(tab)), @"count" : @(count), @"url" : url ?: @""});
+}
+
+- (void)tab:(ArdiaCoreTab *)tab didBlockAutoplay:(int)count {
+  Emit(@{@"event" : @"autoplayBlocked", @"tab" : @(TabIdent(tab)), @"count" : @(count)});
 }
 
 - (NSArray<NSDictionary<NSString *, NSString *> *> *)tab:(ArdiaCoreTab *)tab contextMenuItemsForSelection:(NSString *)text {
@@ -2219,6 +2230,10 @@ NSDictionary<NSString *, EngineOp> *EngineOps() {
         [E setPagesPickDisplayMedia:Flag(a, @"enabled")];
         return nil;
       },
+      @"setBlocksAutoplayEverywhere" : ^id(ArdiaCoreEngine *, NSDictionary *a) {
+        [E setBlocksAutoplayEverywhere:Flag(a, @"enabled")];
+        return nil;
+      },
       @"setAutoPictureInPicture" : ^id(ArdiaCoreEngine *, NSDictionary *a) {
         [E setAutoPictureInPicture:Flag(a, @"enabled")];
         return nil;
@@ -2482,6 +2497,7 @@ NSDictionary<NSString *, TabOp> *TabOps() {
                  [tab pageWindowDragDocumentCurrentAt:Num(a, @"press")]);
       },
       @"navigationEntries" : ^id(ArdiaCoreTab *tab, NSDictionary *) { return tab.navigationEntries ?: @[]; },
+      @"mediaSessionFrame" : ^id(ArdiaCoreTab *tab, NSDictionary *) { return tab.mediaSessionFrame ?: NSNull.null; },
       @"securityInfo" : ^id(ArdiaCoreTab *tab, NSDictionary *) { return tab.securityInfo ?: @{}; },
       @"passwordPrompt" : ^id(ArdiaCoreTab *tab, NSDictionary *) { return tab.passwordPrompt; },
       @"autofillPrompt" : ^id(ArdiaCoreTab *tab, NSDictionary *) { return tab.autofillPrompt; },
@@ -2582,8 +2598,8 @@ NSDictionary<NSString *, TabOp> *TabOps() {
         [tab callFrame:Str(a, @"frame") kind:Str(a, @"kind") json:Str(a, @"json")];
         return nil;
       },
-      @"grantUserActivation" : ^id(ArdiaCoreTab *tab, NSDictionary *a) {
-        [tab grantUserActivationToFrame:Str(a, @"frame")];
+      @"grantMediaPlay" : ^id(ArdiaCoreTab *tab, NSDictionary *a) {
+        [tab grantMediaPlayToFrame:Str(a, @"frame")];
         return nil;
       },
       @"deliverHeldPageMessages" : ^id(ArdiaCoreTab *tab, NSDictionary *) {
@@ -2928,10 +2944,10 @@ extern "C" ArdiaBridgeStatus ardia_bridge_profile_async(uint64_t profileId, cons
                            since:date
                       completion:^{ [done finish:@{}]; }];
     } else if ([op isEqualToString:@"fetchIcon"]) {
-      const int64_t maxBytes = Integer(args, @"maxBytes", 0, 1LL << 40);
       [profile fetchIcon:Str(args, @"url")
-                maxBytes:(NSUInteger)maxBytes
-              completion:^(NSData *body) { [done finishBytes:body]; }];
+                 forPage:Str(args, @"page")
+               maxPixels:(NSInteger)Integer(args, @"maxPixels", 1, 4096)
+              completion:^(NSData *rgba, NSInteger width, NSInteger height) { [done finishPixels:rgba width:width height:height]; }];
     } else {
       Bad(@"unknown profile request");
     }
@@ -3006,6 +3022,16 @@ extern "C" ArdiaBridgeStatus ardia_bridge_tab_async(uint64_t tabId, const char *
                       pressAt:Num(args, @"press")
                    completion:^(BOOL eligible) { [done finish:@{@"eligible" : @(eligible)}]; }];
       }
+    } else if ([op isEqualToString:@"downloadImage"]) {
+      [tab downloadImage:Str(args, @"url")
+                 inFrame:OptStr(args, @"frame")
+               maxPixels:(NSInteger)Integer(args, @"maxPixels", 1, 4096)
+                 favicon:Flag(args, @"favicon")
+              completion:^(NSData *rgba, NSInteger width, NSInteger height) { [done finishPixels:rgba width:width height:height]; }];
+    } else if ([op isEqualToString:@"downloadArtwork"]) {
+      [tab downloadArtwork:Str(args, @"url")
+                 maxPixels:(NSInteger)Integer(args, @"maxPixels", 1, 4096)
+                completion:^(NSData *rgba, NSInteger width, NSInteger height) { [done finishPixels:rgba width:width height:height]; }];
     } else if ([op isEqualToString:@"coverPage"]) {
       [ACPageCover coverTab:tab
                keepingShape:Flag(args, @"keepShape")

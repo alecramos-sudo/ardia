@@ -184,7 +184,7 @@ fn a_closed_window_counts_the_tabs_its_heir_keeps_under_the_consent_it_closed_in
 }
 
 #[test]
-fn blocked_autoplay_is_counted_at_most_once_a_second_per_tab() {
+fn blocked_autoplay_counts_every_engine_report() {
     let sharing = sharing_on("autoplay-blocked");
     let engine = Arc::new(MockBrowserEngine::started());
     let store = Arc::new(BrowserStore::in_memory(
@@ -207,35 +207,154 @@ fn blocked_autoplay_is_counted_at_most_once_a_second_per_tab() {
         .map(|t| t.id.clone())
         .expect("an active tab");
     let engine_tab = app.engine_tab(&tab).expect("the tab is live");
-    let blocked = |count: serde_json::Value| ardia_engine::EngineEvent::PageMessage {
+    let blocked = |count: i32| ardia_engine::EngineEvent::AutoplayBlocked {
+        tab: engine_tab,
+        count,
+    };
+    let taken = || ardia_telemetry::counts::take(sharing.on.as_ref());
+    let _ = taken();
+    engine.emit(ardia_engine::EngineEvent::PageMessage {
         tab: engine_tab,
         message: ardia_engine::PageMessage {
             kind: "autoplayBlocked".into(),
-            json: json!({ "count": count }).to_string(),
+            json: json!({ "count": 7 }).to_string(),
             frame_id: String::new(),
             main_frame: true,
             origin: None,
         },
-    };
-    let taken = || ardia_telemetry::counts::take(sharing.on.as_ref());
-    let _ = taken();
-    engine.emit(blocked(json!(3)));
-    engine.emit(blocked(json!(5)));
+    });
     pump(&app);
     assert_eq!(
         field(&taken(), "autoplay_plays_blocked"),
-        3,
-        "a second report within a second is dropped like the old engine did"
+        0,
+        "a page's own report isn't counted: the engine counts what Blink refused"
     );
-    std::thread::sleep(ardia_app::media::AUTOPLAY_BLOCKED_EVERY);
-    engine.emit(blocked(json!(400)));
+    engine.emit(blocked(3));
+    engine.emit(blocked(5));
+    pump(&app);
+    assert_eq!(
+        field(&taken(), "autoplay_plays_blocked"),
+        8,
+        "the engine already batches and caps per page, so the app adds every report"
+    );
+    engine.emit(blocked(400));
     pump(&app);
     assert_eq!(field(&taken(), "autoplay_plays_blocked"), 20);
-    std::thread::sleep(ardia_app::media::AUTOPLAY_BLOCKED_EVERY);
-    engine.emit(blocked(json!(true)));
-    engine.emit(blocked(json!(0)));
+    engine.emit(blocked(-1));
+    engine.emit(blocked(0));
     pump(&app);
     assert_eq!(field(&taken(), "autoplay_plays_blocked"), 0);
+    app.begin_shutdown();
+}
+
+#[test]
+fn block_autoplay_everywhere_reaches_the_engine_and_a_hello_sends_no_autoplay_config() {
+    let engine = Arc::new(MockBrowserEngine::started());
+    let store = Arc::new(BrowserStore::in_memory(
+        BrowserState::from_session(
+            SessionData::fresh(LoadOptions::default()),
+            1_795_000_000_000,
+        ),
+        IdGen::with_launch("autoplay-engine"),
+    ));
+    let shared: Arc<dyn BrowserEngine> = engine.clone();
+    let app = AppCoordinator::new(store, shared, CoordinatorConfig::default());
+    app.set_waker(|| {});
+    app.start();
+    pump(&app);
+    let window = window_with_two_pages(&app);
+    let pushed = |calls: &[ardia_engine::mock::MockCall]| -> Vec<bool> {
+        calls
+            .iter()
+            .filter_map(|call| match call {
+                ardia_engine::mock::MockCall::Global(
+                    ardia_engine::GlobalCommand::SetBlocksAutoplayEverywhere { enabled },
+                ) => Some(*enabled),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(pushed(&engine.take_calls()), vec![false]);
+    app.dispatch_action(Action::UpdateSettings {
+        patch: SettingsPatch::new().set("blockAutoplayEverywhere", true),
+        from_sync: false,
+    })
+    .expect("the switch turns on");
+    pump(&app);
+    assert_eq!(pushed(&engine.take_calls()), vec![true]);
+    let tab = app
+        .store()
+        .snapshot()
+        .active_tab(window.as_str())
+        .map(|t| t.id.clone())
+        .expect("an active tab");
+    let engine_tab = app.engine_tab(&tab).expect("the tab is live");
+    engine.emit(ardia_engine::EngineEvent::PageMessage {
+        tab: engine_tab,
+        message: ardia_engine::PageMessage {
+            kind: "hello".into(),
+            json: json!({ "top": true, "url": "https://two.example/" }).to_string(),
+            frame_id: String::new(),
+            main_frame: true,
+            origin: Some("https://two.example".into()),
+        },
+    });
+    pump(&app);
+    let calls = engine.take_calls();
+    assert!(pushed(&calls).is_empty());
+    assert!(
+        engine
+            .page_calls(engine_tab)
+            .iter()
+            .all(|(kind, _, json)| kind != "config" || !json.contains("blockAutoplay")),
+        "Blink enforces the block, so the page script never gets the old gate"
+    );
+    app.begin_shutdown();
+}
+
+#[test]
+fn a_closing_tabs_last_refusal_count_is_still_counted() {
+    let sharing = sharing_on("autoplay-close");
+    let engine = Arc::new(MockBrowserEngine::started());
+    let store = Arc::new(BrowserStore::in_memory(
+        BrowserState::from_session(
+            SessionData::fresh(LoadOptions::default()),
+            1_795_000_000_000,
+        ),
+        IdGen::with_launch("autoplay-close"),
+    ));
+    let shared: Arc<dyn BrowserEngine> = engine.clone();
+    let app = AppCoordinator::new(store, shared, CoordinatorConfig::default());
+    app.set_waker(|| {});
+    app.start();
+    pump(&app);
+    let window = window_with_two_pages(&app);
+    let tab = app
+        .store()
+        .snapshot()
+        .active_tab(window.as_str())
+        .map(|t| t.id.clone())
+        .expect("an active tab");
+    let engine_tab = app.engine_tab(&tab).expect("the tab is live");
+    let taken = || ardia_telemetry::counts::take(sharing.on.as_ref());
+    let _ = taken();
+    app.dispatch_action(Action::CloseTabs {
+        tabs: vec![tab.clone()],
+        last_closes_window: false,
+    })
+    .expect("the tab closes");
+    pump(&app);
+    assert!(app.engine_tab(&tab).is_none(), "the tab is unbound");
+    engine.emit(ardia_engine::EngineEvent::AutoplayBlocked {
+        tab: engine_tab,
+        count: 4,
+    });
+    pump(&app);
+    assert_eq!(
+        field(&taken(), "autoplay_plays_blocked"),
+        4,
+        "the batch the engine flushes as the tab closes still counts"
+    );
     app.begin_shutdown();
 }
 
