@@ -593,6 +593,7 @@ impl AppCoordinator {
             .map(|f| f.selected_frame().to_owned())
             .unwrap_or_default();
         if command.starts_playback()
+            && !frame.is_empty()
             && let Err(problem) = engine.tab_command(
                 engine_tab,
                 TabCommand::GrantMediaPlay {
@@ -1052,7 +1053,7 @@ mod playback_tests {
     use ardia_engine::{BrowserEngine, EngineEvent, MockBrowserEngine, PageMessage, TabCommand};
     use ardia_state::actions::{Action, NewTab};
     use ardia_state::windows::WindowKind;
-    use ardia_ui::media::session::MediaAction;
+    use ardia_ui::media::session::{MediaAction, MediaCommand};
 
     use crate::coordinator::AppCoordinator;
 
@@ -1140,6 +1141,23 @@ mod playback_tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn a_resume_with_no_reported_frame_plays_the_page_without_granting_activation() {
+        let (engine, app, tab) = playing_tab("resume-no-frame");
+        engine.take_calls();
+        app.send_resume_command(&tab, MediaCommand::Play);
+        assert_eq!(
+            sent(&engine),
+            vec!["play"],
+            "with no frame chosen the resume reaches the page but grants nothing, as upstream"
+        );
+        report(&engine, &app, &tab, "paused");
+        engine.take_calls();
+        app.send_resume_command(&tab, MediaCommand::Play);
+        assert_eq!(sent(&engine), vec!["grant", "play"]);
+        app.begin_shutdown();
     }
 
     #[test]
