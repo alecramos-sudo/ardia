@@ -11,6 +11,7 @@ void InstallAutoplayPolicy();
 void WatchAutoplay(content::WebContents* contents);
 void SetBlockAutoplayEverywhere(bool enabled);
 bool BlocksAutoplayEverywhere();
+void FlushAutoplayCount(content::WebContents* contents);
 
 }
 

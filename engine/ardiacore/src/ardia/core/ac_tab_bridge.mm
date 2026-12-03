@@ -227,6 +227,7 @@ void TabBridge::ReportWillClose() {
     return;
   }
   will_close_reported_ = true;
+  FlushAutoplayCount(web_contents());
   [tab_ notify:@selector(tabWillClose:)];
 }
 

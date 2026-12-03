@@ -4,13 +4,13 @@ scripts/windows/engine/patches/chromium-win-autoplay-policy.patch: ArdiaCore (ac
 top-level origin and sends it with each commit and on live changes (ACPage SetAutoplayBlocked); Ardia's media control
 marks its frame's document asked (ACPage NoteMediaCommand). A refused start, or a play a live block pauses, reaches
 the browser as LocalFrameHost.ArdiaAutoplayRefused (at most 20 a document), as on Windows, and
-g_ardia_autoplay_refused counts it; a refused AudioContext start, or a running one the block suspends, counts too. Web
-Audio, which the Windows patch leaves out, follows the same answer: an AudioContext doesn't start, resume, start from
-a source node or come back from an interruption until its document's user asked, and one running when the answer turns
-to Block is suspended; a resume() that was already completing then leaves it suspended, with its promise pending, and
-a resume completion on a blocking tab reports running only while the graph is being pulled. Trusted input is recorded
-where it enters, before Blink filters listeners: touch and pen pointerdown and the finger lift that activates, gesture
-taps and long presses, and an accessibility click.
+g_ardia_autoplay_refused counts it; a refused AudioContext start, or a running one the block suspends, or one an ended
+interruption would restart, counts too. Web Audio, which the Windows patch leaves out, follows the same answer: an
+AudioContext doesn't start, resume, start from a source node or come back from an interruption until its document's
+user asked, and one running when the answer turns to Block is suspended; a resume() that was already completing then
+leaves it suspended, with its promise pending, and a resume completion on a blocking tab reports running only while
+the graph is being pulled. Trusted input is recorded where it enters, before Blink filters listeners: touch and pen
+pointerdown and the finger lift that activates, gesture taps and long presses, and an accessibility click.
 
 --- a/content/browser/renderer_host/navigation_controller_impl.cc
 +++ b/content/browser/renderer_host/navigation_controller_impl.cc
@@ -736,12 +736,10 @@ taps and long presses, and an accessibility click.
    auto v8_action = MojomActionToActionEnum(action);
 --- a/third_party/blink/renderer/modules/webaudio/audio_context.cc
 +++ b/third_party/blink/renderer/modules/webaudio/audio_context.cc
-@@ -179,6 +179,16 @@
-       NOTREACHED();
-   }
+@@ -181,6 +181,16 @@
    NOTREACHED();
-+}
-+
+ }
+ 
 +bool ArdiaBlocksWindow(const LocalDOMWindow* window) {
 +  return window && window->document() &&
 +         AutoplayPolicy::ArdiaBlocks(*window->document());
@@ -750,20 +748,22 @@ taps and long presses, and an accessibility click.
 +bool ArdiaRefusesWindow(const LocalDOMWindow* window) {
 +  return window && window->document() &&
 +         AutoplayPolicy::ArdiaRefusesStart(*window->document());
- }
- 
++}
++
  }  // namespace
-@@ -669,6 +679,10 @@
-     UpdateAutoplayRequirement();
-   }
  
-+  if (window.document()) {
-+    AutoplayPolicy::ArdiaAddClient(*window.document(), this);
+ // Helper class that decides if the AudioPlaybackStats should be updated.
+@@ -667,6 +677,10 @@
+         &AudioContext::ResumeOnPrerenderActivation, WrapWeakPersistent(this)));
+   } else {
+     UpdateAutoplayRequirement();
 +  }
 +
-   Initialize();
++  if (window.document()) {
++    AutoplayPolicy::ArdiaAddClient(*window.document(), this);
+   }
  
-   // Compute the base latency now and cache the value since it doesn't change
+   Initialize();
 @@ -1433,7 +1447,7 @@
    }
  
@@ -773,16 +773,19 @@ taps and long presses, and an accessibility click.
      return;
    }
  
-@@ -1448,6 +1462,21 @@
-   }
- }
+@@ -1445,7 +1459,22 @@
+     SetContextState(V8AudioContextState::Enum::kRunning);
  
+     ResolvePendingResumeResolvers();
++  }
++}
++
 +void AudioContext::ArdiaSuspendForAutoplayBlock() {
 +  DCHECK_CALLED_ON_VALID_SEQUENCE(main_thread_sequence_checker_);
 +  if (ContextState() == V8AudioContextState::Enum::kClosed ||
 +      !destinationNode()) {
 +    return;
-+  }
+   }
 +  if (ContextState() == V8AudioContextState::Enum::kRunning &&
 +      GetWindow() && GetWindow()->document()) {
 +    AutoplayPolicy::ArdiaReportRefused(*GetWindow()->document());
@@ -790,11 +793,9 @@ taps and long presses, and an accessibility click.
 +  pending_initial_transition_to_running_ = false;
 +  sink_transition_flag_was_running_ = false;
 +  SuspendRendering();
-+}
-+
+ }
+ 
  AutoplayPolicy::Type AudioContext::GetAutoplayPolicy() const {
-   LocalDOMWindow* window = GetWindow();
-   DCHECK(window);
 @@ -1515,6 +1544,11 @@
      return false;
    }
@@ -807,11 +808,12 @@ taps and long presses, and an accessibility click.
    if (!user_gesture_required_) {
      return true;
    }
-@@ -2249,6 +2283,11 @@
+@@ -2249,6 +2283,12 @@
    }
  
    if (should_transition_to_running_after_interruption_) {
 +    if (ArdiaRefusesWindow(GetWindow())) {
++      AutoplayPolicy::ArdiaReportRefused(*GetWindow()->document());
 +      should_transition_to_running_after_interruption_ = false;
 +      SetContextState(V8AudioContextState::Enum::kSuspended);
 +      return;
@@ -819,7 +821,7 @@ taps and long presses, and an accessibility click.
      destinationNode()->GetAudioDestinationHandler().StartRendering();
      should_transition_to_running_after_interruption_ = false;
      SetContextState(V8AudioContextState::Enum::kRunning);
-@@ -2401,7 +2440,7 @@
+@@ -2401,7 +2441,7 @@
      if (ContextState() == V8AudioContextState::Enum::kClosed) {
        RejectPendingResumeResolversWithException(
            GetResumeErrorMessage(ResumeError::kClosed));

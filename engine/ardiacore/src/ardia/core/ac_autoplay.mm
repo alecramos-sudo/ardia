@@ -304,4 +304,11 @@ bool BlocksAutoplayEverywhere() {
   return g_block_everywhere;
 }
 
+void FlushAutoplayCount(content::WebContents* contents) {
+  if (AutoplayFollower* follower =
+          contents ? AutoplayFollower::FromWebContents(contents) : nullptr) {
+    follower->SendCount();
+  }
+}
+
 }

@@ -312,6 +312,52 @@ fn block_autoplay_everywhere_reaches_the_engine_and_a_hello_sends_no_autoplay_co
     app.begin_shutdown();
 }
 
+#[test]
+fn a_closing_tabs_last_refusal_count_is_still_counted() {
+    let sharing = sharing_on("autoplay-close");
+    let engine = Arc::new(MockBrowserEngine::started());
+    let store = Arc::new(BrowserStore::in_memory(
+        BrowserState::from_session(
+            SessionData::fresh(LoadOptions::default()),
+            1_795_000_000_000,
+        ),
+        IdGen::with_launch("autoplay-close"),
+    ));
+    let shared: Arc<dyn BrowserEngine> = engine.clone();
+    let app = AppCoordinator::new(store, shared, CoordinatorConfig::default());
+    app.set_waker(|| {});
+    app.start();
+    pump(&app);
+    let window = window_with_two_pages(&app);
+    let tab = app
+        .store()
+        .snapshot()
+        .active_tab(window.as_str())
+        .map(|t| t.id.clone())
+        .expect("an active tab");
+    let engine_tab = app.engine_tab(&tab).expect("the tab is live");
+    let taken = || ardia_telemetry::counts::take(sharing.on.as_ref());
+    let _ = taken();
+    app.dispatch_action(Action::CloseTabs {
+        tabs: vec![tab.clone()],
+        last_closes_window: false,
+    })
+    .expect("the tab closes");
+    pump(&app);
+    assert!(app.engine_tab(&tab).is_none(), "the tab is unbound");
+    engine.emit(ardia_engine::EngineEvent::AutoplayBlocked {
+        tab: engine_tab,
+        count: 4,
+    });
+    pump(&app);
+    assert_eq!(
+        field(&taken(), "autoplay_plays_blocked"),
+        4,
+        "the batch the engine flushes as the tab closes still counts"
+    );
+    app.begin_shutdown();
+}
+
 fn tab_at(app: &AppCoordinator, window: &WindowId, url: &str) -> ardia_state::TabId {
     app.store()
         .snapshot()

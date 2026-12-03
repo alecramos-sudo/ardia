@@ -338,10 +338,8 @@ impl AppCoordinator {
                     self.reroute_media(&tab);
                 }
             }
-            EngineEvent::AutoplayBlocked { tab, count } => {
-                if self.state_tab(*tab).is_some() {
-                    self.note_autoplay_blocked(autoplay_blocked_count(*count));
-                }
+            EngineEvent::AutoplayBlocked { count, .. } => {
+                self.note_autoplay_blocked(autoplay_blocked_count(*count));
             }
             EngineEvent::LoadingChanged { tab, loading } => {
                 if let Some(tab) = self.state_tab(*tab) {
