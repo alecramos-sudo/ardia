@@ -610,8 +610,6 @@ impl AppCoordinator {
                         at: now,
                     },
                 );
-            } else {
-                media.playback_intent.remove(tab);
             }
             (frame, resolved, now)
         };
@@ -1172,6 +1170,22 @@ mod playback_tests {
             sent(&engine),
             vec!["grant", "play"],
             "past 500 ms only the page's own report counts, and it said paused"
+        );
+        app.begin_shutdown();
+    }
+
+    #[test]
+    fn a_seek_between_play_and_toggle_keeps_the_pending_play() {
+        let (engine, app, tab) = playing_tab("seek-keeps-intent");
+        report(&engine, &app, &tab, "paused");
+        engine.take_calls();
+        app.run_media_action(tab.clone(), MediaAction::Toggle);
+        app.run_media_action(tab.clone(), MediaAction::SeekTo(30.0));
+        app.run_media_action(tab, MediaAction::Toggle);
+        assert_eq!(
+            sent(&engine),
+            vec!["grant", "play", "seekTo", "pause"],
+            "the seek leaves the play it followed pending, so the toggle pauses"
         );
         app.begin_shutdown();
     }
