@@ -8,6 +8,14 @@ Issue #717. Config files and themes are `docs/config.md`; page scripting over CD
 
 - While "Let the ardia command control Ardia" (`cliControl`) is on, the app listens on a Unix socket at exactly
   `<data dir>/ArdiaControl.sock` (the app's own data dir; `ARDIA_DATA_DIR` for test instances).
+- **Turned on in Ardia, not by a file.** On macOS, `cliControl` and `allowJavaScriptFromAppleEvents` come on at launch
+  only if the Keychain record of choices made in Ardia (`settingGrants` in "Ardia Connected Accounts"; a scratch data
+  dir's `Connected Accounts.json`) says so: an edit of `session.json` or `plugins.json` while Ardia was quit holds them
+  off, and the first window asks once ("Let programs control Ardia?", "Allow JavaScript from Apple Events?", Turn On or
+  Keep Off). Settings, the View menu, a plugin's Install sheet and the answer record the choice; a hidden or scratch
+  instance keeps them off without asking (`crates/ardia-app/src/guarded_settings.rs`). Scripts that seed either into a
+  scratch `session.json` also seed the grant (`scripts/lib/settingGrants.mjs`). A plugin's restore steps in
+  `plugins.json` only ever set what a plugin's defaults may set, so they can't bring either back.
 - **Safe place.** The server starts only if the data dir is a real directory (not a symlink) owned by the user, not
   writable by group or others, not on a volume that ignores ownership, and with no macOS access list that allows
   anyone but the user anything (an inherited `everyone allow read` would otherwise reach every file made in it, 0600

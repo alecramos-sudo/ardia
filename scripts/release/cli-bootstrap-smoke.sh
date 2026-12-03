@@ -62,7 +62,7 @@ launch() {
 installed_profile() {
   mkdir -p "$1/d" "$1/bin"
   printf '{"plugins":{"cli":{"enabled":true,"approved":"%s","values":{},"applied":{},"installed":true}},"version":1}\n' "$approved" >"$1/d/plugins.json"
-  (cd "$root" && node -e "import('./scripts/lib/instance.mjs').then(({ session }) => require('fs').writeFileSync(process.argv[1], JSON.stringify(session({ settings: { cliControl: true } }))))" "$1/d/session.json")
+  (cd "$root" && node -e "import('./scripts/lib/instance.mjs').then(({ session, grantSeededSettings }) => { require('fs').writeFileSync(process.argv[1] + '/session.json', JSON.stringify(session({ settings: { cliControl: true } }))); grantSeededSettings(process.argv[1], { cliControl: true }); })" "$1/d")
 }
 
 fresh="$work/fresh"

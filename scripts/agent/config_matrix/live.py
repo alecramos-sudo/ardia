@@ -135,6 +135,29 @@ def cua(tool, args, timeout=60):
         return {"raw": p.stdout[-300:], "err": p.stderr[-300:]}
 
 
+GUARDED_SETTINGS = ("cliControl", "allowJavaScriptFromAppleEvents")
+
+
+def grant_seeded_settings(data, settings):
+    granted = [key for key in GUARDED_SETTINGS if settings.get(key) is True]
+    if not granted:
+        return
+    path = os.path.join(data, "Connected Accounts.json")
+    accounts = {}
+    if os.path.exists(path):
+        with open(path) as f:
+            accounts = json.load(f)
+    grants = json.loads(accounts.get("settingGrants") or "{}")
+    for key in GUARDED_SETTINGS:
+        grants[key] = grants.get(key) is True or key in granted
+    accounts["settingGrants"] = json.dumps(grants)
+    staged = path + ".tmp"
+    with open(staged, "w") as f:
+        json.dump(accounts, f)
+    os.chmod(staged, 0o600)
+    os.replace(staged, path)
+
+
 def session(template, config, now):
     s = json.loads(json.dumps(template))
     window = s["windows"][0]
@@ -197,8 +220,10 @@ def seed(data, template_dir, config):
     path = supplied if supplied and os.path.exists(supplied) else os.path.join(HERE, "session-template.json")
     with open(path) as f:
         template = json.load(f)
+    seeded = session(template, config, now)
     with open(os.path.join(data, "session.json"), "w") as f:
-        json.dump(session(template, config, now), f)
+        json.dump(seeded, f)
+    grant_seeded_settings(data, seeded.get("settings", {}))
     with open(os.path.join(data, "onboarding.json"), "w") as f:
         json.dump({"startedAt": now, "completedAt": now, "version": 1}, f)
     with open(os.path.join(data, "telemetry.json"), "w") as f:

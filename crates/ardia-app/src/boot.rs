@@ -166,6 +166,21 @@ pub fn open_store(config: &LaunchConfig) -> anyhow::Result<(Arc<BrowserStore>, b
     ))
 }
 
+pub fn guarded_launch(
+    config: &LaunchConfig,
+    store: &BrowserStore,
+    enforced: bool,
+) -> Option<crate::guarded_settings::Launch> {
+    enforced.then(|| {
+        crate::guarded_settings::Launch::for_instance(
+            crate::guarded_settings::hold_at_launch(store),
+            &config.data_dir,
+            config.scratch,
+            config.background,
+        )
+    })
+}
+
 pub const DRAIN_STARTED: &str = "gpui_shutdown_drains_started";
 pub const DRAIN_FINISHED: &str = "gpui_shutdown_drains_finished";
 pub const SESSION_END_DRAIN_STARTED: &str = "gpui_session_end_drains_started";
@@ -713,10 +728,12 @@ pub fn hosted_coordinator(
     reserved: Vec<ardia_engine::KeyChord>,
 ) -> anyhow::Result<HostedBoot> {
     let (store, onboarding, owner_writes) = open_store(config)?;
+    let guarded = guarded_launch(config, &store, crate::guarded_settings::ENFORCED);
     let coordinator = AppCoordinator::new(
         store,
         engine.clone(),
         CoordinatorConfig {
+            guarded,
             hosts_native_windows,
             background: config.background,
             onboarding,
@@ -786,6 +803,7 @@ fn run_standalone(
     }
     crate::telemetry_events::mark_engine_started();
     let (store, onboarding, owner_writes) = open_store(&config)?;
+    let guarded = guarded_launch(&config, &store, crate::guarded_settings::ENFORCED);
     crate::telemetry::start(
         &config.data_dir,
         config.scratch,
@@ -798,6 +816,7 @@ fn run_standalone(
         store,
         engine.clone(),
         CoordinatorConfig {
+            guarded,
             hosts_native_windows: false,
             background: config.background,
             onboarding,

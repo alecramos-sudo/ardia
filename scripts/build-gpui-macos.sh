@@ -167,10 +167,6 @@ prebuilt_row() {
   row="$(git -C "$repo" show "$engine_commit:$prebuilt_table" 2>/dev/null | awk -v k="$key" '$1 == k && !found { print; found = 1 }')"
   [[ -n "$row" ]] || row="$(awk -v k="$key" '$1 == k && !found { print; found = 1 }' "$repo/$prebuilt_table" 2>/dev/null || true)"
   [[ -n "$row" ]] || row="$(git -C "$repo" show "origin/main:$prebuilt_table" 2>/dev/null | awk -v k="$key" '$1 == k && !found { print; found = 1 }')"
-  if [[ -z "$row" ]]; then
-    row="$(curl -fsL --retry 2 --max-time 30 "https://raw.githubusercontent.com/$prebuilt_repo/main/$prebuilt_table" 2>/dev/null \
-      | awk -v k="$key" '$1 == k && !found { print; found = 1 }' || true)"
-  fi
   printf '%s' "$row"
 }
 

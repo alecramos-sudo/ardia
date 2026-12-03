@@ -58,6 +58,7 @@ pub struct CoordinatorConfig {
     pub release_notes_launch: Option<ardia_state::ntp_extras::InspectedReleaseNotes>,
     pub release_notes_page: Option<String>,
     pub app_version: Option<String>,
+    pub guarded: Option<crate::guarded_settings::Launch>,
 }
 
 impl Default for CoordinatorConfig {
@@ -77,6 +78,7 @@ impl Default for CoordinatorConfig {
             release_notes_launch: None,
             release_notes_page: None,
             app_version: None,
+            guarded: None,
         }
     }
 }
@@ -397,6 +399,7 @@ pub struct AppCoordinator {
     pub(crate) icon_disk: Option<crate::favicons::DiskCache>,
     pub(crate) plugins: Mutex<Option<Arc<crate::plugins::PluginService>>>,
     pub(crate) file_arms: Arc<crate::file_arms::FileArms>,
+    pub(crate) guarded: Arc<crate::guarded_settings::GuardedSettings>,
 }
 
 impl std::fmt::Debug for AppCoordinator {
@@ -436,6 +439,7 @@ impl AppCoordinator {
         let feed = EngineFeed::attach(engine.as_ref(), store.clone(), shutting_down.clone());
         let backend = engine.backend();
         let reads_config_at_launch = config.reads_config_at_launch;
+        let guarded = crate::guarded_settings::GuardedSettings::new(config.guarded.clone());
         let release_notes_launch = config
             .release_notes_launch
             .clone()
@@ -497,9 +501,11 @@ impl AppCoordinator {
             signal: HostSignal::new(),
             plugins: Mutex::new(None),
             file_arms: Arc::default(),
+            guarded,
         });
         coordinator.bridge.lock().launch_cards = launch_cards(&coordinator.store.snapshot());
         coordinator.watch_control_writes();
+        coordinator.start_guarded_settings();
         let weak = Arc::downgrade(&coordinator);
         let subscription =
             coordinator

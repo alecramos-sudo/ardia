@@ -379,7 +379,7 @@ fn manifest_in(opened: Option<&Folder>) -> (String, Option<String>) {
 }
 
 pub const APP_VERSION: &str = crate::cli::APP_VERSION;
-const APPROVED_SETTINGS: [&str; 2] = ["omniboxProviders", "launchActions"];
+pub const APPROVED_SETTINGS: [&str; 2] = ["omniboxProviders", "launchActions"];
 
 pub fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
     use std::cmp::Ordering;
