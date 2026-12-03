@@ -562,29 +562,6 @@ pub fn site_label(origin: &str) -> String {
         .unwrap_or_else(|| origin.to_owned())
 }
 
-fn icon_bytes(icon: &str) -> Option<(Vec<u8>, &'static str)> {
-    if let Some(rest) = icon.strip_prefix("data:image/") {
-        if icon.len() > MAX_ICON_DATA_URI {
-            return None;
-        }
-        let (header, payload) = rest.split_once(',')?;
-        let subtype = header.split(';').next().unwrap_or_default();
-        let bytes = if header.to_ascii_lowercase().ends_with(";base64") {
-            use base64::Engine as _;
-            base64::engine::general_purpose::STANDARD
-                .decode(payload.trim())
-                .ok()?
-        } else {
-            percent_decode(payload)
-        };
-        return Some((
-            bytes,
-            super::notification_hub::icon_extension(&format!("image/{subtype}"), ""),
-        ));
-    }
-    None
-}
-
 pub const ICON_SIDE: u32 = 64;
 pub const MAX_FETCHED_ICON_BYTES: usize = 2 * 1024 * 1024;
 
@@ -605,6 +582,7 @@ enum IconFetch {
 }
 
 pub fn icon_png(bytes: &[u8]) -> Option<Vec<u8>> {
+    ardia_telemetry::counts::count("web_notification_icons_decoded_in_app");
     icon_png_from(ardia_ui::primitives::web_image::thumbnail(
         bytes, ICON_SIDE,
     )?)
@@ -678,43 +656,6 @@ pub fn write_icon_file(id: &str, png: &[u8]) -> Option<PathBuf> {
     Some(file)
 }
 
-fn percent_decode(text: &str) -> Vec<u8> {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut at = 0;
-    while at < bytes.len() {
-        if bytes[at] == b'%'
-            && let Some(value) = text
-                .get(at + 1..at + 3)
-                .and_then(|h| u8::from_str_radix(h, 16).ok())
-        {
-            out.push(value);
-            at += 3;
-            continue;
-        }
-        out.push(bytes[at]);
-        at += 1;
-    }
-    out
-}
-
-pub fn icon_file(id: &str, icon: &str) -> Option<PathBuf> {
-    icon_file_or_failure(id, icon).0
-}
-
-fn icon_file_or_failure(id: &str, icon: &str) -> (Option<PathBuf>, Option<&'static str>) {
-    let Some((bytes, _)) = icon_bytes(icon) else {
-        return (None, None);
-    };
-    if bytes.is_empty() || bytes.len() > super::notification_hub::MAX_ICON_BYTES {
-        return (None, None);
-    }
-    match icon_png(&bytes) {
-        Some(png) => (write_icon_file(id, &png), None),
-        None => (None, Some("undecodable")),
-    }
-}
-
 pub const WEB_NOTIFICATION_FAILED_EVENT: &str = "web_notification_failed";
 const KNOWN_ERROR_DOMAINS: [&str; 5] = [
     "UNErrorDomain",
@@ -740,17 +681,6 @@ pub fn fetched_icon_failure(icon: Option<&FetchedIcon>) -> Option<&'static str> 
             Some("too_large")
         }
         Some(FetchedIcon::Pixels(image)) if image.rgba.is_empty() => Some("empty"),
-        Some(_) => None,
-    }
-}
-
-pub fn local_icon_failure(icon: &str) -> Option<&'static str> {
-    match icon_bytes(icon) {
-        None => Some("invalid_url"),
-        Some((bytes, _)) if bytes.is_empty() => Some("empty"),
-        Some((bytes, _)) if bytes.len() > super::notification_hub::MAX_ICON_BYTES => {
-            Some("too_large")
-        }
         Some(_) => None,
     }
 }
@@ -1320,60 +1250,62 @@ impl AppCoordinator {
             self.post_web(&rich, TempIcon::new(None), sent, consent);
             return;
         };
+        if !is_remote_icon(&icon) {
+            ardia_telemetry::counts::count("web_notification_icons_refused");
+            self.post_web(
+                &rich,
+                TempIcon::new(None),
+                SentWeb {
+                    icon_failure: Some("invalid_url"),
+                    ..sent
+                },
+                consent,
+            );
+            return;
+        }
         let done = Arc::new(AtomicBool::new(false));
         let me = self.weak();
         let fetched_done = Arc::clone(&done);
         let fetched_rich = rich.clone();
         let fetched_me = me.clone();
-        let fetch =
-            if is_remote_icon(&icon) {
-                match (
-                    self.engine(),
-                    self.engine_tab(tab),
-                    self.engine_profile(&listed.profile_id),
-                ) {
-                    (Some(engine), Some(engine_tab), _) if engine.decodes_page_images() => {
-                        Some(IconFetch::InFrame(engine.download_image(
-                            engine_tab,
-                            &note.frame,
-                            &icon,
-                            false,
-                            ICON_SIDE,
-                        )))
-                    }
-                    (Some(engine), _, Some(profile)) => Some(IconFetch::ForPage(
-                        engine.fetch_icon(profile, &icon, &listed.url, ICON_SIDE),
-                    )),
-                    _ => {
-                        self.post_web(
-                            &rich,
-                            TempIcon::new(None),
-                            SentWeb {
-                                icon_failure: Some("download_failed"),
-                                ..sent
-                            },
-                            consent,
-                        );
-                        return;
-                    }
-                }
-            } else {
-                None
-            };
+        let fetch = match (
+            self.engine(),
+            self.engine_tab(tab),
+            self.engine_profile(&listed.profile_id),
+        ) {
+            (Some(engine), Some(engine_tab), _) if engine.decodes_page_images() => {
+                IconFetch::InFrame(engine.download_image(
+                    engine_tab,
+                    &note.frame,
+                    &icon,
+                    false,
+                    ICON_SIDE,
+                ))
+            }
+            (Some(engine), _, Some(profile)) => {
+                IconFetch::ForPage(engine.fetch_icon(profile, &icon, &listed.url, ICON_SIDE))
+            }
+            _ => {
+                self.post_web(
+                    &rich,
+                    TempIcon::new(None),
+                    SentWeb {
+                        icon_failure: Some("download_failed"),
+                        ..sent
+                    },
+                    consent,
+                );
+                return;
+            }
+        };
         let (bytes_sent, bytes_arrived) = std::sync::mpsc::channel::<Option<FetchedIcon>>();
-        if let Some(fetch) = fetch {
-            self.spawn(async move {
-                let icon = match fetch {
-                    IconFetch::InFrame(reply) => {
-                        reply.await.ok().flatten().map(FetchedIcon::Pixels)
-                    }
-                    IconFetch::ForPage(reply) => reply.await.ok().flatten(),
-                };
-                let _ = bytes_sent.send(icon);
-            });
-        } else {
-            drop(bytes_sent);
-        }
+        self.spawn(async move {
+            let icon = match fetch {
+                IconFetch::InFrame(reply) => reply.await.ok().flatten().map(FetchedIcon::Pixels),
+                IconFetch::ForPage(reply) => reply.await.ok().flatten(),
+            };
+            let _ = bytes_sent.send(icon);
+        });
         let carried = crate::counted::carried();
         let fetched_sent = sent.clone();
         let fetched_consent = consent.clone();
@@ -1381,7 +1313,7 @@ impl AppCoordinator {
             .name("ardia-notification-icon".into())
             .spawn(move || {
                 let _counting = carried.enter();
-                let (file, failure) = if is_remote_icon(&icon) {
+                let (file, failure) = {
                     let icon = bytes_arrived.recv_timeout(ICON_TIMEOUT).ok().flatten();
                     let failure = fetched_icon_failure(icon.as_ref());
                     let png = if failure.is_none() {
@@ -1394,9 +1326,6 @@ impl AppCoordinator {
                         png.and_then(|png| write_icon_file(&fetched_rich.id, &png)),
                         failure,
                     )
-                } else {
-                    let (file, undecodable) = icon_file_or_failure(&fetched_rich.id, &icon);
-                    (file, local_icon_failure(&icon).or(undecodable))
                 };
                 let file = TempIcon::new(file);
                 if fetched_done.swap(true, Ordering::AcqRel) {
@@ -2042,6 +1971,118 @@ mod tests {
     }
 
     #[test]
+    fn a_page_icon_is_decoded_out_of_process_or_refused_never_in_the_app() {
+        let _started = crate::telemetry::test_client::start(true);
+        let engine = Arc::new(ardia_engine::MockBrowserEngine::started());
+        let store = Arc::new(ardia_state::BrowserStore::in_memory(
+            ardia_state::BrowserState::from_session(
+                ardia_state::persistence::session::SessionData::fresh(
+                    ardia_state::persistence::session::LoadOptions::default(),
+                ),
+                1_795_000_000_000,
+            ),
+            ardia_state::ids::IdGen::with_launch("notes-icon-routes"),
+        ));
+        let shared: Arc<dyn ardia_engine::BrowserEngine> = engine.clone();
+        let app = AppCoordinator::new(
+            store,
+            shared,
+            crate::CoordinatorConfig {
+                background: true,
+                ..crate::CoordinatorConfig::default()
+            },
+        );
+        app.start();
+        app.pump();
+        let window = app
+            .dispatch_action(Action::OpenWindow {
+                kind: WindowKind::Main,
+                profile: None,
+                url: Some("https://notes.example/".into()),
+                frame: None,
+            })
+            .unwrap()
+            .window
+            .unwrap();
+        app.pump();
+        let tab = app
+            .store()
+            .snapshot()
+            .active_tab(window.as_str())
+            .unwrap()
+            .id
+            .clone();
+        let live = app.engine_tab(&tab).unwrap();
+        let _ = taken("web_notification_icons_decoded_in_app");
+        let _ = taken("web_notification_icons_refused");
+        let inline = "data:image/png;base64,iVBORw0KGgo=";
+        engine.set_page_image(
+            inline,
+            ardia_engine::PageImage {
+                width: 2,
+                height: 2,
+                rgba: vec![120; 16],
+            },
+        );
+        for (n, icon) in [
+            "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg'/>",
+            inline,
+            "https://notes.example/icon.png",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            app.show_web_notification(
+                &tab,
+                WebNote {
+                    wire: format!("route-{n}"),
+                    frame: String::new(),
+                    title: "Hi".into(),
+                    body: String::new(),
+                    icon: Some(icon.into()),
+                    tag: String::new(),
+                    silent: true,
+                    origin: "https://notes.example".into(),
+                },
+            );
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline && engine.image_downloads().len() < 2 {
+            app.pump();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        for _ in 0..25 {
+            app.pump();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            taken("web_notification_icons_refused"),
+            1,
+            "the SVG is refused"
+        );
+        assert_eq!(
+            engine.image_downloads(),
+            vec![
+                (live, String::new(), inline.to_owned(), false),
+                (
+                    live,
+                    String::new(),
+                    "https://notes.example/icon.png".to_owned(),
+                    false
+                ),
+            ],
+            "only the accepted icons go to the page's frame"
+        );
+        assert!(engine.icon_fetches().is_empty());
+        assert_eq!(
+            taken("web_notification_icons_decoded_in_app"),
+            0,
+            "the app's own decoder never sees page bytes"
+        );
+        app.begin_shutdown();
+    }
+
+    #[test]
     fn every_web_notification_a_page_hands_over_is_counted_once() {
         let _started = crate::telemetry::test_client::start(true);
         let (app, tab) = notes_app("notes-from-shim");
@@ -2102,7 +2143,6 @@ mod tests {
         });
         assert_eq!(fetched_icon_failure(Some(&pixels)), None);
         assert!(fetched_icon_png(&pixels).is_some());
-        assert_eq!(local_icon_failure("nonsense"), Some("invalid_url"));
     }
 
     #[test]
@@ -2236,43 +2276,6 @@ mod tests {
             );
         }
         assert_eq!(book.ask(&tab, "over", "https://a.com", "p"), Asking::Full);
-    }
-
-    #[test]
-    fn data_uri_icons_become_files() {
-        use base64::Engine as _;
-        let wide = png_of(200, 100);
-        let uri = format!(
-            "data:image/png;base64,{}",
-            base64::engine::general_purpose::STANDARD.encode(&wide)
-        );
-        let id = format!("web:work|https://a.com#t{}", std::process::id());
-        let file = icon_file(&id, &uri).unwrap();
-        let name = file.file_name().unwrap().to_string_lossy().into_owned();
-        assert!(name.ends_with(".png"));
-        assert!(
-            !name.contains("a-com") && !name.contains("work"),
-            "the icon's file name doesn't spell out the site or profile: {name}"
-        );
-        let slashed = icon_file("web:a/b", &uri).unwrap();
-        let dashed = icon_file("web:a-b", &uri).unwrap();
-        let _ = std::fs::remove_file(&slashed);
-        let _ = std::fs::remove_file(&dashed);
-        assert_ne!(
-            slashed, dashed,
-            "two notifications never share an icon file"
-        );
-        let made = image::load_from_memory(&std::fs::read(&file).unwrap()).unwrap();
-        assert_eq!((made.width(), made.height()), (ICON_SIDE, ICON_SIDE));
-        let _ = std::fs::remove_file(file);
-        assert!(icon_file("web:z", "data:image/png;base64,iVBORw0KGgo=").is_none());
-        assert_eq!(
-            icon_file_or_failure("web:y", "data:image/png;base64,iVBORw0KGgo="),
-            (None, Some("undecodable")),
-            "an inline icon that doesn't decode says so once"
-        );
-        assert!(icon_file("web:y", "javascript:alert(1)").is_none());
-        assert_eq!(percent_decode("a%20b"), b"a b");
     }
 
     fn posted_rich(mac: &str, engine: &str, post: u64, icon: Option<PathBuf>) -> RichNotification {
