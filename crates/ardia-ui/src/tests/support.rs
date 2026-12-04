@@ -204,6 +204,9 @@ impl Browser {
 
     pub fn present(&self, cx: &mut TestAppContext) {
         self.redraw(cx);
+        cx.executor()
+            .advance_clock(crate::primitives::tokens::duration::BASE);
+        self.redraw(cx);
         cx.simulate_display_frame(self.handle.into());
         cx.run_until_parked();
     }

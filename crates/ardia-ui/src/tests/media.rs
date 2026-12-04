@@ -527,6 +527,220 @@ fn enter_never_approves_a_request_before_its_frame_is_presented(cx: &mut TestApp
 }
 
 #[gpui::test]
+fn enter_waits_for_drawable_presentation_after_frame_submission(cx: &mut TestAppContext) {
+    let sharing = crate::tests::sharing::on("share-deferred-drawable");
+    let browser = Browser::open(cx);
+    cx.set_defers_frame_display(browser.handle.into(), true);
+    let tab = browser.active();
+    browser.act(
+        cx,
+        Action::UpdatePage {
+            tab: tab.clone(),
+            update: ardia_state::PageUpdate {
+                url: Some("https://example.com/docs/start".into()),
+                ..Default::default()
+            },
+        },
+    );
+    browser.host.set_display_request(&tab, display_request());
+    browser.redraw(cx);
+    cx.simulate_display_frame(browser.handle.into());
+    cx.run_until_parked();
+    assert!(
+        cx.simulate_drawable_presented(browser.handle.into())
+            .is_some()
+    );
+    cx.run_until_parked();
+    browser.keys(cx, "enter");
+    assert!(
+        !answered(&browser, "req-1"),
+        "a zero-opacity first animation frame never approves req-1 even after presentation"
+    );
+
+    cx.executor()
+        .advance_clock(crate::primitives::tokens::duration::BASE);
+    browser.redraw(cx);
+    cx.simulate_display_frame(browser.handle.into());
+    cx.run_until_parked();
+    browser.keys(cx, "enter");
+    assert!(
+        !answered(&browser, "req-1"),
+        "submitting a visible frame without drawable presentation never approves req-1"
+    );
+    assert!(
+        cx.simulate_drawable_presented(browser.handle.into())
+            .is_some()
+    );
+    cx.run_until_parked();
+    let _ = sharing.taken("shares_picked_tab");
+
+    browser
+        .host
+        .set_display_request(&tab, display_request_as("req-2"));
+    browser.redraw(cx);
+    cx.executor()
+        .advance_clock(crate::primitives::tokens::duration::BASE);
+    browser.redraw(cx);
+    cx.simulate_display_frame(browser.handle.into());
+    cx.run_until_parked();
+    browser.keys(cx, "enter");
+    browser.click(cx, "share-confirm");
+    browser.click(cx, "share-cancel");
+    assert!(
+        answered(&browser, "req-1"),
+        "Enter still targets the picker currently on display"
+    );
+    assert!(
+        !answered(&browser, "req-2"),
+        "req-2 is untouched while its drawable has only been submitted, not displayed"
+    );
+    assert_eq!(sharing.taken("shares_picked_tab"), 0);
+
+    assert!(
+        cx.simulate_drawable_presented(browser.handle.into())
+            .is_some()
+    );
+    cx.run_until_parked();
+    browser.keys(cx, "enter");
+    assert!(answered(&browser, "req-2"));
+    assert_eq!(sharing.taken("shares_picked_tab"), 1);
+}
+
+#[gpui::test]
+fn closing_a_selected_window_never_lets_enter_confirm_or_double_click_share_another_window(
+    cx: &mut TestAppContext,
+) {
+    let sharing = crate::tests::sharing::on("share-window-disappeared");
+    let browser = Browser::open(cx);
+    let tab = browser.active();
+    let window_source = |id: &str, name: &str| crate::media::share::DisplaySource {
+        id: id.into(),
+        kind: crate::media::share::SourceKind::Window,
+        name: name.into(),
+        app: "Notes".into(),
+        pid: None,
+        width: 800.0,
+        height: 600.0,
+    };
+    browser.host.set_screen_recording_allowed(true);
+    browser.host.set_display_sources(vec![
+        window_source("window:A", "Window A"),
+        window_source("window:B", "Window B"),
+    ]);
+    browser.host.set_display_request(
+        &tab,
+        crate::media::share::DisplayRequest {
+            id: "req-win".into(),
+            origin: "https://meet.example".into(),
+            frame_origin: "https://meet.example".into(),
+            audio: Some(crate::media::share::AudioOffer {
+                tab: true,
+                screen: false,
+                window: Some("application".into()),
+            }),
+            controller: false,
+        },
+    );
+    browser.present(cx);
+    assert!(super::a11y_scenes_browser::press(
+        cx,
+        browser.handle.into(),
+        gpui::accesskit::Role::Button,
+        "Windows"
+    ));
+    browser.present(cx);
+    browser.click(cx, "share-card:window:A");
+    browser.present(cx);
+    let _ = sharing.taken("shares_picked_window");
+
+    browser
+        .host
+        .set_display_sources(vec![window_source("window:B", "Window B")]);
+    browser.redraw(cx);
+    browser.keys(cx, "enter");
+    browser.click(cx, "share-confirm");
+    let shifted = browser
+        .bounds(cx, "share-card:window:B")
+        .expect("window B shifted into slot 0 before presentation");
+    {
+        let mut visual = gpui::VisualTestContext::from_window(browser.handle.into(), cx);
+        visual.simulate_mouse_down(
+            shifted.center(),
+            gpui::MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        visual.simulate_mouse_up(
+            shifted.center(),
+            gpui::MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        visual.simulate_mouse_down(
+            shifted.center(),
+            gpui::MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        visual.simulate_mouse_up(
+            shifted.center(),
+            gpui::MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        visual.run_until_parked();
+    }
+    assert!(
+        !answered(&browser, "req-win"),
+        "closing window A must decline instead of sharing window B before presentation"
+    );
+    assert_eq!(sharing.taken("shares_picked_window"), 0);
+
+    browser.present(cx);
+    browser.keys(cx, "enter");
+    assert!(
+        !answered(&browser, "req-win"),
+        "window B is not silently selected after window A closes"
+    );
+
+    browser.click(cx, "share-card:window:B");
+    browser.present(cx);
+    browser.keys(cx, "enter");
+    assert!(browser.host.calls().contains(&HostCall::AnswerDisplay {
+        tab,
+        request: "req-win".into(),
+        source: Some("window:B".into()),
+        audio: false,
+    }));
+    assert_eq!(sharing.taken("shares_picked_window"), 1);
+}
+
+#[gpui::test]
+fn enter_uses_the_audio_choice_from_the_displayed_frame(cx: &mut TestAppContext) {
+    let browser = Browser::open(cx);
+    let tab = browser.active();
+    browser.act(
+        cx,
+        Action::UpdatePage {
+            tab: tab.clone(),
+            update: ardia_state::PageUpdate {
+                url: Some("https://example.com/docs/start".into()),
+                ..Default::default()
+            },
+        },
+    );
+    browser.host.set_display_request(&tab, display_request());
+    browser.present(cx);
+    browser.click(cx, "share-audio");
+    browser.present(cx);
+    browser.click(cx, "share-audio");
+    browser.redraw(cx);
+    browser.keys(cx, "enter");
+    assert!(browser.host.calls().contains(&HostCall::ShareTabWith {
+        tab: tab.clone(),
+        request: "req-1".into(),
+        shared: tab,
+        audio: false,
+    }));
+}
+
+#[gpui::test]
 fn enter_does_nothing_for_a_first_request_not_yet_presented(cx: &mut TestAppContext) {
     let browser = Browser::open(cx);
     let tab = browser.active();

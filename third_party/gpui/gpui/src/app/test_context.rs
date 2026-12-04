@@ -700,6 +700,21 @@ impl TestAppContext {
             });
     }
 
+    #[allow(missing_docs)]
+    pub fn set_defers_frame_display(&self, window: AnyWindowHandle, defers: bool) {
+        self.test_window(window).set_defers_frame_display(defers);
+    }
+
+    #[allow(missing_docs)]
+    pub fn simulate_drawable_presented(&self, window: AnyWindowHandle) -> Option<u64> {
+        self.test_window(window).simulate_drawable_presented()
+    }
+
+    #[allow(missing_docs)]
+    pub fn simulate_drawable_dropped(&self, window: AnyWindowHandle) -> Option<u64> {
+        self.test_window(window).simulate_drawable_dropped()
+    }
+
     /// Returns the native view that mouse input at `position` in `window` reaches, if any.
     pub fn hit_test_native_view(
         &self,

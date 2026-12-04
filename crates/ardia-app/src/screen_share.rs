@@ -123,6 +123,14 @@ impl AppCoordinator {
                     self.call_frame(&tab, frame_id, "displayMedia", payload.to_string());
                 }
             }
+            EngineEvent::DisplayMediaGone { tab, frame_id, id } => {
+                if let Some(tab) = self.state_tab(*tab) {
+                    self.drop_expired_page_request(&tab, frame_id, *id);
+                }
+            }
+            EngineEvent::DisplayMediaResync => {
+                self.resync_page_requests();
+            }
             EngineEvent::DocumentCommitted { tab }
             | EngineEvent::RendererGone { tab, .. }
             | EngineEvent::TabWillClose { tab } => {
@@ -248,20 +256,42 @@ impl AppCoordinator {
                 let Some(page_id) = ardia_engine::display_media_request_id(&data) else {
                     return;
                 };
-                let dropped = {
-                    let mut bridge = self.bridge.lock();
-                    bridge.share.requests.get(tab).is_some_and(|pending| {
-                        pending.webkit.is_none()
-                            && pending.frame == message.frame_id
-                            && pending.page_id == page_id
-                    }) && bridge.share.requests.remove(tab).is_some()
-                };
-                if dropped {
-                    ardia_telemetry::counts::count(REQUESTS_DROPPED_WITH_PAGE);
-                    self.signal.emit(HostTopics::PAGE);
-                }
+                self.drop_expired_page_request(tab, &message.frame_id, page_id);
             }
             _ => {}
+        }
+    }
+
+    fn drop_expired_page_request(&self, tab: &TabId, frame: &str, page_id: u32) {
+        let dropped = {
+            let mut bridge = self.bridge.lock();
+            bridge.share.requests.get(tab).is_some_and(|pending| {
+                pending.webkit.is_none() && pending.frame == frame && pending.page_id == page_id
+            }) && bridge.share.requests.remove(tab).is_some()
+        };
+        if dropped {
+            ardia_telemetry::counts::count(REQUESTS_DROPPED_WITH_PAGE);
+            self.signal.emit(HostTopics::PAGE);
+        }
+    }
+
+    fn resync_page_requests(&self) {
+        let pending: Vec<(TabId, String, u32)> = self
+            .bridge
+            .lock()
+            .share
+            .requests
+            .iter()
+            .filter(|(_, request)| request.webkit.is_none())
+            .map(|(tab, request)| (tab.clone(), request.frame.clone(), request.page_id))
+            .collect();
+        for (tab, frame, page_id) in pending {
+            self.call_frame(
+                &tab,
+                &frame,
+                "displayMediaAck",
+                json!({ "id": page_id }).to_string(),
+            );
         }
     }
 
@@ -1017,6 +1047,39 @@ mod tests {
         assert!(
             lab.app.display_request_for(&tab).is_none(),
             "a matching gone reply closes the expired picker"
+        );
+    }
+
+    #[test]
+    fn dropped_gone_and_resync_events_close_or_recheck_open_pickers() {
+        let lab = crate::race_lab::Lab::new(crate::race_lab::LabOptions::default());
+        let page = "https://meet.example";
+        let tab = lab.open(&format!("{page}/room"));
+        lab.settle();
+        let live = lab.app.engine_tab(&tab).expect("a Chromium page");
+        request_screen_as(&lab, &tab, page, 5);
+        lab.settle();
+        lab.engine.emit(EngineEvent::DisplayMediaResync);
+        lab.settle();
+        let acks: Vec<Value> = lab
+            .engine
+            .page_calls(live)
+            .into_iter()
+            .filter(|(kind, _, _)| kind == "displayMediaAck")
+            .map(|(_, _, body)| serde_json::from_str(&body).unwrap())
+            .collect();
+        assert_eq!(acks, vec![json!({ "id": 5 }), json!({ "id": 5 })]);
+        assert!(lab.app.display_request_for(&tab).is_some());
+
+        lab.engine.emit(EngineEvent::DisplayMediaGone {
+            tab: live,
+            frame_id: "frame".into(),
+            id: 5,
+        });
+        lab.settle();
+        assert!(
+            lab.app.display_request_for(&tab).is_none(),
+            "a recovered gone event closes the expired picker"
         );
     }
 

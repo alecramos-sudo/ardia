@@ -333,6 +333,8 @@ struct Recorded {
     downloads: Option<crate::host::DownloadSettings>,
     live_pointer: Option<gpui::Point<gpui::Pixels>>,
     client_sites: Arc<Vec<ardia_state::client_sites::ClientSiteGroup>>,
+    display_sources: Vec<crate::media::share::DisplaySource>,
+    screen_recording_allowed: bool,
     #[cfg(test)]
     scrolled_down: std::collections::HashSet<TabId>,
 }
@@ -515,6 +517,16 @@ impl MockUiHost {
 
     pub fn set_display_request(&self, tab: &TabId, request: crate::media::share::DisplayRequest) {
         self.display.lock().insert(tab.clone(), request);
+        self.signal.emit(crate::host_data::HostTopics::PAGE);
+    }
+
+    pub fn set_display_sources(&self, sources: Vec<crate::media::share::DisplaySource>) {
+        self.recorded.lock().display_sources = sources;
+        self.signal.emit(crate::host_data::HostTopics::PAGE);
+    }
+
+    pub fn set_screen_recording_allowed(&self, allowed: bool) {
+        self.recorded.lock().screen_recording_allowed = allowed;
         self.signal.emit(crate::host_data::HostTopics::PAGE);
     }
 
@@ -1159,6 +1171,14 @@ impl UiHost for MockUiHost {
             audio,
         });
         taken
+    }
+
+    fn display_sources(&self) -> Vec<crate::media::share::DisplaySource> {
+        self.recorded.lock().display_sources.clone()
+    }
+
+    fn screen_recording_allowed(&self) -> bool {
+        self.recorded.lock().screen_recording_allowed
     }
 
     fn share_bar(&self, tab_id: &TabId) -> Option<(TabId, crate::media::share::TabShare)> {

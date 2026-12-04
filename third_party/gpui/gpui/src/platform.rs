@@ -1600,6 +1600,17 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     /// input latency never invoke it.
     fn on_input_latency(&self, _callback: Option<Box<dyn FnMut(InputLatencySample)>>) {}
 
+    #[allow(missing_docs)]
+    fn defers_frame_display(&self) -> bool {
+        false
+    }
+
+    #[allow(missing_docs)]
+    fn note_presenting_frame(&self, _frame_id: u64) {}
+
+    #[allow(missing_docs)]
+    fn on_frame_displayed(&self, _callback: Option<Box<dyn FnMut(u64)>>) {}
+
     /// Registers a callback invoked whenever [`Self::insets`] change.
     ///
     /// Contract: fires continuously during animated transitions (Android

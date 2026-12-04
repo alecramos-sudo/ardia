@@ -14,6 +14,7 @@ use parking_lot::Mutex;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use std::{
     cell::Cell,
+    collections::VecDeque,
     path::PathBuf,
     rc::{Rc, Weak},
     sync::{self, Arc},
@@ -56,6 +57,10 @@ pub(crate) struct TestWindowState {
     appearance_change_callback: Option<Box<dyn FnMut()>>,
     request_frame_callback: Option<Box<dyn FnMut(RequestFrameOptions)>>,
     input_latency_callback: Option<Box<dyn FnMut(crate::InputLatencySample)>>,
+    defers_frame_display: bool,
+    noted_presenting_frame: Option<u64>,
+    submitted_display_frames: VecDeque<u64>,
+    frame_displayed_callback: Option<Box<dyn FnMut(u64)>>,
     frame_wake_count: Rc<Cell<usize>>,
     commit_draw_requests: usize,
     presents: usize,
@@ -158,6 +163,10 @@ impl TestWindow {
             key_down_before_native_view_callback: None,
             request_frame_callback: None,
             input_latency_callback: None,
+            defers_frame_display: false,
+            noted_presenting_frame: None,
+            submitted_display_frames: VecDeque::new(),
+            frame_displayed_callback: None,
             frame_wake_count: Rc::new(Cell::new(0)),
             commit_draw_requests: 0,
             presents: 0,
@@ -453,6 +462,41 @@ impl TestWindow {
         self.0.lock().skips_draws = skips;
     }
 
+    #[allow(missing_docs)]
+    pub fn set_defers_frame_display(&self, defers: bool) {
+        let mut lock = self.0.lock();
+        lock.defers_frame_display = defers;
+        if !defers {
+            lock.noted_presenting_frame = None;
+            lock.submitted_display_frames.clear();
+        }
+    }
+
+    #[allow(missing_docs)]
+    pub fn simulate_drawable_presented(&self) -> Option<u64> {
+        let (frame_id, mut callback) = {
+            let mut lock = self.0.lock();
+            let frame_id = lock.submitted_display_frames.pop_front()?;
+            let callback = lock.frame_displayed_callback.take();
+            (frame_id, callback)
+        };
+        if let Some(callback) = callback.as_mut() {
+            callback(frame_id);
+        }
+        if let Some(callback) = callback {
+            let mut lock = self.0.lock();
+            if lock.frame_displayed_callback.is_none() {
+                lock.frame_displayed_callback = Some(callback);
+            }
+        }
+        Some(frame_id)
+    }
+
+    #[allow(missing_docs)]
+    pub fn simulate_drawable_dropped(&self) -> Option<u64> {
+        self.0.lock().submitted_display_frames.pop_front()
+    }
+
     pub fn set_awaits_skipped_frames(&self, awaits: bool) {
         self.0.lock().awaits_skipped_frames = awaits;
     }
@@ -732,6 +776,18 @@ impl PlatformWindow for TestWindow {
         self.0.lock().input_latency_callback = callback;
     }
 
+    fn defers_frame_display(&self) -> bool {
+        self.0.lock().defers_frame_display
+    }
+
+    fn note_presenting_frame(&self, frame_id: u64) {
+        self.0.lock().noted_presenting_frame = Some(frame_id);
+    }
+
+    fn on_frame_displayed(&self, callback: Option<Box<dyn FnMut(u64)>>) {
+        self.0.lock().frame_displayed_callback = callback;
+    }
+
     fn schedule_frame(&self) {
         let mut state = self.0.lock();
         if !state.frame_callback_pending {
@@ -831,9 +887,13 @@ impl PlatformWindow for TestWindow {
     fn draw(&self, scene: &Scene) -> bool {
         let scale_factor = self.scale_factor();
         let mut state = self.0.lock();
+        let noted_frame = state.noted_presenting_frame.take();
         state.skipped_awaited_frame = state.skips_draws && state.awaits_skipped_frames;
         if state.skips_draws {
             return false;
+        }
+        if let Some(frame_id) = noted_frame {
+            state.submitted_display_frames.push_back(frame_id);
         }
         state.presents += 1;
         state.frame_callback_pending = true;

@@ -480,6 +480,8 @@ impl Drop for ElementArenaScope {
 
 type FramePresentedObserver = Box<dyn FnMut(&WindowFrameTiming, &mut Window, &mut App) -> bool>;
 
+type FrameDisplayedObserver = Box<dyn FnMut(u64, &mut Window, &mut App) -> bool>;
+
 type InputLatencyObserver = Box<dyn FnMut(&InputLatencySample, &mut Window, &mut App) -> bool>;
 
 #[derive(Clone, Copy)]
@@ -1664,6 +1666,10 @@ pub struct Window {
     pub(crate) visibility_observers:
         SingleSubscriberSet<Box<dyn FnMut(WindowVisibility, &mut Window, &mut App) -> bool>>,
     frame_presented_observers: SingleSubscriberSet<FramePresentedObserver>,
+    frame_displayed_observers: SingleSubscriberSet<FrameDisplayedObserver>,
+    frame_displayed_wired: Cell<bool>,
+    drawn_frame_id: u64,
+    last_displayed_frame_id: u64,
     input_latency_observers: SingleSubscriberSet<InputLatencyObserver>,
     input_latency_wired: Cell<bool>,
     draw_phases: Option<(Instant, DrawPhases)>,
@@ -2524,6 +2530,9 @@ impl Window {
                                         request_frame_options.target_presented_at,
                                         cx,
                                     );
+                                    if !window.platform_window.defers_frame_display() {
+                                        window.report_displayed_frame(window.drawn_frame_id, cx);
+                                    }
                                 }
                             })
                             .with_context(|| {
@@ -2543,6 +2552,9 @@ impl Window {
                                     request_frame_options.target_presented_at,
                                     cx,
                                 );
+                                if !window.platform_window.defers_frame_display() {
+                                    window.report_displayed_frame(window.drawn_frame_id, cx);
+                                }
                             }
                         })
                         .with_context(|| {
@@ -2957,6 +2969,10 @@ impl Window {
             visibility,
             visibility_observers: SingleSubscriberSet::new(),
             frame_presented_observers: SingleSubscriberSet::new(),
+            frame_displayed_observers: SingleSubscriberSet::new(),
+            frame_displayed_wired: Cell::new(false),
+            drawn_frame_id: 0,
+            last_displayed_frame_id: 0,
             input_latency_observers: SingleSubscriberSet::new(),
             input_latency_wired: Cell::new(false),
             draw_phases: None,
@@ -3174,6 +3190,49 @@ impl Window {
                 callback(timing, window, cx);
                 true
             }))
+    }
+
+    #[allow(missing_docs)]
+    pub fn drawn_frame_id(&self) -> u64 {
+        self.drawn_frame_id
+    }
+
+    #[allow(missing_docs)]
+    pub fn on_frame_displayed(
+        &self,
+        cx: &App,
+        mut callback: impl FnMut(u64, &mut Window, &mut App) + 'static,
+    ) -> Subscription {
+        let subscription =
+            self.frame_displayed_observers
+                .insert(Box::new(move |frame_id, window, cx| {
+                    callback(frame_id, window, cx);
+                    true
+                }));
+        if !self.frame_displayed_wired.replace(true) {
+            let mut cx = self.to_async(cx);
+            self.platform_window
+                .on_frame_displayed(Some(Box::new(move |frame_id| {
+                    cx.update(|window, cx| {
+                        window.report_displayed_frame(frame_id, cx);
+                    })
+                    .ok();
+                })));
+        }
+        subscription
+    }
+
+    fn report_displayed_frame(&mut self, frame_id: u64, cx: &mut App) {
+        if frame_id == 0 || frame_id <= self.last_displayed_frame_id {
+            return;
+        }
+        self.last_displayed_frame_id = frame_id;
+        if self.frame_displayed_observers.is_empty() {
+            return;
+        }
+        self.frame_displayed_observers
+            .clone()
+            .retain(|callback| callback(frame_id, self, cx));
     }
 
     /// Registers a callback invoked on the main thread with each input's
@@ -4523,6 +4582,7 @@ impl Window {
     /// the contents of the new [`Scene`], use [`Self::present`].
     #[profiling::function]
     pub fn draw(&mut self, cx: &mut App) -> ArenaClearNeeded {
+        self.drawn_frame_id = self.drawn_frame_id.wrapping_add(1).max(1);
         let draw_start = self.measures_frames().then(Instant::now);
         self.draw_phases = None;
         // Drain every draw in profiler builds so a previous frame's
@@ -4734,6 +4794,11 @@ impl Window {
         let _foreground_turn = profiler::journal::foreground_turn();
         #[cfg(feature = "profiler")]
         let present_start = Instant::now();
+        if !self.frame_displayed_observers.is_empty() && self.platform_window.defers_frame_display()
+        {
+            self.platform_window
+                .note_presenting_frame(self.drawn_frame_id);
+        }
         let submitted = self.platform_window.draw(&self.rendered_frame.scene);
         #[cfg(feature = "profiler")]
         self.window_profiler.record_present(
@@ -4758,6 +4823,11 @@ impl Window {
         if !self.needs_present.get() {
             return;
         }
+        if !self.frame_displayed_observers.is_empty() && self.platform_window.defers_frame_display()
+        {
+            self.platform_window
+                .note_presenting_frame(self.drawn_frame_id);
+        }
         if !self
             .platform_window
             .draw_first_frame(&self.rendered_frame.scene)
@@ -4766,8 +4836,13 @@ impl Window {
         }
         self.needs_present.set(false);
         let submitted_at = Instant::now();
+        let displayed_frame =
+            (!self.platform_window.defers_frame_display()).then_some(self.drawn_frame_id);
         self.defer(cx, move |window, cx| {
             window.report_frame_submitted_at(None, submitted_at, cx);
+            if let Some(frame_id) = displayed_frame {
+                window.report_displayed_frame(frame_id, cx);
+            }
         });
     }
 
@@ -10604,6 +10679,70 @@ mod tests {
         drop(subscriptions);
         assert!(platform_window.simulate_input_latency(sample));
         assert_eq!(samples.borrow().len(), 2);
+    }
+
+    #[gpui::test]
+    fn test_frame_displayed_waits_for_drawable_presentation_when_deferred(cx: &mut TestAppContext) {
+        cx.app.borrow_mut().mode = crate::app::GpuiMode::Production;
+        let window = cx.add_window(|_, _| EmptyView);
+        let platform_window = cx.test_window(window.into());
+        platform_window.simulate_active_status_change(true);
+        platform_window.set_defers_frame_display(true);
+
+        let submitted = Rc::new(RefCell::new(0usize));
+        let displayed = Rc::new(RefCell::new(Vec::new()));
+        let _subscriptions = window
+            .update(cx, |_, window, cx| {
+                let submitted = submitted.clone();
+                let displayed = displayed.clone();
+                (
+                    window.on_frame_presented(move |_, _, _| *submitted.borrow_mut() += 1),
+                    window.on_frame_displayed(cx, move |frame_id, _, _| {
+                        displayed.borrow_mut().push(frame_id);
+                    }),
+                )
+            })
+            .expect("window");
+
+        let presenting = RequestFrameOptions {
+            require_presentation: true,
+            ..Default::default()
+        };
+        window
+            .update(cx, |_, window, _| window.refresh())
+            .expect("window");
+        platform_window.set_skips_draws(true);
+        platform_window.simulate_frame_request(presenting);
+        assert_eq!(*submitted.borrow(), 0);
+        assert_eq!(platform_window.simulate_drawable_presented(), None);
+
+        platform_window.set_skips_draws(false);
+        window
+            .update(cx, |_, window, _| window.refresh())
+            .expect("window");
+        platform_window.simulate_frame_request(presenting);
+        let first = window
+            .update(cx, |_, window, _| window.drawn_frame_id())
+            .expect("window");
+        assert_eq!(*submitted.borrow(), 1);
+        assert!(displayed.borrow().is_empty());
+
+        window
+            .update(cx, |_, window, _| window.refresh())
+            .expect("window");
+        platform_window.simulate_frame_request(presenting);
+        let second = window
+            .update(cx, |_, window, _| window.drawn_frame_id())
+            .expect("window");
+        assert!(second > first);
+        assert_eq!(*submitted.borrow(), 2);
+        assert!(displayed.borrow().is_empty());
+
+        assert_eq!(platform_window.simulate_drawable_dropped(), Some(first));
+        assert!(displayed.borrow().is_empty());
+        assert_eq!(platform_window.simulate_drawable_presented(), Some(second));
+        assert_eq!(*displayed.borrow(), vec![second]);
+        assert_eq!(platform_window.simulate_drawable_presented(), None);
     }
 
     #[cfg(feature = "profiler")]

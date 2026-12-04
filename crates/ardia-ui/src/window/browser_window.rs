@@ -208,9 +208,11 @@ impl BrowserWindowView {
         cx: &mut Context<Self>,
     ) -> Self {
         crate::sidebar::tab_strip::forget_window(&window_id);
-        let presented = window_id.as_str().to_owned();
+        let displayed = window_id.as_str().to_owned();
         window
-            .on_frame_presented(move |_, _, _| crate::media::share::frame_presented(&presented))
+            .on_frame_displayed(cx, move |frame_id, _, _| {
+                crate::media::share::frame_displayed(&displayed, frame_id)
+            })
             .detach();
         crate::sidebar::strip_drag::note_window_visibility(&window_id, window.is_visible());
         let (applied_revision, state) = host.store().current();
@@ -3763,7 +3765,7 @@ impl BrowserWindowView {
         crate::live::feed::publish_for(&self.host);
         let state = Arc::clone(&self.state);
         let Some(browser) = state.window(self.window_id.as_str()).cloned() else {
-            crate::media::share::note_no_picker(self.window_id.as_str());
+            crate::media::share::note_no_picker(self.window_id.as_str(), window.drawn_frame_id());
             return div().id("browser-window").into_any_element();
         };
         self.sync_page_full_screen(window, cx);
@@ -4466,7 +4468,11 @@ impl BrowserWindowView {
                 _ => this,
             })
             .when_some(
-                crate::media::share::share_picker(&chrome, active.as_ref().map(|tab| &tab.id)),
+                crate::media::share::share_picker(
+                    &chrome,
+                    window.drawn_frame_id(),
+                    active.as_ref().map(|tab| &tab.id),
+                ),
                 |this, picker| this.child(deferred(picker).with_priority(2)),
             )
             .when_some(popup, |this, popup| {

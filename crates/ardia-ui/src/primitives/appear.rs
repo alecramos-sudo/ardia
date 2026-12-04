@@ -152,12 +152,32 @@ pub fn rise(id: impl Into<ElementId>, element: impl IntoElement, rise: Rise) -> 
     rise_over(id, element, rise, duration::BASE, Curve::Enter)
 }
 
+pub fn rise_notifying(
+    id: impl Into<ElementId>,
+    element: impl IntoElement,
+    rise: Rise,
+    on_pose: impl Fn(Pose) + 'static,
+) -> AnyElement {
+    rise_over_notifying(id, element, rise, duration::BASE, Curve::Enter, on_pose)
+}
+
 pub fn rise_over(
     id: impl Into<ElementId>,
     element: impl IntoElement,
     rise: Rise,
     length: Duration,
     curve: Curve,
+) -> AnyElement {
+    rise_over_notifying(id, element, rise, length, curve, |_| {})
+}
+
+fn rise_over_notifying(
+    id: impl Into<ElementId>,
+    element: impl IntoElement,
+    rise: Rise,
+    length: Duration,
+    curve: Curve,
+    on_pose: impl Fn(Pose) + 'static,
 ) -> AnyElement {
     let id: ElementId = id.into();
     let key = id.clone();
@@ -171,6 +191,7 @@ pub fn rise_over(
             Animation::new(length).with_easing(move |t| curve.ease(t)),
             move |el, t| {
                 let pose = pose(rise, t, measured(&key));
+                on_pose(pose);
                 el.opacity(pose.opacity)
                     .when(rise.scaled, |el| el.scale(pose.scale))
                     .left(px(pose.dx))
