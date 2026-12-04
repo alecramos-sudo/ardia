@@ -208,7 +208,13 @@ impl<T: DesktopTransport> DesktopEngine<T> {
 
     pub(super) fn global_op(&self, command: GlobalCommand) -> EngineResult<()> {
         let settles = command.settles();
-        self.now("engine.op", self.engine_target(payload_of(&command)?))?;
+        let check_grant = matches!(command, GlobalCommand::AllowDesktopCapture { .. });
+        let answer = self.now("engine.op", self.engine_target(payload_of(&command)?))?;
+        if check_grant {
+            positive_ack("allowDesktopCapture", &answer, || {
+                "the engine refused desktop capture".into()
+            })?;
+        }
         if let Some(prompt) = settles {
             self.shared.bus.settle_prompt(&prompt);
         }
@@ -580,24 +586,12 @@ impl<T: DesktopTransport> DesktopEngine<T> {
         let answer = self.now("tab.op", self.tab_target(tab, payload_of(&command)?))?;
         match command {
             TabCommand::CallPage { .. } => {
-                let delivered = answer
-                    .as_bool()
-                    .or_else(|| answer.get("ok").and_then(Value::as_bool))
-                    .ok_or_else(|| EngineError::BadReply(format!("callPage answered {answer}")))?;
-                if !delivered {
-                    return Err(EngineError::Failed(format!("{tab} has no live page")));
-                }
+                positive_ack("callPage", &answer, || format!("{tab} has no live page"))?;
             }
             TabCommand::CallFrame { frame, .. } => {
-                let delivered = answer
-                    .as_bool()
-                    .or_else(|| answer.get("ok").and_then(Value::as_bool))
-                    .ok_or_else(|| EngineError::BadReply(format!("callFrame answered {answer}")))?;
-                if !delivered {
-                    return Err(EngineError::Failed(format!(
-                        "{tab} has no live frame {frame}"
-                    )));
-                }
+                positive_ack("callFrame", &answer, || {
+                    format!("{tab} has no live frame {frame}")
+                })?;
             }
             _ => {}
         }
@@ -846,6 +840,17 @@ impl<T: DesktopTransport> DesktopEngine<T> {
         };
         self.transport.detach_surface(handle);
     }
+}
+
+fn positive_ack(op: &str, answer: &Value, denied: impl FnOnce() -> String) -> EngineResult<()> {
+    let ok = answer
+        .as_bool()
+        .or_else(|| answer.get("ok").and_then(Value::as_bool))
+        .ok_or_else(|| EngineError::BadReply(format!("{op} answered {answer}")))?;
+    if !ok {
+        return Err(EngineError::Failed(denied()));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1447,9 +1452,19 @@ mod tests {
             s.engine
                 .call_frame(tab, "frame-1", "displayMediaAck", r#"{"id":1}"#)
         };
+        let allow_capture = || {
+            s.engine.allow_desktop_capture(
+                "screen:1:0",
+                tab,
+                Some("frame-1"),
+                Some("https://meet.example"),
+                None,
+            )
+        };
 
         assert!(call_page().is_ok());
         assert!(call_frame().is_ok());
+        assert!(allow_capture().is_ok());
 
         for (op, call) in [
             (
@@ -1459,6 +1474,10 @@ mod tests {
             (
                 "tab.op callFrame",
                 &call_frame as &dyn Fn() -> EngineResult<()>,
+            ),
+            (
+                "engine.op allowDesktopCapture",
+                &allow_capture as &dyn Fn() -> EngineResult<()>,
             ),
         ] {
             answer(&s.host, op, json!({ "ok": true }));

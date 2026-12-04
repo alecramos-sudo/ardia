@@ -691,6 +691,12 @@ impl MockBrowserEngine {
         }
     }
 
+    pub fn set_capture_source(&self, tab: EngineTabId, source: Option<&str>) {
+        if let Ok(entry) = self.state.lock().tab(tab) {
+            entry.info.media_capture_source_id = source.map(str::to_owned);
+        }
+    }
+
     pub fn hold_window_closes(&self, window: EngineWindowId, held: bool) {
         let mut state = self.state.lock();
         if held {

@@ -596,22 +596,20 @@ impl AppCoordinator {
             return false;
         };
         let has_source = source.is_some();
-        if has_source {
+        let origin = request.view.origin.clone();
+        let (delivered, accepted) = self.settle_display_request(tab, request, source, audio);
+        if has_source && accepted {
             self.bridge.lock().share.shares.insert(
                 tab.clone(),
                 TabShare {
                     captured: shared.clone(),
-                    origin: request.view.origin.clone(),
+                    origin,
                     dismissed: HashSet::new(),
                 },
             );
-        }
-        let (delivered, accepted) = self.settle_display_request(tab, request, source, audio);
-        if has_source && !accepted {
-            self.bridge.lock().share.shares.remove(tab);
-            if !delivered {
-                ardia_telemetry::counts::count(ANSWERS_FOR_ENDED_REQUESTS);
-            }
+            self.signal.emit(HostTopics::PAGE);
+        } else if has_source && !delivered {
+            ardia_telemetry::counts::count(ANSWERS_FOR_ENDED_REQUESTS);
         }
         has_source && accepted
     }
@@ -1279,7 +1277,15 @@ mod tests {
         let page = "https://meet.example";
         let tab = lab.open(&format!("{page}/room"));
         let shared = lab.open("https://docs.example/");
+        let second = lab.open("https://slides.example/");
         lab.settle();
+        let live = lab.app.engine_tab(&tab).expect("a Chromium page");
+        let shared_live = lab.app.engine_tab(&shared).expect("a shared Chromium page");
+        let second_live = lab.app.engine_tab(&second).expect("a second Chromium page");
+        lab.engine
+            .set_capture_source(shared_live, Some("web-contents-media-stream://1:2"));
+        lab.engine
+            .set_capture_source(second_live, Some("web-contents-media-stream://1:3"));
         lab.engine.refuse_desktop_capture(true);
 
         request_screen_as(&lab, &tab, page, 21);
@@ -1310,6 +1316,43 @@ mod tests {
         assert_eq!(answers[1]["id"], json!(22));
         assert_eq!(answers[1]["sourceId"], Value::Null);
         assert_eq!(answers[1]["audio"], json!(false));
+
+        lab.engine.refuse_desktop_capture(false);
+        request_screen_as(&lab, &tab, page, 23);
+        lab.settle();
+        let active_req = lab.app.display_request_for(&tab).expect("picker").id;
+        assert!(lab.app.share_tab_with(&tab, &active_req, &shared, false));
+        lab.engine.emit(EngineEvent::MediaAccessChanged {
+            tab: live,
+            access: ardia_engine::MediaAccess {
+                screen: true,
+                ..Default::default()
+            },
+        });
+        lab.settle();
+        assert!(lab.app.shared_tab(&shared));
+        assert!(lab.app.share_bar_for(&shared).is_some());
+
+        lab.engine.refuse_desktop_capture(true);
+        request_screen_as(&lab, &tab, page, 24);
+        lab.settle();
+        let failed_req = lab.app.display_request_for(&tab).expect("picker").id;
+        assert!(!lab.app.share_tab_with(&tab, &failed_req, &second, false));
+        assert!(
+            lab.app.shared_tab(&shared) && lab.app.share_bar_for(&shared).is_some(),
+            "a failed grant for a replacement share preserves the active share's badge and bar"
+        );
+
+        lab.engine.refuse_desktop_capture(false);
+        request_screen_as(&lab, &tab, page, 25);
+        lab.settle();
+        let detached_req = lab.app.display_request_for(&tab).expect("picker").id;
+        lab.engine.drop_frame(live, "frame");
+        assert!(!lab.app.share_tab_with(&tab, &detached_req, &second, false));
+        assert!(
+            lab.app.shared_tab(&shared) && lab.app.share_bar_for(&shared).is_some(),
+            "an undelivered replacement share preserves the active share's badge and bar"
+        );
     }
 
     #[test]
