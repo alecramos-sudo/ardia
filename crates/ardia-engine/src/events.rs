@@ -260,6 +260,18 @@ pub enum EngineEvent {
         frame_id: String,
         id: String,
     },
+    DisplayMediaRefused {
+        tab: EngineTabId,
+        frame_id: String,
+        first_id: u32,
+        last_id: u32,
+    },
+    DisplayMediaGone {
+        tab: EngineTabId,
+        frame_id: String,
+        id: u32,
+    },
+    DisplayMediaResync,
     ContextMenuShown {
         tab: EngineTabId,
         items: Vec<Value>,
@@ -381,6 +393,8 @@ impl EngineEvent {
             | ContextMenuCommand { tab, .. }
             | ShareFromContextMenu { tab, .. }
             | NotificationRefused { tab, .. }
+            | DisplayMediaRefused { tab, .. }
+            | DisplayMediaGone { tab, .. }
             | ContextMenuShown { tab, .. }
             | NavigationBecameDownload { tab, .. }
             | DiscardedChanged { tab, .. }
@@ -515,6 +529,9 @@ impl EngineEvent {
                 .sum(),
             ContinuedActivity { url } => url.len(),
             NotificationRefused { frame_id, id, .. } => frame_id.len() + id.len(),
+            DisplayMediaRefused { frame_id, .. } | DisplayMediaGone { frame_id, .. } => {
+                frame_id.len()
+            }
             PermissionRequested { request, .. } => serialized_weight(request),
             ExtensionInstallPrompt { prompt, .. } => serialized_weight(prompt),
             TabOffered { offer } => offer.id.len() + offer.url.len() + offer.profile.len(),
@@ -535,11 +552,41 @@ impl EngineEvent {
             return Some(self.clone());
         }
         let (tab, message) = match self {
-            EngineEvent::NotificationRefused { .. } => return Some(self.clone()),
+            EngineEvent::NotificationRefused { .. }
+            | EngineEvent::DisplayMediaRefused { .. }
+            | EngineEvent::DisplayMediaGone { .. }
+            | EngineEvent::DisplayMediaResync => {
+                return Some(self.clone());
+            }
             EngineEvent::PageMessage { tab, message } => (tab, message),
             _ => return None,
         };
-        if message.kind != "notification" || message.frame_id.len() > REFUSED_ID_LIMIT {
+        if message.kind == "displayMediaGone" {
+            let data = serde_json::from_str::<serde_json::Value>(&message.json).ok()?;
+            let id = display_media_request_id(&data)?;
+            if message.frame_id.len() > REFUSED_ID_LIMIT {
+                return Some(EngineEvent::DisplayMediaResync);
+            }
+            return Some(EngineEvent::DisplayMediaGone {
+                tab: *tab,
+                frame_id: message.frame_id.clone(),
+                id,
+            });
+        }
+        if message.frame_id.len() > REFUSED_ID_LIMIT {
+            return None;
+        }
+        if message.kind == "displayMedia" {
+            let data = serde_json::from_str::<serde_json::Value>(&message.json).ok()?;
+            let id = display_media_request_id(&data)?;
+            return Some(EngineEvent::DisplayMediaRefused {
+                tab: *tab,
+                frame_id: message.frame_id.clone(),
+                first_id: id,
+                last_id: id,
+            });
+        }
+        if message.kind != "notification" {
             return None;
         }
         let asked: Asked = serde_json::from_str(&message.json)
@@ -588,6 +635,14 @@ impl EngineEvent {
             (_, newer) => newer,
         }
     }
+}
+
+pub fn display_media_request_id(data: &Value) -> Option<u32> {
+    let id = data.get("id")?.as_u64()?;
+    if id == 0 || id > u64::from(i32::MAX as u32) {
+        return None;
+    }
+    Some(id as u32)
 }
 
 fn serialized_weight(value: &impl serde::Serialize) -> usize {
@@ -786,6 +841,10 @@ struct QueueState {
     bytes: usize,
     latest: HashMap<CoalesceKey, u64>,
     lost_scrolls: HashSet<ViewToken>,
+    display_refused: VecDeque<(EngineEvent, EventStamp)>,
+    display_gone: VecDeque<(EngineEvent, EventStamp)>,
+    display_media_resync: bool,
+    display_media_resync_stamp: EventStamp,
     refused: VecDeque<(EngineEvent, EventStamp)>,
     dropped: u64,
     dropped_stamp: EventStamp,
@@ -804,6 +863,10 @@ impl QueueState {
             bytes: 0,
             latest: HashMap::new(),
             lost_scrolls: HashSet::new(),
+            display_refused: VecDeque::new(),
+            display_gone: VecDeque::new(),
+            display_media_resync: false,
+            display_media_resync_stamp: None,
             refused: VecDeque::new(),
             dropped: 0,
             dropped_stamp: None,
@@ -900,8 +963,77 @@ impl QueueState {
         let Some(refusal) = lost.refusal() else {
             return;
         };
+        if matches!(refusal, EngineEvent::DisplayMediaResync) {
+            self.display_media_resync = true;
+            self.display_media_resync_stamp = stamp.clone();
+            return;
+        }
+        if let EngineEvent::DisplayMediaGone {
+            tab,
+            ref frame_id,
+            id,
+        } = refusal
+        {
+            for (queued, queued_stamp) in self.display_gone.iter_mut().rev() {
+                if let EngineEvent::DisplayMediaGone {
+                    tab: q_tab,
+                    frame_id: q_frame,
+                    id: q_id,
+                } = queued
+                    && *q_tab == tab
+                    && q_frame == frame_id
+                    && *q_id == id
+                {
+                    *queued_stamp = stamp.clone();
+                    return;
+                }
+            }
+            if self.display_gone.len() >= REFUSAL_LIMIT && self.display_gone.pop_front().is_some() {
+                self.dropped += 1;
+                self.dropped_stamp = stamp.clone();
+                self.display_media_resync = true;
+                self.display_media_resync_stamp = stamp.clone();
+            }
+            self.display_gone.push_back((refusal, stamp.clone()));
+            return;
+        }
+        if let EngineEvent::DisplayMediaRefused {
+            tab,
+            ref frame_id,
+            first_id,
+            last_id,
+        } = refusal
+        {
+            for (queued, queued_stamp) in self.display_refused.iter_mut().rev() {
+                if let EngineEvent::DisplayMediaRefused {
+                    tab: q_tab,
+                    frame_id: q_frame,
+                    first_id: q_first,
+                    last_id: q_last,
+                } = queued
+                    && *q_tab == tab
+                    && q_frame == frame_id
+                    && first_id <= q_last.saturating_add(1)
+                    && *q_first <= last_id.saturating_add(1)
+                {
+                    *q_first = (*q_first).min(first_id);
+                    *q_last = (*q_last).max(last_id);
+                    *queued_stamp = stamp.clone();
+                    return;
+                }
+            }
+            if self.display_refused.len() >= REFUSAL_LIMIT
+                && self.display_refused.pop_front().is_some()
+            {
+                self.dropped += 1;
+                self.dropped_stamp = stamp.clone();
+            }
+            self.display_refused.push_back((refusal, stamp.clone()));
+            return;
+        }
         if self.refused.len() >= REFUSAL_LIMIT && self.refused.pop_front().is_some() {
             self.dropped += 1;
+            self.dropped_stamp = stamp.clone();
         }
         self.refused.push_back((refusal, stamp.clone()));
     }
@@ -929,6 +1061,18 @@ impl QueueState {
             let stamp = self.dropped_stamp.take();
             return Some((EngineEvent::EventsDropped { count, resync }, stamp));
         }
+        if let Some(refusal) = self.display_refused.pop_front() {
+            return Some(refusal);
+        }
+        if let Some(gone) = self.display_gone.pop_front() {
+            return Some(gone);
+        }
+        if std::mem::take(&mut self.display_media_resync) {
+            return Some((
+                EngineEvent::DisplayMediaResync,
+                self.display_media_resync_stamp.take(),
+            ));
+        }
         if let Some(refusal) = self.refused.pop_front() {
             return Some(refusal);
         }
@@ -950,7 +1094,12 @@ impl QueueState {
     }
 
     fn is_empty(&self) -> bool {
-        self.live == 0 && self.dropped == 0 && self.refused.is_empty()
+        self.live == 0
+            && self.dropped == 0
+            && self.display_refused.is_empty()
+            && self.display_gone.is_empty()
+            && !self.display_media_resync
+            && self.refused.is_empty()
     }
 }
 
@@ -1290,8 +1439,14 @@ impl EventSubscription {
 
     pub fn drain(&self) -> Vec<EngineEvent> {
         let mut state = self.queue.state.lock();
-        let mut events =
-            Vec::with_capacity(state.live + state.refused.len() + usize::from(state.dropped > 0));
+        let mut events = Vec::with_capacity(
+            state.live
+                + state.display_refused.len()
+                + state.display_gone.len()
+                + usize::from(state.display_media_resync)
+                + state.refused.len()
+                + usize::from(state.dropped > 0),
+        );
         while let Some(event) = state.pop() {
             events.push(event);
         }
@@ -1300,8 +1455,14 @@ impl EventSubscription {
 
     pub fn drain_stamped(&self) -> Vec<(EngineEvent, EventStamp)> {
         let mut state = self.queue.state.lock();
-        let mut events =
-            Vec::with_capacity(state.live + state.refused.len() + usize::from(state.dropped > 0));
+        let mut events = Vec::with_capacity(
+            state.live
+                + state.display_refused.len()
+                + state.display_gone.len()
+                + usize::from(state.display_media_resync)
+                + state.refused.len()
+                + usize::from(state.dropped > 0),
+        );
         while let Some(stamped) = state.pop_stamped() {
             events.push(stamped);
         }
@@ -1314,7 +1475,12 @@ impl EventSubscription {
 
     pub fn pending(&self) -> usize {
         let state = self.queue.state.lock();
-        state.live + state.refused.len() + usize::from(state.dropped > 0)
+        state.live
+            + state.display_refused.len()
+            + state.display_gone.len()
+            + usize::from(state.display_media_resync)
+            + state.refused.len()
+            + usize::from(state.dropped > 0)
     }
 
     pub fn set_wake_hook(&self, hook: impl Fn() + Send + Sync + 'static) {
@@ -1940,6 +2106,200 @@ mod tests {
             events.pending() <= 8,
             "{} forged refusals kept",
             events.pending()
+        );
+    }
+
+    #[test]
+    fn a_dropped_display_media_request_comes_back_as_a_refusal_for_its_frame() {
+        let bus = EventBus::with_capacity(1);
+        let events = bus.subscribe();
+        let tab = tab(1);
+        let asked = |kind: &str, id: serde_json::Value| EngineEvent::PageMessage {
+            tab,
+            message: PageMessage {
+                kind: kind.into(),
+                json: serde_json::json!({ "id": id, "audio": false }).to_string(),
+                frame_id: "4:9".into(),
+                main_frame: false,
+                origin: Some("https://meet.example".into()),
+            },
+        };
+        for n in 1..=6u32 {
+            bus.publish(EngineEvent::TabWillClose { tab });
+            bus.publish(asked("displayMedia", serde_json::json!(n)));
+        }
+        bus.publish(asked("displayMedia", serde_json::json!(0)));
+        bus.publish(asked("displayMedia", serde_json::json!(1.0)));
+        bus.publish(asked(
+            "displayMedia",
+            serde_json::json!(u64::from(u32::MAX)),
+        ));
+        let drained = events.drain();
+        let refused: Vec<u32> = drained
+            .iter()
+            .flat_map(|event| match event {
+                EngineEvent::DisplayMediaRefused {
+                    tab: at,
+                    frame_id,
+                    first_id,
+                    last_id,
+                } if *at == tab && frame_id == "4:9" => (*first_id..=*last_id).collect(),
+                _ => Vec::new(),
+            })
+            .collect();
+        let delivered = drained
+            .iter()
+            .filter(|event| matches!(event, EngineEvent::PageMessage { message, .. } if message.kind == "displayMedia"))
+            .count();
+        assert!(!refused.is_empty(), "a dropped request comes back refused");
+        assert!(
+            refused.iter().all(|id| (1..=6).contains(id)),
+            "only well-formed ids are refused: {refused:?}"
+        );
+        assert!(
+            refused.len() + delivered >= 6,
+            "no well-formed request is lost: {} refused, {delivered} delivered",
+            refused.len()
+        );
+    }
+
+    #[test]
+    fn display_media_refusals_coalesce_per_frame_survive_notification_floods_and_stay_bounded() {
+        let bus = EventBus::with_capacity(1);
+        let events = bus.subscribe();
+        let tab = tab(1);
+        let display = |frame: &str, id: u32| EngineEvent::PageMessage {
+            tab,
+            message: PageMessage {
+                kind: "displayMedia".into(),
+                json: serde_json::json!({ "id": id, "audio": false }).to_string(),
+                frame_id: frame.into(),
+                main_frame: false,
+                origin: Some("https://meet.example".into()),
+            },
+        };
+        let notification = |n: usize| EngineEvent::PageMessage {
+            tab,
+            message: PageMessage {
+                kind: "notification".into(),
+                json: serde_json::json!({ "id": format!("n{n}") }).to_string(),
+                frame_id: "9:9".into(),
+                main_frame: false,
+                origin: Some("https://chat.example".into()),
+            },
+        };
+        bus.publish(EngineEvent::TabWillClose { tab });
+        for id in 1..=(REFUSAL_LIMIT as u32 + 50) {
+            bus.publish(display("4:9", id));
+        }
+        for n in 0..(REFUSAL_LIMIT + 50) {
+            bus.publish(notification(n));
+        }
+        let drained = events.drain();
+        let ranges: Vec<(u32, u32)> = drained
+            .iter()
+            .filter_map(|event| match event {
+                EngineEvent::DisplayMediaRefused {
+                    frame_id,
+                    first_id,
+                    last_id,
+                    ..
+                } if frame_id == "4:9" => Some((*first_id, *last_id)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            ranges,
+            vec![(1, REFUSAL_LIMIT as u32 + 50)],
+            "a notification flood never evicts display refusals and sequential ids coalesce"
+        );
+
+        let bus = EventBus::with_capacity(1);
+        let events = bus.subscribe();
+        bus.publish(EngineEvent::TabWillClose { tab });
+        for n in 0..(REFUSAL_LIMIT * 3) {
+            bus.publish(display(&format!("frame:{n}"), 1));
+            assert!(
+                events.pending() <= REFUSAL_LIMIT + 8,
+                "{} events queued after {n} distinct-frame requests",
+                events.pending()
+            );
+        }
+        assert_eq!(
+            display_media_request_id(&serde_json::json!({ "id": 1 })),
+            Some(1)
+        );
+        assert_eq!(
+            display_media_request_id(&serde_json::json!({ "id": 1.0 })),
+            None
+        );
+        assert_eq!(
+            display_media_request_id(&serde_json::json!({ "id": 0 })),
+            None
+        );
+    }
+
+    #[test]
+    fn dropped_display_media_gone_survives_floods_and_requests_resync_on_overflow() {
+        let bus = EventBus::with_capacity(1);
+        let events = bus.subscribe();
+        let tab = tab(1);
+        let gone = |frame: &str, id: u32| EngineEvent::PageMessage {
+            tab,
+            message: PageMessage {
+                kind: "displayMediaGone".into(),
+                json: serde_json::json!({ "id": id }).to_string(),
+                frame_id: frame.into(),
+                main_frame: false,
+                origin: Some("https://meet.example".into()),
+            },
+        };
+        let display = |id: u32| EngineEvent::PageMessage {
+            tab,
+            message: PageMessage {
+                kind: "displayMedia".into(),
+                json: serde_json::json!({ "id": id, "audio": false }).to_string(),
+                frame_id: "9:9".into(),
+                main_frame: false,
+                origin: Some("https://meet.example".into()),
+            },
+        };
+        bus.publish(EngineEvent::TabWillClose { tab });
+        bus.publish(gone("4:9", 7));
+        bus.publish(gone("4:9", 7));
+        for id in 1..=(REFUSAL_LIMIT as u32 + 20) {
+            bus.publish(display(id));
+        }
+        let drained = events.drain();
+        let gones: Vec<(String, u32)> = drained
+            .iter()
+            .filter_map(|event| match event {
+                EngineEvent::DisplayMediaGone {
+                    tab: at,
+                    frame_id,
+                    id,
+                } if *at == tab => Some((frame_id.clone(), *id)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(gones, vec![("4:9".into(), 7)]);
+        assert!(!drained.contains(&EngineEvent::DisplayMediaResync));
+
+        let bus = EventBus::with_capacity(1);
+        let events = bus.subscribe();
+        bus.publish(EngineEvent::TabWillClose { tab });
+        for n in 1..=(REFUSAL_LIMIT as u32 + 10) {
+            bus.publish(gone("4:9", n));
+            assert!(
+                events.pending() <= REFUSAL_LIMIT + 8,
+                "{} events queued after {n} gone messages",
+                events.pending()
+            );
+        }
+        let drained = events.drain();
+        assert!(
+            drained.contains(&EngineEvent::DisplayMediaResync),
+            "evicting a gone reply asks the coordinator to resync open pickers"
         );
     }
 

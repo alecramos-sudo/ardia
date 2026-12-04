@@ -208,11 +208,13 @@ pub enum HostCall {
     DismissPlayer(TabId),
     AnswerDisplay {
         tab: TabId,
+        request: String,
         source: Option<String>,
         audio: bool,
     },
     ShareTabWith {
         tab: TabId,
+        request: String,
         shared: TabId,
         audio: bool,
     },
@@ -331,6 +333,8 @@ struct Recorded {
     downloads: Option<crate::host::DownloadSettings>,
     live_pointer: Option<gpui::Point<gpui::Pixels>>,
     client_sites: Arc<Vec<ardia_state::client_sites::ClientSiteGroup>>,
+    display_sources: Vec<crate::media::share::DisplaySource>,
+    screen_recording_allowed: bool,
     #[cfg(test)]
     scrolled_down: std::collections::HashSet<TabId>,
 }
@@ -503,8 +507,26 @@ impl MockUiHost {
         *self.unlock_refused.lock() = refused;
     }
 
+    fn take_display(&self, tab: &TabId, request: &str) -> bool {
+        let mut display = self.display.lock();
+        display
+            .get(tab)
+            .is_some_and(|pending| pending.id == request)
+            && display.remove(tab).is_some()
+    }
+
     pub fn set_display_request(&self, tab: &TabId, request: crate::media::share::DisplayRequest) {
         self.display.lock().insert(tab.clone(), request);
+        self.signal.emit(crate::host_data::HostTopics::PAGE);
+    }
+
+    pub fn set_display_sources(&self, sources: Vec<crate::media::share::DisplaySource>) {
+        self.recorded.lock().display_sources = sources;
+        self.signal.emit(crate::host_data::HostTopics::PAGE);
+    }
+
+    pub fn set_screen_recording_allowed(&self, allowed: bool) {
+        self.recorded.lock().screen_recording_allowed = allowed;
         self.signal.emit(crate::host_data::HostTopics::PAGE);
     }
 
@@ -1116,13 +1138,21 @@ impl UiHost for MockUiHost {
         self.display.lock().get(tab_id).cloned()
     }
 
-    fn answer_display_request(&self, tab_id: TabId, source: Option<String>, audio: bool) {
-        self.display.lock().remove(&tab_id);
+    fn answer_display_request(
+        &self,
+        tab_id: TabId,
+        request: String,
+        source: Option<String>,
+        audio: bool,
+    ) -> bool {
+        let taken = self.take_display(&tab_id, &request);
         self.record(HostCall::AnswerDisplay {
             tab: tab_id,
+            request,
             source,
             audio,
         });
+        taken
     }
 
     fn install_crx(&self, window_id: WindowId, path: String) {
@@ -1132,13 +1162,23 @@ impl UiHost for MockUiHost {
         });
     }
 
-    fn share_tab_with(&self, tab_id: TabId, shared: TabId, audio: bool) {
-        self.display.lock().remove(&tab_id);
+    fn share_tab_with(&self, tab_id: TabId, request: String, shared: TabId, audio: bool) -> bool {
+        let taken = self.take_display(&tab_id, &request);
         self.record(HostCall::ShareTabWith {
             tab: tab_id,
+            request,
             shared,
             audio,
         });
+        taken
+    }
+
+    fn display_sources(&self) -> Vec<crate::media::share::DisplaySource> {
+        self.recorded.lock().display_sources.clone()
+    }
+
+    fn screen_recording_allowed(&self) -> bool {
+        self.recorded.lock().screen_recording_allowed
     }
 
     fn share_bar(&self, tab_id: &TabId) -> Option<(TabId, crate::media::share::TabShare)> {

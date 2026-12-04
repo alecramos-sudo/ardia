@@ -208,7 +208,13 @@ impl<T: DesktopTransport> DesktopEngine<T> {
 
     pub(super) fn global_op(&self, command: GlobalCommand) -> EngineResult<()> {
         let settles = command.settles();
-        self.now("engine.op", self.engine_target(payload_of(&command)?))?;
+        let check_grant = matches!(command, GlobalCommand::AllowDesktopCapture { .. });
+        let answer = self.now("engine.op", self.engine_target(payload_of(&command)?))?;
+        if check_grant {
+            positive_ack("allowDesktopCapture", &answer, || {
+                "the engine refused desktop capture".into()
+            })?;
+        }
         if let Some(prompt) = settles {
             self.shared.bus.settle_prompt(&prompt);
         }
@@ -577,8 +583,19 @@ impl<T: DesktopTransport> DesktopEngine<T> {
     }
 
     pub(super) fn tab_op_command(&self, tab: EngineTabId, command: TabCommand) -> EngineResult<()> {
-        self.now("tab.op", self.tab_target(tab, payload_of(&command)?))
-            .map(|_| ())
+        let answer = self.now("tab.op", self.tab_target(tab, payload_of(&command)?))?;
+        match command {
+            TabCommand::CallPage { .. } => {
+                positive_ack("callPage", &answer, || format!("{tab} has no live page"))?;
+            }
+            TabCommand::CallFrame { frame, .. } => {
+                positive_ack("callFrame", &answer, || {
+                    format!("{tab} has no live frame {frame}")
+                })?;
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     pub(super) fn tab_action_op(&self, tab: EngineTabId, action: TabAction) -> EngineResult<bool> {
@@ -823,6 +840,17 @@ impl<T: DesktopTransport> DesktopEngine<T> {
         };
         self.transport.detach_surface(handle);
     }
+}
+
+fn positive_ack(op: &str, answer: &Value, denied: impl FnOnce() -> String) -> EngineResult<()> {
+    let ok = answer
+        .as_bool()
+        .or_else(|| answer.get("ok").and_then(Value::as_bool))
+        .ok_or_else(|| EngineError::BadReply(format!("{op} answered {answer}")))?;
+    if !ok {
+        return Err(EngineError::Failed(denied()));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1413,6 +1441,70 @@ mod tests {
         let _ = s.engine.quit();
         assert!(s.engine.query(EngineQuery::PictureInPictureCloses).is_err());
         assert!(s.host.calls.lock().is_empty());
+    }
+
+    #[test]
+    fn page_and_frame_calls_require_positive_delivery_acknowledgement() {
+        let s = setup(true);
+        let tab = s.tab;
+        let call_page = || s.engine.call_page(tab, "displayMediaAck", r#"{"id":1}"#);
+        let call_frame = || {
+            s.engine
+                .call_frame(tab, "frame-1", "displayMediaAck", r#"{"id":1}"#)
+        };
+        let allow_capture = || {
+            s.engine.allow_desktop_capture(
+                "screen:1:0",
+                tab,
+                Some("frame-1"),
+                Some("https://meet.example"),
+                None,
+            )
+        };
+
+        assert!(call_page().is_ok());
+        assert!(call_frame().is_ok());
+        assert!(allow_capture().is_ok());
+
+        for (op, call) in [
+            (
+                "tab.op callPage",
+                &call_page as &dyn Fn() -> EngineResult<()>,
+            ),
+            (
+                "tab.op callFrame",
+                &call_frame as &dyn Fn() -> EngineResult<()>,
+            ),
+            (
+                "engine.op allowDesktopCapture",
+                &allow_capture as &dyn Fn() -> EngineResult<()>,
+            ),
+        ] {
+            answer(&s.host, op, json!({ "ok": true }));
+            assert!(call().is_ok(), "{op} accepts ok:true");
+            answer(&s.host, op, json!(true));
+            assert!(call().is_ok(), "{op} accepts true");
+            answer(&s.host, op, json!({ "ok": false }));
+            assert!(
+                matches!(call(), Err(EngineError::Failed(_))),
+                "{op} rejects ok:false"
+            );
+            answer(&s.host, op, json!(false));
+            assert!(
+                matches!(call(), Err(EngineError::Failed(_))),
+                "{op} rejects false"
+            );
+            answer(&s.host, op, Value::Null);
+            assert!(
+                matches!(call(), Err(EngineError::BadReply(_))),
+                "{op} rejects null"
+            );
+            answer(&s.host, op, json!({}));
+            assert!(
+                matches!(call(), Err(EngineError::BadReply(_))),
+                "{op} rejects missing ok"
+            );
+        }
     }
 
     #[test]

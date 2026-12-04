@@ -43,7 +43,8 @@ pub enum Settled {
 struct Book {
     asking: HashMap<u64, Asking>,
     pending: HashMap<String, Pending>,
-    displays: HashMap<TabId, Vec<DecideDisplay>>,
+    displays: HashMap<TabId, Vec<(u64, DecideDisplay)>>,
+    next_display: u64,
     captures: HashMap<TabId, Vec<Capture>>,
     next: u64,
 }
@@ -256,7 +257,7 @@ pub fn drop_tab(tab: &TabId) -> Vec<String> {
         book.captures.remove(tab);
         (gone, book.displays.remove(tab).unwrap_or_default(), asked)
     });
-    for decide in displays {
+    for (_, decide) in displays {
         decide(DISPLAY_DENY);
     }
     for (_, asked) in asking {
@@ -273,25 +274,36 @@ pub fn drop_tab(tab: &TabId) -> Vec<String> {
         .collect()
 }
 
-pub fn hold_display(tab: &TabId, decide: DecideDisplay) -> Result<(), DecideDisplay> {
+pub fn hold_display(tab: &TabId, decide: DecideDisplay) -> Result<u64, DecideDisplay> {
     with_book(|book| {
+        let token = book.next_display + 1;
         let held = book.displays.entry(tab.clone()).or_default();
         if held.len() >= DISPLAY_PER_TAB {
             return Err(decide);
         }
-        held.push(decide);
-        Ok(())
+        held.push((token, decide));
+        book.next_display = token;
+        Ok(token)
     })
 }
 
-pub fn answer_display(tab: &TabId, source: Option<&str>) -> bool {
+pub fn display_held(tab: &TabId, token: u64) -> bool {
+    with_book(|book| {
+        book.displays
+            .get(tab)
+            .is_some_and(|held| held.iter().any(|(held, _)| *held == token))
+    })
+}
+
+pub fn answer_display(tab: &TabId, token: u64, source: Option<&str>) -> bool {
     let Some(decide) = with_book(|book| {
         let held = book.displays.get_mut(tab)?;
-        let first = (!held.is_empty()).then(|| held.remove(0));
+        let at = held.iter().position(|(held, _)| *held == token)?;
+        let (_, decide) = held.remove(at);
         if held.is_empty() {
             book.displays.remove(tab);
         }
-        first
+        Some(decide)
     }) else {
         return false;
     };
@@ -459,11 +471,13 @@ mod tests {
         };
         let shown = Rc::new(Cell::new(-1));
         let answer = shown.clone();
-        assert!(hold_display(&tab, Box::new(move |d| answer.set(d))).is_ok());
+        let held = hold_display(&tab, Box::new(move |d| answer.set(d)))
+            .ok()
+            .unwrap();
         assert_eq!(drop_tab(&tab), vec![id]);
         assert_eq!(*seen.borrow(), vec![false]);
         assert_eq!(shown.get(), DISPLAY_DENY);
-        assert!(!answer_display(&tab, Some("screen:1")));
+        assert!(!answer_display(&tab, held, Some("screen:1")));
     }
 
     #[test]

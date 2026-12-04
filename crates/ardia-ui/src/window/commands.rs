@@ -808,6 +808,15 @@ impl BrowserWindowView {
         if id == crate::sidebar::tab_switcher::KEY_ID {
             return;
         }
+        if let Some(key) = id.strip_prefix(crate::media::share::KEY_PREFIX) {
+            self.handle_share_picker_key(
+                key,
+                window.last_key_down_held() == Some(true),
+                window,
+                cx,
+            );
+            return;
+        }
         if id == crate::sidebar::tab_switcher::CLOSE_ROW_ID {
             self.close_switcher_row(window, cx);
             cx.notify();

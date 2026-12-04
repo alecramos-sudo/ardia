@@ -700,6 +700,45 @@ impl TestAppContext {
             });
     }
 
+    #[allow(missing_docs)]
+    pub fn set_defers_frame_display(&self, window: AnyWindowHandle, defers: bool) {
+        self.test_window(window).set_defers_frame_display(defers);
+    }
+
+    #[allow(missing_docs)]
+    pub fn simulate_drawable_presented(&self, window: AnyWindowHandle) -> Option<u64> {
+        self.test_window(window).simulate_drawable_presented()
+    }
+
+    #[allow(missing_docs)]
+    pub fn simulate_drawable_presented_without_callback(
+        &self,
+        window: AnyWindowHandle,
+    ) -> Option<u64> {
+        self.test_window(window)
+            .simulate_drawable_presented_without_callback()
+    }
+
+    #[allow(missing_docs)]
+    pub fn flush_display_callbacks(&self, window: AnyWindowHandle) -> usize {
+        self.test_window(window).flush_display_callbacks()
+    }
+
+    #[allow(missing_docs)]
+    pub fn simulate_drawable_dropped(&self, window: AnyWindowHandle) -> Option<u64> {
+        self.test_window(window).simulate_drawable_dropped()
+    }
+
+    #[allow(missing_docs)]
+    pub fn simulate_key_down_before_native_view(
+        &self,
+        window: AnyWindowHandle,
+        event: crate::KeyDownEvent,
+    ) -> bool {
+        self.test_window(window)
+            .simulate_key_down_before_native_view(event)
+    }
+
     /// Returns the native view that mouse input at `position` in `window` reaches, if any.
     pub fn hit_test_native_view(
         &self,

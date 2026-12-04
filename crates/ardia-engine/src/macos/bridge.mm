@@ -2591,12 +2591,15 @@ NSDictionary<NSString *, TabOp> *TabOps() {
         return nil;
       },
       @"callPage" : ^id(ArdiaCoreTab *tab, NSDictionary *a) {
+        if (!tab.mediaCaptureSourceId) return @NO;
         [tab callPage:Str(a, @"kind") json:Str(a, @"json")];
-        return nil;
+        return @YES;
       },
       @"callFrame" : ^id(ArdiaCoreTab *tab, NSDictionary *a) {
-        [tab callFrame:Str(a, @"frame") kind:Str(a, @"kind") json:Str(a, @"json")];
-        return nil;
+        NSString *frame = Str(a, @"frame");
+        if (![tab hasLiveFrame:frame]) return @NO;
+        [tab callFrame:frame kind:Str(a, @"kind") json:Str(a, @"json")];
+        return @YES;
       },
       @"grantMediaPlay" : ^id(ArdiaCoreTab *tab, NSDictionary *a) {
         [tab grantMediaPlayToFrame:Str(a, @"frame")];

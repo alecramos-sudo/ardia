@@ -202,6 +202,15 @@ impl Browser {
         self.redraw(cx);
     }
 
+    pub fn present(&self, cx: &mut TestAppContext) {
+        self.redraw(cx);
+        cx.executor()
+            .advance_clock(crate::primitives::tokens::duration::BASE);
+        self.redraw(cx);
+        cx.simulate_display_frame(self.handle.into());
+        cx.run_until_parked();
+    }
+
     pub fn redraw(&self, cx: &mut TestAppContext) {
         self.handle
             .update(cx, |_, window, cx| {

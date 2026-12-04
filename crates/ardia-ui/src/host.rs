@@ -240,12 +240,36 @@ pub trait UiHost: Send + Sync + 'static {
         None
     }
 
-    fn answer_display_request(&self, _tab_id: TabId, _source: Option<String>, _audio: bool) {}
+    fn answer_display_request(
+        &self,
+        _tab_id: TabId,
+        _request: String,
+        _source: Option<String>,
+        _audio: bool,
+    ) -> bool {
+        false
+    }
 
-    fn share_tab_with(&self, _tab_id: TabId, _shared: TabId, _audio: bool) {}
+    fn share_tab_with(
+        &self,
+        _tab_id: TabId,
+        _request: String,
+        _shared: TabId,
+        _audio: bool,
+    ) -> bool {
+        false
+    }
 
     fn display_sources(&self) -> Vec<crate::media::share::DisplaySource> {
         Vec::new()
+    }
+
+    fn display_source_live(&self, id: &str, kind: crate::media::share::SourceKind) -> bool {
+        self.screen_recording_allowed()
+            && self
+                .display_sources()
+                .iter()
+                .any(|source| source.kind == kind && source.id == id)
     }
 
     fn screen_recording_allowed(&self) -> bool {

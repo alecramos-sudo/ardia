@@ -4671,12 +4671,18 @@ impl UiHost for AppCoordinator {
         self.display_request_for(tab_id)
     }
 
-    fn answer_display_request(&self, tab_id: TabId, source: Option<String>, audio: bool) {
-        AppCoordinator::answer_display_request(self, &tab_id, source, audio);
+    fn answer_display_request(
+        &self,
+        tab_id: TabId,
+        request: String,
+        source: Option<String>,
+        audio: bool,
+    ) -> bool {
+        AppCoordinator::answer_display_request(self, &tab_id, &request, source, audio)
     }
 
-    fn share_tab_with(&self, tab_id: TabId, shared: TabId, audio: bool) {
-        AppCoordinator::share_tab_with(self, &tab_id, &shared, audio);
+    fn share_tab_with(&self, tab_id: TabId, request: String, shared: TabId, audio: bool) -> bool {
+        AppCoordinator::share_tab_with(self, &tab_id, &request, &shared, audio)
     }
 
     fn display_sources(&self) -> Vec<ardia_ui::media::share::DisplaySource> {
@@ -4686,6 +4692,19 @@ impl UiHost for AppCoordinator {
                 me.signal.emit(ardia_ui::host_data::HostTopics::PAGE);
             }
         }))
+    }
+
+    fn display_source_live(&self, id: &str, kind: ardia_ui::media::share::SourceKind) -> bool {
+        let me = self.weak();
+        crate::screen_capture::source_live(
+            id,
+            kind,
+            std::sync::Arc::new(move || {
+                if let Some(me) = me.upgrade() {
+                    me.signal.emit(ardia_ui::host_data::HostTopics::PAGE);
+                }
+            }),
+        )
     }
 
     fn screen_recording_allowed(&self) -> bool {

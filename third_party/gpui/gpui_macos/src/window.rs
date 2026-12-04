@@ -62,7 +62,7 @@ use std::{
     rc::{Rc, Weak},
     sync::{
         Arc, Once,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -683,6 +683,10 @@ struct MacWindowState {
     draws_with_next_commit: bool,
     input_latency_callback: Option<Box<dyn FnMut(InputLatencySample)>>,
     input_latency_delivery: Option<InputLatencyDelivery>,
+    pending_display_frame: Option<u64>,
+    last_displayed_frame_id: u64,
+    frame_displayed_callback: Option<Box<dyn FnMut(u64)>>,
+    frame_display_delivery: Option<FrameDisplayDelivery>,
     event_callback: Option<Box<dyn FnMut(PlatformInput) -> gpui::DispatchEventResult>>,
     activate_callback: Option<Box<dyn FnMut(bool)>>,
     visibility_callback: Option<Box<dyn FnMut(WindowVisibility)>>,
@@ -1373,6 +1377,10 @@ impl MacWindow {
                 draws_with_next_commit: false,
                 input_latency_callback: None,
                 input_latency_delivery: None,
+                pending_display_frame: None,
+                last_displayed_frame_id: 0,
+                frame_displayed_callback: None,
+                frame_display_delivery: None,
                 event_callback: None,
                 activate_callback: None,
                 visibility_callback: None,
@@ -1627,7 +1635,7 @@ impl MacWindow {
         })
     }
 
-    fn draw_scene(&self, scene: &gpui::Scene) -> bool {
+    fn draw_scene(&self, scene: &gpui::Scene, display_frame: Option<u64>) -> bool {
         if self.0.lock().keeps_drawables_parked() {
             let mut this = self.0.lock();
             this.unpresented_frames = 0;
@@ -1709,6 +1717,16 @@ impl MacWindow {
         native_views::update_background(&mut this, scene);
         native_views::scene_drawn(&mut this, scene);
         this.renderer.set_composited_targets(composited.targets);
+        let display_watch = if matches!(drawable, frame_drawable::FrameDrawable::Unavailable) {
+            None
+        } else {
+            display_frame.zip(
+                this.frame_display_delivery
+                    .as_ref()
+                    .map(FrameDisplayDelivery::watch),
+            )
+        };
+        this.renderer.set_pending_display_watch(display_watch);
         if !presents_material_changes {
             let drew = self.present_and_place(this, drawable, scene, native_view_layout);
             if drew
@@ -1900,6 +1918,9 @@ impl Drop for MacWindow {
         }
         drop(this.input_latency_delivery.take());
         this.input_latency_callback = None;
+        drop(this.frame_display_delivery.take());
+        this.frame_displayed_callback = None;
+        this.pending_display_frame = None;
         this.stop_deferred_presents();
         let detached = this.host.as_mut().and_then(hosted::Host::detach);
         if this.host.is_none() {
@@ -2591,6 +2612,33 @@ impl PlatformWindow for MacWindow {
         lock.input_latency_callback = callback;
     }
 
+    fn defers_frame_display(&self) -> bool {
+        true
+    }
+
+    fn note_presenting_frame(&self, frame_id: u64) {
+        self.0.lock().pending_display_frame = Some(frame_id);
+    }
+
+    fn displayed_frame_id(&self) -> u64 {
+        self.0
+            .lock()
+            .frame_display_delivery
+            .as_ref()
+            .map_or(0, |delivery| delivery.latest.load(Ordering::Acquire))
+    }
+
+    fn on_frame_displayed(&self, callback: Option<Box<dyn FnMut(u64)>>) {
+        let mut lock = self.0.lock();
+        if callback.is_some() {
+            lock.frame_display_delivery
+                .get_or_insert_with(|| FrameDisplayDelivery::new(Rc::downgrade(&self.0)));
+        } else {
+            lock.frame_display_delivery = None;
+        }
+        lock.frame_displayed_callback = callback;
+    }
+
     fn on_input(&self, callback: Box<dyn FnMut(PlatformInput) -> gpui::DispatchEventResult>) {
         self.0.as_ref().lock().event_callback = Some(callback);
     }
@@ -2691,12 +2739,17 @@ impl PlatformWindow for MacWindow {
     }
 
     fn draw(&self, scene: &gpui::Scene) -> bool {
-        self.0.lock().first_frame.forgo();
-        self.draw_scene(scene)
+        let display_frame = {
+            let mut lock = self.0.lock();
+            lock.first_frame.forgo();
+            lock.pending_display_frame.take()
+        };
+        self.draw_scene(scene, display_frame)
     }
 
     fn draw_first_frame(&self, scene: &gpui::Scene) -> bool {
         let mut lock = self.0.lock();
+        let display_frame = lock.pending_display_frame.take();
         if !lock.first_frame.claim() || lock.drawable_parking.is_parked() {
             return false;
         }
@@ -2715,7 +2768,7 @@ impl PlatformWindow for MacWindow {
         lock.stop_display_link();
         lock.renderer.set_presents_with_transaction(true);
         drop(lock);
-        let drew = self.draw_scene(scene);
+        let drew = self.draw_scene(scene, display_frame);
         let mut lock = self.0.lock();
         lock.renderer.set_presents_with_transaction(false);
         lock.start_display_link(&self.0);
@@ -4662,6 +4715,86 @@ extern "C" fn deliver_input_latency(context: *mut c_void) {
     let mut lock = window_state.lock();
     if lock.input_latency_callback.is_none() && lock.input_latency_delivery.is_some() {
         lock.input_latency_callback = Some(callback);
+    }
+}
+
+struct FrameDisplayDelivery {
+    source: DispatchRetained<DispatchSource>,
+    latest: Arc<AtomicU64>,
+    window_state: *const Mutex<MacWindowState>,
+}
+
+impl FrameDisplayDelivery {
+    fn new(window_state: Weak<Mutex<MacWindowState>>) -> Self {
+        let window_state = Weak::into_raw(window_state);
+        let source = unsafe {
+            let source = DispatchSource::new(
+                &raw const _dispatch_source_type_data_add as *mut _,
+                0,
+                0,
+                Some(DispatchQueue::main()),
+            );
+            source.set_context(window_state as *mut c_void);
+            source.set_event_handler_f(deliver_frame_displayed);
+            source.resume();
+            source
+        };
+        Self {
+            source,
+            latest: Arc::new(AtomicU64::new(0)),
+            window_state,
+        }
+    }
+
+    fn watch(&self) -> renderer::FrameDisplayWatch {
+        let source = self.source.clone();
+        let latest = Arc::clone(&self.latest);
+        Arc::new(move |frame_id| {
+            let previous = latest.fetch_max(frame_id, Ordering::AcqRel);
+            if frame_id > previous {
+                source.merge_data(1);
+            }
+        })
+    }
+}
+
+impl Drop for FrameDisplayDelivery {
+    fn drop(&mut self) {
+        self.source.cancel();
+        drop(unsafe { Weak::from_raw(self.window_state) });
+    }
+}
+
+extern "C" fn deliver_frame_displayed(context: *mut c_void) {
+    let window_state =
+        mem::ManuallyDrop::new(unsafe { Weak::from_raw(context as *const Mutex<MacWindowState>) });
+    let Some(window_state) = window_state.upgrade() else {
+        return;
+    };
+    loop {
+        let mut lock = window_state.lock();
+        let Some(latest) = lock
+            .frame_display_delivery
+            .as_ref()
+            .map(|delivery| delivery.latest.load(Ordering::Acquire))
+        else {
+            return;
+        };
+        if latest <= lock.last_displayed_frame_id {
+            return;
+        }
+        let Some(mut callback) = lock.frame_displayed_callback.take() else {
+            return;
+        };
+        lock.last_displayed_frame_id = latest;
+        drop(lock);
+        callback(latest);
+        let mut lock = window_state.lock();
+        if lock.frame_displayed_callback.is_none() && lock.frame_display_delivery.is_some() {
+            lock.frame_displayed_callback = Some(callback);
+        } else {
+            return;
+        }
     }
 }
 

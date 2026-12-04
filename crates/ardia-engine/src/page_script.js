@@ -67,7 +67,7 @@
   };
 
   const displayRequests = new Map();
-  const { get: mapGet, set: mapSet, delete: mapDelete } = Map.prototype;
+  const { get: mapGet, set: mapSet, delete: mapDelete, forEach: mapForEach, clear: mapClear } = Map.prototype;
   const { has: weakSetHas, add: weakSetAdd } = WeakSet.prototype;
   const NativePromise = Promise;
   const promiseReject = Promise.reject;
@@ -81,6 +81,31 @@
   const loadGetUserMedia = loadDevicesProto && loadDevicesProto.getUserMedia;
   const loadStreamProto = window.MediaStream && window.MediaStream.prototype;
   const loadVideoTracksOf = loadStreamProto && loadStreamProto.getVideoTracks;
+  const transitionProto = window.PageTransitionEvent && window.PageTransitionEvent.prototype;
+  const persistedDescriptor = transitionProto && Object.getOwnPropertyDescriptor(transitionProto, "persisted");
+  const persistedOf = persistedDescriptor && persistedDescriptor.get;
+  const loadSetTimeout = window.setTimeout;
+  const loadClearTimeout = window.clearTimeout;
+  const DISPLAY_DELIVERY_TIMEOUT_MS = 10000;
+  const clearDisplayTimer = (request) => {
+    if (request.timer !== null && typeof loadClearTimeout === "function") {
+      try {
+        apply(loadClearTimeout, window, [request.timer]);
+      } catch (error) {}
+    }
+    request.timer = null;
+  };
+  const rejectDisplayRequest = (id) => {
+    const request = getRequest(id);
+    if (!request) return false;
+    deleteRequest(id);
+    displayOutstanding--;
+    clearDisplayTimer(request);
+    try {
+      request.reject(domError("Permission denied", "NotAllowedError"));
+    } catch (error) {}
+    return true;
+  };
   const domError = (message, name) => {
     try {
       return new NativeDOMException(message, name);
@@ -241,7 +266,16 @@
       const id = ++displaySeq;
       let settle;
       const answer = new NativePromise((resolve, reject) => (settle = { resolve, reject }));
-      setRequest(id, { self, resolve: settle.resolve, reject: settle.reject, frameRate: asked.frameRate, controller });
+      const entry = {
+        self,
+        resolve: settle.resolve,
+        reject: settle.reject,
+        frameRate: asked.frameRate,
+        controller,
+        acked: false,
+        timer: null,
+      };
+      setRequest(id, entry);
       displayOutstanding++;
       try {
         send("displayMedia", { id, audio: asked.audio, systemAudio: asked.systemAudio, windowAudio: asked.windowAudio, controller: controller !== undefined });
@@ -250,6 +284,18 @@
         displayOutstanding--;
         refundDisplayToken();
         settle.reject(domError("Permission denied", "NotAllowedError"));
+        return answer;
+      }
+      if (getRequest(id) === entry && !entry.acked && typeof loadSetTimeout === "function") {
+        try {
+          entry.timer = apply(loadSetTimeout, window, [
+            guard(() => {
+              entry.timer = null;
+              rejectDisplayRequest(id);
+            }),
+            DISPLAY_DELIVERY_TIMEOUT_MS,
+          ]);
+        } catch (error) {}
       }
       return answer;
     });
@@ -261,14 +307,46 @@
       if (track) apply(weakMapSet, controllerTracks, [controller, track]);
       return stream;
     };
+    handlers.displayMediaAck = (message) => {
+      if (typeof message !== "object" || message === null) return;
+      setPrototypeOf(message, null);
+      const id = message.id;
+      if (typeof id !== "number" || !isFinite(id)) return;
+      const request = getRequest(id);
+      if (!request) {
+        try {
+          send("displayMediaGone", { id });
+        } catch (error) {}
+        return;
+      }
+      request.acked = true;
+      clearDisplayTimer(request);
+    };
     handlers.displayMedia = (message) => {
       if (typeof message !== "object" || message === null) return;
       setPrototypeOf(message, null);
+      const fromId = message.fromId;
+      const throughId = message.throughId;
+      if (typeof fromId === "number" && typeof throughId === "number" && isFinite(fromId) && isFinite(throughId)) {
+        apply(mapForEach, displayRequests, [
+          (request, pendingId) => {
+            if (!(pendingId >= fromId && pendingId <= throughId)) return;
+            deleteRequest(pendingId);
+            displayOutstanding--;
+            clearDisplayTimer(request);
+            try {
+              request.reject(domError("Permission denied", "NotAllowedError"));
+            } catch (error) {}
+          },
+        ]);
+        return;
+      }
       const id = message.id;
       const request = getRequest(id);
       if (!request) return;
       deleteRequest(id);
       displayOutstanding--;
+      clearDisplayTimer(request);
       try {
         const sourceId = typeof message.sourceId === "string" ? message.sourceId : "";
         if (!sourceId) {
@@ -297,6 +375,21 @@
     };
   };
   installDisplayMedia();
+  const abandonDisplayRequests = guard((event) => {
+    if (event.isTrusted !== true || !persistedOf || apply(persistedOf, event, []) !== true) return;
+    apply(mapForEach, displayRequests, [
+      (request) => {
+        clearDisplayTimer(request);
+        try {
+          request.reject(domError("Permission denied", "NotAllowedError"));
+        } catch (error) {}
+      },
+    ]);
+    apply(mapClear, displayRequests, []);
+    displayOutstanding = 0;
+  });
+  const addWindowListener = window.addEventListener;
+  if (typeof addWindowListener === "function") apply(addWindowListener, window, ["pagehide", abandonDisplayRequests, true]);
 
   const receive = (kind, json) => {
     const handler = handlers[kind];

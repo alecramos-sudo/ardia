@@ -10,7 +10,11 @@ use gpui::{
 };
 #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
 use image::{Rgba32FImage, RgbaImage};
-use objc2::{Message, rc::Retained, runtime::ProtocolObject};
+use objc2::{
+    Message, msg_send,
+    rc::Retained,
+    runtime::{AnyObject, ProtocolObject},
+};
 use objc2_core_foundation::{CFRetained, CFString, CGSize};
 use objc2_core_graphics::{
     CGColorSpace, kCGColorSpaceDisplayP3, kCGColorSpaceExtendedDisplayP3, kCGColorSpaceExtendedSRGB,
@@ -45,7 +49,10 @@ use std::{
     ptr,
     rc::Rc,
     slice,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -61,6 +68,8 @@ const GROUP_DEPTH_CACHE: usize = 4;
 
 pub type Context = Arc<Mutex<InstanceBufferPool>>;
 pub type Renderer = MetalRenderer;
+#[allow(missing_docs)]
+pub type FrameDisplayWatch = Arc<dyn Fn(u64) + Send + Sync>;
 
 pub fn new_renderer(
     context: self::Context,
@@ -358,6 +367,37 @@ fn set_layer_opacity(layer: &CAMetalLayer, opaque: bool) {
     }
 }
 
+fn attach_display_watch(
+    drawable: &ProtocolObject<dyn CAMetalDrawable>,
+    composited: &[Retained<ProtocolObject<dyn CAMetalDrawable>>],
+    frame_id: u64,
+    on_displayed: FrameDisplayWatch,
+) {
+    let remaining = Arc::new(AtomicUsize::new(1 + composited.len()));
+    let watch_one = |target: &ProtocolObject<dyn CAMetalDrawable>| {
+        let remaining = Arc::clone(&remaining);
+        let on_displayed = Arc::clone(&on_displayed);
+        let fired = AtomicBool::new(false);
+        let handler = RcBlock::new(move |presented: *mut AnyObject| {
+            if presented.is_null() {
+                return;
+            }
+            let presented_time: f64 = unsafe { msg_send![presented, presentedTime] };
+            if presented_time > 0.0
+                && !fired.swap(true, Ordering::AcqRel)
+                && remaining.fetch_sub(1, Ordering::AcqRel) == 1
+            {
+                on_displayed(frame_id);
+            }
+        });
+        let _: () = unsafe { msg_send![target, addPresentedHandler: &*handler] };
+    };
+    watch_one(drawable);
+    for target in composited {
+        watch_one(target);
+    }
+}
+
 enum DisplayLinkMode {
     Detached,
     Attached {
@@ -379,6 +419,7 @@ pub struct MetalRenderer {
     transaction_presents_handed_off: u64,
     deferred_present_ready: Option<DeferredPresentReady>,
     deferred_present: Option<DeferredPresent>,
+    pending_display_watch: Option<(u64, FrameDisplayWatch)>,
     composited_targets: Vec<CompositedTarget>,
     composited_rendered: Vec<usize>,
     composited_frames: u64,
@@ -623,6 +664,7 @@ impl MetalRenderer {
             transaction_presents_handed_off: 0,
             deferred_present_ready: None,
             deferred_present: None,
+            pending_display_watch: None,
             composited_targets: Vec::new(),
             composited_rendered: Vec::new(),
             composited_frames: 0,
@@ -737,10 +779,16 @@ impl MetalRenderer {
     }
 
     #[allow(missing_docs)]
+    pub fn set_pending_display_watch(&mut self, watch: Option<(u64, FrameDisplayWatch)>) {
+        self.pending_display_watch = watch;
+    }
+
+    #[allow(missing_docs)]
     pub fn draw(
         &mut self,
         scene: &Scene,
     ) -> Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
+        let display_watch = self.pending_display_watch.take();
         let composited = mem::take(&mut self.composited_targets);
         let layer = match &self.layer {
             Some(l) => l.clone(),
@@ -812,6 +860,9 @@ impl MetalRenderer {
                 command_buffer.addCompletedHandler(RcBlock::as_ptr(&release_group_leases));
             }
             self.composited_frames += 1;
+        }
+        if let Some((frame_id, on_displayed)) = display_watch {
+            attach_display_watch(&drawable, &composited, frame_id, on_displayed);
         }
         if self.presents_with_transaction {
             self.present_in_transaction(&command_buffer, drawable, composited, layer, layer_opaque);

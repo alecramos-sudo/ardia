@@ -1184,6 +1184,7 @@ impl LittleArdiaWindowView {
                     top: radius,
                     bottom: radius,
                 },
+                false,
             ),
             None => div().into_any_element(),
         };

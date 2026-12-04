@@ -30,6 +30,8 @@ pub const APP_CONTEXT: &str = "ArdiaWindow";
 pub const BROWSER_CONTEXT: &str = "BrowserWindow";
 pub const SWITCHER_CONTEXT: &str = "TabSwitcher";
 pub const SWITCHER_KEYS: [&str; 6] = ["escape", "enter", "left", "right", "cmd-w", "ctrl-w"];
+pub const SHARE_PICKER_CONTEXT: &str = "SharePicker";
+pub const SHARE_PICKER_KEYS: [&str; 6] = ["escape", "enter", "left", "right", "up", "down"];
 pub const LITTLE_CONTEXT: &str = "LittleArdia";
 pub const SETTINGS_CONTEXT: &str = "SettingsWindow";
 pub const PAGE_FULL_SCREEN_CONTEXT: &str = "PageFullScreen";
@@ -402,6 +404,15 @@ pub fn fixed_bindings() -> Vec<KeyBinding> {
             Some(SWITCHER_CONTEXT),
         )
     }));
+    list.extend(SHARE_PICKER_KEYS.iter().map(|keys| {
+        KeyBinding::new(
+            keys,
+            RunReservedCommand {
+                id: SharedString::from(format!("{}{keys}", crate::media::share::KEY_PREFIX)),
+            },
+            Some(SHARE_PICKER_CONTEXT),
+        )
+    }));
     list.push(KeyBinding::new(
         if cfg!(target_os = "macos") {
             "cmd-f"
@@ -655,6 +666,22 @@ mod tests {
             .map(|binding| format!("{:?}", binding.keystrokes()))
             .collect();
         assert_eq!(reserved.len(), SWITCHER_KEYS.len(), "{reserved:?}");
+    }
+
+    #[test]
+    fn an_open_share_picker_reserves_its_keys_from_the_page() {
+        let reserved: Vec<String> = fixed_bindings()
+            .iter()
+            .filter(|binding| {
+                binding
+                    .action()
+                    .as_any()
+                    .downcast_ref::<RunReservedCommand>()
+                    .is_some_and(|action| action.id.starts_with(crate::media::share::KEY_PREFIX))
+            })
+            .map(|binding| format!("{:?}", binding.keystrokes()))
+            .collect();
+        assert_eq!(reserved.len(), SHARE_PICKER_KEYS.len(), "{reserved:?}");
     }
 
     #[test]

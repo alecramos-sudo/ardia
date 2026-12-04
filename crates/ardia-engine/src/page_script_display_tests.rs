@@ -15,7 +15,29 @@ globalThis.performance = { now() { return clockMs; } };
 globalThis.Event = class Event {};
 Object.defineProperty(Event.prototype, "timeStamp", { get() { return 0; } });
 globalThis.document = {};
-globalThis.setTimeout = () => 0;
+const timers = new Map();
+let nextTimer = 1;
+globalThis.setTimeout = (fn, delay) => {
+  const id = nextTimer++;
+  timers.set(id, { fn, at: clockMs + (Number(delay) || 0) });
+  return id;
+};
+globalThis.clearTimeout = (id) => {
+  timers.delete(id);
+};
+globalThis.advanceClock = (ms) => {
+  clockMs += ms;
+  while (true) {
+    let due = null;
+    for (const [id, timer] of timers) {
+      if (timer.at <= clockMs && (!due || timer.at < due.timer.at)) due = { id, timer };
+    }
+    if (!due) break;
+    timers.delete(due.id);
+    due.timer.fn();
+  }
+};
+globalThis.pendingTimers = () => timers.size;
 globalThis.DOMException = class DOMException extends Error {
   constructor(message, name) { super(message); this.name = name; }
 };
@@ -41,6 +63,24 @@ globalThis.MediaStream = class MediaStream {
   getVideoTracks() { return [new MediaStreamTrack()]; }
 };
 globalThis.navigator = { mediaDevices: new MediaDevices(), userActivation: new UserActivation() };
+globalThis.PageTransitionEvent = class PageTransitionEvent {
+  #persisted;
+  constructor(type, init) {
+    this.type = type;
+    this.#persisted = init.persisted === true;
+  }
+  get persisted() { return this.#persisted; }
+};
+globalThis.windowListeners = [];
+globalThis.addEventListener = (type, listener) => windowListeners.push({ type, listener });
+globalThis.hidePage = ({ persisted, isTrusted = true }) => {
+  for (const { type, listener } of windowListeners) {
+    if (type !== "pagehide") continue;
+    const event = new PageTransitionEvent(type, { persisted });
+    Object.defineProperty(event, "isTrusted", { value: isTrusted });
+    listener(event);
+  }
+};
 `;
 
 const load = () => {
@@ -288,6 +328,103 @@ const load = () => {
   assert.notEqual(page.run(`MediaDevices.prototype.getDisplayMedia`), page.run(`siteWrapper`), "the picker replaces the site's wrapper while it's on");
   page.receive("config", JSON.stringify({ displayMediaPicker: false }));
   assert.equal(page.run(`MediaDevices.prototype.getDisplayMedia === siteWrapper`), true, "turning the picker off gives the site its own wrapper back");
+}
+
+{
+  const page = load();
+  const calls = [];
+  for (let n = 0; n < 8; n++) {
+    calls.push(page.settled(page.run(`clockMs += 1000; navigator.mediaDevices.getDisplayMedia({ video: true })`)));
+  }
+  await page.tick();
+  assert.equal(page.shown().length, 8);
+  page.run(`hidePage({ persisted: false }); hidePage({ persisted: true, isTrusted: false });`);
+  await page.tick();
+  assert.ok(calls.every((call) => call.state === "pending"), "an unload or a page's own pagehide leaves requests waiting");
+  page.run(`
+    Object.defineProperty(PageTransitionEvent.prototype, "persisted", { get() { return true; }, configurable: true });
+    hidePage({ persisted: false });
+  `);
+  await page.tick();
+  assert.ok(calls.every((call) => call.state === "pending"), "a page replacing the persisted getter can't make an unload look cached");
+  page.run(`
+    Map.prototype.forEach = function () { throw new Error("page Map forEach"); };
+    Map.prototype.clear = function () { throw new Error("page Map clear"); };
+  `);
+  page.run(`
+    Object.defineProperty(PageTransitionEvent.prototype, "persisted", { get() { return false; }, configurable: true });
+    hidePage({ persisted: true });
+  `);
+  await page.tick();
+  assert.deepEqual(
+    calls.map((call) => call.state),
+    Array(8).fill("NotAllowedError"),
+    "a page going into the back/forward cache refuses every request still waiting for the picker",
+  );
+  page.receive("displayMedia", JSON.stringify({ id: page.shown()[0].data.id, sourceId: "screen:1:0" }));
+  await page.tick();
+  assert.equal(page.run(`userMediaAsked.length`), 0, "a late answer for a cached request starts no capture");
+  const next = page.settled(page.run(`clockMs += 60000; navigator.mediaDevices.getDisplayMedia({ video: true })`));
+  await page.tick();
+  assert.equal(page.shown().length, 9, "the page restored from the cache can ask again");
+  assert.equal(next.state, "pending");
+  assert.equal(page.run(`pendingTimers()`), 1, "pagehide cleared the cached timers and only the new request holds one");
+}
+
+{
+  const page = load();
+  const calls = [];
+  for (let n = 0; n < 8; n++) {
+    calls.push(page.settled(page.run(`clockMs += 1000; navigator.mediaDevices.getDisplayMedia({ video: true })`)));
+  }
+  await page.tick();
+  page.run(`
+    globalThis.setTimeout = () => 0;
+    globalThis.clearTimeout = () => { throw new Error("page clearTimeout"); };
+  `);
+  const ids = page.shown().map((post) => post.data.id);
+  page.receive("displayMediaAck", JSON.stringify({ id: ids[0] }));
+  page.run(`advanceClock(15000)`);
+  await page.tick();
+  assert.equal(calls[0].state, "pending", "an acknowledged request stays pending while the picker is open");
+  assert.deepEqual(
+    calls.slice(1).map((call) => call.state),
+    Array(7).fill("NotAllowedError"),
+    "unacknowledged requests expire and free their outstanding slots even with timers tampered",
+  );
+  page.receive("displayMediaAck", JSON.stringify({ id: ids[1] }));
+  const gone = page.posts.filter((post) => post.kind === "displayMediaGone");
+  assert.deepEqual(gone.map((post) => post.data.id), [ids[1]], "a late ack for an expired request reports it gone");
+  const replacement = page.settled(page.run(`navigator.mediaDevices.getDisplayMedia({ video: true })`));
+  await page.tick();
+  assert.equal(replacement.state, "pending", "a fresh request fits after the expired ones settle");
+  page.receive("displayMedia", JSON.stringify({ id: ids[0], sourceId: "screen:1:0", audio: false }));
+  await page.tick();
+  assert.equal(calls[0].state, "stream", "the acknowledged request still resolves when the user shares");
+}
+
+{
+  const page = load();
+  const calls = [];
+  for (let n = 0; n < 5; n++) {
+    calls.push(page.settled(page.run(`clockMs += 1000; navigator.mediaDevices.getDisplayMedia({ video: true })`)));
+  }
+  await page.tick();
+  const ids = page.shown().map((post) => post.data.id);
+  page.run(`
+    Array.prototype.push = function () { throw new Error("page Array push"); };
+    Map.prototype.forEach = function () { throw new Error("page Map forEach"); };
+    Map.prototype.delete = function () { throw new Error("page Map delete"); };
+  `);
+  page.receive("displayMedia", JSON.stringify({ fromId: ids[1], throughId: ids[3], sourceId: null }));
+  await page.tick();
+  assert.equal(calls[0].state, "pending", "ids before the coalesced range stay pending");
+  assert.deepEqual(
+    calls.slice(1, 4).map((call) => call.state),
+    ["NotAllowedError", "NotAllowedError", "NotAllowedError"],
+    "ids inside the coalesced range are refused",
+  );
+  assert.equal(calls[4].state, "pending", "ids after the coalesced range stay pending");
 }
 
 console.log("display media shim checks passed");

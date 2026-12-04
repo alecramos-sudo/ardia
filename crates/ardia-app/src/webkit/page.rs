@@ -1442,19 +1442,17 @@ mod mac {
         };
         let answer =
             crate::webkit::answer::Answer::new(deny, move |decision| handler.call((decision,)));
-        if crate::webkit::permissions::hold_display(
+        let Ok(held) = crate::webkit::permissions::hold_display(
             &tab,
             Box::new(move |decision| answer.give(decision)),
-        )
-        .is_err()
-        {
+        ) else {
             return;
-        }
+        };
         crate::webkit::telemetry::note_webkit_count("screenShareRequest");
         let frame_origin = security_site(origin).unwrap_or_default();
         let page_origin = crate::webkit::site_settings::origin_of(&current_url(web))
             .unwrap_or_else(|| frame_origin.clone());
-        coordinator.post(move |c| c.webkit_display_request(&tab, page_origin, frame_origin));
+        coordinator.post(move |c| c.webkit_display_request(&tab, held, page_origin, frame_origin));
     }
 
     fn drop_capture_requests(tab: &TabId) {

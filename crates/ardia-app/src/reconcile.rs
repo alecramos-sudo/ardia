@@ -2035,6 +2035,7 @@ impl AppCoordinator {
     }
 
     pub(crate) fn unbind_tab(&self, tab: &TabId) {
+        self.release_page_request(tab);
         let engine_tab = {
             let mut bridge = self.bridge.lock();
             let engine_tab = bridge.tabs.remove_left(tab);

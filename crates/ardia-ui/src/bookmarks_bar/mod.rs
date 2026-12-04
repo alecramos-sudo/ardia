@@ -245,6 +245,15 @@ pub(crate) fn kept_for(window: &WindowId, cx: &App) -> Vec<(&'static str, usize)
     )]
 }
 
+pub fn has_overlay(window: &WindowId, cx: &App) -> bool {
+    cx.try_global::<BarWindows>()
+        .and_then(|all| all.0.get(window))
+        .is_some_and(|ui| {
+            let ui = ui.read(cx);
+            !ui.panels.is_empty() || ui.dialog.is_some() || ui.prompt.is_some()
+        })
+}
+
 pub fn escape(window: &WindowId, cx: &mut App) -> bool {
     let Some(ui) = cx
         .try_global::<BarWindows>()

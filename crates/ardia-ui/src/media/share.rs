@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use ardia_state::TabId;
@@ -27,6 +28,7 @@ pub const ASPECT: f32 = 10.0 / 16.0;
 pub const SELECTED_RING: f32 = 2.0;
 pub const LIST_MAX_HEIGHT: f32 = 360.0;
 pub const SHARE_BAR_HEIGHT: f32 = 38.0;
+pub const KEY_PREFIX: &str = "sharePickerKey:";
 pub const SHARE_BAR_SLIDE_MS: f32 = 150.0;
 pub const TAB_PREFIX: &str = "tab:";
 
@@ -92,44 +94,37 @@ impl Segment {
 
 #[derive(Clone, Debug)]
 struct PickerState {
-    request: String,
     segment: Segment,
     picked: HashMap<Segment, String>,
+    seen_segments: HashSet<Segment>,
     audio: HashMap<SourceKind, bool>,
-    order: Vec<(String, SourceKind)>,
-    columns: usize,
 }
 
 impl PickerState {
-    fn fresh(request: &str, tab: &TabId) -> PickerState {
+    fn fresh(tab: &TabId) -> PickerState {
         PickerState {
-            request: request.to_owned(),
             segment: Segment::Tabs,
             picked: HashMap::from([(Segment::Tabs, format!("{TAB_PREFIX}{tab}"))]),
+            seen_segments: HashSet::new(),
             audio: HashMap::from([
                 (SourceKind::Tab, true),
                 (SourceKind::Screen, false),
                 (SourceKind::Window, false),
             ]),
-            order: Vec::new(),
-            columns: 3,
         }
     }
 }
 
 thread_local! {
-    static PICKERS: RefCell<HashMap<TabId, PickerState>> = RefCell::new(HashMap::new());
+    static PICKERS: RefCell<HashMap<(TabId, String), PickerState>> = RefCell::new(HashMap::new());
 }
 
 fn with_picker<R>(tab: &TabId, request: &str, f: impl FnOnce(&mut PickerState) -> R) -> R {
     PICKERS.with(|pickers| {
         let mut pickers = pickers.borrow_mut();
         let state = pickers
-            .entry(tab.clone())
-            .or_insert_with(|| PickerState::fresh(request, tab));
-        if state.request != request {
-            *state = PickerState::fresh(request, tab);
-        }
+            .entry((tab.clone(), request.to_owned()))
+            .or_insert_with(|| PickerState::fresh(tab));
         f(state)
     })
 }
@@ -200,20 +195,23 @@ pub fn subtitle(request: &DisplayRequest, kind: Option<SourceKind>, audio_on: bo
 }
 
 pub fn shareable_tabs(c: &Chrome, tab: &TabId) -> Vec<Arc<Tab>> {
-    let Some(asking) = c.state.tab(tab.as_str()) else {
+    shareable_tabs_for(c.state, tab)
+}
+
+fn shareable_tabs_for(state: &ardia_state::BrowserState, tab: &TabId) -> Vec<Arc<Tab>> {
+    let Some(asking) = state.tab(tab.as_str()) else {
         return Vec::new();
     };
     let on_webkit = |id: &TabId| {
-        ardia_state::engines::tab_engine(c.state, id.as_str())
+        ardia_state::engines::tab_engine(state, id.as_str())
             == ardia_state::model::PageEngine::Webkit
     };
     if on_webkit(tab) {
         return Vec::new();
     }
-    let engine = |t: &Tab| c.state.engine_profile(&t.profile_id);
+    let engine = |t: &Tab| state.engine_profile(&t.profile_id);
     let profile = engine(asking);
-    let mut tabs: Vec<Arc<Tab>> = c
-        .state
+    let mut tabs: Vec<Arc<Tab>> = state
         .tabs
         .values()
         .filter(|t| {
@@ -232,6 +230,23 @@ pub fn shareable_tabs(c: &Chrome, tab: &TabId) -> Vec<Arc<Tab>> {
             .then(b.last_active_at.cmp(&a.last_active_at))
     });
     tabs
+}
+
+fn source_available(
+    host: &Arc<dyn UiHost>,
+    state: &ardia_state::BrowserState,
+    tab: &TabId,
+    id: &str,
+    kind: SourceKind,
+) -> bool {
+    match kind {
+        SourceKind::Tab => id.strip_prefix(TAB_PREFIX).is_some_and(|shared| {
+            shareable_tabs_for(state, tab)
+                .iter()
+                .any(|candidate| candidate.id.as_str() == shared)
+        }),
+        SourceKind::Window | SourceKind::Screen => host.display_source_live(id, kind),
+    }
 }
 
 struct Card {
@@ -290,6 +305,10 @@ fn source_card(
     c: &Chrome,
     tab: &TabId,
     request: &str,
+    segment: Segment,
+    columns: usize,
+    index: usize,
+    probe: Rc<RefCell<FrameProbe>>,
     card: Card,
     width: f32,
     thumb: Option<Arc<gpui::Image>>,
@@ -300,7 +319,12 @@ fn source_card(
     let preview_height = preview_width * ASPECT;
     let (border, fill, picked_fill) = preview_tokens(c);
     let hover = c.p.row_hover;
+    let select_window = c.window.id.as_str().to_owned();
     let select_tab = tab.clone();
+    let down_window = c.window.id.as_str().to_owned();
+    let down_tab = tab.clone();
+    let down_request = request.to_owned();
+    let down_id = card.id.clone();
     let share_tab = tab.clone();
     let request_select = request.to_owned();
     let id = card.id.clone();
@@ -309,6 +333,7 @@ fn source_card(
     let kind = card.kind;
     div()
         .id(SharedString::from(format!("share-card:{}", card.id)))
+        .relative()
         .a11y_button(card.title.clone())
         .aria_selected(selected)
         .debug_selector({
@@ -322,23 +347,107 @@ fn source_card(
         .border_color(c.p.form_accent)
         .when(selected, |this| this.bg(picked_fill))
         .when(!selected, |this| this.hover(move |s| s.bg(hover)))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Left, move |event, window, cx| {
+            cx.stop_propagation();
+            let pressed = ready_picker(window, &down_window, &down_tab)
+                .filter(|shown| {
+                    card_matches_point(
+                        shown,
+                        &down_request,
+                        segment,
+                        columns,
+                        index,
+                        &down_id,
+                        kind,
+                        event.position,
+                    )
+                })
+                .map(|_| PressedTarget::Card {
+                    request: down_request.clone(),
+                    segment,
+                    index,
+                    id: down_id.clone(),
+                    kind,
+                });
+            set_pressed(&down_window, pressed);
+        })
         .on_click(move |event, window, _| {
+            let pressed = take_pressed(&select_window);
+            let Some(shown) = ready_picker(window, &select_window, &select_tab) else {
+                return;
+            };
+            if shown.request != request_select
+                || shown.segment != segment
+                || shown.columns != columns
+                || shown
+                    .order
+                    .get(index)
+                    .map(|(card_id, card_kind)| (card_id.as_str(), *card_kind))
+                    != Some((id.as_str(), kind))
+            {
+                return;
+            }
+            if !matches!(event, gpui::ClickEvent::Keyboard(_)) {
+                let expected = PressedTarget::Card {
+                    request: request_select.clone(),
+                    segment,
+                    index,
+                    id: id.clone(),
+                    kind,
+                };
+                if pressed.as_ref() != Some(&expected)
+                    || !card_matches_point(
+                        &shown,
+                        &request_select,
+                        segment,
+                        columns,
+                        index,
+                        &id,
+                        kind,
+                        event.position(),
+                    )
+                {
+                    return;
+                }
+            }
             if event.click_count() >= 2 {
-                share(
+                let audio = shown
+                    .picked
+                    .as_ref()
+                    .is_some_and(|(_, picked_kind)| *picked_kind == kind)
+                    && shown.audio;
+                share_shown(
                     &share_host,
                     &share_tab,
-                    &request_select,
-                    Some((share_id.clone(), kind)),
+                    &shown.request,
+                    share_id.clone(),
+                    kind,
+                    audio,
                 );
             } else {
-                with_picker(&select_tab, &request_select, |state| {
-                    let segment = state.segment;
+                let changed = with_picker(&select_tab, &request_select, |state| {
+                    let changed = state.picked.get(&segment) != Some(&id);
                     state.picked.insert(segment, id.clone());
+                    changed
                 });
+                if changed {
+                    mark_picker_changing(&select_window);
+                }
             }
             window.refresh();
         })
+        .child(
+            gpui::canvas(
+                move |bounds, _, _| {
+                    if let Some(slot) = probe.borrow_mut().card_bounds.get_mut(index) {
+                        *slot = Some(bounds_bits(bounds));
+                    }
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .inset_0(),
+        )
         .child(
             div()
                 .w(px(preview_width))
@@ -385,60 +494,315 @@ fn source_card(
         .into_any_element()
 }
 
-fn share(host: &Arc<dyn UiHost>, tab: &TabId, request: &str, picked: Option<(String, SourceKind)>) {
-    let Some((id, kind)) = picked else {
+fn share_shown(
+    host: &Arc<dyn UiHost>,
+    tab: &TabId,
+    request: &str,
+    id: String,
+    kind: SourceKind,
+    shown_audio: bool,
+) {
+    let state = host.store().snapshot();
+    if !source_available(host, &state, tab, &id, kind) {
         return;
+    }
+    let request_info = host.display_request(tab).filter(|info| info.id == request);
+    let controller = request_info.as_ref().is_some_and(|r| r.controller);
+    let offer = request_info.and_then(|r| r.audio);
+    let audio = shown_audio && audio_offered(Some(kind), offer.as_ref());
+    let accepted = match id.strip_prefix(TAB_PREFIX) {
+        Some(shared) => {
+            host.share_tab_with(tab.clone(), request.to_owned(), TabId::from(shared), audio)
+        }
+        None => host.answer_display_request(tab.clone(), request.to_owned(), Some(id), audio),
     };
-    let request_info = host.display_request(tab);
+    if !accepted {
+        return;
+    }
     ardia_telemetry::counts::count(match kind {
         SourceKind::Tab => "shares_picked_tab",
         SourceKind::Window => "shares_picked_window",
         SourceKind::Screen => "shares_picked_screen",
     });
-    if request_info.as_ref().is_some_and(|r| r.controller) {
+    if controller {
         ardia_telemetry::counts::count("shares_with_capture_controller");
-    }
-    let offer = request_info.and_then(|r| r.audio);
-    let audio = audio_offered(Some(kind), offer.as_ref())
-        && with_picker(tab, request, |state| {
-            state.audio.get(&kind).copied().unwrap_or(false)
-        });
-    match id.strip_prefix(TAB_PREFIX) {
-        Some(shared) => host.share_tab_with(tab.clone(), TabId::from(shared), audio),
-        None => host.answer_display_request(tab.clone(), Some(id), audio),
     }
 }
 
-pub fn picker_key(host: &Arc<dyn UiHost>, tab: &TabId, key: &str) -> bool {
-    let Some(request) = host.display_request(tab) else {
+type BoundsBits = (u32, u32, u32, u32);
+
+fn bounds_bits(bounds: gpui::Bounds<gpui::Pixels>) -> BoundsBits {
+    (
+        f32::from(bounds.origin.x).to_bits(),
+        f32::from(bounds.origin.y).to_bits(),
+        f32::from(bounds.size.width).to_bits(),
+        f32::from(bounds.size.height).to_bits(),
+    )
+}
+
+fn bounds_contains(bits: BoundsBits, at: gpui::Point<gpui::Pixels>) -> bool {
+    let x = f32::from_bits(bits.0);
+    let y = f32::from_bits(bits.1);
+    let w = f32::from_bits(bits.2);
+    let h = f32::from_bits(bits.3);
+    let px = f32::from(at.x);
+    let py = f32::from(at.y);
+    w > 0.0 && h > 0.0 && px >= x && px <= x + w && py >= y && py <= y + h
+}
+
+struct FrameProbe {
+    visible: bool,
+    sources_bounds: Option<BoundsBits>,
+    card_bounds: Vec<Option<BoundsBits>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PickerSnapshot {
+    tab: TabId,
+    request: String,
+    segment: Segment,
+    picked: Option<(String, SourceKind)>,
+    audio: bool,
+    order: Vec<(String, SourceKind)>,
+    card_bounds: Vec<Option<BoundsBits>>,
+    sources_bounds: Option<BoundsBits>,
+    columns: usize,
+    needs_access: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PressedTarget {
+    Card {
+        request: String,
+        segment: Segment,
+        index: usize,
+        id: String,
+        kind: SourceKind,
+    },
+    Confirm {
+        request: String,
+        picked: Option<(String, SourceKind)>,
+        audio: bool,
+    },
+    Cancel {
+        request: String,
+    },
+    Audio {
+        request: String,
+        segment: Segment,
+        kind: SourceKind,
+        audio: bool,
+    },
+    Segment {
+        request: String,
+        segment: Segment,
+    },
+    Settings {
+        request: String,
+    },
+}
+
+struct WindowPicker {
+    since_frame: u64,
+    dirty: bool,
+    snapshot: Option<PickerSnapshot>,
+    pressed: Option<PressedTarget>,
+}
+
+thread_local! {
+    static WINDOWS: RefCell<HashMap<String, WindowPicker>> = RefCell::new(HashMap::new());
+}
+
+#[allow(clippy::too_many_arguments)]
+fn card_matches_point(
+    shown: &PickerSnapshot,
+    request: &str,
+    segment: Segment,
+    columns: usize,
+    index: usize,
+    id: &str,
+    kind: SourceKind,
+    at: gpui::Point<gpui::Pixels>,
+) -> bool {
+    shown.request == request
+        && shown.segment == segment
+        && shown.columns == columns
+        && shown
+            .order
+            .get(index)
+            .map(|(card_id, card_kind)| (card_id.as_str(), *card_kind))
+            == Some((id, kind))
+        && shown
+            .sources_bounds
+            .is_some_and(|bits| bounds_contains(bits, at))
+        && shown
+            .card_bounds
+            .get(index)
+            .copied()
+            .flatten()
+            .is_some_and(|bits| bounds_contains(bits, at))
+}
+
+fn audio_matches(
+    shown: &PickerSnapshot,
+    request: &str,
+    segment: Segment,
+    kind: SourceKind,
+    checked: bool,
+) -> bool {
+    shown.request == request
+        && shown.segment == segment
+        && shown.picked.as_ref().map(|(_, picked_kind)| *picked_kind) == Some(kind)
+        && shown.audio == checked
+}
+
+fn set_pressed(window: &str, target: Option<PressedTarget>) {
+    WINDOWS.with(|windows| {
+        if let Some(state) = windows.borrow_mut().get_mut(window) {
+            state.pressed = target;
+        }
+    });
+}
+
+fn clear_pressed(window: &str) {
+    set_pressed(window, None);
+}
+
+fn take_pressed(window: &str) -> Option<PressedTarget> {
+    WINDOWS.with(|windows| {
+        windows
+            .borrow_mut()
+            .get_mut(window)
+            .and_then(|state| state.pressed.take())
+    })
+}
+
+fn ready_picker(window: &gpui::Window, window_id: &str, tab: &TabId) -> Option<PickerSnapshot> {
+    let displayed = window.displayed_frame_id();
+    WINDOWS.with(|windows| {
+        let windows = windows.borrow();
+        let state = windows.get(window_id)?;
+        if state.dirty || state.since_frame == 0 || displayed < state.since_frame {
+            return None;
+        }
+        state
+            .snapshot
+            .as_ref()
+            .filter(|snapshot| snapshot.tab == *tab)
+            .cloned()
+    })
+}
+
+pub fn shown_request(window: &gpui::Window, window_id: &str, tab: &TabId) -> Option<String> {
+    ready_picker(window, window_id, tab).map(|picker| picker.request)
+}
+
+fn mark_picker_changing(window: &str) {
+    WINDOWS.with(|windows| {
+        if let Some(state) = windows.borrow_mut().get_mut(window) {
+            state.dirty = true;
+            state.pressed = None;
+        }
+    });
+}
+
+fn note_frame(window: &str, frame_id: u64, snapshot: Option<PickerSnapshot>) {
+    WINDOWS.with(|windows| {
+        let mut windows = windows.borrow_mut();
+        match windows.get_mut(window) {
+            Some(state) if !state.dirty && state.snapshot == snapshot => {}
+            Some(state) => {
+                state.since_frame = frame_id;
+                state.dirty = false;
+                state.snapshot = snapshot;
+                state.pressed = None;
+            }
+            None => {
+                windows.insert(
+                    window.to_owned(),
+                    WindowPicker {
+                        since_frame: frame_id,
+                        dirty: false,
+                        snapshot,
+                        pressed: None,
+                    },
+                );
+            }
+        }
+    });
+}
+
+pub fn note_no_picker(window: &str, frame_id: u64) {
+    note_frame(window, frame_id, None);
+}
+
+fn prune_pickers(state: &ardia_state::BrowserState, host: &Arc<dyn UiHost>) {
+    PICKERS.with(|pickers| {
+        pickers.borrow_mut().retain(|(tab, request), _| {
+            state.tab(tab.as_str()).is_some()
+                && host
+                    .display_request(tab)
+                    .is_some_and(|pending| pending.id == *request)
+        });
+    });
+}
+
+fn forget_closed(state: &ardia_state::BrowserState) {
+    WINDOWS.with(|windows| {
+        for entry in windows.borrow_mut().values_mut() {
+            if entry
+                .snapshot
+                .as_ref()
+                .is_some_and(|picker| state.tab(picker.tab.as_str()).is_none())
+            {
+                entry.snapshot = None;
+                entry.dirty = true;
+                entry.pressed = None;
+            }
+        }
+    });
+}
+
+pub fn picker_key(
+    window: &gpui::Window,
+    host: &Arc<dyn UiHost>,
+    window_id: &str,
+    tab: &TabId,
+    key: &str,
+    is_held: bool,
+) -> bool {
+    let Some(shown) = ready_picker(window, window_id, tab) else {
         return false;
     };
-    let (order, columns, selected) = with_picker(tab, &request.id, |state| {
-        (
-            state.order.clone(),
-            state.columns.max(1),
-            state.picked.get(&state.segment).cloned(),
-        )
-    });
+    let columns = shown.columns.max(1);
+    let selected = with_picker(tab, &shown.request, |state| {
+        state.picked.get(&shown.segment).cloned()
+    })
+    .filter(|id| shown.order.iter().any(|(card, _)| card == id))
+    .or_else(|| shown.picked.as_ref().map(|(id, _)| id.clone()));
     let at = selected
         .as_ref()
-        .and_then(|id| order.iter().position(|(card, _)| card == id));
+        .and_then(|id| shown.order.iter().position(|(card, _)| card == id));
     let step = |delta: isize| -> Option<usize> {
-        if order.is_empty() {
+        if shown.order.is_empty() {
             return None;
         }
         Some(match at {
             None => 0,
-            Some(at) => (at as isize + delta).clamp(0, order.len() as isize - 1) as usize,
+            Some(at) => (at as isize + delta).clamp(0, shown.order.len() as isize - 1) as usize,
         })
     };
     let next = match key {
         "escape" => {
-            host.answer_display_request(tab.clone(), None, false);
+            if !is_held {
+                host.answer_display_request(tab.clone(), shown.request, None, false);
+            }
             return true;
         }
         "enter" => {
-            share(host, tab, &request.id, at.map(|i| order[i].clone()));
+            if !is_held && let Some((id, kind)) = shown.picked {
+                share_shown(host, tab, &shown.request, id, kind, shown.audio);
+            }
             return true;
         }
         "left" => step(-1),
@@ -448,11 +812,15 @@ pub fn picker_key(host: &Arc<dyn UiHost>, tab: &TabId, key: &str) -> bool {
         _ => return false,
     };
     if let Some(next) = next {
-        let id = order[next].0.clone();
-        with_picker(tab, &request.id, |state| {
-            let segment = state.segment;
-            state.picked.insert(segment, id);
+        let id = shown.order[next].0.clone();
+        let changed = with_picker(tab, &shown.request, |state| {
+            let changed = state.picked.get(&shown.segment) != Some(&id);
+            state.picked.insert(shown.segment, id);
+            changed
         });
+        if changed {
+            mark_picker_changing(window_id);
+        }
     }
     true
 }
@@ -461,8 +829,20 @@ thread_local! {
     static MISSING_NOTED: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
-pub fn share_picker(c: &Chrome, tab: &TabId) -> Option<AnyElement> {
-    let request = c.host.display_request(tab)?;
+pub fn share_picker(
+    c: &Chrome,
+    frame_id: u64,
+    tab: Option<&TabId>,
+    occluded: bool,
+    focus: &gpui::FocusHandle,
+) -> Option<AnyElement> {
+    forget_closed(c.state);
+    prune_pickers(c.state, c.host);
+    let request = tab.and_then(|tab| c.host.display_request(tab));
+    let (Some(tab), Some(request)) = (tab, request) else {
+        note_frame(c.window.id.as_str(), frame_id, None);
+        return None;
+    };
     let p = c.p;
     let page = c.layout.page();
     let width = WIDTH.min(page.w - 24.0).max(0.0);
@@ -536,7 +916,13 @@ pub fn share_picker(c: &Chrome, tab: &TabId) -> Option<AnyElement> {
     };
     let needs_access = segment != Segment::Tabs && !allowed;
     let mut selected = picked.get(&segment).cloned();
-    if cards.len() == 1 && !needs_access && selected.as_deref() != Some(cards[0].id.as_str()) {
+    let first_visit = with_picker(tab, &request.id, |s| {
+        if cards.is_empty() || needs_access {
+            return false;
+        }
+        s.seen_segments.insert(segment)
+    });
+    if first_visit && cards.len() == 1 && !needs_access && selected.is_none() {
         selected = Some(cards[0].id.clone());
         let lone = cards[0].id.clone();
         with_picker(tab, &request.id, |s| {
@@ -558,23 +944,47 @@ pub fn share_picker(c: &Chrome, tab: &TabId) -> Option<AnyElement> {
         HashMap::new()
     };
     let cancel_host = Arc::clone(c.host);
+    let cancel_window = c.window.id.as_str().to_owned();
     let cancel_tab = tab.clone();
+    let cancel_request = request.id.clone();
     let share_host = Arc::clone(c.host);
+    let share_window = c.window.id.as_str().to_owned();
     let share_tab = tab.clone();
     let share_request = request.id.clone();
     let share_pick = selected.clone().zip(selected_kind);
+    let segment_window = c.window.id.as_str().to_owned();
     let segment_tab = tab.clone();
     let segment_request = request.id.clone();
     let order: Vec<(String, SourceKind)> = cards
         .iter()
         .map(|card| (card.id.clone(), card.kind))
         .collect();
-    with_picker(tab, &request.id, |state| {
-        state.order = order;
-        state.columns = columns;
-    });
+    let probe = Rc::new(RefCell::new(FrameProbe {
+        visible: false,
+        sources_bounds: None,
+        card_bounds: vec![None; order.len()],
+    }));
+    let drawn_window = c.window.id.as_str().to_owned();
+    let base_snapshot = PickerSnapshot {
+        tab: tab.clone(),
+        request: request.id.clone(),
+        segment,
+        picked: share_pick.clone(),
+        audio: audio_on,
+        order,
+        card_bounds: Vec::new(),
+        sources_bounds: None,
+        columns,
+        needs_access,
+    };
     let body = if needs_access {
         let host = Arc::clone(c.host);
+        let settings_window = c.window.id.as_str().to_owned();
+        let settings_tab = tab.clone();
+        let settings_request = request.id.clone();
+        let settings_down_window = c.window.id.as_str().to_owned();
+        let settings_down_tab = tab.clone();
+        let settings_down_request = request.id.clone();
         div()
             .px(px(panel::INSET))
             .pt(px(space::XS))
@@ -596,7 +1006,32 @@ pub fn share_picker(c: &Chrome, tab: &TabId) -> Option<AnyElement> {
                     .text_color(p.accent)
                     .cursor_pointer()
                     .hover(|s| s.underline())
-                    .on_click(move |_, _, _| {
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        cx.stop_propagation();
+                        let pressed = ready_picker(window, &settings_down_window, &settings_down_tab)
+                            .filter(|shown| {
+                                shown.request == settings_down_request && shown.needs_access
+                            })
+                            .map(|_| PressedTarget::Settings {
+                                request: settings_down_request.clone(),
+                            });
+                        set_pressed(&settings_down_window, pressed);
+                    })
+                    .on_click(move |event, window, _| {
+                        let pressed = take_pressed(&settings_window);
+                        if !matches!(event, gpui::ClickEvent::Keyboard(_))
+                            && pressed
+                                != Some(PressedTarget::Settings {
+                                    request: settings_request.clone(),
+                                })
+                        {
+                            return;
+                        }
+                        if !ready_picker(window, &settings_window, &settings_tab).is_some_and(
+                            |shown| shown.request == settings_request && shown.needs_access,
+                        ) {
+                            return;
+                        }
                         ardia_telemetry::counts::count("share_picker_screen_recording_asked");
                         host.request_screen_recording()
                     })
@@ -620,39 +1055,129 @@ pub fn share_picker(c: &Chrome, tab: &TabId) -> Option<AnyElement> {
             .flex()
             .flex_wrap()
             .gap(px(space::M))
-            .children(cards.into_iter().map(|card| {
+            .children(cards.into_iter().enumerate().map(|(index, card)| {
                 let thumb = match &card.tab {
                     Some(shown) => c.host.tab_preview(&shown.id),
                     None => thumbs.get(&card.id).cloned(),
                 };
                 let is = Some(&card.id) == selected.as_ref();
-                source_card(c, tab, &request.id, card, card_w, thumb, is)
+                source_card(
+                    c,
+                    tab,
+                    &request.id,
+                    segment,
+                    columns,
+                    index,
+                    Rc::clone(&probe),
+                    card,
+                    card_w,
+                    thumb,
+                    is,
+                )
             }))
             .into_any_element()
     };
     let checkbox = selected_kind
         .filter(|k| audio_offered(Some(*k), request.audio.as_ref()))
         .map(|kind| {
+            let audio_window = c.window.id.as_str().to_owned();
+            let audio_down_window = c.window.id.as_str().to_owned();
+            let audio_key_window = c.window.id.as_str().to_owned();
             let tab = tab.clone();
+            let down_tab = tab.clone();
+            let key_tab = tab.clone();
             let id = request.id.clone();
-            Checkbox::new(
-                "share-audio",
-                audio_state.get(&kind).copied().unwrap_or(false),
-                audio_label(kind, request.audio.as_ref().expect("offered")),
-                p,
-            )
-            .on_toggle(move |on, window, _| {
-                with_picker(&tab, &id, |s| {
-                    s.audio.insert(kind, on);
-                });
-                window.refresh();
-            })
-            .into_any_element()
+            let down_id = request.id.clone();
+            let key_id = request.id.clone();
+            let checked = audio_state.get(&kind).copied().unwrap_or(false);
+            div()
+                .debug_selector(|| "share-audio".into())
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    cx.stop_propagation();
+                    let pressed = ready_picker(window, &audio_down_window, &down_tab)
+                        .filter(|shown| audio_matches(shown, &down_id, segment, kind, checked))
+                        .map(|_| PressedTarget::Audio {
+                            request: down_id.clone(),
+                            segment,
+                            kind,
+                            audio: checked,
+                        });
+                    set_pressed(&audio_down_window, pressed);
+                })
+                .capture_key_down(move |event, window, _| {
+                    if event.is_held
+                        || !crate::primitives::controls::presses_focused_button(&event.keystroke)
+                    {
+                        return;
+                    }
+                    let pressed = ready_picker(window, &audio_key_window, &key_tab)
+                        .filter(|shown| audio_matches(shown, &key_id, segment, kind, checked))
+                        .map(|_| PressedTarget::Audio {
+                            request: key_id.clone(),
+                            segment,
+                            kind,
+                            audio: checked,
+                        });
+                    set_pressed(&audio_key_window, pressed);
+                })
+                .child(
+                    Checkbox::new(
+                        "share-audio",
+                        checked,
+                        audio_label(kind, request.audio.as_ref().expect("offered")),
+                        p,
+                    )
+                    .on_toggle(move |_, window, _| {
+                        let pressed = take_pressed(&audio_window);
+                        let expected = PressedTarget::Audio {
+                            request: id.clone(),
+                            segment,
+                            kind,
+                            audio: checked,
+                        };
+                        if pressed.as_ref() != Some(&expected) {
+                            return;
+                        }
+                        let Some(shown) = ready_picker(window, &audio_window, &tab) else {
+                            return;
+                        };
+                        if !audio_matches(&shown, &id, segment, kind, checked) {
+                            return;
+                        }
+                        let next = !shown.audio;
+                        with_picker(&tab, &id, |s| {
+                            s.audio.insert(kind, next);
+                        });
+                        mark_picker_changing(&audio_window);
+                        window.refresh();
+                    }),
+                )
+                .into_any_element()
         });
+    let card_down_window = c.window.id.as_str().to_owned();
+    let card_up_window = c.window.id.as_str().to_owned();
+    let segment_down_window = c.window.id.as_str().to_owned();
+    let segment_down_tab = tab.clone();
+    let segment_down_request = request.id.clone();
+    let cancel_down_window = c.window.id.as_str().to_owned();
+    let cancel_down_tab = tab.clone();
+    let cancel_down_request = request.id.clone();
+    let share_down_window = c.window.id.as_str().to_owned();
+    let share_down_tab = tab.clone();
+    let share_down_request = request.id.clone();
+    let share_down_pick = share_pick.clone();
+    let scroll_window = c.window.id.as_str().to_owned();
+    let sources_probe = Rc::clone(&probe);
     let card = surface("share-picker", width, p)
         .debug_selector(|| "share-picker".into())
         .pb(px(panel::INSET))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+            cx.stop_propagation();
+            clear_pressed(&card_down_window);
+        })
+        .on_mouse_up(MouseButton::Left, move |_, _, _| {
+            clear_pressed(&card_up_window);
+        })
         .child(header(
             symbol(
                 c.host.as_ref(),
@@ -684,6 +1209,18 @@ pub fn share_picker(c: &Chrome, tab: &TabId) -> Option<AnyElement> {
                 .px(px(panel::INSET))
                 .mt(px(space::XS))
                 .mb(px(space::M))
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    cx.stop_propagation();
+                    let pressed = ready_picker(window, &segment_down_window, &segment_down_tab)
+                        .filter(|shown| {
+                            shown.request == segment_down_request && shown.segment == segment
+                        })
+                        .map(|_| PressedTarget::Segment {
+                            request: segment_down_request.clone(),
+                            segment,
+                        });
+                    set_pressed(&segment_down_window, pressed);
+                })
                 .child(
                     Segment::ALL
                         .iter()
@@ -697,20 +1234,57 @@ pub fn share_picker(c: &Chrome, tab: &TabId) -> Option<AnyElement> {
                         )
                         .fill(true)
                         .on_select(move |index, window, _| {
-                            with_picker(&segment_tab, &segment_request, |s| {
-                                s.segment = Segment::ALL[index.min(2)]
-                            });
+                            let pressed = take_pressed(&segment_window);
+                            if pressed
+                                != Some(PressedTarget::Segment {
+                                    request: segment_request.clone(),
+                                    segment,
+                                })
+                            {
+                                return;
+                            }
+                            let Some(shown) = ready_picker(window, &segment_window, &segment_tab)
+                            else {
+                                return;
+                            };
+                            if shown.request != segment_request || shown.segment != segment {
+                                return;
+                            }
+                            let target = Segment::ALL[index.min(2)];
+                            if target == segment {
+                                return;
+                            }
+                            with_picker(&segment_tab, &segment_request, |s| s.segment = target);
+                            mark_picker_changing(&segment_window);
                             window.refresh();
                         }),
                 ),
         )
         .child(
             div()
-                .id("share-sources")
-                .max_h(px(LIST_MAX_HEIGHT))
-                .overflow_y_scroll()
-                .px(px(panel::ROW_INSET))
-                .child(body),
+                .relative()
+                .child(
+                    div()
+                        .id("share-sources")
+                        .max_h(px(LIST_MAX_HEIGHT))
+                        .overflow_y_scroll()
+                        .px(px(panel::ROW_INSET))
+                        .on_scroll(move |_, window, _| {
+                            mark_picker_changing(&scroll_window);
+                            window.refresh();
+                        })
+                        .child(body),
+                )
+                .child(
+                    gpui::canvas(
+                        move |bounds, _, _| {
+                            sources_probe.borrow_mut().sources_bounds = Some(bounds_bits(bounds));
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .inset_0(),
+                ),
         )
         .child(
             div()
@@ -721,42 +1295,140 @@ pub fn share_picker(c: &Chrome, tab: &TabId) -> Option<AnyElement> {
                 .mt(px(space::L))
                 .children(checkbox)
                 .child(div().flex_1())
-                .child(div().debug_selector(|| "share-cancel".into()).child(pill(
-                    "share-cancel",
-                    "Cancel",
-                    p,
-                    move |_, _, _| {
-                        cancel_host.answer_display_request(cancel_tab.clone(), None, false)
-                    },
-                )))
+                .child(
+                    div()
+                        .debug_selector(|| "share-cancel".into())
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            cx.stop_propagation();
+                            let pressed =
+                                ready_picker(window, &cancel_down_window, &cancel_down_tab)
+                                    .filter(|shown| shown.request == cancel_down_request)
+                                    .map(|_| PressedTarget::Cancel {
+                                        request: cancel_down_request.clone(),
+                                    });
+                            set_pressed(&cancel_down_window, pressed);
+                        })
+                        .child(pill(
+                            "share-cancel",
+                            "Cancel",
+                            p,
+                            move |event, window, _| {
+                                let pressed = take_pressed(&cancel_window);
+                                if !matches!(event, gpui::ClickEvent::Keyboard(_))
+                                    && pressed
+                                        != Some(PressedTarget::Cancel {
+                                            request: cancel_request.clone(),
+                                        })
+                                {
+                                    return;
+                                }
+                                if ready_picker(window, &cancel_window, &cancel_tab)
+                                    .is_some_and(|shown| shown.request == cancel_request)
+                                {
+                                    cancel_host.answer_display_request(
+                                        cancel_tab.clone(),
+                                        cancel_request.clone(),
+                                        None,
+                                        false,
+                                    );
+                                }
+                            },
+                        )),
+                )
                 .child(
                     div()
                         .debug_selector(|| "share-confirm".into())
                         .when(share_pick.is_none(), |this| this.opacity(0.4))
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            cx.stop_propagation();
+                            let pressed = share_down_pick
+                                .as_ref()
+                                .and_then(|_| {
+                                    ready_picker(window, &share_down_window, &share_down_tab)
+                                })
+                                .filter(|shown| {
+                                    shown.request == share_down_request
+                                        && shown.picked == share_down_pick
+                                        && shown.audio == audio_on
+                                })
+                                .map(|_| PressedTarget::Confirm {
+                                    request: share_down_request.clone(),
+                                    picked: share_down_pick.clone(),
+                                    audio: audio_on,
+                                });
+                            set_pressed(&share_down_window, pressed);
+                        })
                         .child(pill_with(
                             true,
                             "share-confirm",
                             "Share",
                             p,
-                            move |_, _, _| {
-                                share(&share_host, &share_tab, &share_request, share_pick.clone())
+                            move |event, window, _| {
+                                let pressed = take_pressed(&share_window);
+                                if !matches!(event, gpui::ClickEvent::Keyboard(_))
+                                    && pressed
+                                        != Some(PressedTarget::Confirm {
+                                            request: share_request.clone(),
+                                            picked: share_pick.clone(),
+                                            audio: audio_on,
+                                        })
+                                {
+                                    return;
+                                }
+                                if let Some(shown) = ready_picker(window, &share_window, &share_tab)
+                                    && shown.request == share_request
+                                    && shown.picked == share_pick
+                                    && shown.audio == audio_on
+                                    && let Some((id, kind)) = shown.picked
+                                {
+                                    share_shown(
+                                        &share_host,
+                                        &share_tab,
+                                        &shown.request,
+                                        id,
+                                        kind,
+                                        shown.audio,
+                                    );
+                                }
                             },
                         )),
                 ),
         );
+    let opacity_probe = Rc::clone(&probe);
+    let finalize_probe = Rc::clone(&probe);
     Some(
         div()
+            .track_focus(focus)
             .absolute()
             .left(px(page.x + (page.w - width) / 2.0))
             .top(px(page.y + panel::POPOVER_MARGIN))
-            .child(crate::primitives::appear::rise(
+            .child(crate::primitives::appear::rise_notifying(
                 gpui::ElementId::Name(format!("share-picker-in:{}", request.id).into()),
                 card,
                 crate::primitives::appear::Rise::popover(
                     crate::primitives::appear::OriginX::Left,
                     false,
                 ),
+                move |pose| {
+                    opacity_probe.borrow_mut().visible = !occluded && pose.opacity >= 0.999;
+                },
             ))
+            .child(
+                gpui::canvas(
+                    move |_, _, _| {
+                        let probed = finalize_probe.borrow();
+                        let snapshot = probed.visible.then(|| PickerSnapshot {
+                            card_bounds: probed.card_bounds.clone(),
+                            sources_bounds: probed.sources_bounds,
+                            ..base_snapshot.clone()
+                        });
+                        note_frame(&drawn_window, frame_id, snapshot);
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_0(),
+            )
             .into_any_element(),
     )
 }
@@ -790,6 +1462,14 @@ thread_local! {
 pub(crate) fn forget_window(window: &str) {
     BARS.with(|bars| crate::window::forget::drop_window_keys(&mut bars.borrow_mut(), window));
     LAST_BAR.with(|last| crate::window::forget::drop_window_keys(&mut last.borrow_mut(), window));
+    let empty = WINDOWS.with(|windows| {
+        let mut windows = windows.borrow_mut();
+        crate::window::forget::drop_window_keys(&mut windows, window);
+        windows.is_empty()
+    });
+    if empty {
+        PICKERS.with(|pickers| pickers.borrow_mut().clear());
+    }
 }
 
 #[cfg(test)]
@@ -802,6 +1482,12 @@ pub(crate) fn kept_for(window: &str) -> Vec<(&'static str, usize)> {
         (
             "share::LAST_BAR",
             LAST_BAR.with(|last| crate::window::forget::count_window_keys(&last.borrow(), window)),
+        ),
+        (
+            "share::WINDOWS",
+            WINDOWS.with(|windows| {
+                crate::window::forget::count_window_keys(&windows.borrow(), window)
+            }),
         ),
     ]
 }
