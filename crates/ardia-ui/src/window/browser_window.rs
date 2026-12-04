@@ -95,6 +95,7 @@ pub struct BrowserWindowView {
     pub(crate) look: Look,
     pub(crate) emit: Emit,
     pub(crate) focus: FocusHandle,
+    pub(crate) share_focus: FocusHandle,
     pub(crate) switcher_took_page_focus: bool,
     pub(crate) switcher_modifiers: ardia_state::shortcuts::Modifiers,
     pub(crate) panel: CommandPanel,
@@ -237,6 +238,7 @@ impl BrowserWindowView {
         let sidebar_edge = crate::window::sidebar_peek::SidebarEdge::new(window, cx);
         let toast_focus = [cx.focus_handle(), cx.focus_handle()];
         let focus = cx.focus_handle();
+        let share_focus = cx.focus_handle().tab_stop(false);
         let mut subscriptions = vec![
             cx.on_focus(&focus, window, |_, window, cx| {
                 cx.defer_in(window, |this, window, cx| {
@@ -339,6 +341,7 @@ impl BrowserWindowView {
             look,
             emit,
             focus,
+            share_focus,
             switcher_took_page_focus: false,
             switcher_modifiers: ardia_state::shortcuts::Modifiers::NONE,
             panel,
@@ -2851,7 +2854,7 @@ impl BrowserWindowView {
         self.run_pressed_command(&action.id, None, window, cx);
     }
 
-    fn share_picker_occluded(&self, window: &Window, cx: &App) -> bool {
+    fn share_picker_occluded(&self, cx: &App) -> bool {
         let win = self.window_id.as_str();
         let popover = self
             .state
@@ -2877,7 +2880,25 @@ impl BrowserWindowView {
                 report.window.as_ref() == Some(&self.window_id) && !report.recording.hides_sheet()
             })
             || crate::onboarding::tour::active_for(&self.window_id, cx)
-            || (window.focused(cx).is_some() && !self.focus.is_focused(window))
+    }
+
+    fn share_picker_takes_key(&self, active: &TabId, key: &str, window: &Window, cx: &App) -> bool {
+        if self.share_picker_occluded(cx) {
+            return false;
+        }
+        let Some(focused) = window.focused(cx) else {
+            return true;
+        };
+        if focused == self.focus
+            || focused == self.share_focus
+            || self.natives.focus_handle(active, cx).as_ref() == Some(&focused)
+        {
+            return true;
+        }
+        if self.share_focus.contains_focused(window, cx) {
+            return key != "enter";
+        }
+        false
     }
 
     fn on_dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
@@ -2890,8 +2911,8 @@ impl BrowserWindowView {
             .state
             .active_tab(self.window_id.as_str())
             .map(|tab| tab.id.clone());
-        if !self.share_picker_occluded(window, cx)
-            && let Some(tab) = active
+        if let Some(tab) = active
+            && self.share_picker_takes_key(&tab, "escape", window, cx)
             && crate::media::share::picker_key(
                 window,
                 &self.host,
@@ -4273,8 +4294,9 @@ impl BrowserWindowView {
                     .state
                     .active_tab(view.window_id.as_str())
                     .map(|tab| tab.id.clone());
-                if !view.share_picker_occluded(window, cx)
+                if !event.keystroke.modifiers.modified()
                     && let Some(tab) = active
+                    && view.share_picker_takes_key(&tab, &event.keystroke.key, window, cx)
                     && crate::media::share::picker_key(
                         window,
                         &view.host,
@@ -4505,7 +4527,8 @@ impl BrowserWindowView {
                     &chrome,
                     window.drawn_frame_id(),
                     active.as_ref().map(|tab| &tab.id),
-                    self.share_picker_occluded(window, cx),
+                    self.share_picker_occluded(cx),
+                    &self.share_focus,
                 ),
                 |this, picker| this.child(deferred(picker).with_priority(2)),
             )

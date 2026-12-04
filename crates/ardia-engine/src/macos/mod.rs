@@ -1375,6 +1375,22 @@ impl BrowserEngine for MacEngine {
             TabCommand::ResolvePasswordPrompt { action, username } => {
                 self.resolve_password(tab, action, username.as_deref(), None)
             }
+            TabCommand::CallPage { .. } => {
+                let delivered: bool = typed(self.tab_call(tab, &command, false)?)?;
+                if !delivered {
+                    return Err(EngineError::Failed(format!("{tab} has no live page")));
+                }
+                Ok(())
+            }
+            TabCommand::CallFrame { ref frame, .. } => {
+                let delivered: bool = typed(self.tab_call(tab, &command, false)?)?;
+                if !delivered {
+                    return Err(EngineError::Failed(format!(
+                        "{tab} has no live frame {frame}"
+                    )));
+                }
+                Ok(())
+            }
             command => self.tab_call(tab, &command, false).map(|_| ()),
         }
     }

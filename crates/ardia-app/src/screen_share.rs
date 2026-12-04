@@ -1169,6 +1169,54 @@ mod tests {
     }
 
     #[test]
+    fn a_detached_frame_in_a_live_tab_fails_resync_initial_ack_and_final_answer() {
+        let lab = crate::race_lab::Lab::new(crate::race_lab::LabOptions::default());
+        let page = "https://meet.example";
+        let tab = lab.open(&format!("{page}/room"));
+        let other = lab.open(&format!("{page}/lobby"));
+        lab.settle();
+        let live = lab.app.engine_tab(&tab).expect("a Chromium page");
+        let other_live = lab.app.engine_tab(&other).expect("a Chromium page");
+        request_screen_as(&lab, &tab, page, 7);
+        request_screen_as(&lab, &other, page, 8);
+        lab.settle();
+        assert!(lab.app.display_request_for(&tab).is_some());
+        assert!(lab.app.display_request_for(&other).is_some());
+
+        lab.engine.drop_frame(live, "frame");
+        lab.engine.emit(EngineEvent::DisplayMediaResync);
+        lab.settle();
+        assert!(
+            lab.app.display_request_for(&tab).is_none(),
+            "resync drops a pending picker whose iframe detached in a live tab"
+        );
+        assert!(
+            lab.app.display_request_for(&other).is_some(),
+            "resync keeps a live iframe picker open in another tab"
+        );
+        assert_eq!(lab.app.engine_tab(&tab), Some(live));
+
+        request_screen_as(&lab, &tab, page, 9);
+        lab.settle();
+        assert!(
+            lab.app.display_request_for(&tab).is_none(),
+            "a request whose initial ack cannot reach its detached frame is dropped at once"
+        );
+
+        let other_req = lab.app.display_request_for(&other).expect("live picker").id;
+        lab.engine.drop_frame(other_live, "frame");
+        let delivered = crate::screen_capture::with_live_sources_for_test(&["window:2:0"], || {
+            lab.app
+                .answer_display_request(&other, &other_req, Some("window:2:0".into()), false)
+        });
+        assert!(
+            !delivered,
+            "answering a detached iframe reports undelivered instead of succeeding silently"
+        );
+        assert!(lab.app.display_request_for(&other).is_none());
+    }
+
+    #[test]
     fn audio_offers_follow_what_the_engine_can_capture() {
         let support = json!({ "system": true, "application": false });
         let offer = audio_offer(

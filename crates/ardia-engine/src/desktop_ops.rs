@@ -577,8 +577,21 @@ impl<T: DesktopTransport> DesktopEngine<T> {
     }
 
     pub(super) fn tab_op_command(&self, tab: EngineTabId, command: TabCommand) -> EngineResult<()> {
-        self.now("tab.op", self.tab_target(tab, payload_of(&command)?))
-            .map(|_| ())
+        let answer = self.now("tab.op", self.tab_target(tab, payload_of(&command)?))?;
+        if answer == Value::Bool(false) {
+            match command {
+                TabCommand::CallPage { .. } => {
+                    return Err(EngineError::Failed(format!("{tab} has no live page")));
+                }
+                TabCommand::CallFrame { frame, .. } => {
+                    return Err(EngineError::Failed(format!(
+                        "{tab} has no live frame {frame}"
+                    )));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn tab_action_op(&self, tab: EngineTabId, action: TabAction) -> EngineResult<bool> {

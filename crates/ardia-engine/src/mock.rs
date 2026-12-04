@@ -77,6 +77,7 @@ struct MockTab {
     pip: bool,
     capture: bool,
     page_calls: Vec<(String, String, String)>,
+    dead_frames: BTreeSet<String>,
     password_prompt: Option<PasswordPrompt>,
     autofill_prompt: Option<AutofillPrompt>,
     target: u64,
@@ -673,6 +674,12 @@ impl MockBrowserEngine {
     pub fn remove_tab_losing_its_events(&self, tab: EngineTabId) {
         let mut lost = Vec::new();
         self.state.lock().remove_tab(tab, &mut lost);
+    }
+
+    pub fn drop_frame(&self, tab: EngineTabId, frame: &str) {
+        if let Ok(entry) = self.state.lock().tab(tab) {
+            entry.dead_frames.insert(frame.to_owned());
+        }
     }
 
     pub fn hold_window_closes(&self, window: EngineWindowId, held: bool) {
@@ -1999,8 +2006,13 @@ impl BrowserEngine for MockBrowserEngine {
                         .push((kind.clone(), String::new(), json.clone()))
                 }
                 TabCommand::CallFrame { frame, kind, json } => {
-                    state
-                        .tab(tab)?
+                    let entry = state.tab(tab)?;
+                    if entry.dead_frames.contains(frame) {
+                        return Err(EngineError::Failed(format!(
+                            "{tab} has no live frame {frame}"
+                        )));
+                    }
+                    entry
                         .page_calls
                         .push((kind.clone(), frame.clone(), json.clone()))
                 }
@@ -2102,7 +2114,9 @@ impl BrowserEngine for MockBrowserEngine {
                 TabAction::ShowCastDialog => true,
                 TabAction::ShowAutofillSuggestions { .. } => false,
                 TabAction::StopCapture => std::mem::replace(&mut state.tab(tab)?.capture, false),
-                TabAction::HasLiveFrame { frame } => !frame.is_empty(),
+                TabAction::HasLiveFrame { frame } => {
+                    !frame.is_empty() && !state.tab(tab)?.dead_frames.contains(frame)
+                }
                 TabAction::ExecuteChromeCommand { command } => *command > 0,
                 TabAction::ShareThisTabInsteadFor { capturer } => {
                     let capturing = state.tab(*capturer)?.capture;
