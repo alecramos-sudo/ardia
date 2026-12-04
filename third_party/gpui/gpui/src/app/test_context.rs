@@ -729,6 +729,16 @@ impl TestAppContext {
         self.test_window(window).simulate_drawable_dropped()
     }
 
+    #[allow(missing_docs)]
+    pub fn simulate_key_down_before_native_view(
+        &self,
+        window: AnyWindowHandle,
+        event: crate::KeyDownEvent,
+    ) -> bool {
+        self.test_window(window)
+            .simulate_key_down_before_native_view(event)
+    }
+
     /// Returns the native view that mouse input at `position` in `window` reaches, if any.
     pub fn hit_test_native_view(
         &self,

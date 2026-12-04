@@ -537,14 +537,14 @@ impl AppCoordinator {
         share_audio: bool,
     ) -> (bool, bool) {
         let asked_share = source.is_some();
-        let source = source
+        let mut source = source
             .filter(|s| !s.is_empty())
             .filter(|s| crate::screen_capture::may_capture(s));
-        let audio = source
+        let mut audio = source
             .as_deref()
             .filter(|_| share_audio)
             .and_then(|s| audio_for(request.view.audio.as_ref(), s));
-        if let (true, Some(source), Some(engine_tab), Some(engine)) = (
+        if let (true, Some(grant_source), Some(engine_tab), Some(engine)) = (
             request.webkit.is_none(),
             source.as_deref(),
             self.engine_tab(tab),
@@ -552,13 +552,15 @@ impl AppCoordinator {
         ) {
             let frame = (!request.frame.is_empty()).then_some(request.frame.as_str());
             if let Err(problem) = engine.allow_desktop_capture(
-                source,
+                grant_source,
                 engine_tab,
                 frame,
                 Some(&request.view.frame_origin),
                 audio.as_deref(),
             ) {
-                log::warn!("{tab} couldn't capture {source}: {problem}");
+                log::warn!("{tab} couldn't capture {grant_source}: {problem}");
+                source = None;
+                audio = None;
             }
         }
         let delivered = self.answer_page(tab, &request, source.as_deref(), audio.is_some());
@@ -605,9 +607,11 @@ impl AppCoordinator {
             );
         }
         let (delivered, accepted) = self.settle_display_request(tab, request, source, audio);
-        if has_source && !delivered {
+        if has_source && !accepted {
             self.bridge.lock().share.shares.remove(tab);
-            ardia_telemetry::counts::count(ANSWERS_FOR_ENDED_REQUESTS);
+            if !delivered {
+                ardia_telemetry::counts::count(ANSWERS_FOR_ENDED_REQUESTS);
+            }
         }
         has_source && accepted
     }
@@ -1214,6 +1218,98 @@ mod tests {
             "answering a detached iframe reports undelivered instead of succeeding silently"
         );
         assert!(lab.app.display_request_for(&other).is_none());
+    }
+
+    #[test]
+    fn a_dead_main_renderer_fails_empty_frame_resync_initial_ack_and_final_answer() {
+        let lab = crate::race_lab::Lab::new(crate::race_lab::LabOptions::default());
+        let page = "https://meet.example";
+        let tab = lab.open(&format!("{page}/room"));
+        let other = lab.open(&format!("{page}/lobby"));
+        lab.settle();
+        let live = lab.app.engine_tab(&tab).expect("a Chromium page");
+        let other_live = lab.app.engine_tab(&other).expect("a Chromium page");
+        let request_main = |target: ardia_engine::EngineTabId, id: u32| {
+            lab.engine.emit(EngineEvent::PageMessage {
+                tab: target,
+                message: PageMessage {
+                    kind: "displayMedia".into(),
+                    json: json!({ "id": id, "audio": false }).to_string(),
+                    frame_id: String::new(),
+                    main_frame: true,
+                    origin: Some(page.into()),
+                },
+            });
+        };
+        request_main(live, 11);
+        request_main(other_live, 12);
+        lab.settle();
+        assert!(lab.app.display_request_for(&tab).is_some());
+        assert!(lab.app.display_request_for(&other).is_some());
+
+        lab.engine.kill_renderer(live);
+        lab.engine.emit(EngineEvent::DisplayMediaResync);
+        lab.settle();
+        assert!(
+            lab.app.display_request_for(&tab).is_none(),
+            "resync drops an empty-frame picker when the main renderer died"
+        );
+        assert!(lab.app.display_request_for(&other).is_some());
+
+        request_main(live, 13);
+        lab.settle();
+        assert!(
+            lab.app.display_request_for(&tab).is_none(),
+            "initial ack over CallPage drops the request when the main renderer is dead"
+        );
+
+        let other_req = lab.app.display_request_for(&other).expect("live picker").id;
+        lab.engine.kill_renderer(other_live);
+        let delivered = crate::screen_capture::with_live_sources_for_test(&["window:2:0"], || {
+            lab.app
+                .answer_display_request(&other, &other_req, Some("window:2:0".into()), false)
+        });
+        assert!(!delivered);
+        assert!(lab.app.display_request_for(&other).is_none());
+    }
+
+    #[test]
+    fn a_failed_capture_grant_refuses_the_page_and_clears_tab_share_state() {
+        let lab = crate::race_lab::Lab::new(crate::race_lab::LabOptions::default());
+        let page = "https://meet.example";
+        let tab = lab.open(&format!("{page}/room"));
+        let shared = lab.open("https://docs.example/");
+        lab.settle();
+        lab.engine.refuse_desktop_capture(true);
+
+        request_screen_as(&lab, &tab, page, 21);
+        lab.settle();
+        let req = lab.app.display_request_for(&tab).expect("picker").id;
+        let accepted = crate::screen_capture::with_live_sources_for_test(&["window:2:0"], || {
+            lab.app
+                .answer_display_request(&tab, &req, Some("window:2:0".into()), true)
+        });
+        assert!(!accepted, "failed desktop capture grant is never accepted");
+        let answers = display_answers(&lab, &tab);
+        assert_eq!(answers.len(), 1);
+        assert_eq!(answers[0]["id"], json!(21));
+        assert_eq!(answers[0]["sourceId"], Value::Null);
+        assert_eq!(answers[0]["audio"], json!(false));
+
+        request_screen_as(&lab, &tab, page, 22);
+        lab.settle();
+        let tab_req = lab.app.display_request_for(&tab).expect("picker").id;
+        let tab_accepted = lab.app.share_tab_with(&tab, &tab_req, &shared, true);
+        assert!(!tab_accepted, "failed tab capture grant is never accepted");
+        assert!(
+            lab.app.bridge.lock().share.shares.is_empty(),
+            "failed tab capture grant cleans up its TabShare state"
+        );
+        let answers = display_answers(&lab, &tab);
+        assert_eq!(answers.len(), 2);
+        assert_eq!(answers[1]["id"], json!(22));
+        assert_eq!(answers[1]["sourceId"], Value::Null);
+        assert_eq!(answers[1]["audio"], json!(false));
     }
 
     #[test]

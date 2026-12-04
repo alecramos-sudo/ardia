@@ -2591,7 +2591,7 @@ NSDictionary<NSString *, TabOp> *TabOps() {
         return nil;
       },
       @"callPage" : ^id(ArdiaCoreTab *tab, NSDictionary *a) {
-        if (![tab hasLiveFrame:@""]) return @NO;
+        if (!tab.mediaCaptureSourceId) return @NO;
         [tab callPage:Str(a, @"kind") json:Str(a, @"json")];
         return @YES;
       },

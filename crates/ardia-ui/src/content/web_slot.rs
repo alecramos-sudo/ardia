@@ -116,6 +116,7 @@ pub fn web_slot(
     devtools: Option<NativeView>,
     devtools_layout: Option<ardia_engine::DevToolsLayout>,
     corners: SlotCorners,
+    reserve_share_keys: bool,
 ) -> AnyElement {
     if let Some(internal) = crate::pages::InternalPage::of(&tab.url)
         .and_then(|internal| crate::pages::internal_page(c, tab, &internal))
@@ -158,6 +159,9 @@ pub fn web_slot(
                 div()
                     .id(SharedString::from(format!("page-pane:{}", tab.id)))
                     .debug_selector(|| "page-pane".into())
+                    .when(reserve_share_keys, |this| {
+                        this.key_context(crate::keybindings::SHARE_PICKER_CONTEXT)
+                    })
                     .absolute()
                     .left(gpui::px(pg.x as f32))
                     .top(gpui::px(pg.y as f32))
@@ -173,7 +177,16 @@ pub fn web_slot(
         .rounded_t(px(corners.top))
         .rounded_b(px(corners.bottom))
         .overflow_hidden()
-        .child(div().flex_1().min_w_0().h_full().child(page))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .when(reserve_share_keys, |this| {
+                    this.key_context(crate::keybindings::SHARE_PICKER_CONTEXT)
+                })
+                .child(page),
+        )
         .when_some(devtools, |this, devtools| {
             this.child(
                 div()

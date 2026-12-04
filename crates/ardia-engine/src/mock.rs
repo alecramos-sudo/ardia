@@ -78,6 +78,7 @@ struct MockTab {
     capture: bool,
     page_calls: Vec<(String, String, String)>,
     dead_frames: BTreeSet<String>,
+    renderer_gone: bool,
     password_prompt: Option<PasswordPrompt>,
     autofill_prompt: Option<AutofillPrompt>,
     target: u64,
@@ -117,6 +118,7 @@ struct MockState {
     refuses_terminate_answers: bool,
     refuses_prompt_answers: bool,
     refuses_download_answers: bool,
+    refuses_desktop_capture: bool,
     icons: HashMap<String, Vec<u8>>,
     icon_fetches: Vec<(EngineProfileId, String)>,
     cli_holds: Vec<CliHold>,
@@ -682,6 +684,13 @@ impl MockBrowserEngine {
         }
     }
 
+    pub fn kill_renderer(&self, tab: EngineTabId) {
+        if let Ok(entry) = self.state.lock().tab(tab) {
+            entry.renderer_gone = true;
+            entry.info.media_capture_source_id = None;
+        }
+    }
+
     pub fn hold_window_closes(&self, window: EngineWindowId, held: bool) {
         let mut state = self.state.lock();
         if held {
@@ -786,6 +795,10 @@ impl MockBrowserEngine {
 
     pub fn refuse_download_answers(&self, refuse: bool) {
         self.state.lock().refuses_download_answers = refuse;
+    }
+
+    pub fn refuse_desktop_capture(&self, refuse: bool) {
+        self.state.lock().refuses_desktop_capture = refuse;
     }
 
     pub fn set_chosen_files(&self, paths: impl IntoIterator<Item = PathBuf>) {
@@ -1171,6 +1184,9 @@ impl BrowserEngine for MockBrowserEngine {
             GlobalCommand::SetVideoUpscaling { enabled } => state.video_upscaling = *enabled,
             GlobalCommand::SetPagesPickDisplayMedia { enabled } => {
                 state.pages_pick_display_media = *enabled
+            }
+            GlobalCommand::AllowDesktopCapture { .. } if state.refuses_desktop_capture => {
+                return Err(EngineError::failed("the engine refused desktop capture"));
             }
             GlobalCommand::AllowDesktopCapture { tab, .. } => {
                 state.tab(*tab)?;
@@ -2000,14 +2016,17 @@ impl BrowserEngine for MockBrowserEngine {
                     return Err(EngineError::Failed("the page refused the call".into()));
                 }
                 TabCommand::CallPage { kind, json } => {
-                    state
-                        .tab(tab)?
+                    let entry = state.tab(tab)?;
+                    if entry.renderer_gone {
+                        return Err(EngineError::Failed(format!("{tab} has no live page")));
+                    }
+                    entry
                         .page_calls
                         .push((kind.clone(), String::new(), json.clone()))
                 }
                 TabCommand::CallFrame { frame, kind, json } => {
                     let entry = state.tab(tab)?;
-                    if entry.dead_frames.contains(frame) {
+                    if entry.renderer_gone || entry.dead_frames.contains(frame) {
                         return Err(EngineError::Failed(format!(
                             "{tab} has no live frame {frame}"
                         )));
@@ -2115,7 +2134,8 @@ impl BrowserEngine for MockBrowserEngine {
                 TabAction::ShowAutofillSuggestions { .. } => false,
                 TabAction::StopCapture => std::mem::replace(&mut state.tab(tab)?.capture, false),
                 TabAction::HasLiveFrame { frame } => {
-                    !frame.is_empty() && !state.tab(tab)?.dead_frames.contains(frame)
+                    let entry = state.tab(tab)?;
+                    !frame.is_empty() && !entry.renderer_gone && !entry.dead_frames.contains(frame)
                 }
                 TabAction::ExecuteChromeCommand { command } => *command > 0,
                 TabAction::ShareThisTabInsteadFor { capturer } => {

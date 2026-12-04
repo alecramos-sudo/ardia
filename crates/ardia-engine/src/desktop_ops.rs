@@ -578,18 +578,28 @@ impl<T: DesktopTransport> DesktopEngine<T> {
 
     pub(super) fn tab_op_command(&self, tab: EngineTabId, command: TabCommand) -> EngineResult<()> {
         let answer = self.now("tab.op", self.tab_target(tab, payload_of(&command)?))?;
-        if answer == Value::Bool(false) {
-            match command {
-                TabCommand::CallPage { .. } => {
+        match command {
+            TabCommand::CallPage { .. } => {
+                let delivered = answer
+                    .as_bool()
+                    .or_else(|| answer.get("ok").and_then(Value::as_bool))
+                    .ok_or_else(|| EngineError::BadReply(format!("callPage answered {answer}")))?;
+                if !delivered {
                     return Err(EngineError::Failed(format!("{tab} has no live page")));
                 }
-                TabCommand::CallFrame { frame, .. } => {
+            }
+            TabCommand::CallFrame { frame, .. } => {
+                let delivered = answer
+                    .as_bool()
+                    .or_else(|| answer.get("ok").and_then(Value::as_bool))
+                    .ok_or_else(|| EngineError::BadReply(format!("callFrame answered {answer}")))?;
+                if !delivered {
                     return Err(EngineError::Failed(format!(
                         "{tab} has no live frame {frame}"
                     )));
                 }
-                _ => {}
             }
+            _ => {}
         }
         Ok(())
     }
@@ -1426,6 +1436,56 @@ mod tests {
         let _ = s.engine.quit();
         assert!(s.engine.query(EngineQuery::PictureInPictureCloses).is_err());
         assert!(s.host.calls.lock().is_empty());
+    }
+
+    #[test]
+    fn page_and_frame_calls_require_positive_delivery_acknowledgement() {
+        let s = setup(true);
+        let tab = s.tab;
+        let call_page = || s.engine.call_page(tab, "displayMediaAck", r#"{"id":1}"#);
+        let call_frame = || {
+            s.engine
+                .call_frame(tab, "frame-1", "displayMediaAck", r#"{"id":1}"#)
+        };
+
+        assert!(call_page().is_ok());
+        assert!(call_frame().is_ok());
+
+        for (op, call) in [
+            (
+                "tab.op callPage",
+                &call_page as &dyn Fn() -> EngineResult<()>,
+            ),
+            (
+                "tab.op callFrame",
+                &call_frame as &dyn Fn() -> EngineResult<()>,
+            ),
+        ] {
+            answer(&s.host, op, json!({ "ok": true }));
+            assert!(call().is_ok(), "{op} accepts ok:true");
+            answer(&s.host, op, json!(true));
+            assert!(call().is_ok(), "{op} accepts true");
+            answer(&s.host, op, json!({ "ok": false }));
+            assert!(
+                matches!(call(), Err(EngineError::Failed(_))),
+                "{op} rejects ok:false"
+            );
+            answer(&s.host, op, json!(false));
+            assert!(
+                matches!(call(), Err(EngineError::Failed(_))),
+                "{op} rejects false"
+            );
+            answer(&s.host, op, Value::Null);
+            assert!(
+                matches!(call(), Err(EngineError::BadReply(_))),
+                "{op} rejects null"
+            );
+            answer(&s.host, op, json!({}));
+            assert!(
+                matches!(call(), Err(EngineError::BadReply(_))),
+                "{op} rejects missing ok"
+            );
+        }
     }
 
     #[test]

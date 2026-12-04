@@ -527,14 +527,18 @@ fn enter_never_approves_a_request_before_its_frame_is_presented(cx: &mut TestApp
     );
 }
 
+fn key_down(key: &'static str, is_held: bool) -> gpui::KeyDownEvent {
+    gpui::KeyDownEvent {
+        keystroke: gpui::Keystroke::parse(key).expect("a key"),
+        is_held,
+        prefer_character_input: false,
+    }
+}
+
 fn press_key(browser: &Browser, cx: &mut TestAppContext, key: &'static str) {
     let keystroke = gpui::Keystroke::parse(key).expect("a key");
     let mut visual = gpui::VisualTestContext::from_window(browser.handle.into(), cx);
-    visual.simulate_event(gpui::KeyDownEvent {
-        keystroke: keystroke.clone(),
-        is_held: false,
-        prefer_character_input: false,
-    });
+    visual.simulate_event(key_down(key, false));
     visual.simulate_event(gpui::KeyUpEvent { keystroke });
     visual.run_until_parked();
 }
@@ -967,6 +971,10 @@ fn focused_native_page_and_checkbox_focus_keep_the_share_picker_working(cx: &mut
         })
         .expect("window");
     assert!(focused_page, "the attached native page holds focus");
+    assert!(
+        !cx.simulate_key_down_before_native_view(browser.handle.into(), key_down("enter", false)),
+        "with no share picker open, Enter stays with the focused native page"
+    );
 
     browser.host.set_display_request(&tab, display_request());
     browser.present(cx);
@@ -981,9 +989,11 @@ fn focused_native_page_and_checkbox_focus_keep_the_share_picker_working(cx: &mut
         Some("req-1"),
         "a focused native web page never disables its own share picker"
     );
-
-    let other_card: &'static str = Box::leak(format!("share-card:tab:{other}").into_boxed_str());
-    browser.click(cx, other_card);
+    assert!(
+        cx.simulate_key_down_before_native_view(browser.handle.into(), key_down("right", false)),
+        "arrow navigation is reserved ahead of a focused native page while the share picker is open"
+    );
+    cx.run_until_parked();
     browser.present(cx);
 
     let focused_checkbox = browser
@@ -1035,13 +1045,94 @@ fn focused_native_page_and_checkbox_focus_keep_the_share_picker_working(cx: &mut
             assert!(view.natives.focus(&tab, window, cx));
         })
         .expect("window");
-    browser.click(cx, "share-confirm");
+    assert!(
+        cx.simulate_key_down_before_native_view(browser.handle.into(), key_down("enter", false)),
+        "Enter is reserved ahead of the focused native page and approves the share picker"
+    );
+    cx.run_until_parked();
     assert!(browser.host.calls().contains(&HostCall::ShareTabWith {
-        tab,
+        tab: tab.clone(),
         request: "req-1".into(),
         shared: other,
         audio: false,
     }));
+
+    assert!(browser.host.display_request(&tab).is_none());
+    browser.present(cx);
+    assert!(
+        !cx.simulate_key_down_before_native_view(browser.handle.into(), key_down("enter", false)),
+        "closing the share picker releases Enter back to the focused native page"
+    );
+}
+
+#[gpui::test]
+fn held_key_repeat_never_approves_the_share_picker_or_toggles_audio(cx: &mut TestAppContext) {
+    let browser = Browser::open(cx);
+    let tab = browser.active();
+    browser.act(
+        cx,
+        Action::UpdatePage {
+            tab: tab.clone(),
+            update: ardia_state::PageUpdate {
+                url: Some("https://example.com/meet".into()),
+                ..Default::default()
+            },
+        },
+    );
+    browser.host.set_display_request(&tab, display_request());
+    browser.present(cx);
+
+    {
+        let mut visual = gpui::VisualTestContext::from_window(browser.handle.into(), cx);
+        visual.simulate_event(key_down("enter", true));
+        visual.simulate_event(key_down("escape", true));
+        visual.run_until_parked();
+    }
+    assert!(
+        !answered(&browser, "req-1"),
+        "held Enter and Escape key repeats never approve or cancel the share picker"
+    );
+
+    let focused_checkbox = browser
+        .handle
+        .update(cx, |view, window, cx| {
+            window.focus(&view.share_focus, cx);
+            window.focus_next(cx);
+            view.share_focus.contains_focused(window, cx) && !view.share_focus.is_focused(window)
+        })
+        .expect("window");
+    assert!(focused_checkbox, "keyboard focus moved to share-audio");
+    browser.present(cx);
+    {
+        let mut visual = gpui::VisualTestContext::from_window(browser.handle.into(), cx);
+        visual.simulate_event(key_down("space", true));
+        visual.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("space").expect("space"),
+        });
+        visual.run_until_parked();
+    }
+    browser.present(cx);
+
+    browser
+        .handle
+        .update(cx, |view, window, cx| {
+            window.focus(&view.focus, cx);
+        })
+        .expect("window");
+    {
+        let mut visual = gpui::VisualTestContext::from_window(browser.handle.into(), cx);
+        visual.simulate_event(key_down("enter", false));
+        visual.run_until_parked();
+    }
+    assert!(
+        browser.host.calls().contains(&HostCall::ShareTabWith {
+            tab: tab.clone(),
+            request: "req-1".into(),
+            shared: tab,
+            audio: true,
+        }),
+        "fresh Enter approves with audio still true because held Space never toggled share-audio"
+    );
 }
 
 #[gpui::test]

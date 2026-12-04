@@ -2901,27 +2901,46 @@ impl BrowserWindowView {
         false
     }
 
+    pub(crate) fn handle_share_picker_key(
+        &self,
+        key: &str,
+        is_held: bool,
+        window: &mut Window,
+        cx: &App,
+    ) -> bool {
+        let active = self
+            .state
+            .active_tab(self.window_id.as_str())
+            .map(|tab| tab.id.clone());
+        if let Some(tab) = active
+            && self.share_picker_takes_key(&tab, key, window, cx)
+            && crate::media::share::picker_key(
+                window,
+                &self.host,
+                self.window_id.as_str(),
+                &tab,
+                key,
+                is_held,
+            )
+        {
+            window.refresh();
+            return true;
+        }
+        false
+    }
+
     fn on_dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
         if crate::sidebar::tab_switcher::is_open(self.window_id.as_str()) {
             crate::sidebar::tab_switcher::cancel(self.window_id.as_str());
             cx.notify();
             return;
         }
-        let active = self
-            .state
-            .active_tab(self.window_id.as_str())
-            .map(|tab| tab.id.clone());
-        if let Some(tab) = active
-            && self.share_picker_takes_key(&tab, "escape", window, cx)
-            && crate::media::share::picker_key(
-                window,
-                &self.host,
-                self.window_id.as_str(),
-                &tab,
-                "escape",
-            )
-        {
-            window.refresh();
+        if self.handle_share_picker_key(
+            "escape",
+            window.last_key_down_held() == Some(true),
+            window,
+            cx,
+        ) {
             return;
         }
         DISMISSING_BY_KEY.with(|key| key.set(true));
@@ -3544,6 +3563,7 @@ impl BrowserWindowView {
         chrome: &Chrome,
         page: Rect,
         natives: &HashMap<TabId, (Option<NativeView>, Option<NativeView>)>,
+        share_picker_open: bool,
     ) -> AnyElement {
         let Some(active) = chrome.active else {
             return div().into_any_element();
@@ -3605,6 +3625,7 @@ impl BrowserWindowView {
                 self.host
                     .devtools_layout(tab.id.clone(), self.devtools_container_size(rect))
             });
+            let reserve_share_keys = share_picker_open && tab.id == active.id;
             if let Some(old) = natives
                 .get(&retiring_slot(&tab.id))
                 .and_then(|(view, _)| view.clone())
@@ -3614,8 +3635,16 @@ impl BrowserWindowView {
                     .retiring_page(tab.id.clone())
                     .is_some_and(|retiring| retiring.above);
                 return retiring_swap(
-                    web_slot(chrome, tab, page_view, devtools, dt_layout, corners),
-                    web_slot(chrome, tab, Some(old), None, None, corners),
+                    web_slot(
+                        chrome,
+                        tab,
+                        page_view,
+                        devtools,
+                        dt_layout,
+                        corners,
+                        reserve_share_keys,
+                    ),
+                    web_slot(chrome, tab, Some(old), None, None, corners, false),
                     above,
                 );
             }
@@ -3624,12 +3653,28 @@ impl BrowserWindowView {
                 .and_then(|(view, _)| view.clone())
             {
                 return crate::window::switch_hold::held_swap(
-                    web_slot(chrome, tab, page_view, devtools, dt_layout, corners),
-                    web_slot(chrome, tab, Some(old), None, None, corners),
+                    web_slot(
+                        chrome,
+                        tab,
+                        page_view,
+                        devtools,
+                        dt_layout,
+                        corners,
+                        reserve_share_keys,
+                    ),
+                    web_slot(chrome, tab, Some(old), None, None, corners, false),
                     &tab.id,
                 );
             }
-            web_slot(chrome, tab, page_view, devtools, dt_layout, corners)
+            web_slot(
+                chrome,
+                tab,
+                page_view,
+                devtools,
+                dt_layout,
+                corners,
+                reserve_share_keys,
+            )
         };
         if let Some(full) = self.full_screen_page() {
             return div()
@@ -4238,6 +4283,11 @@ impl BrowserWindowView {
             },
             cx,
         );
+        let share_picker_open = active
+            .as_ref()
+            .is_some_and(|tab| self.host.display_request(&tab.id).is_some())
+            && peek_tab.is_none()
+            && !self.share_picker_occluded(cx);
         let body = div()
             .id("browser-window")
             .key_context(
@@ -4290,23 +4340,10 @@ impl BrowserWindowView {
                 },
             ))
             .capture_key_down(cx.listener(|view, event: &gpui::KeyDownEvent, window, cx| {
-                let active = view
-                    .state
-                    .active_tab(view.window_id.as_str())
-                    .map(|tab| tab.id.clone());
                 if !event.keystroke.modifiers.modified()
-                    && let Some(tab) = active
-                    && view.share_picker_takes_key(&tab, &event.keystroke.key, window, cx)
-                    && crate::media::share::picker_key(
-                        window,
-                        &view.host,
-                        view.window_id.as_str(),
-                        &tab,
-                        &event.keystroke.key,
-                    )
+                    && view.handle_share_picker_key(&event.keystroke.key, event.is_held, window, cx)
                 {
                     cx.stop_propagation();
-                    window.refresh();
                 }
             }))
             .on_key_down(cx.listener(Self::tab_into_toast))
@@ -4350,7 +4387,7 @@ impl BrowserWindowView {
                 Arc::clone(&self.host),
                 self.window_id.clone(),
                 self.swipe_panes(page),
-                self.page_content(&chrome, page, &natives),
+                self.page_content(&chrome, page, &natives, share_picker_open),
             ))
             .children(
                 frozen_bridge.map(|picture| {

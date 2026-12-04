@@ -28,6 +28,7 @@ pub const ASPECT: f32 = 10.0 / 16.0;
 pub const SELECTED_RING: f32 = 2.0;
 pub const LIST_MAX_HEIGHT: f32 = 360.0;
 pub const SHARE_BAR_HEIGHT: f32 = 38.0;
+pub const KEY_PREFIX: &str = "sharePickerKey:";
 pub const SHARE_BAR_SLIDE_MS: f32 = 150.0;
 pub const TAB_PREFIX: &str = "tab:";
 
@@ -768,6 +769,7 @@ pub fn picker_key(
     window_id: &str,
     tab: &TabId,
     key: &str,
+    is_held: bool,
 ) -> bool {
     let Some(shown) = ready_picker(window, window_id, tab) else {
         return false;
@@ -792,11 +794,13 @@ pub fn picker_key(
     };
     let next = match key {
         "escape" => {
-            host.answer_display_request(tab.clone(), shown.request, None, false);
+            if !is_held {
+                host.answer_display_request(tab.clone(), shown.request, None, false);
+            }
             return true;
         }
         "enter" => {
-            if let Some((id, kind)) = shown.picked {
+            if !is_held && let Some((id, kind)) = shown.picked {
                 share_shown(host, tab, &shown.request, id, kind, shown.audio);
             }
             return true;
@@ -1101,7 +1105,9 @@ pub fn share_picker(
                     set_pressed(&audio_down_window, pressed);
                 })
                 .capture_key_down(move |event, window, _| {
-                    if !crate::primitives::controls::presses_focused_button(&event.keystroke) {
+                    if event.is_held
+                        || !crate::primitives::controls::presses_focused_button(&event.keystroke)
+                    {
                         return;
                     }
                     let pressed = ready_picker(window, &audio_key_window, &key_tab)
