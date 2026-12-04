@@ -251,7 +251,7 @@ fn a_page_asking_to_share_shows_the_picker_and_cancel_refuses(cx: &mut TestAppCo
     let browser = Browser::open(cx);
     let tab = browser.active();
     browser.host.set_display_request(&tab, display_request());
-    browser.redraw(cx);
+    browser.present(cx);
     assert!(browser.bounds(cx, "share-picker").is_some());
     browser.click(cx, "share-cancel");
     assert!(browser.host.calls().contains(&HostCall::AnswerDisplay {
@@ -427,7 +427,7 @@ fn escape_refuses_the_share_request(cx: &mut TestAppContext) {
     let browser = Browser::open(cx);
     let tab = browser.active();
     browser.host.set_display_request(&tab, display_request());
-    browser.redraw(cx);
+    browser.present(cx);
     assert!(browser.bounds(cx, "share-picker").is_some());
     browser.keys(cx, "escape");
     assert!(browser.host.calls().contains(&HostCall::AnswerDisplay {
@@ -452,25 +452,26 @@ fn answered(browser: &Browser, request: &str) -> bool {
 }
 
 #[gpui::test]
-fn escape_answers_the_request_the_picker_shows_not_one_that_replaced_it(cx: &mut TestAppContext) {
+fn escape_answers_the_presented_request_not_one_drawn_but_not_yet_on_screen(
+    cx: &mut TestAppContext,
+) {
     let browser = Browser::open(cx);
     let tab = browser.active();
     browser.host.set_display_request(&tab, display_request());
-    browser.redraw(cx);
-    assert!(browser.bounds(cx, "share-picker").is_some());
+    browser.present(cx);
     browser.keys(cx, "left");
-    browser.redraw(cx);
+    browser.present(cx);
     browser
         .host
-        .replace_display_request_unseen(&tab, display_request_as("req-2"));
+        .set_display_request(&tab, display_request_as("req-2"));
     browser.keys(cx, "escape");
     assert!(
         answered(&browser, "req-1"),
-        "Escape answers the painted request"
+        "Escape answers the request on screen"
     );
     assert!(
         !answered(&browser, "req-2"),
-        "the unseen request isn't touched"
+        "a request drawn just before the key but never presented isn't touched"
     );
     assert_eq!(
         browser.host.display_request(&tab).map(|request| request.id),
@@ -479,7 +480,7 @@ fn escape_answers_the_request_the_picker_shows_not_one_that_replaced_it(cx: &mut
 }
 
 #[gpui::test]
-fn a_share_the_host_turns_down_is_not_counted_as_picked(cx: &mut TestAppContext) {
+fn enter_never_approves_a_request_before_its_frame_is_presented(cx: &mut TestAppContext) {
     let sharing = crate::tests::sharing::on("share-picked-refused");
     let browser = Browser::open(cx);
     let tab = browser.active();
@@ -494,27 +495,150 @@ fn a_share_the_host_turns_down_is_not_counted_as_picked(cx: &mut TestAppContext)
         },
     );
     browser.host.set_display_request(&tab, display_request());
-    browser.redraw(cx);
+    browser.present(cx);
     browser.keys(cx, "left");
-    browser.redraw(cx);
+    browser.present(cx);
     let _ = sharing.taken("shares_picked_tab");
     browser
         .host
-        .replace_display_request_unseen(&tab, display_request_as("req-2"));
+        .set_display_request(&tab, display_request_as("req-2"));
     browser.keys(cx, "enter");
-    assert!(answered(&browser, "req-1"));
+    assert!(
+        answered(&browser, "req-1"),
+        "Enter answers the request on screen"
+    );
+    assert!(
+        !answered(&browser, "req-2"),
+        "the unseen request isn't shared"
+    );
     assert_eq!(
         sharing.taken("shares_picked_tab"),
         0,
-        "a stale share isn't counted"
+        "a share the host turns down isn't counted"
     );
-    browser.redraw(cx);
+    browser.present(cx);
     browser.keys(cx, "enter");
     assert!(answered(&browser, "req-2"));
     assert_eq!(
         sharing.taken("shares_picked_tab"),
         1,
         "the share the host takes is counted"
+    );
+}
+
+#[gpui::test]
+fn enter_does_nothing_for_a_first_request_not_yet_presented(cx: &mut TestAppContext) {
+    let browser = Browser::open(cx);
+    let tab = browser.active();
+    browser.act(
+        cx,
+        Action::UpdatePage {
+            tab: tab.clone(),
+            update: ardia_state::PageUpdate {
+                url: Some("https://example.com/docs/start".into()),
+                ..Default::default()
+            },
+        },
+    );
+    browser.present(cx);
+    browser.host.set_display_request(&tab, display_request());
+    browser.keys(cx, "enter");
+    assert!(!answered(&browser, "req-1"));
+    browser.present(cx);
+    browser.keys(cx, "enter");
+    assert!(answered(&browser, "req-1"));
+}
+
+#[gpui::test]
+fn the_share_and_cancel_buttons_do_nothing_for_a_request_not_yet_presented(
+    cx: &mut TestAppContext,
+) {
+    let sharing = crate::tests::sharing::on("share-button-unpresented");
+    let browser = Browser::open(cx);
+    let tab = browser.active();
+    browser.act(
+        cx,
+        Action::UpdatePage {
+            tab: tab.clone(),
+            update: ardia_state::PageUpdate {
+                url: Some("https://example.com/docs/start".into()),
+                ..Default::default()
+            },
+        },
+    );
+    browser.host.set_display_request(&tab, display_request());
+    browser.present(cx);
+    let _ = sharing.taken("shares_picked_tab");
+    browser
+        .host
+        .set_display_request(&tab, display_request_as("req-2"));
+    browser.click(cx, "share-confirm");
+    browser.click(cx, "share-cancel");
+    assert!(!answered(&browser, "req-2"));
+    assert_eq!(sharing.taken("shares_picked_tab"), 0);
+    browser.present(cx);
+    browser.click(cx, "share-confirm");
+    assert!(answered(&browser, "req-2"));
+    assert_eq!(sharing.taken("shares_picked_tab"), 1);
+}
+
+#[gpui::test]
+fn switching_to_a_tab_with_a_picker_requires_presentation_before_enter_approves_it(
+    cx: &mut TestAppContext,
+) {
+    let browser = Browser::open(cx);
+    let first = browser.active();
+    let second = browser.new_tab(cx, "https://docs.example/notes");
+    for tab in [&first, &second] {
+        browser.act(
+            cx,
+            Action::UpdatePage {
+                tab: tab.clone(),
+                update: ardia_state::PageUpdate {
+                    url: Some("https://example.com/docs/start".into()),
+                    ..Default::default()
+                },
+            },
+        );
+    }
+    browser.act(cx, Action::ActivateTab { tab: first.clone() });
+    browser.host.set_display_request(&first, display_request());
+    browser
+        .host
+        .set_display_request(&second, display_request_as("req-2"));
+    browser.present(cx);
+    browser.act(cx, Action::ActivateTab { tab: second });
+    browser.keys(cx, "enter");
+    assert!(!answered(&browser, "req-2"));
+    browser.present(cx);
+    browser.keys(cx, "enter");
+    assert!(answered(&browser, "req-2"));
+}
+
+#[gpui::test]
+fn closing_a_tab_with_its_picker_on_screen_forgets_the_shown_request(cx: &mut TestAppContext) {
+    let browser = Browser::open(cx);
+    let tab = browser.active();
+    let other = browser.new_tab(cx, "https://docs.example/notes");
+    browser.act(cx, Action::ActivateTab { tab: tab.clone() });
+    browser.host.set_display_request(&tab, display_request());
+    browser.present(cx);
+    assert_eq!(
+        crate::media::share::shown_request(browser.window.as_str(), &tab).as_deref(),
+        Some("req-1")
+    );
+    browser.act(
+        cx,
+        Action::CloseTabs {
+            tabs: vec![tab.clone()],
+            last_closes_window: false,
+        },
+    );
+    browser.act(cx, Action::ActivateTab { tab: other });
+    browser.present(cx);
+    assert_eq!(
+        crate::media::share::shown_request(browser.window.as_str(), &tab),
+        None
     );
 }
 
@@ -533,7 +657,7 @@ fn enter_shares_this_tab_which_is_picked_first(cx: &mut TestAppContext) {
         },
     );
     browser.host.set_display_request(&tab, display_request());
-    browser.redraw(cx);
+    browser.present(cx);
     browser.keys(cx, "enter");
     assert!(
         browser
@@ -566,7 +690,7 @@ fn a_webkit_page_asking_to_share_is_offered_no_tabs(cx: &mut TestAppContext) {
         },
     );
     browser.host.set_display_request(&tab, display_request());
-    browser.redraw(cx);
+    browser.present(cx);
     browser.keys(cx, "enter");
     assert!(
         !browser

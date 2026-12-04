@@ -99,15 +99,28 @@ impl AppCoordinator {
                     self.cancel_on_navigation(&tab);
                 }
             }
-            EngineEvent::DisplayMediaRefused { tab, frame_id, id } => {
+            EngineEvent::DisplayMediaRefused {
+                tab,
+                frame_id,
+                first_id,
+                last_id,
+            } => {
                 if let Some(tab) = self.state_tab(*tab) {
-                    ardia_telemetry::counts::count(REQUESTS_REFUSED_UNDELIVERED);
-                    self.call_frame(
-                        &tab,
-                        frame_id,
-                        "displayMedia",
-                        json!({ "id": id, "sourceId": null, "audio": false }).to_string(),
+                    ardia_telemetry::counts::add(
+                        REQUESTS_REFUSED_UNDELIVERED,
+                        u64::from(last_id.saturating_sub(*first_id)) + 1,
                     );
+                    let payload = if first_id == last_id {
+                        json!({ "id": first_id, "sourceId": null, "audio": false })
+                    } else {
+                        json!({
+                            "fromId": first_id,
+                            "throughId": last_id,
+                            "sourceId": null,
+                            "audio": false,
+                        })
+                    };
+                    self.call_frame(&tab, frame_id, "displayMedia", payload.to_string());
                 }
             }
             EngineEvent::DocumentCommitted { tab }
@@ -133,9 +146,9 @@ impl AppCoordinator {
         }
     }
 
-    fn call_frame(&self, tab: &TabId, frame: &str, kind: &str, json: String) {
+    fn call_frame(&self, tab: &TabId, frame: &str, kind: &str, json: String) -> bool {
         let (Some(engine_tab), Some(engine)) = (self.engine_tab(tab), self.engine()) else {
-            return;
+            return false;
         };
         let command = if frame.is_empty() {
             TabCommand::CallPage {
@@ -151,7 +164,9 @@ impl AppCoordinator {
         };
         if let Err(problem) = engine.tab_command(engine_tab, command) {
             log::debug!("{tab} didn't take {kind}: {problem}");
+            return false;
         }
+        true
     }
 
     fn share_page_message(&self, tab: &TabId, message: &PageMessage) {
@@ -170,9 +185,7 @@ impl AppCoordinator {
                 let Some(data) = message.data() else {
                     return;
                 };
-                let Some(page_id) = data.get("id").and_then(Value::as_f64).filter(|id| {
-                    id.is_finite() && *id >= 1.0 && *id <= f64::from(i32::MAX) && id.fract() == 0.0
-                }) else {
+                let Some(page_id) = ardia_engine::display_media_request_id(&data) else {
                     return;
                 };
                 let Some(sender) = message.origin.clone().filter(|o| !o.is_empty()) else {
@@ -191,6 +204,7 @@ impl AppCoordinator {
                 let page_origin = Some(origin_of(&page_url))
                     .filter(|o| !o.is_empty())
                     .unwrap_or_else(|| sender.clone());
+                let frame = message.frame_id.clone();
                 let request = Pending {
                     view: DisplayRequest {
                         id: uuid::Uuid::new_v4().to_string(),
@@ -199,8 +213,8 @@ impl AppCoordinator {
                         audio: audio_offer(&data, &support),
                         controller: data.get("controller").and_then(Value::as_bool) == Some(true),
                     },
-                    frame: message.frame_id.clone(),
-                    page_id: page_id as u32,
+                    frame: frame.clone(),
+                    page_id,
                     page_url,
                     webkit: None,
                 };
@@ -219,7 +233,33 @@ impl AppCoordinator {
                 if let Some(stale) = stale {
                     self.answer_page(tab, &stale, None, false);
                 }
+                self.call_frame(
+                    tab,
+                    &frame,
+                    "displayMediaAck",
+                    json!({ "id": page_id }).to_string(),
+                );
                 self.signal.emit(HostTopics::PAGE);
+            }
+            "displayMediaGone" => {
+                let Some(data) = message.data() else {
+                    return;
+                };
+                let Some(page_id) = ardia_engine::display_media_request_id(&data) else {
+                    return;
+                };
+                let dropped = {
+                    let mut bridge = self.bridge.lock();
+                    bridge.share.requests.get(tab).is_some_and(|pending| {
+                        pending.webkit.is_none()
+                            && pending.frame == message.frame_id
+                            && pending.page_id == page_id
+                    }) && bridge.share.requests.remove(tab).is_some()
+                };
+                if dropped {
+                    ardia_telemetry::counts::count(REQUESTS_DROPPED_WITH_PAGE);
+                    self.signal.emit(HostTopics::PAGE);
+                }
             }
             _ => {}
         }
@@ -292,17 +332,22 @@ impl AppCoordinator {
         }
     }
 
-    fn answer_page(&self, tab: &TabId, request: &Pending, source: Option<&str>, audio: bool) {
+    fn answer_page(
+        &self,
+        tab: &TabId,
+        request: &Pending,
+        source: Option<&str>,
+        audio: bool,
+    ) -> bool {
         if let Some(held) = request.webkit {
-            crate::webkit::permissions::answer_display(tab, held, source);
-            return;
+            return crate::webkit::permissions::answer_display(tab, held, source);
         }
         self.call_frame(
             tab,
             &request.frame,
             "displayMedia",
             json!({ "id": request.page_id, "sourceId": source, "audio": audio }).to_string(),
-        );
+        )
     }
 
     pub(crate) fn tab_preview_for(&self, tab: &TabId) -> Option<std::sync::Arc<gpui::Image>> {
@@ -416,8 +461,11 @@ impl AppCoordinator {
         let Some(request) = self.take_display_request(tab, request_id) else {
             return false;
         };
-        self.settle_display_request(tab, request, source, share_audio);
-        true
+        let (delivered, accepted) = self.settle_display_request(tab, request, source, share_audio);
+        if !delivered {
+            ardia_telemetry::counts::count(ANSWERS_FOR_ENDED_REQUESTS);
+        }
+        accepted
     }
 
     fn settle_display_request(
@@ -426,7 +474,8 @@ impl AppCoordinator {
         request: Pending,
         source: Option<String>,
         share_audio: bool,
-    ) {
+    ) -> (bool, bool) {
+        let asked_share = source.is_some();
         let source = source
             .filter(|s| !s.is_empty())
             .filter(|s| crate::screen_capture::may_capture(s));
@@ -451,8 +500,9 @@ impl AppCoordinator {
                 log::warn!("{tab} couldn't capture {source}: {problem}");
             }
         }
-        self.answer_page(tab, &request, source.as_deref(), audio.is_some());
+        let delivered = self.answer_page(tab, &request, source.as_deref(), audio.is_some());
         self.signal.emit(HostTopics::PAGE);
+        (delivered, delivered && (!asked_share || source.is_some()))
     }
 
     pub(crate) fn share_tab_with(
@@ -472,7 +522,8 @@ impl AppCoordinator {
             .map(|p| p.webkit.is_some());
         if webkit == Some(true) {
             ardia_telemetry::counts::count("webkit_tab_shares_refused");
-            return self.answer_display_request(tab, request_id, None, false);
+            let _ = self.answer_display_request(tab, request_id, None, false);
+            return false;
         }
         let source = webkit
             .and_then(|_| self.engine_tab(shared))
@@ -481,7 +532,8 @@ impl AppCoordinator {
         let Some(request) = self.take_display_request(tab, request_id) else {
             return false;
         };
-        if source.is_some() {
+        let has_source = source.is_some();
+        if has_source {
             self.bridge.lock().share.shares.insert(
                 tab.clone(),
                 TabShare {
@@ -491,8 +543,12 @@ impl AppCoordinator {
                 },
             );
         }
-        self.settle_display_request(tab, request, source, audio);
-        true
+        let (delivered, accepted) = self.settle_display_request(tab, request, source, audio);
+        if has_source && !delivered {
+            self.bridge.lock().share.shares.remove(tab);
+            ardia_telemetry::counts::count(ANSWERS_FOR_ENDED_REQUESTS);
+        }
+        has_source && accepted
     }
 
     fn cancel_on_navigation(&self, tab: &TabId) {
@@ -842,8 +898,9 @@ mod tests {
         drop_tab(&tab);
         let second = hold("second");
         assert!(
-            lab.app
-                .answer_display_request(&tab, &shown, Some("screen:1:0".into()), false)
+            !lab.app
+                .answer_display_request(&tab, &shown, Some("screen:1:0".into()), false),
+            "a drained WebKit callback reports not accepted so telemetry won't count a stale pick"
         );
 
         assert_eq!(*decided.borrow(), vec![("first", DISPLAY_DENY)]);
@@ -867,13 +924,20 @@ mod tests {
         let lab = crate::race_lab::Lab::new(crate::race_lab::LabOptions::default());
         let tab = lab.open("https://meet.example/room");
         lab.settle();
+        let live = lab.app.engine_tab(&tab).expect("a Chromium page");
         lab.engine.emit(EngineEvent::DisplayMediaRefused {
-            tab: lab.app.engine_tab(&tab).expect("a Chromium page"),
+            tab: live,
             frame_id: "frame".into(),
-            id: 7,
+            first_id: 7,
+            last_id: 7,
+        });
+        lab.engine.emit(EngineEvent::DisplayMediaRefused {
+            tab: live,
+            frame_id: "frame".into(),
+            first_id: 10,
+            last_id: 12,
         });
         lab.settle();
-        let live = lab.app.engine_tab(&tab).expect("a Chromium page");
         let answers: Vec<(String, Value)> = lab
             .engine
             .page_calls(live)
@@ -881,10 +945,79 @@ mod tests {
             .filter(|(kind, _, _)| kind == "displayMedia")
             .map(|(_, frame, answer)| (frame, serde_json::from_str(&answer).unwrap()))
             .collect();
-        assert_eq!(answers.len(), 1);
+        assert_eq!(answers.len(), 2);
         assert_eq!(answers[0].1["id"], json!(7));
         assert_eq!(answers[0].1["sourceId"], Value::Null);
+        assert_eq!(answers[1].1["fromId"], json!(10));
+        assert_eq!(answers[1].1["throughId"], json!(12));
+        assert_eq!(answers[1].1["sourceId"], Value::Null);
         assert!(lab.app.display_request_for(&tab).is_none());
+    }
+
+    #[test]
+    fn accepted_requests_are_acknowledged_and_only_their_own_gone_reply_closes_them() {
+        let lab = crate::race_lab::Lab::new(crate::race_lab::LabOptions::default());
+        let page = "https://meet.example";
+        let tab = lab.open(&format!("{page}/room"));
+        lab.settle();
+        let live = lab.app.engine_tab(&tab).expect("a Chromium page");
+        lab.engine.emit(EngineEvent::PageMessage {
+            tab: live,
+            message: PageMessage {
+                kind: "displayMedia".into(),
+                json: json!({ "id": 1.0, "audio": false }).to_string(),
+                frame_id: "frame".into(),
+                main_frame: true,
+                origin: Some(page.into()),
+            },
+        });
+        lab.settle();
+        assert!(
+            lab.app.display_request_for(&tab).is_none(),
+            "a fractional id is ignored on the normal path as on the overflow path"
+        );
+        request_screen_as(&lab, &tab, page, 3);
+        lab.settle();
+        let acks: Vec<Value> = lab
+            .engine
+            .page_calls(live)
+            .into_iter()
+            .filter(|(kind, _, _)| kind == "displayMediaAck")
+            .map(|(_, _, body)| serde_json::from_str(&body).unwrap())
+            .collect();
+        assert_eq!(acks, vec![json!({ "id": 3 })]);
+        for (frame, id) in [("other-frame", 3u32), ("frame", 2u32)] {
+            lab.engine.emit(EngineEvent::PageMessage {
+                tab: live,
+                message: PageMessage {
+                    kind: "displayMediaGone".into(),
+                    json: json!({ "id": id }).to_string(),
+                    frame_id: frame.into(),
+                    main_frame: false,
+                    origin: Some(page.into()),
+                },
+            });
+        }
+        lab.settle();
+        assert!(
+            lab.app.display_request_for(&tab).is_some(),
+            "a mismatched frame or id leaves the live picker open"
+        );
+        lab.engine.emit(EngineEvent::PageMessage {
+            tab: live,
+            message: PageMessage {
+                kind: "displayMediaGone".into(),
+                json: json!({ "id": 3 }).to_string(),
+                frame_id: "frame".into(),
+                main_frame: true,
+                origin: Some(page.into()),
+            },
+        });
+        lab.settle();
+        assert!(
+            lab.app.display_request_for(&tab).is_none(),
+            "a matching gone reply closes the expired picker"
+        );
     }
 
     #[test]

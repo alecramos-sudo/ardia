@@ -208,6 +208,10 @@ impl BrowserWindowView {
         cx: &mut Context<Self>,
     ) -> Self {
         crate::sidebar::tab_strip::forget_window(&window_id);
+        let presented = window_id.as_str().to_owned();
+        window
+            .on_frame_presented(move |_, _, _| crate::media::share::frame_presented(&presented))
+            .detach();
         crate::sidebar::strip_drag::note_window_visibility(&window_id, window.is_visible());
         let (applied_revision, state) = host.store().current();
         crate::scale::sync(&state, cx);
@@ -2861,7 +2865,7 @@ impl BrowserWindowView {
             .active_tab(self.window_id.as_str())
             .map(|tab| tab.id.clone());
         if let Some(tab) = active
-            && crate::media::share::picker_key(&self.host, &tab, "escape")
+            && crate::media::share::picker_key(&self.host, self.window_id.as_str(), &tab, "escape")
         {
             window.refresh();
             return;
@@ -3759,6 +3763,7 @@ impl BrowserWindowView {
         crate::live::feed::publish_for(&self.host);
         let state = Arc::clone(&self.state);
         let Some(browser) = state.window(self.window_id.as_str()).cloned() else {
+            crate::media::share::note_no_picker(self.window_id.as_str());
             return div().id("browser-window").into_any_element();
         };
         self.sync_page_full_screen(window, cx);
@@ -4236,7 +4241,12 @@ impl BrowserWindowView {
                     .active_tab(view.window_id.as_str())
                     .map(|tab| tab.id.clone());
                 if let Some(tab) = active
-                    && crate::media::share::picker_key(&view.host, &tab, &event.keystroke.key)
+                    && crate::media::share::picker_key(
+                        &view.host,
+                        view.window_id.as_str(),
+                        &tab,
+                        &event.keystroke.key,
+                    )
                 {
                     cx.stop_propagation();
                     window.refresh();
@@ -4456,9 +4466,7 @@ impl BrowserWindowView {
                 _ => this,
             })
             .when_some(
-                active
-                    .as_ref()
-                    .and_then(|tab| crate::media::share::share_picker(&chrome, &tab.id)),
+                crate::media::share::share_picker(&chrome, active.as_ref().map(|tab| &tab.id)),
                 |this, picker| this.child(deferred(picker).with_priority(2)),
             )
             .when_some(popup, |this, popup| {

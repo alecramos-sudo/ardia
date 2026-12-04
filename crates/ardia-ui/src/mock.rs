@@ -518,14 +518,6 @@ impl MockUiHost {
         self.signal.emit(crate::host_data::HostTopics::PAGE);
     }
 
-    pub fn replace_display_request_unseen(
-        &self,
-        tab: &TabId,
-        request: crate::media::share::DisplayRequest,
-    ) {
-        self.display.lock().insert(tab.clone(), request);
-    }
-
     pub fn set_share_bar(
         &self,
         tab: &TabId,

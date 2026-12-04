@@ -92,7 +92,6 @@ impl Segment {
 
 #[derive(Clone, Debug)]
 struct PickerState {
-    request: String,
     segment: Segment,
     picked: HashMap<Segment, String>,
     audio: HashMap<SourceKind, bool>,
@@ -101,9 +100,8 @@ struct PickerState {
 }
 
 impl PickerState {
-    fn fresh(request: &str, tab: &TabId) -> PickerState {
+    fn fresh(tab: &TabId) -> PickerState {
         PickerState {
-            request: request.to_owned(),
             segment: Segment::Tabs,
             picked: HashMap::from([(Segment::Tabs, format!("{TAB_PREFIX}{tab}"))]),
             audio: HashMap::from([
@@ -118,18 +116,15 @@ impl PickerState {
 }
 
 thread_local! {
-    static PICKERS: RefCell<HashMap<TabId, PickerState>> = RefCell::new(HashMap::new());
+    static PICKERS: RefCell<HashMap<(TabId, String), PickerState>> = RefCell::new(HashMap::new());
 }
 
 fn with_picker<R>(tab: &TabId, request: &str, f: impl FnOnce(&mut PickerState) -> R) -> R {
     PICKERS.with(|pickers| {
         let mut pickers = pickers.borrow_mut();
         let state = pickers
-            .entry(tab.clone())
-            .or_insert_with(|| PickerState::fresh(request, tab));
-        if state.request != request {
-            *state = PickerState::fresh(request, tab);
-        }
+            .entry((tab.clone(), request.to_owned()))
+            .or_insert_with(|| PickerState::fresh(tab));
         f(state)
     })
 }
@@ -300,6 +295,7 @@ fn source_card(
     let preview_height = preview_width * ASPECT;
     let (border, fill, picked_fill) = preview_tokens(c);
     let hover = c.p.row_hover;
+    let select_window = c.window.id.as_str().to_owned();
     let select_tab = tab.clone();
     let share_tab = tab.clone();
     let request_select = request.to_owned();
@@ -324,6 +320,9 @@ fn source_card(
         .when(!selected, |this| this.hover(move |s| s.bg(hover)))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(move |event, window, _| {
+            if !shows(&select_window, &select_tab, &request_select) {
+                return;
+            }
             if event.click_count() >= 2 {
                 share(
                     &share_host,
@@ -416,29 +415,87 @@ fn share(host: &Arc<dyn UiHost>, tab: &TabId, request: &str, picked: Option<(Str
 }
 
 thread_local! {
-    static SHOWN: RefCell<HashMap<TabId, String>> = RefCell::new(HashMap::new());
+    static DRAWN: RefCell<HashMap<String, Option<(TabId, String)>>> = RefCell::new(HashMap::new());
+    static SHOWN: RefCell<HashMap<String, (TabId, String)>> = RefCell::new(HashMap::new());
 }
 
-pub fn shown_request(tab: &TabId) -> Option<String> {
-    SHOWN.with(|shown| shown.borrow().get(tab).cloned())
-}
-
-fn note_shown(tab: &TabId, request: Option<&str>) {
+pub fn shown_request(window: &str, tab: &TabId) -> Option<String> {
     SHOWN.with(|shown| {
-        let mut shown = shown.borrow_mut();
-        match request {
-            Some(request) => {
-                shown.insert(tab.clone(), request.to_owned());
-            }
-            None => {
-                shown.remove(tab);
-            }
-        }
+        shown
+            .borrow()
+            .get(window)
+            .filter(|(shown_tab, _)| shown_tab == tab)
+            .map(|(_, request)| request.clone())
+    })
+}
+
+fn shows(window: &str, tab: &TabId, request: &str) -> bool {
+    shown_request(window, tab).as_deref() == Some(request)
+}
+
+fn note_drawn(window: &str, shown: Option<(TabId, String)>) {
+    DRAWN.with(|drawn| {
+        drawn.borrow_mut().insert(window.to_owned(), shown);
     });
 }
 
-pub fn picker_key(host: &Arc<dyn UiHost>, tab: &TabId, key: &str) -> bool {
-    let Some(request) = shown_request(tab) else {
+pub fn note_no_picker(window: &str) {
+    note_drawn(window, None);
+}
+
+fn prune_pickers() {
+    let live: HashSet<(TabId, String)> = SHOWN.with(|shown| {
+        DRAWN.with(|drawn| {
+            shown
+                .borrow()
+                .values()
+                .cloned()
+                .chain(drawn.borrow().values().flatten().cloned())
+                .collect()
+        })
+    });
+    PICKERS.with(|pickers| pickers.borrow_mut().retain(|key, _| live.contains(key)));
+}
+
+pub fn frame_presented(window: &str) {
+    let Some(drawn) = DRAWN.with(|drawn| drawn.borrow_mut().remove(window)) else {
+        return;
+    };
+    SHOWN.with(|shown| {
+        let mut shown = shown.borrow_mut();
+        match drawn {
+            Some(pair) => {
+                shown.insert(window.to_owned(), pair);
+            }
+            None => {
+                shown.remove(window);
+            }
+        }
+    });
+    prune_pickers();
+}
+
+fn forget_closed(state: &ardia_state::BrowserState) {
+    SHOWN.with(|shown| {
+        shown
+            .borrow_mut()
+            .retain(|_, (tab, _)| state.tab(tab.as_str()).is_some())
+    });
+    DRAWN.with(|drawn| {
+        for entry in drawn.borrow_mut().values_mut() {
+            if entry
+                .as_ref()
+                .is_some_and(|(tab, _)| state.tab(tab.as_str()).is_none())
+            {
+                *entry = None;
+            }
+        }
+    });
+    prune_pickers();
+}
+
+pub fn picker_key(host: &Arc<dyn UiHost>, window: &str, tab: &TabId, key: &str) -> bool {
+    let Some(request) = shown_request(window, tab) else {
         return false;
     };
     let (order, columns, selected) = with_picker(tab, &request, |state| {
@@ -489,10 +546,17 @@ thread_local! {
     static MISSING_NOTED: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
-pub fn share_picker(c: &Chrome, tab: &TabId) -> Option<AnyElement> {
-    let request = c.host.display_request(tab);
-    note_shown(tab, request.as_ref().map(|request| request.id.as_str()));
-    let request = request?;
+pub fn share_picker(c: &Chrome, tab: Option<&TabId>) -> Option<AnyElement> {
+    forget_closed(c.state);
+    let request = tab.and_then(|tab| c.host.display_request(tab));
+    note_drawn(
+        c.window.id.as_str(),
+        tab.zip(request.as_ref())
+            .map(|(tab, request)| (tab.clone(), request.id.clone())),
+    );
+    let (Some(tab), Some(request)) = (tab, request) else {
+        return None;
+    };
     let p = c.p;
     let page = c.layout.page();
     let width = WIDTH.min(page.w - 24.0).max(0.0);
@@ -588,12 +652,15 @@ pub fn share_picker(c: &Chrome, tab: &TabId) -> Option<AnyElement> {
         HashMap::new()
     };
     let cancel_host = Arc::clone(c.host);
+    let cancel_window = c.window.id.as_str().to_owned();
     let cancel_tab = tab.clone();
     let cancel_request = request.id.clone();
     let share_host = Arc::clone(c.host);
+    let share_window = c.window.id.as_str().to_owned();
     let share_tab = tab.clone();
     let share_request = request.id.clone();
     let share_pick = selected.clone().zip(selected_kind);
+    let segment_window = c.window.id.as_str().to_owned();
     let segment_tab = tab.clone();
     let segment_request = request.id.clone();
     let order: Vec<(String, SourceKind)> = cards
@@ -606,6 +673,9 @@ pub fn share_picker(c: &Chrome, tab: &TabId) -> Option<AnyElement> {
     });
     let body = if needs_access {
         let host = Arc::clone(c.host);
+        let settings_window = c.window.id.as_str().to_owned();
+        let settings_tab = tab.clone();
+        let settings_request = request.id.clone();
         div()
             .px(px(panel::INSET))
             .pt(px(space::XS))
@@ -628,6 +698,9 @@ pub fn share_picker(c: &Chrome, tab: &TabId) -> Option<AnyElement> {
                     .cursor_pointer()
                     .hover(|s| s.underline())
                     .on_click(move |_, _, _| {
+                        if !shows(&settings_window, &settings_tab, &settings_request) {
+                            return;
+                        }
                         ardia_telemetry::counts::count("share_picker_screen_recording_asked");
                         host.request_screen_recording()
                     })
@@ -664,6 +737,7 @@ pub fn share_picker(c: &Chrome, tab: &TabId) -> Option<AnyElement> {
     let checkbox = selected_kind
         .filter(|k| audio_offered(Some(*k), request.audio.as_ref()))
         .map(|kind| {
+            let audio_window = c.window.id.as_str().to_owned();
             let tab = tab.clone();
             let id = request.id.clone();
             Checkbox::new(
@@ -673,6 +747,9 @@ pub fn share_picker(c: &Chrome, tab: &TabId) -> Option<AnyElement> {
                 p,
             )
             .on_toggle(move |on, window, _| {
+                if !shows(&audio_window, &tab, &id) {
+                    return;
+                }
                 with_picker(&tab, &id, |s| {
                     s.audio.insert(kind, on);
                 });
@@ -728,6 +805,9 @@ pub fn share_picker(c: &Chrome, tab: &TabId) -> Option<AnyElement> {
                         )
                         .fill(true)
                         .on_select(move |index, window, _| {
+                            if !shows(&segment_window, &segment_tab, &segment_request) {
+                                return;
+                            }
                             with_picker(&segment_tab, &segment_request, |s| {
                                 s.segment = Segment::ALL[index.min(2)]
                             });
@@ -757,12 +837,14 @@ pub fn share_picker(c: &Chrome, tab: &TabId) -> Option<AnyElement> {
                     "Cancel",
                     p,
                     move |_, _, _| {
-                        cancel_host.answer_display_request(
-                            cancel_tab.clone(),
-                            cancel_request.clone(),
-                            None,
-                            false,
-                        );
+                        if shows(&cancel_window, &cancel_tab, &cancel_request) {
+                            cancel_host.answer_display_request(
+                                cancel_tab.clone(),
+                                cancel_request.clone(),
+                                None,
+                                false,
+                            );
+                        }
                     },
                 )))
                 .child(
@@ -775,7 +857,14 @@ pub fn share_picker(c: &Chrome, tab: &TabId) -> Option<AnyElement> {
                             "Share",
                             p,
                             move |_, _, _| {
-                                share(&share_host, &share_tab, &share_request, share_pick.clone())
+                                if shows(&share_window, &share_tab, &share_request) {
+                                    share(
+                                        &share_host,
+                                        &share_tab,
+                                        &share_request,
+                                        share_pick.clone(),
+                                    )
+                                }
                             },
                         )),
                 ),
@@ -826,6 +915,9 @@ thread_local! {
 pub(crate) fn forget_window(window: &str) {
     BARS.with(|bars| crate::window::forget::drop_window_keys(&mut bars.borrow_mut(), window));
     LAST_BAR.with(|last| crate::window::forget::drop_window_keys(&mut last.borrow_mut(), window));
+    DRAWN.with(|drawn| crate::window::forget::drop_window_keys(&mut drawn.borrow_mut(), window));
+    SHOWN.with(|shown| crate::window::forget::drop_window_keys(&mut shown.borrow_mut(), window));
+    prune_pickers();
 }
 
 #[cfg(test)]
@@ -838,6 +930,14 @@ pub(crate) fn kept_for(window: &str) -> Vec<(&'static str, usize)> {
         (
             "share::LAST_BAR",
             LAST_BAR.with(|last| crate::window::forget::count_window_keys(&last.borrow(), window)),
+        ),
+        (
+            "share::DRAWN",
+            DRAWN.with(|drawn| crate::window::forget::count_window_keys(&drawn.borrow(), window)),
+        ),
+        (
+            "share::SHOWN",
+            SHOWN.with(|shown| crate::window::forget::count_window_keys(&shown.borrow(), window)),
         ),
     ]
 }
