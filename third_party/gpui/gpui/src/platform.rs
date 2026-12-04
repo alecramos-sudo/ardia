@@ -1609,6 +1609,11 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn note_presenting_frame(&self, _frame_id: u64) {}
 
     #[allow(missing_docs)]
+    fn displayed_frame_id(&self) -> u64 {
+        0
+    }
+
+    #[allow(missing_docs)]
     fn on_frame_displayed(&self, _callback: Option<Box<dyn FnMut(u64)>>) {}
 
     /// Registers a callback invoked whenever [`Self::insets`] change.

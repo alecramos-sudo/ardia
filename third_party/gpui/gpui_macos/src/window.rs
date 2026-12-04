@@ -2620,6 +2620,14 @@ impl PlatformWindow for MacWindow {
         self.0.lock().pending_display_frame = Some(frame_id);
     }
 
+    fn displayed_frame_id(&self) -> u64 {
+        self.0
+            .lock()
+            .frame_display_delivery
+            .as_ref()
+            .map_or(0, |delivery| delivery.latest.load(Ordering::Acquire))
+    }
+
     fn on_frame_displayed(&self, callback: Option<Box<dyn FnMut(u64)>>) {
         let mut lock = self.0.lock();
         if callback.is_some() {

@@ -711,6 +711,20 @@ impl TestAppContext {
     }
 
     #[allow(missing_docs)]
+    pub fn simulate_drawable_presented_without_callback(
+        &self,
+        window: AnyWindowHandle,
+    ) -> Option<u64> {
+        self.test_window(window)
+            .simulate_drawable_presented_without_callback()
+    }
+
+    #[allow(missing_docs)]
+    pub fn flush_display_callbacks(&self, window: AnyWindowHandle) -> usize {
+        self.test_window(window).flush_display_callbacks()
+    }
+
+    #[allow(missing_docs)]
     pub fn simulate_drawable_dropped(&self, window: AnyWindowHandle) -> Option<u64> {
         self.test_window(window).simulate_drawable_dropped()
     }

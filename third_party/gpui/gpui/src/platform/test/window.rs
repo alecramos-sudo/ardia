@@ -60,6 +60,8 @@ pub(crate) struct TestWindowState {
     defers_frame_display: bool,
     noted_presenting_frame: Option<u64>,
     submitted_display_frames: VecDeque<u64>,
+    pending_display_callbacks: VecDeque<u64>,
+    displayed_frame_id: u64,
     frame_displayed_callback: Option<Box<dyn FnMut(u64)>>,
     frame_wake_count: Rc<Cell<usize>>,
     commit_draw_requests: usize,
@@ -166,6 +168,8 @@ impl TestWindow {
             defers_frame_display: false,
             noted_presenting_frame: None,
             submitted_display_frames: VecDeque::new(),
+            pending_display_callbacks: VecDeque::new(),
+            displayed_frame_id: 0,
             frame_displayed_callback: None,
             frame_wake_count: Rc::new(Cell::new(0)),
             commit_draw_requests: 0,
@@ -469,26 +473,49 @@ impl TestWindow {
         if !defers {
             lock.noted_presenting_frame = None;
             lock.submitted_display_frames.clear();
+            lock.pending_display_callbacks.clear();
         }
     }
 
     #[allow(missing_docs)]
-    pub fn simulate_drawable_presented(&self) -> Option<u64> {
-        let (frame_id, mut callback) = {
-            let mut lock = self.0.lock();
-            let frame_id = lock.submitted_display_frames.pop_front()?;
-            let callback = lock.frame_displayed_callback.take();
-            (frame_id, callback)
-        };
-        if let Some(callback) = callback.as_mut() {
-            callback(frame_id);
-        }
-        if let Some(callback) = callback {
-            let mut lock = self.0.lock();
-            if lock.frame_displayed_callback.is_none() {
-                lock.frame_displayed_callback = Some(callback);
+    pub fn simulate_drawable_presented_without_callback(&self) -> Option<u64> {
+        let mut lock = self.0.lock();
+        let frame_id = lock.submitted_display_frames.pop_front()?;
+        lock.displayed_frame_id = lock.displayed_frame_id.max(frame_id);
+        lock.pending_display_callbacks.push_back(frame_id);
+        Some(frame_id)
+    }
+
+    #[allow(missing_docs)]
+    pub fn flush_display_callbacks(&self) -> usize {
+        let mut delivered = 0;
+        loop {
+            let (frame_id, mut callback) = {
+                let mut lock = self.0.lock();
+                let Some(frame_id) = lock.pending_display_callbacks.pop_front() else {
+                    break;
+                };
+                let callback = lock.frame_displayed_callback.take();
+                (frame_id, callback)
+            };
+            if let Some(callback) = callback.as_mut() {
+                callback(frame_id);
+                delivered += 1;
+            }
+            if let Some(callback) = callback {
+                let mut lock = self.0.lock();
+                if lock.frame_displayed_callback.is_none() {
+                    lock.frame_displayed_callback = Some(callback);
+                }
             }
         }
+        delivered
+    }
+
+    #[allow(missing_docs)]
+    pub fn simulate_drawable_presented(&self) -> Option<u64> {
+        let frame_id = self.simulate_drawable_presented_without_callback()?;
+        self.flush_display_callbacks();
         Some(frame_id)
     }
 
@@ -782,6 +809,10 @@ impl PlatformWindow for TestWindow {
 
     fn note_presenting_frame(&self, frame_id: u64) {
         self.0.lock().noted_presenting_frame = Some(frame_id);
+    }
+
+    fn displayed_frame_id(&self) -> u64 {
+        self.0.lock().displayed_frame_id
     }
 
     fn on_frame_displayed(&self, callback: Option<Box<dyn FnMut(u64)>>) {

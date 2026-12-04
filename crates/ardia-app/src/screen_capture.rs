@@ -222,8 +222,9 @@ use image::ImageEncoder;
 mod mac {
     use super::*;
     use block2::RcBlock;
-    use objc2::AnyThread;
     use objc2::rc::Retained;
+    use objc2::runtime::AnyObject;
+    use objc2::{AnyThread, msg_send};
     use objc2_app_kit::NSScreen;
     use objc2_core_graphics::{CGDataProvider, CGImage};
     use objc2_foundation::{MainThreadMarker, NSArray, NSError, NSNumber, NSString};
@@ -231,9 +232,88 @@ mod mac {
         SCContentFilter, SCScreenshotManager, SCShareableContent, SCStreamConfiguration, SCWindow,
     };
 
+    const WINDOW_LIST_ON_SCREEN: u32 = (1 << 0) | (1 << 4);
+
     unsafe extern "C" {
         fn CGPreflightScreenCaptureAccess() -> bool;
         fn CGRequestScreenCaptureAccess() -> bool;
+        fn CGGetActiveDisplayList(
+            max_displays: u32,
+            active_displays: *mut u32,
+            display_count: *mut u32,
+        ) -> i32;
+        fn CGWindowListCopyWindowInfo(option: u32, window: u32) -> *const AnyObject;
+        fn CFRelease(object: *const std::ffi::c_void);
+    }
+
+    pub fn screen_is_live(number: u32) -> bool {
+        let mut count: u32 = 0;
+        if unsafe { CGGetActiveDisplayList(0, std::ptr::null_mut(), &mut count) } != 0 || count == 0
+        {
+            return false;
+        }
+        let mut displays = vec![0u32; count as usize];
+        let mut actual: u32 = 0;
+        if unsafe { CGGetActiveDisplayList(count, displays.as_mut_ptr(), &mut actual) } != 0 {
+            return false;
+        }
+        displays[..(actual as usize).min(displays.len())].contains(&number)
+    }
+
+    fn number_for(entry: &AnyObject, key: &str) -> Option<i64> {
+        let key = NSString::from_str(key);
+        let value: Option<Retained<AnyObject>> = unsafe { msg_send![entry, objectForKey: &*key] };
+        value
+            .and_then(|value| value.downcast::<NSNumber>().ok())
+            .map(|value| value.longLongValue())
+    }
+
+    fn double_for(entry: &AnyObject, key: &str) -> Option<f64> {
+        let key = NSString::from_str(key);
+        let value: Option<Retained<AnyObject>> = unsafe { msg_send![entry, objectForKey: &*key] };
+        value
+            .and_then(|value| value.downcast::<NSNumber>().ok())
+            .map(|value| value.doubleValue())
+    }
+
+    pub fn window_is_live(number: u32) -> bool {
+        let info = unsafe { CGWindowListCopyWindowInfo(WINDOW_LIST_ON_SCREEN, 0) };
+        if info.is_null() {
+            return false;
+        }
+        let found = unsafe {
+            let count: usize = msg_send![info, count];
+            let mut matched = false;
+            for index in 0..count {
+                let entry: Option<Retained<AnyObject>> = msg_send![info, objectAtIndex: index];
+                let Some(entry) = entry else {
+                    continue;
+                };
+                if number_for(&entry, "kCGWindowNumber") != Some(i64::from(number)) {
+                    continue;
+                }
+                if number_for(&entry, "kCGWindowLayer") != Some(0) {
+                    continue;
+                }
+                if number_for(&entry, "kCGWindowIsOnscreen") == Some(0) {
+                    continue;
+                }
+                let bounds_key = NSString::from_str("kCGWindowBounds");
+                let bounds: Option<Retained<AnyObject>> =
+                    msg_send![&*entry, objectForKey: &*bounds_key];
+                let big_enough = bounds.is_some_and(|bounds| {
+                    double_for(&bounds, "Width").is_some_and(|width| width >= 50.0)
+                        && double_for(&bounds, "Height").is_some_and(|height| height >= 50.0)
+                });
+                if big_enough {
+                    matched = true;
+                    break;
+                }
+            }
+            matched
+        };
+        unsafe { CFRelease(info.cast()) };
+        found
     }
 
     pub fn allowed() -> bool {
@@ -495,6 +575,86 @@ pub fn request_screen_recording() -> bool {
     {
         false
     }
+}
+
+pub fn source_live(source: &str, kind: SourceKind, notify: Notify) -> bool {
+    #[cfg(test)]
+    if let Some(live) = test_live_override(source) {
+        if !live {
+            notify();
+        }
+        return live;
+    }
+    let Some((parsed_kind, number)) = source_number(source) else {
+        return false;
+    };
+    if parsed_kind != kind || !screen_recording_allowed() {
+        notify();
+        return false;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        match kind {
+            SourceKind::Screen => {
+                let live = mac::screen_is_live(number);
+                if !live {
+                    notify();
+                }
+                live
+            }
+            SourceKind::Window => {
+                if mac::window_is_live(number) {
+                    return true;
+                }
+                let refresh = with_cache(|cache| {
+                    cache.windows.retain(|window| window.id != source);
+                    cache.windows_at = None;
+                    let start = !cache.windows_loading;
+                    if start {
+                        cache.windows_loading = true;
+                    }
+                    start
+                });
+                if refresh {
+                    mac::refresh_windows(Arc::clone(&notify));
+                }
+                notify();
+                false
+            }
+            SourceKind::Tab => false,
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (number, notify);
+        false
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_LIVE_SOURCES: std::cell::RefCell<Option<std::collections::HashSet<String>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn test_live_override(source: &str) -> Option<bool> {
+    TEST_LIVE_SOURCES.with(|sources| sources.borrow().as_ref().map(|live| live.contains(source)))
+}
+
+#[cfg(test)]
+pub fn with_live_sources_for_test<R>(sources: &[&str], f: impl FnOnce() -> R) -> R {
+    struct Guard(Option<std::collections::HashSet<String>>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            TEST_LIVE_SOURCES.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+    let next: std::collections::HashSet<String> =
+        sources.iter().map(|source| (*source).to_owned()).collect();
+    let previous = TEST_LIVE_SOURCES.with(|slot| slot.borrow_mut().replace(next));
+    let _guard = Guard(previous);
+    f()
 }
 
 pub fn sources_with(notify: Notify) -> Vec<DisplaySource> {

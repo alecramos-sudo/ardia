@@ -241,12 +241,15 @@ impl AppCoordinator {
                 if let Some(stale) = stale {
                     self.answer_page(tab, &stale, None, false);
                 }
-                self.call_frame(
+                if !self.call_frame(
                     tab,
                     &frame,
                     "displayMediaAck",
                     json!({ "id": page_id }).to_string(),
-                );
+                ) {
+                    self.drop_expired_page_request(tab, &frame, page_id);
+                    return;
+                }
                 self.signal.emit(HostTopics::PAGE);
             }
             "displayMediaGone" => {
@@ -286,12 +289,14 @@ impl AppCoordinator {
             .map(|(tab, request)| (tab.clone(), request.frame.clone(), request.page_id))
             .collect();
         for (tab, frame, page_id) in pending {
-            self.call_frame(
+            if !self.call_frame(
                 &tab,
                 &frame,
                 "displayMediaAck",
                 json!({ "id": page_id }).to_string(),
-            );
+            ) {
+                self.drop_expired_page_request(&tab, &frame, page_id);
+            }
         }
     }
 
@@ -488,6 +493,32 @@ impl AppCoordinator {
         source: Option<String>,
         share_audio: bool,
     ) -> bool {
+        if let Some(ref source_id) = source
+            && let Some((kind, _)) = crate::screen_capture::source_number(source_id)
+        {
+            let matches_pending = self
+                .bridge
+                .lock()
+                .share
+                .requests
+                .get(tab)
+                .is_some_and(|pending| pending.view.id == request_id);
+            if matches_pending {
+                let me = self.weak();
+                let live = crate::screen_capture::source_live(
+                    source_id,
+                    kind,
+                    std::sync::Arc::new(move || {
+                        if let Some(me) = me.upgrade() {
+                            me.signal.emit(HostTopics::PAGE);
+                        }
+                    }),
+                );
+                if !live {
+                    return false;
+                }
+            }
+        }
         let Some(request) = self.take_display_request(tab, request_id) else {
             return false;
         };
@@ -928,8 +959,10 @@ mod tests {
         drop_tab(&tab);
         let second = hold("second");
         assert!(
-            !lab.app
-                .answer_display_request(&tab, &shown, Some("screen:1:0".into()), false),
+            crate::screen_capture::with_live_sources_for_test(&["screen:1:0"], || {
+                !lab.app
+                    .answer_display_request(&tab, &shown, Some("screen:1:0".into()), false)
+            }),
             "a drained WebKit callback reports not accepted so telemetry won't count a stale pick"
         );
 
@@ -1080,6 +1113,58 @@ mod tests {
         assert!(
             lab.app.display_request_for(&tab).is_none(),
             "a recovered gone event closes the expired picker"
+        );
+    }
+
+    #[test]
+    fn confirming_a_vanished_window_declines_without_consuming_the_request() {
+        let lab = crate::race_lab::Lab::new(crate::race_lab::LabOptions::default());
+        let page = "https://meet.example";
+        let tab = lab.open(&format!("{page}/room"));
+        lab.settle();
+        request_screen_as(&lab, &tab, page, 9);
+        lab.settle();
+        let req = lab.app.display_request_for(&tab).expect("a picker").id;
+
+        let declined = crate::screen_capture::with_live_sources_for_test(&["window:2:0"], || {
+            lab.app
+                .answer_display_request(&tab, &req, Some("window:1:0".into()), false)
+        });
+        assert!(!declined);
+        assert_eq!(
+            lab.app.display_request_for(&tab).map(|r| r.id),
+            Some(req.clone()),
+            "a vanished window leaves the picker request open"
+        );
+        assert!(display_answers(&lab, &tab).is_empty());
+
+        let accepted = crate::screen_capture::with_live_sources_for_test(&["window:2:0"], || {
+            lab.app
+                .answer_display_request(&tab, &req, Some("window:2:0".into()), false)
+        });
+        assert!(accepted);
+        assert!(lab.app.display_request_for(&tab).is_none());
+        let answers = display_answers(&lab, &tab);
+        assert_eq!(answers.len(), 1);
+        assert_eq!(answers[0]["sourceId"], json!("window:2:0"));
+    }
+
+    #[test]
+    fn a_failed_resync_drops_the_unreachable_request_instead_of_leaving_it_open() {
+        let lab = crate::race_lab::Lab::new(crate::race_lab::LabOptions::default());
+        let page = "https://meet.example";
+        let tab = lab.open(&format!("{page}/room"));
+        lab.settle();
+        request_screen_as(&lab, &tab, page, 6);
+        lab.settle();
+        assert!(lab.app.display_request_for(&tab).is_some());
+
+        lab.app.bridge.lock().tabs.remove_left(&tab);
+        lab.engine.emit(EngineEvent::DisplayMediaResync);
+        lab.settle();
+        assert!(
+            lab.app.display_request_for(&tab).is_none(),
+            "a resync ack that cannot reach the frame drops the matching request"
         );
     }
 

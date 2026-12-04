@@ -208,12 +208,7 @@ impl BrowserWindowView {
         cx: &mut Context<Self>,
     ) -> Self {
         crate::sidebar::tab_strip::forget_window(&window_id);
-        let displayed = window_id.as_str().to_owned();
-        window
-            .on_frame_displayed(cx, move |frame_id, _, _| {
-                crate::media::share::frame_displayed(&displayed, frame_id)
-            })
-            .detach();
+        window.on_frame_displayed(cx, |_, _, _| {}).detach();
         crate::sidebar::strip_drag::note_window_visibility(&window_id, window.is_visible());
         let (applied_revision, state) = host.store().current();
         crate::scale::sync(&state, cx);
@@ -2856,6 +2851,35 @@ impl BrowserWindowView {
         self.run_pressed_command(&action.id, None, window, cx);
     }
 
+    fn share_picker_occluded(&self, window: &Window, cx: &App) -> bool {
+        let win = self.window_id.as_str();
+        let popover = self
+            .state
+            .window(win)
+            .and_then(|browser| browser.chrome.popover.as_ref());
+        self.confirm_close
+            || (self.panel.is_open() && !self.panel.is_hero())
+            || self.ui.menu.is_some()
+            || self.ui.rename.is_some()
+            || self.overlays.history_open()
+            || self.host.extension_popup(&self.window_id).is_some()
+            || self.host.extension_install(&self.window_id).is_some()
+            || self.host.pin_dialog_open(&self.window_id)
+            || crate::plugins::overlays::has_overlay(&self.host, &self.window_id)
+            || crate::bookmarks_bar::has_overlay(&self.window_id, cx)
+            || popover.is_some()
+            || crate::sidebar::tab_switcher::is_open(win)
+            || crate::sidebar::search_tabs::is_open(win)
+            || crate::sidebar::icon_picker::is_open(win)
+            || crate::sidebar::tile_letters::open_tab(win).is_some()
+            || self.people.read(cx).is_open()
+            || self.host.report().is_some_and(|report| {
+                report.window.as_ref() == Some(&self.window_id) && !report.recording.hides_sheet()
+            })
+            || crate::onboarding::tour::active_for(&self.window_id, cx)
+            || (window.focused(cx).is_some() && !self.focus.is_focused(window))
+    }
+
     fn on_dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
         if crate::sidebar::tab_switcher::is_open(self.window_id.as_str()) {
             crate::sidebar::tab_switcher::cancel(self.window_id.as_str());
@@ -2866,8 +2890,15 @@ impl BrowserWindowView {
             .state
             .active_tab(self.window_id.as_str())
             .map(|tab| tab.id.clone());
-        if let Some(tab) = active
-            && crate::media::share::picker_key(&self.host, self.window_id.as_str(), &tab, "escape")
+        if !self.share_picker_occluded(window, cx)
+            && let Some(tab) = active
+            && crate::media::share::picker_key(
+                window,
+                &self.host,
+                self.window_id.as_str(),
+                &tab,
+                "escape",
+            )
         {
             window.refresh();
             return;
@@ -4242,8 +4273,10 @@ impl BrowserWindowView {
                     .state
                     .active_tab(view.window_id.as_str())
                     .map(|tab| tab.id.clone());
-                if let Some(tab) = active
+                if !view.share_picker_occluded(window, cx)
+                    && let Some(tab) = active
                     && crate::media::share::picker_key(
+                        window,
                         &view.host,
                         view.window_id.as_str(),
                         &tab,
@@ -4472,6 +4505,7 @@ impl BrowserWindowView {
                     &chrome,
                     window.drawn_frame_id(),
                     active.as_ref().map(|tab| &tab.id),
+                    self.share_picker_occluded(window, cx),
                 ),
                 |this, picker| this.child(deferred(picker).with_priority(2)),
             )

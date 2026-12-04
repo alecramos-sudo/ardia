@@ -679,6 +679,23 @@ struct Mounted {
     pages: HashMap<ardia_state::TabId, gpui::AnyView>,
 }
 
+pub fn has_overlay(host: &Arc<dyn UiHost>, window: &WindowId) -> bool {
+    let Some(plugins) = plugins_of(host, window) else {
+        return false;
+    };
+    plugins.popover(window).is_some()
+        || plugins.command_view(window).is_some()
+        || plugins
+            .quick_pick()
+            .is_some_and(|request| request.window == *window)
+        || plugins
+            .input_box()
+            .is_some_and(|request| request.window == *window)
+        || plugins
+            .consent()
+            .is_some_and(|request| request.owner == ConsentOwner::Window)
+}
+
 pub(crate) fn forget_window(window: &WindowId) {
     MOUNTED.with(|m| m.borrow_mut().sidebars.remove(window));
 }

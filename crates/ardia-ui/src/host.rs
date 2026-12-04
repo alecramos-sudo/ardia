@@ -264,6 +264,14 @@ pub trait UiHost: Send + Sync + 'static {
         Vec::new()
     }
 
+    fn display_source_live(&self, id: &str, kind: crate::media::share::SourceKind) -> bool {
+        self.screen_recording_allowed()
+            && self
+                .display_sources()
+                .iter()
+                .any(|source| source.kind == kind && source.id == id)
+    }
+
     fn screen_recording_allowed(&self) -> bool {
         false
     }

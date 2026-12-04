@@ -4694,6 +4694,19 @@ impl UiHost for AppCoordinator {
         }))
     }
 
+    fn display_source_live(&self, id: &str, kind: ardia_ui::media::share::SourceKind) -> bool {
+        let me = self.weak();
+        crate::screen_capture::source_live(
+            id,
+            kind,
+            std::sync::Arc::new(move || {
+                if let Some(me) = me.upgrade() {
+                    me.signal.emit(ardia_ui::host_data::HostTopics::PAGE);
+                }
+            }),
+        )
+    }
+
     fn screen_recording_allowed(&self) -> bool {
         crate::screen_capture::screen_recording_allowed()
     }

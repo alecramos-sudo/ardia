@@ -3198,6 +3198,17 @@ impl Window {
     }
 
     #[allow(missing_docs)]
+    pub fn displayed_frame_id(&self) -> u64 {
+        if self.platform_window.defers_frame_display() {
+            self.platform_window
+                .displayed_frame_id()
+                .max(self.last_displayed_frame_id)
+        } else {
+            self.last_displayed_frame_id
+        }
+    }
+
+    #[allow(missing_docs)]
     pub fn on_frame_displayed(
         &self,
         cx: &App,
@@ -10740,7 +10751,24 @@ mod tests {
 
         assert_eq!(platform_window.simulate_drawable_dropped(), Some(first));
         assert!(displayed.borrow().is_empty());
-        assert_eq!(platform_window.simulate_drawable_presented(), Some(second));
+        assert_eq!(
+            window
+                .update(cx, |_, window, _| window.displayed_frame_id())
+                .expect("window"),
+            0
+        );
+        assert_eq!(
+            platform_window.simulate_drawable_presented_without_callback(),
+            Some(second)
+        );
+        assert!(displayed.borrow().is_empty());
+        assert_eq!(
+            window
+                .update(cx, |_, window, _| window.displayed_frame_id())
+                .expect("window"),
+            second
+        );
+        assert_eq!(platform_window.flush_display_callbacks(), 1);
         assert_eq!(*displayed.borrow(), vec![second]);
         assert_eq!(platform_window.simulate_drawable_presented(), None);
     }
