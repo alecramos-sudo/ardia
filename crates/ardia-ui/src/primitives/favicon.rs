@@ -507,7 +507,7 @@ struct TabFaviconMemo {
 fn favicon_bytes(favicon: &Favicon) -> usize {
     match favicon {
         Favicon::Image(image) | Favicon::Template { image, .. } => image.bytes().len(),
-        Favicon::Remote { url, .. } => url.len(),
+        Favicon::Remote { url, page, .. } => url.len() + page.len(),
         Favicon::Emoji(text) | Favicon::Symbol(text) => text.len(),
         Favicon::Letter(_) | Favicon::Glyph(_) | Favicon::Site(_) | Favicon::NewTab => 0,
     }
@@ -1192,13 +1192,14 @@ mod tests {
             Favicon::Letter('E')
         );
         assert_eq!(favicon_of("", None, None, "New Tab"), Favicon::NewTab);
+        let twitter = favicon_of(
+            "https://x.com",
+            Some("https://abs.twimg.com/favicons/twitter.3.ico"),
+            None,
+            "x.com",
+        );
         assert_eq!(
-            favicon_of(
-                "https://x.com",
-                Some("https://abs.twimg.com/favicons/twitter.3.ico"),
-                None,
-                "x.com"
-            ),
+            twitter,
             Favicon::Remote {
                 url: "https://abs.twimg.com/favicons/twitter.3.ico".into(),
                 page: "https://x.com".into(),
@@ -1206,6 +1207,10 @@ mod tests {
                 site: None,
             },
             "the letter comes from the page, not the icon's host"
+        );
+        assert_eq!(
+            favicon_bytes(&twitter),
+            "https://abs.twimg.com/favicons/twitter.3.ico".len() + "https://x.com".len()
         );
         assert_eq!(
             favicon_of("https://x.com", Some("file:///etc/icon.png"), None, "x.com"),

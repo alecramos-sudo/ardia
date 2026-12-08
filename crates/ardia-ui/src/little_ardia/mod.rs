@@ -1450,8 +1450,8 @@ impl LittleArdiaWindowView {
                 devtools,
                 dt_layout,
                 SlotCorners {
-                    top: radius,
-                    bottom: radius,
+                    top: card_top_radius,
+                    bottom: card_bottom_radius,
                 },
                 page_slots.as_ref(),
                 false,
