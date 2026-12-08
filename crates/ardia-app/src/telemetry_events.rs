@@ -392,7 +392,9 @@ pub fn freeze_context(fields: &mut Map<String, Value>) {
         .and_then(Value::as_str)
         .unwrap_or("main")
         .to_owned();
-    fields.insert("signature".into(), json!(format!("none_{thread}")));
+    fields
+        .entry("signature")
+        .or_insert_with(|| json!(format!("none_{thread}")));
 }
 
 pub fn note_sync_status(was: (bool, bool), now: (bool, bool)) {
@@ -1814,6 +1816,19 @@ mod tests {
         assert_eq!(suggest_outcome(429, true), 1);
         assert_eq!(suggest_outcome(500, false), 2);
         assert!(running_image_uuid().is_some_and(|id| id.len() == 36));
+    }
+
+    #[test]
+    fn a_freeze_keeps_the_signature_its_stack_gave_and_names_none_without_one() {
+        let mut sampled = Map::from_iter([
+            ("freeze_thread".to_owned(), json!("main")),
+            ("signature".to_owned(), json!("sig_0123abcd")),
+        ]);
+        freeze_context(&mut sampled);
+        assert_eq!(sampled["signature"], "sig_0123abcd");
+        let mut unsampled = Map::from_iter([("freeze_thread".to_owned(), json!("main"))]);
+        freeze_context(&mut unsampled);
+        assert_eq!(unsampled["signature"], "none_main");
     }
 
     #[test]

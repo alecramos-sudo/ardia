@@ -103,7 +103,7 @@ pub fn inline_incognito_pill(c: &Chrome, ink: ToolbarInk) -> AnyElement {
             c.p,
         ))
         .child(icon(Icon::Incognito, 12., ink.secondary))
-        .child(SharedString::new_static("Incognito"))
+        .child(crate::i18n::t("Incognito"))
         .into_any_element()
 }
 
@@ -141,7 +141,7 @@ pub fn floating_incognito_overlay(c: &Chrome, card: Rect) -> Option<AnyElement> 
             ))
             .child(crate::content::web_slot::page_hole(11.))
             .child(icon(Icon::Incognito, 12., c.p.text_secondary))
-            .child(SharedString::new_static("Incognito"))
+            .child(crate::i18n::t("Incognito"))
             .into_any_element(),
     )
 }
@@ -847,9 +847,7 @@ fn address(
         popups: tab.live.blocked_popups.len(),
         insecure,
     });
-    let plugin_bar = crate::plugins::page_bar::matched(c, tab);
-    let developer = plugin_bar.is_none()
-        && crate::content::developer_bar::developer_mode_shown(c.state, &tab.url);
+    let developer = crate::content::developer_bar::developer_mode_shown(c.state, &tab.url);
     let capture = c.host.media_access(&tab.id);
     let emit = c.emit.clone();
     let window = c.window.id.clone();
@@ -1052,16 +1050,6 @@ fn address(
                         focus_first(Msg::TogglePopover(Popover::SiteControls)),
                     ))
                 })
-                .when_some(plugin_bar, |this, plugin_bar| {
-                    this.child(crate::plugins::page_bar::field_buttons_row(
-                        c,
-                        tab,
-                        &plugin_bar,
-                        bar.ink,
-                        row.field_button,
-                        row.field_button_radius,
-                    ))
-                })
                 .when(developer, |this| {
                     this.children(crate::content::developer_bar::tools_buttons(
                         c,
@@ -1163,7 +1151,7 @@ fn action_button(
     div()
         .id(SharedString::from(action_selector.clone()))
         .debug_selector(move || action_selector)
-        .a11y_button(action.title.clone())
+        .a11y_raw(crate::primitives::a11y::Role::Button, action.title.clone())
         .aria_disabled(!action.enabled)
         .relative()
         .flex_none()
@@ -1213,7 +1201,7 @@ fn action_button(
                 );
             }
         })
-        .tooltip(crate::primitives::controls::tooltip(
+        .tooltip(crate::primitives::controls::tooltip_raw(
             action.title.clone(),
             c.p,
         ))
@@ -1288,11 +1276,7 @@ pub fn sidebar_field_row() -> toolbar::ToolbarRow {
 }
 
 pub fn sidebar_extension_row_wanted(host: &dyn crate::host::UiHost, window: &WindowId) -> bool {
-    host.casting(window)
-        || !host.extensions(window).toolbar().is_empty()
-        || host.plugins().is_some_and(|plugins| {
-            plugins.window_eligible(window) && !plugins.toolbar_items().is_empty()
-        })
+    host.casting(window) || !host.extensions(window).toolbar().is_empty()
 }
 
 pub fn sidebar_extension_row(c: &Chrome, room: f32) -> Option<AnyElement> {
@@ -1309,29 +1293,19 @@ pub fn sidebar_extension_row(c: &Chrome, room: f32) -> Option<AnyElement> {
     let actions = feed.actions_of(&c.window.profile_id);
     let casting = feed.casting.contains(&tab.id);
     let row = &sidebar_field_row();
-    let reserved_slots =
-        (usize::from(casting) + usize::from(!actions.is_empty())).min(items_fitting(row, room));
-    let reserved = reserved_slots as f32 * (row.extension_button + toolbar::ITEM_GAP);
-    let plugins = crate::plugins::toolbar_items::mount_sidebar(c, true, room - reserved);
-    let occupied = plugins
-        .as_ref()
-        .map_or(0.0, |(_, width)| width + toolbar::ITEM_GAP);
-    let limit = items_fitting(row, room - occupied);
+    let limit = items_fitting(row, room);
     let items = trailing_items(casting && limit > 0, actions.len(), limit);
-    let extensions = (items.count() > 0).then(|| {
-        let bar = Bar {
-            c,
-            ink: ink_for(c, None),
-            row,
-            pressed,
-        };
-        trailing_row(&bar, tab, actions, items, "sidebar-extension-buttons")
-            .flex_none()
-            .into_any_element()
-    });
-    if plugins.is_none() && extensions.is_none() {
+    if items.count() == 0 {
         return None;
     }
+    let bar = Bar {
+        c,
+        ink: ink_for(c, None),
+        row,
+        pressed,
+    };
+    let extensions =
+        trailing_row(&bar, tab, actions, items, "sidebar-extension-buttons").flex_none();
     Some(
         div()
             .id("sidebar-extension-row")
@@ -1344,8 +1318,7 @@ pub fn sidebar_extension_row(c: &Chrome, room: f32) -> Option<AnyElement> {
             .items_center()
             .justify_start()
             .gap(px(toolbar::ITEM_GAP))
-            .children(extensions)
-            .children(plugins.map(|(element, _)| element))
+            .child(extensions)
             .into_any_element(),
     )
 }
@@ -1732,26 +1705,6 @@ fn pane_bar(c: &Chrome, pane: PaneBar, feed: &ToolbarFeed) -> AnyElement {
         plan.field_width =
             (plan.field_width + plan.trailing.field_right - split_room.field_right).max(0.0);
     }
-    let plugin_items = (!pane.in_split)
-        .then(|| {
-            crate::plugins::toolbar_items::mount(
-                c,
-                bar.row,
-                &bar.ink,
-                plan.trailing.items_right
-                    + plan.trailing.items_width
-                    + if plan.trailing.items_width > 0.0 {
-                        toolbar::ITEM_GAP
-                    } else {
-                        0.0
-                    },
-                pane.left + width,
-            )
-        })
-        .flatten();
-    if let Some((_, width)) = &plugin_items {
-        plan.field_width = (plan.field_width - width).max(0.0);
-    }
     let extension_new_tab = c.shows_extension_new_tab_page(tab);
     let tabs_shown = c.layout.sidebar.is_some() || c.layout.strip.is_some();
     let update_fit = toolbar_update_fit(
@@ -1886,7 +1839,7 @@ fn pane_bar(c: &Chrome, pane: PaneBar, feed: &ToolbarFeed) -> AnyElement {
                     c.p,
                 ))
                 .child(icon(Icon::Incognito, 12., bar.ink.secondary))
-                .child(SharedString::new_static("Incognito")),
+                .child(crate::i18n::t("Incognito")),
         );
     }
     if let Some(shown) = tab.filter(|_| plan.items.count() > 0) {
@@ -1894,9 +1847,6 @@ fn pane_bar(c: &Chrome, pane: PaneBar, feed: &ToolbarFeed) -> AnyElement {
     }
     if let Some(shown) = tab.filter(|_| pane.in_split) {
         controls = controls.child(pane_buttons(&bar, shown, split_room.buttons_right));
-    }
-    if let Some((items, _)) = plugin_items {
-        controls = controls.child(items);
     }
     if let (Some(button), Some(left)) = (update, update_left) {
         controls = controls.child(

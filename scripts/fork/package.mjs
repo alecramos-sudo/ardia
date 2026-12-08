@@ -155,7 +155,6 @@ if (identity) {
   must(join(repo, "scripts/release/export-sign.sh"), [dist, archive, identity, resolve(opts.profile), FORK_BUNDLE_ID]);
 } else {
   must("ditto", [archived, exported]);
-  must("codesign", ["--force", "--sign", "-", join(exported, "Contents/Helpers/ArdiaPluginHost")]);
   must("codesign", ["--force", "--sign", "-", exported]);
 }
 must("ditto", [exported, app]);

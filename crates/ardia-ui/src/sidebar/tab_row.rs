@@ -313,7 +313,7 @@ fn drag_payload_with(c: &Chrome, tab: &Tab, favicon: Favicon) -> TabDrag {
 }
 
 pub fn shown_title(c: &Chrome, tab: &Tab) -> String {
-    let title = tab.display_title();
+    let title = crate::window::chrome::display_title(tab);
     if tab.custom_title.as_deref().is_some_and(|t| !t.is_empty()) {
         return title;
     }
@@ -2382,7 +2382,7 @@ pub fn new_tab_row(c: &Chrome, at_list_end: bool) -> AnyElement {
                                 .text_color(label_ink)
                                 .group_hover("new-tab-row", move |s| s.text_color(hover_ink))
                                 .whitespace_nowrap()
-                                .child("New Tab"),
+                                .child(crate::i18n::t("New Tab")),
                         ),
                 )
                 .child(

@@ -327,6 +327,7 @@ thread_local! {
     static NEXT_TRUST: Cell<u64> = const { Cell::new(0) };
     static FILE_PANEL_SEQ: Cell<u64> = const { Cell::new(0) };
     static HISTORY_DIR: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    static SCHEDULED_HISTORY_SAVES: RefCell<HashMap<usize, TabId>> = RefCell::new(HashMap::new());
     static CHALLENGES: RefCell<HashMap<u64, crate::counted::Counted<ChallengeAnswer>>> = RefCell::new(HashMap::new());
     static NEXT_CHALLENGE: Cell<u64> = const { Cell::new(0) };
 }
@@ -3077,6 +3078,18 @@ fn schedule_history_save(delegate: &PageDelegate) {
             afterDelay: 2.5f64
         ];
     }
+    if let Some(tab) = delegate.ivars().tab.borrow().clone() {
+        SCHEDULED_HISTORY_SAVES.with(|saves| saves.borrow_mut().insert(key(delegate), tab));
+    }
+}
+
+pub fn history_save_scheduled(tab: &TabId) -> bool {
+    SCHEDULED_HISTORY_SAVES.with(|saves| saves.borrow().values().any(|scheduled| scheduled == tab))
+}
+
+fn run_scheduled_history_save(delegate: &PageDelegate) {
+    SCHEDULED_HISTORY_SAVES.with(|saves| saves.borrow_mut().remove(&key(delegate)));
+    save_history_now(delegate);
 }
 
 #[derive(Default)]
@@ -3128,6 +3141,7 @@ fn cancel_history_save(delegate: &PageDelegate) {
             object: None::<&AnyObject>
         ];
     }
+    SCHEDULED_HISTORY_SAVES.with(|saves| saves.borrow_mut().remove(&key(delegate)));
 }
 
 fn clear_history(profile: &str, since_ms: Option<f64>, done: Box<dyn FnOnce(bool) + Send>) {

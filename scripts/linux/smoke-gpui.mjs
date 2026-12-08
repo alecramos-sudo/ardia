@@ -318,7 +318,6 @@ export function checkLayout(layout, { requireUbo = false } = {}) {
     chrome,
     appLib,
     hasUbo: existsSync(uboManifest),
-    hasPluginHost: existsSync(join(layout.runtime, "ardia-plugin-host")),
     handsOff,
   };
 }
@@ -1644,7 +1643,7 @@ export async function runSmoke(options) {
       layout = resolveAppLayout(options.app);
     }
     const info = checkLayout(layout, { requireUbo: options.requireUbo });
-    results.push(`PASS  layout verified (${layout.format}, libardia_app.so present, ubo=${info.hasUbo}, plugin_host=${info.hasPluginHost})`);
+    results.push(`PASS  layout verified (${layout.format}, libardia_app.so present, ubo=${info.hasUbo})`);
 
     if (options.layoutOnly) {
       return { ok: true, results };

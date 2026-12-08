@@ -69,7 +69,7 @@ fn counter(find: &FindState, c: &Chrome) -> Option<AnyElement> {
                 .mr(px(6.))
                 .text_size(px(crate::primitives::tokens::type_size::small()))
                 .text_color(p.destructive)
-                .child("No results")
+                .child(crate::i18n::t("No results"))
                 .into_any_element(),
         ),
         MatchCount::Counted { active, count } => Some(

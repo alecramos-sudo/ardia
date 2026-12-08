@@ -265,7 +265,7 @@ fn appearance_row(
             .text_size(px(crate::primitives::tokens::type_size::caption()))
             .line_height(px(crate::primitives::tokens::line_height::caption()))
             .text_color(p.text_secondary)
-            .child("Follows Settings › Appearance")
+            .child(crate::i18n::t("Follows Settings › Appearance"))
             .into_any_element()
     } else {
         let modes = [ThemeMode::Light, ThemeMode::Dark, ThemeMode::Auto];
@@ -322,7 +322,7 @@ fn appearance_row(
                         .w(px(shared::LABEL + 10.))
                         .text_size(px(crate::primitives::tokens::type_size::small()))
                         .text_color(p.text)
-                        .child("Appearance"),
+                        .child(crate::i18n::t("Appearance")),
                 )
                 .child(control),
         )

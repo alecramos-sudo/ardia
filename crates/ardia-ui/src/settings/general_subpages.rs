@@ -451,7 +451,7 @@ pub fn filter_lists_page(view: &SettingsWindowView) -> AnyElement {
             .text_size(px(crate::primitives::tokens::type_size::small()))
             .line_height(px(17.))
             .text_color(p.text_secondary)
-            .child("Extra filter lists for the blocker.")
+            .child(crate::i18n::t("Extra filter lists for the blocker."))
             .into_any_element(),
     ];
     if blocker.is_some() && available.is_none() {
@@ -711,6 +711,7 @@ fn hidden_elements_section(view: &SettingsWindowView) -> Vec<AnyElement> {
                 value: Some(SharedString::from(found.id.to_string())),
                 label: SharedString::from(found.name.clone()),
                 checked: found.id == profile,
+                verbatim: true,
                 msgs: vec![cmd(format!("{COMMAND}hidden:profile:{}", found.id))],
             })
             .collect();

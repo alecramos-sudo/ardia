@@ -34,6 +34,7 @@ pub struct MenuItem {
     pub checked: bool,
     pub destructive: bool,
     pub swatch: Option<Hsla>,
+    pub verbatim: bool,
     pub msgs: Vec<Msg>,
     pub alternate: Option<Box<MenuItem>>,
 }
@@ -50,9 +51,15 @@ impl MenuItem {
             checked: false,
             destructive: false,
             swatch: None,
+            verbatim: false,
             msgs: Vec::new(),
             alternate: None,
         }
+    }
+
+    pub fn verbatim(mut self) -> Self {
+        self.verbatim = true;
+        self
     }
 
     pub fn icon(mut self, glyph: Icon) -> Self {
@@ -120,6 +127,7 @@ pub struct Submenu {
     pub icon: Option<Icon>,
     pub symbol: Option<SharedString>,
     pub enabled: bool,
+    pub verbatim: bool,
     pub children: Vec<MenuEntry>,
 }
 
@@ -144,8 +152,20 @@ impl MenuEntry {
             icon,
             symbol: None,
             enabled: true,
+            verbatim: false,
             children,
         })
+    }
+
+    pub fn verbatim(self) -> MenuEntry {
+        match self {
+            MenuEntry::Item(item) => MenuEntry::Item(item.verbatim()),
+            MenuEntry::Submenu(mut sub) => {
+                sub.verbatim = true;
+                MenuEntry::Submenu(sub)
+            }
+            other => other,
+        }
     }
 
     pub fn symbol(self, name: &'static str) -> MenuEntry {
@@ -216,7 +236,6 @@ pub fn tab_extras(
     tab: &ardia_state::tabs::Tab,
 ) -> crate::popovers::tab_menu_extras::TabExtras {
     use crate::popovers::tab_menu_extras as extras;
-    let active = c.active.is_some_and(|a| a.id == tab.id);
     let calendar = match (c.host.calendar(), c.host.live()) {
         (Some(calendar), Some(live)) if extras::is_calendar_tab(tab) => {
             let dismissed: crate::live::DismissedNow = live
@@ -231,20 +250,10 @@ pub fn tab_extras(
         }
         _ => Vec::new(),
     };
-    let plugins = match c.host.plugins() {
-        Some(host) if !tab.profile_id.is_incognito() => extras::plugin_entries(
-            "tab",
-            &host.menu_entries("tab"),
-            &extras::when_context(c.state, c.window.id.as_str(), tab, active),
-            &extras::tab_context_data(c.window.id.as_str(), tab),
-        ),
-        _ => Vec::new(),
-    };
     extras::TabExtras {
         pip_open: c.host.media_pip_open(&tab.id),
         page_unread: ardia_state::unread::page_unread(tab).is_some(),
         calendar,
-        plugins,
     }
 }
 
@@ -257,6 +266,7 @@ pub fn tile_folder_menu(c: &Chrome, folder: &str) -> Vec<MenuEntry> {
                 SharedString::from(format!("tile-folder-tab:{}", tab.id)),
                 crate::window::chrome::tab_title(tab),
             )
+            .verbatim()
             .checked(active == Some(&tab.id))
             .msg(Msg::Store(ardia_state::Action::ActivateTab {
                 tab: tab.id.clone(),
@@ -305,6 +315,7 @@ fn folder_entries(
                         Some(Icon::Folder),
                         folder_entries(state, &child.id, active),
                     )
+                    .verbatim()
                     .symbol("folder"),
                 );
             }
@@ -327,6 +338,7 @@ fn folder_entries(
                     SharedString::from(format!("strip-folder-tab:{}", tab.id)),
                     crate::window::chrome::tab_title(tab),
                 )
+                .verbatim()
                 .checked(active == Some(&tab.id))
                 .msg(Msg::Store(ardia_state::Action::ActivateTab {
                     tab: tab.id.clone(),
@@ -417,20 +429,8 @@ pub fn menu_entries(c: &Chrome, target: &MenuTarget) -> Option<Vec<MenuEntry>> {
         }
         MenuTarget::Group(group) => {
             let shared = shared_folder_menu(c, state, group);
-            let plugins = c
-                .host
-                .plugins()
-                .map(|host| {
-                    crate::plugins::bar_actions::group_menu_entries(
-                        host.as_ref(),
-                        state,
-                        window.id.as_str(),
-                        group,
-                    )
-                })
-                .unwrap_or_default();
             menu_items::with_symbols(
-                menu_items::group_menu_full(state, window, group, c.look.dark, &shared, plugins),
+                menu_items::group_menu_with(state, window, group, c.look.dark, &shared),
                 menu_items::GROUP_SYMBOLS,
             )
         }
@@ -440,11 +440,9 @@ pub fn menu_entries(c: &Chrome, target: &MenuTarget) -> Option<Vec<MenuEntry>> {
         MenuTarget::TileFolder(folder) => tile_folder_menu(c, folder),
         MenuTarget::StripFolder(group) => strip_folder_menu(state, window.id.as_str(), group),
         MenuTarget::TileFolderActions(folder) => tile_folder_actions(c, folder),
-        MenuTarget::LiveFolder(folder) => c
-            .host
-            .live()
-            .map(|live| crate::live::menus::live_folder_menu(&live, folder, c.look.dark))
-            .unwrap_or_default(),
+        MenuTarget::LiveFolder(folder) => c.host.live().map_or_else(Vec::new, |live| {
+            crate::live::menus::live_folder_menu(&live, folder, &c.window.id, c.look.dark)
+        }),
         MenuTarget::LiveItem { folder, item, tab } => c
             .host
             .live()
@@ -592,10 +590,14 @@ impl NativeBuilder {
             self.picks.insert(id.clone(), item.msgs.clone());
         }
         let symbol = item.symbol_name();
-        let mut native =
-            NativeMenuItem::new(&id, item.title.to_string(), symbol.as_deref().unwrap_or(""))
-                .enabled(enabled)
-                .checked(item.checked);
+        let title = if item.verbatim {
+            item.title.as_ref()
+        } else {
+            crate::i18n::tr(&item.title)
+        };
+        let mut native = NativeMenuItem::new(&id, title, symbol.as_deref().unwrap_or(""))
+            .enabled(enabled)
+            .checked(item.checked);
         if symbol.is_none()
             && let Some(color) = item.swatch
         {
@@ -614,7 +616,7 @@ impl NativeBuilder {
                 MenuEntry::Separator => out.push(NativeMenuItem::separator()),
                 MenuEntry::Header(title) => {
                     let id = self.id("header");
-                    out.push(NativeMenuItem::new(&id, title.to_string(), "").enabled(false));
+                    out.push(NativeMenuItem::new(&id, crate::i18n::tr(title), "").enabled(false));
                 }
                 MenuEntry::Item(item) => match &item.alternate {
                     None => {
@@ -657,14 +659,15 @@ impl NativeBuilder {
                         sub.icon
                             .map(|glyph| SharedString::new_static(glyph.symbol_name()))
                     });
+                    let title = if sub.verbatim {
+                        sub.title.as_ref()
+                    } else {
+                        crate::i18n::tr(&sub.title)
+                    };
                     out.push(
-                        NativeMenuItem::new(
-                            &id,
-                            sub.title.to_string(),
-                            symbol.as_deref().unwrap_or(""),
-                        )
-                        .enabled(sub.enabled && !sub.children.is_empty())
-                        .children(children),
+                        NativeMenuItem::new(&id, title, symbol.as_deref().unwrap_or(""))
+                            .enabled(sub.enabled && !sub.children.is_empty())
+                            .children(children),
                     );
                 }
             }
@@ -795,7 +798,7 @@ struct CachedMenu {
 #[derive(Clone, PartialEq)]
 enum HostInput {
     Tab(crate::popovers::tab_menu_extras::TabExtras),
-    Group(menu_items::SharedFolderMenu, Vec<MenuEntry>),
+    Group(menu_items::SharedFolderMenu),
     Reload(crate::site::model::ReloadBlocker),
     Download(bool),
 }
@@ -808,20 +811,7 @@ fn host_input(c: &Chrome, target: &MenuTarget) -> Option<HostInput> {
                 .map(|t| tab_extras(c, t))
                 .unwrap_or_default(),
         )),
-        MenuTarget::Group(group) => Some(HostInput::Group(
-            shared_folder_menu(c, c.state, group),
-            c.host
-                .plugins()
-                .map(|host| {
-                    crate::plugins::bar_actions::group_menu_entries(
-                        host.as_ref(),
-                        c.state,
-                        c.window.id.as_str(),
-                        group,
-                    )
-                })
-                .unwrap_or_default(),
-        )),
+        MenuTarget::Group(group) => Some(HostInput::Group(shared_folder_menu(c, c.state, group))),
         MenuTarget::Reload(tab) => Some(HostInput::Reload(crate::site::menus::reload_blocker(
             c, tab,
         ))),
@@ -2026,11 +2016,12 @@ fn item_row(
     let row_key = &primary.key;
     let item = shown_item(primary, ctx.alternates);
     let pickable = item.enabled && !item.msgs.is_empty();
-    let mut row = MenuRow::new(
-        ElementId::Name(SharedString::from(format!("menu-{row_key}"))),
-        item.title.clone(),
-        p,
-    )
+    let row_id = ElementId::Name(SharedString::from(format!("menu-{row_key}")));
+    let mut row = if item.verbatim {
+        MenuRow::raw(row_id, item.title.clone(), p)
+    } else {
+        MenuRow::new(row_id, item.title.clone(), p)
+    }
     .selected(selected)
     .checked(item.checked)
     .destructive(item.destructive)
@@ -2098,11 +2089,12 @@ fn submenu_row(
 ) -> impl IntoElement {
     let p = &ctx.p;
     let enabled = sub.enabled && !sub.children.is_empty();
-    let mut row = MenuRow::new(
-        ElementId::Name(SharedString::from(format!("menu-{}", sub.key))),
-        sub.title.clone(),
-        p,
-    )
+    let row_id = ElementId::Name(SharedString::from(format!("menu-{}", sub.key)));
+    let mut row = if sub.verbatim {
+        MenuRow::raw(row_id, sub.title.clone(), p)
+    } else {
+        MenuRow::new(row_id, sub.title.clone(), p)
+    }
     .selected(selected)
     .disabled(!enabled);
     if let Some(glyph) = sub.icon {

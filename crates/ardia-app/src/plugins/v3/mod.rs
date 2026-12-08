@@ -7,6 +7,7 @@ pub mod crash_guard;
 pub mod crx;
 pub mod discovery;
 pub mod env;
+pub mod extension_access;
 pub mod extensions;
 pub mod extensions_round;
 pub mod grants;

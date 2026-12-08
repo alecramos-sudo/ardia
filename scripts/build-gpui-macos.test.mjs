@@ -65,9 +65,7 @@ function realPackage(t, extra, opts = {}) {
   mkdirSync(debugDir, { recursive: true });
   mkdirSync(binDir, { recursive: true });
   writeFileSync(join(debugDir, "ardia"), "stub-ardia");
-  writeFileSync(join(debugDir, "ardia-plugin-host"), "stub-host");
   chmodSync(join(debugDir, "ardia"), 0o755);
-  chmodSync(join(debugDir, "ardia-plugin-host"), 0o755);
   makeFakeTools(binDir, opts);
   const result = spawnSync("bash", [bundler, "--no-framework", "--skip-build", "--out", out, ...extra], {
     cwd: root,
@@ -147,16 +145,15 @@ function planBuild(t, env, ...extra) {
   });
 }
 
-test("an Intel build compiles both binaries for x86_64-apple-darwin and bundles them from that target's folder", onMac, (t) => {
+test("an Intel build compiles for x86_64-apple-darwin and bundles from that target's folder", onMac, (t) => {
   for (const [how, env, extra] of [["--arch", {}, ["--arch", "x86_64"]], ["ARDIA_ARCH", { ARDIA_ARCH: "x86_64" }, []]]) {
     const result = planBuild(t, env, ...extra);
     assert.equal(result.status, 0, `${how}: ${result.stderr}`);
     const cargo = result.stdout.split("\n").filter((line) => / cargo build /.test(line));
-    assert.equal(cargo.length, 2, `${how}: ${result.stdout}`);
+    assert.equal(cargo.length, 1, `${how}: ${result.stdout}`);
     for (const line of cargo) assert.match(line, /--target x86_64-apple-darwin/, how);
     assert.match(result.stdout, /rustup.* rustup-target \S+ x86_64-apple-darwin\n/, how);
     assert.match(result.stdout, /\+ cp \S*\/target\/x86_64-apple-darwin\/release\/ardia \S*\/Contents\/MacOS\/ardia/, how);
-    assert.match(result.stdout, /\+ cp \S*\/target\/x86_64-apple-darwin\/release\/ardia-plugin-host \S*\/Contents\/Helpers\/ardia-plugin-host/, how);
   }
 });
 
@@ -205,7 +202,7 @@ test("real Intel packaging bundles x86_64 binaries and refuses arm64 ones", onMa
     const target = join(work, `target-${arch}`);
     const built = join(target, "x86_64-apple-darwin/debug");
     mkdirSync(built, { recursive: true });
-    if (!compileFor(arch, built, "ardia") || !compileFor(arch, built, "ardia-plugin-host")) return null;
+    if (!compileFor(arch, built, "ardia")) return null;
     return spawnSync("bash", [bundler, "--no-framework", "--skip-build", "--arch", "x86_64", "--out", join(work, `out-${arch}`)], {
       cwd: root,
       encoding: "utf8",

@@ -17,7 +17,7 @@ is what Ardia does for it: how it ships, how it's installed, and the contract th
   unpacks it (`official-plugins.py bundle`: files and folders only, its `plugin.json` must be the pinned name and
   version). The `sign` job signs its Mach-Os inside out with the app's Developer ID and hardened runtime, writes each
   plugin's payload digest into `Info.plist` (`ArdiaBuiltInPlugins`) and the program registry its manifests' `claim`s and
-  the pin's `legacyInstall` make (`ArdiaProgramRegistry`, `packages/plugin-broker/plugins.md` › programs), then signs the app; `verify.sh`
+  the pin's `legacyInstall` make (`ArdiaProgramRegistry`, `spec/plugins-v3.md`), then signs the app; `verify.sh`
   recomputes both on the signed app and checks every Mach-O's signature and runtime flag. The plugins repo never needs the
   signing identity. The release no longer publishes an `ardia-cli-*.tar.gz` of its own.
 - **Linux** has no plugins yet, so the package carries the command for its installer: `official-plugins.py linux-cli
@@ -32,8 +32,8 @@ is what Ardia does for it: how it ships, how it's installed, and the contract th
 
 ## Installing it
 
-On macOS it's the **Command Line** plugin (`packages/plugin-broker/plugins.md` › Built-in plugins, › programs, › Official plugins): a
-fresh profile is offered it in Settings › Plugins and onboarding, and one click installs it through the consent sheet.
+On macOS it's the **Command Line** plugin (`spec/plugins-v3.md`): a
+fresh profile is offered it in Settings › Plugins and onboarding; Install downloads the pinned archive, and turning **Enabled** on in Settings › Plugins activates it.
 Settings › Advanced › Command line has no switch on macOS: it's one line of status ("Not installed." with Open
 Plugins, "On your PATH. It can control Ardia.", or why it isn't on PATH, with Try Again). Once installed it stays: Ardia keeps `~/.local/bin/ardia` linked to its copy in
 `~/Library/Application Support/Ardia/Programs/cli/`, makes a new copy when the app brings a new version (checked against
@@ -42,10 +42,10 @@ the signed digest), and runs its after-update actions once per version (`ardia s
 (the sheet says so), unless you turned control off yourself. An Off you chose, with the control pill's Stop or the switch
 in Settings, stays off across launches; the pill's close button hides the pill without stopping control, and Settings › Advanced › Command line and automation › Show the control pill turns the pill off persistently. When the engine's control server stops itself (it couldn't
 start or listen, or its folder or file check failed), the setting turns off with it and Settings › Advanced shows why, but
-that Off isn't your choice: it is saved as the app's own (`setControlByApp`, an inferred setting), and once an approved plugin that asks for control is active the app asks for control again by itself (one try per launch, so a start that keeps failing doesn't loop), as does enabling or approving Command Line again. The socket is back unless the engine's start fails again. Every write of `cliControl` says whose it is: `setControlByUser` for the Settings switch and the pill's Stop, `setControlByApp` for anything the app decides by itself (a self-stop, the launch retry, Linux's first install), and `controlWriters.test.mjs` fails on any other writer. Counted, never the message:
-`usage_counts.cli_control_self_stop_<cause>` (`policy`, `listen`, `deadline`, `stopped`, `other`), `cli_control_restore_tries_<launch|approval>`, and `cli_control_restored` when the engine then reports the server on.
+that Off isn't your choice: it is saved as the app's own (`setControlByApp`, an inferred setting). Every write of `cliControl` says whose it is: `setControlByUser` for the Settings switch and the pill's Stop, `setControlByApp` for anything the app decides by itself (a self-stop, Linux's first install), and `controlWriters.test.mjs` fails on any other writer. Counted, never the message:
+`usage_counts.cli_control_self_stop_<cause>` (`policy`, `listen`, `deadline`, `stopped`, `other`).
 An install you approved moves to the version this Ardia pins by itself when the new version asks
-for nothing you hadn't approved (`packages/plugin-broker/plugins.md` › Official plugins, #3868), and Command Line's page in Settings ›
+for nothing you hadn't approved (`spec/plugins-v3.md`, #3868), and Command Line's page in Settings ›
 Plugins then says "Updated by itself" and lists what's new. Python 0.4.0 to Bun 0.6.0 is such a move, and so is any later
 pin with the same surface: the same control and `ardia` with the same after-update steps, plus a sandboxed, offline
 `main` that first starts from the Show Status command. Its note says it added that code. The 0.4.0 daemon keeps running
@@ -99,8 +99,9 @@ reaches Ardia two ways (`spec/automation.md`, `spec/control-socket.md`):
   (`params`, if present, an object; `sessionId` naming a session this connection attached), one command per
   (session, id) until its reply, and at most 4096 waiting replies before the connection is closed. Showing a saved
   password still asks for your Mac's login, as it does in the Passwords page, since that check runs in the browser,
-  not in DevTools. Plugin helpers can't read `ArdiaControl.json`: their sandbox denies the app's data folder and
-  LaunchServices (`packages/plugin-broker/plugins.md`, #2857).
+  not in DevTools. Plugins v3 subprocesses (when granted the Subprocesses capability) run with the user account's
+  normal OS access and are not sandboxed from `ArdiaControl.json` or the app's data folder; grant Subprocesses only to
+  trusted plugins (`spec/plugins-v3.md`).
 
   The engine records which tabs the command opened (`Target.createTarget`) for `ardia browse set viewport`'s
   off-screen move and marks off-screen targets `ardiaOffscreen: true` in `Target.getTargets` and
@@ -212,8 +213,6 @@ reaches Ardia two ways (`spec/automation.md`, `spec/control-socket.md`):
   wouldn't fit goes out summarized with `truncated: true`, and a decide request that wouldn't fit isn't sent (Ardia uses
   its default). A reader that falls behind loses its oldest events, never a reply or a decide message and never its connection
   in the middle of a line; the next event it gets carries `dropped: <n>`. Details in `spec/control-socket.md` › The 1 MiB line.
-- **The plugin schema.** The command ships a copy of `packages/plugin-broker/plugin.schema.json` for offline `ardia plugins check`.
-  The plugins repository's CI compares its copy with Ardia's published schema.
 - **Release smoke.** `scripts/release/cli-bootstrap-smoke.sh` checks that a fresh profile gets no `ardia` until it installs
   Command Line, and that an installed one gets `ardia` from the signed copy at the pinned version with `ardia tabs`
   answering. `scripts/release/token-smoke.sh` runs `ardia browse` over the real token connection with the app's built-in

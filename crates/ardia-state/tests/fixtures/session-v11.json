@@ -756,6 +756,7 @@
   "interfaceStyle": "glass",
   "keepActiveSites": [],
   "keepTopAppsRunning": true,
+  "language": "system",
   "launchActions": [],
   "learnLinkRoutes": true,
   "littleArdiaOpensNewTabLinks": true,

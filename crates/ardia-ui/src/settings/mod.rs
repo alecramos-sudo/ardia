@@ -8,7 +8,6 @@ pub mod keyword_phrases;
 pub(crate) mod memo;
 pub mod mini_window;
 pub mod panes;
-pub mod plugin_values;
 pub mod profiles;
 pub mod rows;
 pub mod section_telemetry;
@@ -346,6 +345,9 @@ impl SettingsWindowView {
             cx.observe_window_activation(window, |this, window, cx| {
                 this.report_pane(window.is_window_active());
                 this.window_active = crate::window::looks_active(window);
+                if window.is_window_active() && this.pane == Pane::Automations {
+                    crate::settings::automations::live_folders::check_github_session(this);
+                }
                 if !window.is_window_active() {
                     this.away = true;
                 }
@@ -545,6 +547,9 @@ impl SettingsWindowView {
         if let Some(row) = destination.reveal {
             self.reveal(row, cx);
         }
+        if destination.pane == Pane::Automations && (place_changed || profile_changed) {
+            crate::settings::automations::live_folders::check_github_session(self);
+        }
         self.sync_theme_key_look(cx);
         cx.notify();
     }
@@ -575,6 +580,14 @@ impl SettingsWindowView {
 
     pub fn search_text<'a>(&self, cx: &'a App) -> &'a str {
         self.search.read(cx).text()
+    }
+
+    pub fn search_for(&mut self, query: &str, cx: &mut Context<Self>) {
+        self.search
+            .update(cx, |input, cx| input.set_text(query, false, cx));
+        self.query = query.to_owned();
+        self.selected_result = 0;
+        cx.notify();
     }
 
     pub fn shortcut_search_text<'a>(&self, cx: &'a App) -> &'a str {
@@ -659,6 +672,9 @@ impl SettingsWindowView {
             self.scroll.set_offset(gpui::point(px(0.), px(0.)));
         }
         self.pane = pane;
+        if pane == Pane::Automations {
+            crate::settings::automations::live_folders::check_github_session(self);
+        }
         self.sync_theme_key_look(cx);
         cx.notify();
     }
@@ -691,6 +707,9 @@ impl SettingsWindowView {
             self.pane = pane;
             if let Some(profile) = profile.filter(|id| self.state.profile(id.as_str()).is_some()) {
                 self.profile = Some(profile);
+            }
+            if pane == Pane::Automations {
+                crate::settings::automations::live_folders::check_github_session(self);
             }
             subpages::prepare_detail(self, detail.as_ref(), window, cx);
             self.sub.detail = detail;
@@ -869,7 +888,7 @@ impl SettingsWindowView {
         self.site_input
             .update(cx, |input, cx| input.set_style(style, cx));
         self.automations.set_style(style, cx);
-        self.extras.set_style(style, field_style, cx);
+        self.extras.set_style(style, cx);
         self.sub.set_style(field_style, cx);
         self.sync.set_style(field_style, cx);
     }
@@ -944,10 +963,8 @@ impl SettingsWindowView {
         });
         let host = self.host.clone();
         cx.spawn_in(window, async move |_, _| {
-            let Ok(Ok(Some(paths))) = paths.await else {
-                return;
-            };
-            let Some(folder) = paths.into_iter().next() else {
+            let Some(folder) = crate::file_prompt::chosen_path(paths, "downloads folder").await
+            else {
                 return;
             };
             host.set_download_settings(targets, Some(folder.to_string_lossy().into_owned()), None);
@@ -2271,7 +2288,7 @@ impl SettingsWindowView {
                                 gpui::white(),
                             )),
                     )
-                    .child(pane.title())
+                    .child(pane.label())
             }))
             .into_any_element()
     }
@@ -2298,7 +2315,7 @@ impl SettingsWindowView {
                     div()
                         .text_size(px(crate::primitives::tokens::type_size::body()))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .child("No Results"),
+                        .child(crate::i18n::t("No Results")),
                 )
                 .child(
                     div()
@@ -2307,13 +2324,13 @@ impl SettingsWindowView {
                         .text_color(p.text_secondary)
                         .child(
                             match ardia_state::shortcuts::Shortcut::parse_glyphs(self.query.trim()) {
-                                Some(combo) => format!(
-                                    "No command or setting uses {}.",
-                                    combo.format(ardia_state::shortcuts::Platform::current())
+                                Some(combo) => crate::i18n::tf(
+                                    "No command or setting uses {keys}.",
+                                    &[("keys", &combo.format(ardia_state::shortcuts::Platform::current()))],
                                 ),
-                                None => format!(
-                                    "Nothing matches \u{201c}{}\u{201d}. Try a setting's name or a shorter word, like \u{201c}dark\u{201d} or \u{201c}downloads\u{201d}.",
-                                    self.query.trim()
+                                None => crate::i18n::tf(
+                                    "Nothing matches \u{201c}{query}\u{201d}. Try a setting's name or a shorter word, like \u{201c}dark\u{201d} or \u{201c}downloads\u{201d}.",
+                                    &[("query", self.query.trim())],
                                 ),
                             },
                         ),
@@ -2383,13 +2400,14 @@ impl SettingsWindowView {
                 p.text_secondary
             };
             let hover = p.row_hover;
+            let section = crate::i18n::t(row.section);
             let place = if row.section != row.title && row.section != row.pane.title() {
-                format!("{} \u{203a} {}", row.pane.title(), row.section)
+                format!("{} \u{203a} {}", row.pane.label(), section)
             } else {
-                row.pane.title().to_owned()
+                row.pane.label().to_owned()
             };
             let needs = (!row.shown_in(settings, &self.system) && !row.needs.is_empty())
-                .then_some(row.needs);
+                .then_some(crate::i18n::t(row.needs));
             div()
                 .id(SharedString::from(format!("settings-result:{}", row.id)))
                 .debug_selector(move || format!("settings-result:{}", row.id))
@@ -2424,11 +2442,11 @@ impl SettingsWindowView {
                         .text_size(px(crate::primitives::tokens::type_size::caption()))
                         .text_color(secondary)
                         .child({
-                            let offset = place.len().saturating_sub(row.section.len());
-                            let marks: Vec<_> = if place.ends_with(row.section)
-                                && place.len() > row.pane.title().len()
+                            let offset = place.len().saturating_sub(section.len());
+                            let marks: Vec<_> = if place.ends_with(section)
+                                && place.len() > row.pane.label().len()
                             {
-                                rows::match_ranges(row.section, &self.query)
+                                rows::match_ranges(section, &self.query)
                                     .into_iter()
                                     .map(|range| (range.start + offset..range.end + offset, bold()))
                                     .collect()
@@ -2596,7 +2614,7 @@ impl SettingsWindowView {
         {
             return SharedString::from(profile.name.clone());
         }
-        SharedString::new_static(self.pane.title())
+        SharedString::new_static(self.pane.label())
     }
 }
 
@@ -2629,10 +2647,8 @@ impl SettingsWindowView {
             });
         }
         let p = self.look.p;
-        let plugin_consent = crate::plugins::consent::settings_consent(&self.host, p, window, cx);
         self.sync_profile_name(cx);
         self.sync_new_tab_url(cx);
-        plugin_values::sync(self, window, cx);
         self.sub.memo.frame = Default::default();
         self.note_blocker_outage();
         self.menu_viewport = window.viewport_size();
@@ -2684,7 +2700,6 @@ impl SettingsWindowView {
                         crate::sidebar::header::titlebar_press(event, window)
                     }),
             )
-            .children(plugin_consent)
             .child(self.nav())
             .child(
                 div()

@@ -262,6 +262,7 @@ ARDIACORE_EXPORT
 - (void)tabDidChangeZoom:(ArdiaCoreTab*)tab;
 - (void)tab:(ArdiaCoreTab*)tab didBlockPopup:(NSDictionary<NSString*, NSString*>*)popup;
 - (void)tab:(ArdiaCoreTab*)tab preferredSizeDidChange:(NSSize)size;
+- (void)tab:(ArdiaCoreTab*)tab resizeAcknowledgedAfter:(double)milliseconds;
 - (void)tab:(ArdiaCoreTab*)tab externalAppRequest:(NSDictionary<NSString*, id>*)request;
 - (void)tab:(ArdiaCoreTab*)tab requestsActivation:(NSString*)reason;
 - (void)tab:(ArdiaCoreTab*)tab didChangePictureInPicture:(NSDictionary<NSString*, id>*)state;

@@ -1455,7 +1455,7 @@ fn clear_dialog(
                     div()
                         .text_size(px(crate::primitives::tokens::type_size::body()))
                         .text_color(p.text)
-                        .child("Time range"),
+                        .child(crate::i18n::t("Time range")),
                 )
                 .child(
                     div()
@@ -1513,7 +1513,9 @@ fn clear_dialog(
                     .mt(px(10.))
                     .text_size(px(crate::primitives::tokens::type_size::caption()))
                     .text_color(p.destructive)
-                    .child("Some browsing data could not be cleared. Please try again."),
+                    .child(crate::i18n::t(
+                        "Some browsing data could not be cleared. Please try again.",
+                    )),
             )
         })
         .child(

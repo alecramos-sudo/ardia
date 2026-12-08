@@ -53,8 +53,12 @@ exports live in `crates/ardia-app-host` (#5494), a cdylib over `ardia-app`, whic
   of `postTask`, `watchFd` and `unwatchFd` (a Linux engine without them is refused, as is one drawing on Wayland or on
   another X display). It then boots the coordinator the way the Mac's hosted path does (`boot::hosted_coordinator`,
   `ShellMode::Hosted`, `run_embedded`) and returns. A start that fails undoes what it set up before it returns.
-  GPUI runs with `QuitMode::Explicit`, as on the Mac: closing the last window never quits the app, because quitting
-  is the engine's flow. Before the coordinator opens the profile, `hosted_desktop::prepare_profile` refuses a data
+  GPUI runs with `QuitMode::Explicit`, as on the Mac: GPUI never quits by itself, because quitting is the engine's
+  flow. On Windows and Linux, closing the last window asks Ardia's own quit once no GPUI window is left, no download
+  runs and the instance isn't `ARDIA_BACKGROUND` (`last_window::QUITS_WITH_LAST_WINDOW`); the Mac keeps running for
+  its dock. A later launch reaches the running Windows engine as a `relaunch` event, which `deliver_relaunch` decodes
+  to `EngineEvent::OpenUrls` when it carries links and to `EngineEvent::WindowRequested` when it carries none; the Linux
+  engine sends the matching `openUrls` or `openWindow` bridge event itself. Before the coordinator opens the profile, `hosted_desktop::prepare_profile` refuses a data
   folder another app holds and takes the first-start backup (`adopt::take_for_start`, which asks nothing on desktop
   yet). A refusal becomes a nonzero start with its reason in `ArdiaAppStartFailureText`. When #5565 lands, its
   GPUI-drawn refusal dialog (`adopt::take_for_start_in`) replaces that call, answered from the launch callback.
@@ -575,7 +579,7 @@ Outside the 62, `set_policy` is app state: `DesktopEngine` keeps the policy and 
 | `tab` | `{key, name, data}` | `DesktopShared::deliver_tab` (tab state the app tracks itself) | Win |
 | `tab.opened` | `{adopt, url, foreground, window, profile, opener, popup?, parent, fromClick, point?}` | `deliver_offer` → `EngineEvent::TabOffered` | Win |
 | `engine` | `{topic, payload}`: an `ac_*` service event, `profile` as a directory name | `abi::decode_service_event` (downloads, `ServiceEvent`) | Win |
-| `relaunch` | `{urls}` | `ServiceEvent` (`relaunch`) → the app opens them | Win |
+| `relaunch` | `{urls}` | `deliver_relaunch` → `EngineEvent::OpenUrls` with links, `EngineEvent::WindowRequested` with none (Linux sends bridge `openUrls`/`openWindow` instead) | Win |
 | `bridge` | a Mac bridge event: `{event, ...}` with `key`, `windowHandle` and `profile` in desktop form | `deliver_bridge` → `bridge_event::decode_bridge_value`, the Mac's own decoder | new (Rust side done) |
 
 ### Why a `bridge` topic
@@ -703,7 +707,7 @@ Everything `decode_bridge_value` decodes except `TAB_TOPIC_EVENTS` and `MAC_ONLY
 | Picture in picture | `pip`, `pipActivity` | `PipChanged`, `PipActivity` |
 | Page | `pageMessage`, `appUrl`, `preferredSize`, `activation`, `blockedRequests` | `PageMessage`, `AppUrlRequested`, `PreferredSizeChanged`, `ActivationRequested`, `RequestsBlocked` |
 | Context menu | `contextMenuCommand`, `contextMenuShown`, `shareFromContextMenu` | the same names |
-| App | `openUrls`, `continueActivity`, `reopen`, `menuCommand` | `OpenUrls`, `ContinuedActivity`, `DockReopen`, `MenuCommand` |
+| App | `openUrls`, `openWindow`, `continueActivity`, `reopen`, `menuCommand` | `OpenUrls`, `WindowRequested`, `ContinuedActivity`, `DockReopen`, `MenuCommand` |
 
 ## Questions
 

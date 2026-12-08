@@ -10,11 +10,13 @@ use gpui::{
 };
 
 use super::BarCtx;
+use crate::content::split_view::pane_rects;
+use crate::content::toolbar::lower_pane_bar;
 use crate::pages::bookmarks::{edits, model, resolved_url, tree_row};
 use crate::primitives::controls::{ButtonKind, PushButton};
 use crate::primitives::text_input::{InputEvent, InputStyle, TextInput, focus_input};
 use crate::window::chrome::Chrome;
-use crate::window::layout::ARC_FIELD_GAP;
+use crate::window::layout::{ARC_FIELD_GAP, ChromeLayout, Rect};
 
 pub const EDITOR_WIDTH: f32 = 420.0;
 pub const ADDED_WIDTH: f32 = 320.0;
@@ -32,6 +34,7 @@ pub enum Anchor {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Place {
     pub anchor: Anchor,
+    pub pane: Anchor,
     pub width: f32,
     pub height: f32,
 }
@@ -47,31 +50,89 @@ impl Place {
                     .or_else(|| c.window.kind.shows_sidebar().then(|| layout.resting_peek()))
             })
             .flatten();
-        let anchor = match field_sidebar {
-            Some(sidebar) => {
-                let top = sidebar.y + layout.first_row_top - ARC_FIELD_GAP + BELOW_FIELD;
-                if layout.trailing {
-                    Anchor::Right {
-                        top,
-                        right: (layout.width - sidebar.right()) + SIDEBAR_INSET,
-                    }
-                } else {
-                    Anchor::Left {
-                        top,
-                        left: sidebar.x + SIDEBAR_INSET,
-                    }
+        let field = field_sidebar.map(|sidebar| {
+            let top = sidebar.y + layout.first_row_top - ARC_FIELD_GAP + BELOW_FIELD;
+            if layout.trailing {
+                Anchor::Right {
+                    top,
+                    right: (layout.width - sidebar.right()) + SIDEBAR_INSET,
+                }
+            } else {
+                Anchor::Left {
+                    top,
+                    left: sidebar.x + SIDEBAR_INSET,
                 }
             }
-            None => Anchor::Right {
-                top: layout.card.y + layout.toolbar - bookmarks_bar - BELOW_TOOLBAR,
-                right: (layout.width - (layout.card.x + layout.card.w)) + RIGHT_INSET,
-            },
-        };
+        });
         Place {
-            anchor,
+            anchor: field.unwrap_or_else(|| toolbar_anchor(layout, bookmarks_bar, None)),
+            pane: field.unwrap_or_else(|| toolbar_anchor(layout, bookmarks_bar, active_pane(c))),
             width: layout.width,
             height: layout.height,
         }
+    }
+
+    pub fn anchor_for(&self, hang: Hang) -> Anchor {
+        match hang {
+            Hang::Window => self.anchor,
+            Hang::Pane => self.pane,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hang {
+    Window,
+    Pane,
+}
+
+impl Dialog {
+    fn hang(&self) -> Option<Hang> {
+        match self {
+            Dialog::Added { .. } => Some(Hang::Pane),
+            Dialog::AllTabs { .. } => Some(Hang::Window),
+            Dialog::Editor { .. } => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PaneBar {
+    pub rect: Rect,
+    pub bar: f32,
+}
+
+fn active_pane(c: &Chrome) -> Option<PaneBar> {
+    let active = c.active?;
+    let split = c.state.split_of(active.id.as_str())?;
+    let page = c.layout.page();
+    let (_, rect) = pane_rects(split, page.w, page.h, c.layout.frame.split_gap)
+        .into_iter()
+        .find(|(tab, _)| *tab == active.id)?;
+    Some(PaneBar {
+        rect,
+        bar: lower_pane_bar(c.state, c.layout.toolbar, rect.y),
+    })
+}
+
+pub fn toolbar_anchor(layout: &ChromeLayout, bookmarks_bar: f32, pane: Option<PaneBar>) -> Anchor {
+    let card = layout.card;
+    let toolbar_bottom = card.y + layout.toolbar - bookmarks_bar;
+    let Some(PaneBar { rect, bar }) = pane.filter(|_| !layout.page_full_screen) else {
+        return Anchor::Right {
+            top: toolbar_bottom - BELOW_TOOLBAR,
+            right: (layout.width - (card.x + card.w)) + RIGHT_INSET,
+        };
+    };
+    let pane_right = (card.x + rect.x + rect.w).clamp(card.x, card.x + card.w);
+    let bar_bottom = if rect.y > 0.5 {
+        card.y + layout.toolbar + rect.y + bar
+    } else {
+        toolbar_bottom
+    };
+    Anchor::Right {
+        top: (bar_bottom - BELOW_TOOLBAR).clamp(0.0, layout.height.max(0.0)),
+        right: (layout.width - pane_right) + RIGHT_INSET,
     }
 }
 
@@ -627,7 +688,7 @@ pub fn render_prompt(
             .line_height(px(crate::primitives::tokens::line_height::body()))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(ink.text)
-            .child("New Folder")
+            .child(crate::i18n::t("New Folder"))
             .into_any_element(),
         div()
             .absolute()
@@ -842,7 +903,9 @@ pub fn render(
     let tree = tree?;
     let template = template(ctx);
     let mut body: Vec<AnyElement> = Vec::new();
-    let (title, width, placed): (SharedString, f32, bool) = match dialog {
+    let hang = dialog.hang();
+    let placed = hang.is_some();
+    let (title, width): (SharedString, f32) = match dialog {
         Dialog::Added { editing, .. } => (
             if *editing {
                 "Edit Bookmark"
@@ -851,13 +914,10 @@ pub fn render(
             }
             .into(),
             ADDED_WIDTH,
-            true,
         ),
-        Dialog::AllTabs { tabs, .. } => (
-            format!("Bookmark {} Tabs", tabs.len()).into(),
-            ADDED_WIDTH,
-            true,
-        ),
+        Dialog::AllTabs { tabs, .. } => {
+            (format!("Bookmark {} Tabs", tabs.len()).into(), ADDED_WIDTH)
+        }
         Dialog::Editor {
             bookmark,
             folder_kind,
@@ -871,7 +931,6 @@ pub fn render(
             }
             .into(),
             EDITOR_WIDTH,
-            false,
         ),
     };
     let name_label = match dialog {
@@ -1054,8 +1113,8 @@ pub fn render(
                 close(&dismiss, cx);
             }
         });
-    let backdrop = if placed {
-        let (left, top) = match place.anchor {
+    let backdrop = if let Some(hang) = hang {
+        let (left, top) = match place.anchor_for(hang) {
             Anchor::Right { top, right } => (place.width - right - width, top),
             Anchor::Left { top, left } => (left, top),
         };
@@ -1086,5 +1145,231 @@ mod tests {
         assert!(valid(true, "Work", "", template));
         assert!(!valid(false, "Title", " ", template));
         assert!(valid(false, "", "example.com", template));
+    }
+
+    const BOOKMARKS_BAR: f32 = 28.0;
+
+    fn laid_out(trailing: bool, bookmarks_bar: f32) -> ChromeLayout {
+        let mut layout = crate::window::layout::floating_for_tests(trailing, 1.0);
+        layout.toolbar = ardia_theme::layout::toolbar::row(false).height + bookmarks_bar;
+        layout
+    }
+
+    fn split(orientation: ardia_state::model::Orientation) -> ardia_state::splits::SplitView {
+        ardia_state::splits::SplitView::new(
+            ardia_state::SplitId::new("s"),
+            ardia_state::WindowId::new("w"),
+            orientation,
+            ardia_state::splits::even_slots(&[
+                ardia_state::TabId::new("first"),
+                ardia_state::TabId::new("second"),
+            ]),
+        )
+    }
+
+    fn pane_bars(
+        layout: &ChromeLayout,
+        orientation: ardia_state::model::Orientation,
+    ) -> [PaneBar; 2] {
+        let page = layout.page();
+        let bar = ardia_theme::layout::toolbar::row(false).height;
+        let rects = pane_rects(&split(orientation), page.w, page.h, layout.frame.split_gap);
+        let of = |index: usize| {
+            let rect = rects[index].1;
+            PaneBar {
+                rect,
+                bar: if rect.y > 0.5 { bar } else { 0.0 },
+            }
+        };
+        [of(0), of(1)]
+    }
+
+    fn popup_box(layout: &ChromeLayout, anchor: Anchor) -> (f32, f32, f32) {
+        match anchor {
+            Anchor::Right { top, right } => {
+                let right_edge = layout.width - right;
+                (right_edge - ADDED_WIDTH, right_edge, top)
+            }
+            Anchor::Left { .. } => panic!("the toolbar popup hangs from a right edge"),
+        }
+    }
+
+    fn assert_near(actual: f32, expected: f32) {
+        assert!(
+            (actual - expected).abs() < 1e-3,
+            "{actual} is not {expected}"
+        );
+    }
+
+    fn assert_inside_window(layout: &ChromeLayout, anchor: Anchor, case: &str) {
+        let (_, right_edge, top) = popup_box(layout, anchor);
+        assert!(
+            right_edge <= layout.width && right_edge >= ADDED_WIDTH,
+            "{case}: right edge {right_edge} leaves the window"
+        );
+        assert!(
+            (0.0..=layout.height).contains(&top),
+            "{case}: top {top} leaves the window"
+        );
+    }
+
+    #[test]
+    fn a_single_pane_keeps_the_card_corner_anchor() {
+        let layout = laid_out(false, 0.0);
+        let card = layout.card;
+        assert_eq!(
+            toolbar_anchor(&layout, 0.0, None),
+            Anchor::Right {
+                top: card.y + layout.toolbar - BELOW_TOOLBAR,
+                right: (layout.width - card.right()) + RIGHT_INSET,
+            }
+        );
+    }
+
+    #[test]
+    fn side_by_side_panes_hang_the_popup_from_their_own_toolbar() {
+        let layout = laid_out(false, 0.0);
+        let card = layout.card;
+        let [left, right] = pane_bars(&layout, ardia_state::model::Orientation::Horizontal);
+        let toolbar_top = card.y + layout.toolbar - BELOW_TOOLBAR;
+
+        let on_left = toolbar_anchor(&layout, 0.0, Some(left));
+        let (popup_left, popup_right, top) = popup_box(&layout, on_left);
+        let left_pane_right = card.x + left.rect.right();
+        assert_near(popup_right, left_pane_right - RIGHT_INSET);
+        assert!(
+            popup_left >= card.x,
+            "left pane popup {popup_left} starts left of the card"
+        );
+        assert!(
+            popup_right < card.x + right.rect.x,
+            "left pane popup reaches the right pane"
+        );
+        assert_near(top, toolbar_top);
+        assert_inside_window(&layout, on_left, "left pane");
+
+        let on_right = toolbar_anchor(&layout, 0.0, Some(right));
+        let (popup_left, popup_right, top) = popup_box(&layout, on_right);
+        assert_near(popup_right, card.right() - RIGHT_INSET);
+        assert!(popup_left >= card.x + right.rect.x);
+        assert_near(top, toolbar_top);
+        assert_eq!(on_right, toolbar_anchor(&layout, 0.0, None));
+        assert_inside_window(&layout, on_right, "right pane");
+    }
+
+    #[test]
+    fn stacked_panes_hang_the_popup_from_their_own_toolbar() {
+        let layout = laid_out(true, 0.0);
+        let card = layout.card;
+        let [top_pane, bottom_pane] = pane_bars(&layout, ardia_state::model::Orientation::Vertical);
+        assert!(bottom_pane.rect.y > 0.5 && bottom_pane.bar > 0.0);
+
+        let on_top = toolbar_anchor(&layout, 0.0, Some(top_pane));
+        let (_, popup_right, top) = popup_box(&layout, on_top);
+        assert_near(popup_right, card.right() - RIGHT_INSET);
+        assert_near(top, card.y + layout.toolbar - BELOW_TOOLBAR);
+        assert_inside_window(&layout, on_top, "top pane");
+
+        let on_bottom = toolbar_anchor(&layout, 0.0, Some(bottom_pane));
+        let (_, popup_right, top) = popup_box(&layout, on_bottom);
+        let bottom_bar = card.y + layout.toolbar + bottom_pane.rect.y + bottom_pane.bar;
+        assert_near(popup_right, card.right() - RIGHT_INSET);
+        assert_near(top, bottom_bar - BELOW_TOOLBAR);
+        assert!(top > card.y + layout.toolbar + bottom_pane.rect.y);
+        assert_inside_window(&layout, on_bottom, "bottom pane");
+    }
+
+    #[test]
+    fn the_bookmarks_bar_only_lifts_panes_that_share_the_window_toolbar() {
+        let layout = laid_out(false, BOOKMARKS_BAR);
+        let [top_pane, bottom_pane] = pane_bars(&layout, ardia_state::model::Orientation::Vertical);
+        let lifted = |pane, bar| match toolbar_anchor(&layout, bar, Some(pane)) {
+            Anchor::Right { top, .. } => top,
+            Anchor::Left { top, .. } => top,
+        };
+        let lift = lifted(top_pane, 0.0) - lifted(top_pane, BOOKMARKS_BAR);
+        assert!((lift - BOOKMARKS_BAR).abs() < 1e-3, "lifted by {lift}");
+        assert_eq!(lifted(bottom_pane, 0.0), lifted(bottom_pane, BOOKMARKS_BAR));
+    }
+
+    #[test]
+    fn a_pane_past_the_card_still_anchors_inside_the_window() {
+        let layout = laid_out(false, 0.0);
+        let stray = PaneBar {
+            rect: Rect::new(layout.card.w + 400.0, layout.height * 4.0, 300.0, 200.0),
+            bar: 40.0,
+        };
+        assert_inside_window(
+            &layout,
+            toolbar_anchor(&layout, 0.0, Some(stray)),
+            "stray pane",
+        );
+    }
+
+    #[test]
+    fn bookmark_all_tabs_keeps_the_window_anchor_while_the_added_popup_follows_the_pane() {
+        let layout = laid_out(false, 0.0);
+        let [_, bottom_pane] = pane_bars(&layout, ardia_state::model::Orientation::Vertical);
+        let place = Place {
+            anchor: toolbar_anchor(&layout, 0.0, None),
+            pane: toolbar_anchor(&layout, 0.0, Some(bottom_pane)),
+            width: layout.width,
+            height: layout.height,
+        };
+        assert_ne!(place.anchor, place.pane);
+        assert_eq!(
+            place.anchor_for(Hang::Window),
+            toolbar_anchor(&layout, 0.0, None)
+        );
+        assert_eq!(place.anchor_for(Hang::Pane), place.pane);
+        let (_, right_edge, top) = popup_box(&layout, place.anchor_for(Hang::Window));
+        assert_near(right_edge, layout.card.right() - RIGHT_INSET);
+        assert_near(top, layout.card.y + layout.toolbar - BELOW_TOOLBAR);
+    }
+
+    #[test]
+    fn a_full_screen_page_keeps_the_window_corner_for_every_split_pane() {
+        let windowed = laid_out(false, 0.0);
+        let panes = [
+            pane_bars(&windowed, ardia_state::model::Orientation::Horizontal),
+            pane_bars(&windowed, ardia_state::model::Orientation::Vertical),
+        ];
+        let mut layout = windowed;
+        layout.page_full_screen = true;
+        layout.card = Rect::new(0.0, 0.0, layout.width, layout.height);
+        layout.toolbar = 0.0;
+        let corner = toolbar_anchor(&layout, 0.0, None);
+        for pane in panes.into_iter().flatten() {
+            assert_eq!(
+                toolbar_anchor(&layout, 0.0, Some(pane)),
+                corner,
+                "a full-screen page hides the split, so {pane:?} must not move the dialog"
+            );
+        }
+    }
+
+    #[test]
+    fn a_zero_toolbar_window_hangs_a_lower_pane_popup_from_the_pane_top() {
+        let mut layout = crate::window::layout::floating_for_tests(false, 1.0);
+        layout.toolbar = 0.0;
+        let page = layout.page();
+        let rects = pane_rects(
+            &split(ardia_state::model::Orientation::Vertical),
+            page.w,
+            page.h,
+            layout.frame.split_gap,
+        );
+        let [top_pane, bottom_pane] =
+            [rects[0].1, rects[1].1].map(|rect| PaneBar { rect, bar: 0.0 });
+
+        let on_top = toolbar_anchor(&layout, 0.0, Some(top_pane));
+        assert_eq!(on_top, toolbar_anchor(&layout, 0.0, None));
+        assert_inside_window(&layout, on_top, "zero-toolbar top pane");
+
+        let on_bottom = toolbar_anchor(&layout, 0.0, Some(bottom_pane));
+        let (_, right_edge, top) = popup_box(&layout, on_bottom);
+        assert_near(right_edge, layout.card.right() - RIGHT_INSET);
+        assert_near(top, layout.card.y + bottom_pane.rect.y - BELOW_TOOLBAR);
+        assert_inside_window(&layout, on_bottom, "zero-toolbar bottom pane");
     }
 }

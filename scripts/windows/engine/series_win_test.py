@@ -2,6 +2,7 @@
 import contextlib
 import io
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -165,6 +166,31 @@ class LedgerTest(unittest.TestCase):
             self.apply([one, two])
         with self.assertRaisesRegex(build.InputError, 'no copy of two.patch'):
             self.rewind([one, two])
+
+    def test_every_windows_engine_call_is_defined_outside_non_windows_guards(self):
+        work = os.path.join(self.scratch, 'ardia-layer')
+        build.prepare_layer(work)
+        calls = set(build.engine_calls(work))
+        defined = set()
+        for rel in build.windows_sources(build.ardia_build_file()):
+            if not rel.endswith('.cc'):
+                continue
+            with open(os.path.join(work, rel), encoding='utf-8') as f:
+                stack = []
+                for line in f:
+                    stripped = line.strip()
+                    if stripped.startswith('#if'):
+                        stack.append(stripped)
+                    elif stripped.startswith('#else') or stripped.startswith('#elif'):
+                        if stack:
+                            stack[-1] = stack[-1] + ' / ' + stripped
+                    elif stripped.startswith('#endif'):
+                        if stack:
+                            stack.pop()
+                    match = re.match(r'^AC_(?:PROFILE|ARGS|ENGINE)_CALL\((ac_\w+)', line)
+                    if match and not any('!BUILDFLAG(IS_WIN)' in guard and '/ #else' not in guard for guard in stack):
+                        defined.add(match.group(1))
+        self.assertEqual(sorted(calls - defined), [])
 
 
 if __name__ == '__main__':

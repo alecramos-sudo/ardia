@@ -3,8 +3,8 @@ use serde_json::{Value, json};
 use super::scripts::{LiveStyle, WEBKIT_STYLE_ID, WEBKIT_STYLE_MARK};
 use super::url_match;
 
-pub const STYLE_FILE: &str = "__ardia/style.js";
-pub const STYLE_WORKER_FILE: &str = "__ardia/styles.js";
+pub const STYLE_FILE: &str = "ardia_bridge/style.js";
+pub const STYLE_WORKER_FILE: &str = "ardia_bridge/styles.js";
 pub const STYLE_PORT: &str = "ardia-plugin-styles";
 pub const STYLE_KEY: &str = "__ardiaPluginStyles";
 pub const STYLE_CHECK_MS: u32 = 1000;

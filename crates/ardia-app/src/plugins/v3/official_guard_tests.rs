@@ -3,10 +3,8 @@ use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use ardia_ui::host::{LinkedProgram, OfficialPlugin, OfficialPluginState, PluginDetail};
+use ardia_ui::host::{LinkedProgram, OfficialPlugin, OfficialPluginState};
 use ardia_ui::plugins::disclosure::AccessToggle;
-use ardia_ui::plugins::model::{PluginRemoval, RemovalIdentity};
-use parking_lot::Mutex;
 
 use super::grants::GrantBook;
 use super::manager::{Manager, ManagerConfig};
@@ -19,7 +17,7 @@ use super::programs_tests::{
     Bench, NoBrowser, Quiet, bench, enable, launcher, programs_manifest, tool, write_plugin,
 };
 use super::safe_mode::SafeModeReason;
-use super::settings_route::{LegacyPlugins, Route};
+use super::settings_route::Route;
 use crate::plugins::programs::tests::{program_file, write_script};
 use crate::plugins::programs::{self, Bin, Places, owned_launchers, remove_still_held};
 
@@ -311,57 +309,6 @@ fn the_catalog_dispatch_installs_migrates_and_updates_a_manifest_3_package() {
     assert!(std::fs::symlink_metadata(launcher(&bench.scratch, "ardia")).is_ok());
 }
 
-struct Legacy {
-    listed: Mutex<bool>,
-    official: Mutex<bool>,
-    removed: Mutex<Vec<String>>,
-}
-
-impl Default for Legacy {
-    fn default() -> Self {
-        Self {
-            listed: Mutex::new(false),
-            official: Mutex::new(true),
-            removed: Mutex::new(Vec::new()),
-        }
-    }
-}
-
-impl LegacyPlugins for Legacy {
-    fn detail(&self, name: &str) -> Option<PluginDetail> {
-        (*self.listed.lock()).then(|| PluginDetail {
-            name: name.to_owned(),
-            title: "Legacy copy".into(),
-            official: *self.official.lock(),
-            ..PluginDetail::default()
-        })
-    }
-
-    fn removal_identity(&self, _name: &str) -> Option<RemovalIdentity> {
-        (*self.listed.lock()).then(|| RemovalIdentity {
-            official: *self.official.lock(),
-            folder_id: "legacy".into(),
-        })
-    }
-
-    fn remove_confirmed(&self, name: &str, confirmed: &RemovalIdentity) -> PluginRemoval {
-        assert_eq!(confirmed.folder_id, "legacy");
-        self.removed.lock().push(name.to_owned());
-        *self.listed.lock() = false;
-        PluginRemoval {
-            removed: true,
-            reason: None,
-        }
-    }
-
-    fn linked_programs(&self, _name: &str) -> Vec<LinkedProgram> {
-        vec![LinkedProgram {
-            program: "legacy-ardia".into(),
-            version: None,
-        }]
-    }
-}
-
 fn install_cli(bench: &Bench) {
     let good = archive("1.0.0", "");
     bench.manager.set_official_catalog(vec![entry(&good, None)]);
@@ -398,37 +345,14 @@ fn removes_through_v3(route: &Route<'_>, bench: &Bench) {
 #[test]
 fn settings_detail_removal_and_path_status_reach_the_manager_that_owns_the_install() {
     let bench = bench();
-    let legacy = Legacy::default();
     let route = Route {
         v3: Some(&bench.manager),
-        legacy: Some(&legacy),
     };
     install_cli(&bench);
     removes_through_v3(&route, &bench);
-    assert!(legacy.removed.lock().is_empty(), "v3 only: nothing else");
     assert!(route.detail("cli").is_none());
-    *legacy.listed.lock() = true;
     install_cli(&bench);
     removes_through_v3(&route, &bench);
-    assert_eq!(
-        *legacy.removed.lock(),
-        vec!["cli".to_owned()],
-        "the legacy copy goes too"
-    );
-    *legacy.listed.lock() = true;
-    assert_eq!(route.detail("cli").unwrap().title, "Legacy copy");
-    let identity = route.removal_identity("cli").unwrap();
-    assert_eq!(identity.folder_id, "legacy");
-    assert_eq!(route.linked_programs("cli")[0].program, "legacy-ardia");
-    legacy.removed.lock().clear();
-    *legacy.official.lock() = false;
-    install_cli(&bench);
-    removes_through_v3(&route, &bench);
-    assert!(
-        legacy.removed.lock().is_empty(),
-        "a same-named personal plugin is never deleted with the official copy"
-    );
-    assert!(*legacy.listed.lock());
 }
 
 fn installed_then_tampered(bench: &Bench) -> Vec<super::super::folders::PinEntry> {
@@ -537,10 +461,8 @@ fn a_local_plugin_in_data_root_blocks_official_install_without_being_changed() {
 #[test]
 fn settings_route_exposes_v3_programs_and_relinks_through_v3() {
     let bench = bench();
-    let legacy = Legacy::default();
     let route = Route {
         v3: Some(&bench.manager),
-        legacy: Some(&legacy),
     };
     install_cli(&bench);
     let listed = route.plugin_programs();

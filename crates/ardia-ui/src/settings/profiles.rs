@@ -1073,7 +1073,7 @@ impl RenderOnce for ProfileTray {
             };
             let pill = div()
                 .id(SharedString::from(format!("profile-pill:{id}")))
-                .a11y(crate::primitives::a11y::Role::Tab, found.name.clone())
+                .a11y_raw(crate::primitives::a11y::Role::Tab, found.name.clone())
                 .aria_selected(chosen)
                 .debug_selector({
                     let id = id.clone();

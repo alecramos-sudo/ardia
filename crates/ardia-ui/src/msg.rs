@@ -86,11 +86,6 @@ pub enum Msg {
     EditPinnedUrl(TabId),
     NewTileFolder(TabId),
     RenameTileFolder(String),
-    PluginMenu {
-        plugin: String,
-        command: String,
-        context: serde_json::Map<String, serde_json::Value>,
-    },
     Cast(CastCommand),
     Share(TabId),
     CopyScreenshot(TabId),
@@ -302,23 +297,6 @@ impl Msg {
                     host.toggle_media_pip(tab);
                 }
             }
-            Msg::PluginMenu {
-                plugin,
-                command,
-                context,
-            } => match (window, host.plugins()) {
-                (Some(window), Some(plugins)) => {
-                    plugins.run_menu_command(window, &plugin, &command, context);
-                }
-                (None, _) => {
-                    return Some(Msg::PluginMenu {
-                        plugin,
-                        command,
-                        context,
-                    });
-                }
-                _ => {}
-            },
             Msg::Cast(command) => host.cast_command(command),
             Msg::Share(tab) => host.share_tab(tab),
             Msg::CopyScreenshot(tab) => host.copy_screenshot(tab),
@@ -487,6 +465,16 @@ impl Emit {
     #[cfg(test)]
     pub fn inert() -> Self {
         Emit(Rc::new(|_, _, _| {}))
+    }
+
+    #[cfg(test)]
+    pub fn recording() -> (Self, Rc<std::cell::RefCell<Vec<Msg>>>) {
+        let sent = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let sink = Rc::clone(&sent);
+        (
+            Emit(Rc::new(move |msg, _, _| sink.borrow_mut().push(msg))),
+            sent,
+        )
     }
 
     pub fn send(&self, msg: Msg, window: &mut Window, cx: &mut App) {

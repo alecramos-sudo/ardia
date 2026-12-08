@@ -108,7 +108,7 @@ fn run_from_path(s: &Scratch, program: &str) -> String {
 
 #[cfg(windows)]
 fn runnable_path(path: &Path) -> String {
-    crate::plugins::process::strip_verbatim_str(&path.to_string_lossy())
+    crate::plugins::os_fs::strip_verbatim_str(&path.to_string_lossy())
 }
 
 #[cfg(windows)]

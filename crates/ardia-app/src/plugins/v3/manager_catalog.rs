@@ -11,7 +11,7 @@ use super::super::host::{self, PluginCtx};
 use super::super::manifest::ManifestV3;
 use super::super::migrate;
 use super::super::official::{self, Receipt, TAMPERED_OFFICIAL};
-use super::super::programs::{LinkState, Linker, Request};
+use super::super::programs::{FILES_UNREADABLE, LinkState, Linker, Request, files_now, pins_files};
 use super::Manager;
 use crate::plugins::folders::PinEntry;
 use crate::plugins::official::Download;
@@ -60,7 +60,7 @@ impl Manager {
         Some(self.programs.status(id, &manifest))
     }
 
-    fn pins(&self, id: &str, claims: bool) -> bool {
+    pub(super) fn pins(&self, id: &str, claims: bool) -> bool {
         claims || official::read_receipts(&self.config.data_dir).contains_key(id)
     }
 
@@ -72,14 +72,40 @@ impl Manager {
         }
         let dir = self.folder(id)?;
         let official = self.pins(id, manifest.official);
-        let approved_hash = self.book.lock().get(id)?.approved.clone();
+        let grants = self.book.lock().get(id)?.clone();
         self.programs.link(Request {
             id: id.to_owned(),
             dir,
             manifest,
             official,
-            approved_hash,
+            approved_hash: grants.approved,
+            approved_files: grants.files,
         })
+    }
+
+    pub(super) fn files_to_approve(&self, id: &str) -> Result<Option<String>, String> {
+        let Some(manifest) = self.manifest(id) else {
+            return Ok(None);
+        };
+        if !pins_files(&manifest, self.pins(id, manifest.official)) {
+            return Ok(None);
+        }
+        let dir = self.folder(id).ok_or_else(|| FILES_UNREADABLE.to_owned())?;
+        files_now(&dir)
+            .map(Some)
+            .map_err(|reason| format!("{FILES_UNREADABLE}: {reason}"))
+    }
+
+    fn files_still_approved(&self, id: &str) -> bool {
+        let Ok(files) = self.files_to_approve(id) else {
+            return false;
+        };
+        files.is_none()
+            || self
+                .book
+                .lock()
+                .get(id)
+                .is_some_and(|grants| grants.files == files)
     }
 
     pub(super) fn runtime_manifest(
@@ -189,6 +215,49 @@ impl Manager {
             name,
             &self.official_root().join(name),
         )
+    }
+
+    pub fn official_plugins(&self) -> Vec<OfficialPlugin> {
+        let mut shown: Vec<OfficialPlugin> = self
+            .official_catalog()
+            .into_iter()
+            .map(|entry| {
+                let offered = entry.url.is_some();
+                OfficialPlugin {
+                    name: entry.name,
+                    title: entry.title,
+                    blurb: entry.blurb,
+                    icon: entry.icon,
+                    state: if offered {
+                        OfficialPluginState::Available
+                    } else {
+                        OfficialPluginState::Unsupported
+                    },
+                    version: Some(entry.version).filter(|version| !version.is_empty()),
+                    update: None,
+                    example: entry.example.filter(|_| offered),
+                }
+            })
+            .collect();
+        for soon in crate::plugins::folders::bundled_coming_soon() {
+            if !crate::plugins::folders::experiment_on(&soon.experiment)
+                || shown.iter().any(|plugin| plugin.name == soon.name)
+            {
+                continue;
+            }
+            shown.push(OfficialPlugin {
+                name: soon.name,
+                title: soon.title,
+                blurb: soon.blurb,
+                icon: soon.icon,
+                state: OfficialPluginState::ComingSoon,
+                version: None,
+                update: None,
+                example: None,
+            });
+        }
+        self.show_officials(&mut shown);
+        shown
     }
 
     pub fn show_officials(&self, shown: &mut [OfficialPlugin]) {
@@ -372,7 +441,9 @@ impl Manager {
             .lock()
             .get(id)
             .is_some_and(|grants| grants.approved == hash);
-        approved && self.set_toggle(id, AccessToggle::Enabled, true, &hash)
+        approved
+            && self.files_still_approved(id)
+            && self.set_toggle(id, AccessToggle::Enabled, true, &hash)
     }
 
     pub(super) fn unlink_programs(&self, id: &str, uninstalled: bool) {

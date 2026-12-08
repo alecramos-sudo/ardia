@@ -98,6 +98,7 @@
 #include "chrome/browser/ui/tabs/tab_strip_model_delegate.h"
 #include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
 #include "chrome/browser/ui/unload_controller.h"
+#include "chrome/common/pref_names.h"
 #include "components/blocked_content/popup_blocker_tab_helper.h"
 #include "components/blocked_content/url_list_manager.h"
 #include "components/crx_file/id_util.h"
@@ -1495,9 +1496,12 @@ class LinuxAppHost : public BrowserCollectionObserver,
         quit_committed_ || !ask_before_terminating_) {
       return false;
     }
+    const bool restart = RestartRequested();
     browser_shutdown::SetTryingToQuit(false);
     const uint64_t attempt = ++terminate_attempt_;
     pending_terminate_attempt_ = attempt;
+    restart_attempt_ =
+        restart ? std::optional<uint64_t>(attempt) : std::nullopt;
     base::DictValue request;
     request.Set("event", "menuCommand");
     request.Set("command", "terminateRequested");
@@ -1508,6 +1512,13 @@ class LinuxAppHost : public BrowserCollectionObserver,
         base::BindRepeating(&LinuxAppHost::CheckTerminateHeld,
                             weak_factory_.GetWeakPtr(), attempt));
     return true;
+  }
+
+  static bool RestartRequested() {
+    PrefService* local_state =
+        g_browser_process ? g_browser_process->local_state() : nullptr;
+    return local_state &&
+           local_state->GetBoolean(prefs::kRestartLastSessionOnShutdown);
   }
 
   bool HandleUnhandledKey(content::WebContents* contents,
@@ -1889,7 +1900,8 @@ class LinuxAppHost : public BrowserCollectionObserver,
     chrome::OnClosingAllBrowsers(false);
   }
 
-  void CommitQuit() {
+  void CommitQuit(bool restart) {
+    restart_attempt_.reset();
     terminate_check_timer_.Stop();
     pending_terminate_attempt_.reset();
     quit_committed_ = true;
@@ -1905,7 +1917,8 @@ class LinuxAppHost : public BrowserCollectionObserver,
         FROM_HERE, base::BindOnce(&LinuxAppHost::ReleaseKeepAliveForQuit,
                                   weak_factory_.GetWeakPtr()));
     ui_task_runner_->PostTask(
-        FROM_HERE, base::BindOnce(&chrome::CloseAllBrowsersAndQuit));
+        FROM_HERE, base::BindOnce(restart ? &chrome::AttemptRestart
+                                          : &chrome::CloseAllBrowsersAndQuit));
   }
 
   void ReleaseKeepAliveForQuit() { keep_alive_.reset(); }
@@ -3093,7 +3106,7 @@ class LinuxAppHost : public BrowserCollectionObserver,
       pending_terminate_attempt_.reset();
       reply.SendDict(std::move(result));
       if (args.FindBool("quit").value_or(false)) {
-        CommitQuit();
+        CommitQuit(restart_attempt_ == attempt);
       } else {
         EmitQuitCancelled();
         chrome::OnClosingAllBrowsers(false);
@@ -3437,7 +3450,7 @@ class LinuxAppHost : public BrowserCollectionObserver,
     }
     if (verb == "app.quit") {
       reply.SendDict(OkDict());
-      CommitQuit();
+      CommitQuit(false);
       return;
     }
     if (verb == "tab.op") {
@@ -3651,6 +3664,7 @@ class LinuxAppHost : public BrowserCollectionObserver,
   void* display_dispatch_context_ = nullptr;
   bool ask_before_terminating_ = false;
   bool quit_committed_ = false;
+  std::optional<uint64_t> restart_attempt_;
   bool library_stopped_ = false;
   bool creating_browser_ = false;
   bool creating_tab_ = false;

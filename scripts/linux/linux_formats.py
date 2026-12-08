@@ -170,8 +170,6 @@ RPM_VULKAN_LOADER = 'libvulkan.so.1'
 RPM_REQUIRES = ('libgtk-3.so.0()(64bit)', 'libsecret-1.so.0()(64bit)', 'liberation-fonts', 'xdg-utils',
                 '(curl or curl-minimal)', 'openssl', 'ca-certificates')
 RPM_RECOMMENDS = ('polkit', '/usr/bin/pkexec', '(Mesa-dri or mesa-dri-drivers)', '(libvulkan_lvp or mesa-vulkan-drivers)')
-PLUGIN_LAUNCHER = 'ardia-plugin-launcher'
-PLUGIN_SANDBOX_PACKAGE = 'bubblewrap'
 RPM_SHARED_FOLDERS = ('/usr/share/polkit-1', '/usr/share/polkit-1/actions', '/usr/share/icons/hicolor', '/usr/share/icons/hicolor/256x256',
                       '/usr/share/icons/hicolor/256x256/apps', '/usr/share/licenses')
 RPM_PAYLOAD = 'w19T.zstdio'
@@ -327,10 +325,6 @@ def numeric_version(version):
     return tuple(int(part) for part in version.split('.'))
 
 
-def plugin_sandbox_packages(runtime):
-    return [PLUGIN_SANDBOX_PACKAGE] if (pathlib.Path(runtime) / PLUGIN_LAUNCHER).is_file() else []
-
-
 def system_libraries(runtime):
     bundled = {path.name for path in runtime.rglob('*') if path.is_file() or path.is_symlink()}
     sonames = set()
@@ -352,7 +346,7 @@ def deb_depends(runtime):
     if unknown:
         raise ValueError('no Debian package known for ' + ', '.join(unknown) + ': add it to SONAME_PACKAGES in scripts/linux/linux_formats.py')
     packages = [f'libc6 (>= {max(glibc, key=numeric_version)})']
-    for package in [SONAME_PACKAGES[name] for name in system] + list(DEB_LOADED_AT_RUNTIME + DEB_GPU_LOADED_AT_RUNTIME + DEB_CLI_INSTALLER + DEB_UPDATER) + plugin_sandbox_packages(runtime):
+    for package in [SONAME_PACKAGES[name] for name in system] + list(DEB_LOADED_AT_RUNTIME + DEB_GPU_LOADED_AT_RUNTIME + DEB_CLI_INSTALLER + DEB_UPDATER):
         if package not in packages:
             packages.append(package)
     return packages
@@ -406,6 +400,23 @@ def deb_md5sums(tree):
     return ''.join(lines)
 
 
+APP_LIBRARY_NAME = 'libardia_app.so'
+PACKAGE_MANAGER_MARKER = 'package-manager'
+PACKAGE_MANAGERS = ('pacman', 'rpm', 'flatpak')
+
+
+def package_manager_line(manager):
+    if manager not in PACKAGE_MANAGERS:
+        raise ValueError(f'no package manager named {manager!r}')
+    return manager
+
+
+def mark_package_manager(runtime, manager):
+    if not (runtime / APP_LIBRARY_NAME).is_file():
+        raise ValueError(f'{runtime} has no {APP_LIBRARY_NAME} to mark as installed by {manager}')
+    (runtime / PACKAGE_MANAGER_MARKER).write_text(package_manager_line(manager) + '\n')
+
+
 def stage_usr(root, tree):
     usr = tree / 'usr'
     (usr / 'lib').mkdir(parents=True)
@@ -447,7 +458,7 @@ def arch_missing_depends(runtime, pkgbuild=ARCH_PKGBUILD):
     unknown = [name for name in system if name not in SONAME_ARCH_PACKAGES]
     if unknown:
         raise ValueError('no Arch package known for ' + ', '.join(unknown) + ': add it to SONAME_ARCH_PACKAGES in scripts/linux/linux_formats.py')
-    wanted = {SONAME_ARCH_PACKAGES[name] for name in system} | set(ARCH_ALWAYS) | set(plugin_sandbox_packages(runtime))
+    wanted = {SONAME_ARCH_PACKAGES[name] for name in system} | set(ARCH_ALWAYS)
     return sorted(wanted - pkgbuild_depends(pkgbuild))
 
 
@@ -553,7 +564,7 @@ Vendor: Ardia
 Packager: {DEB_MAINTAINER}
 BuildArch: x86_64
 AutoReqProv: yes
-{chr(10).join(f'Requires: {name}' for name in (*RPM_REQUIRES, *rpm_gpu_requires(sonames), *plugin_sandbox_packages(pathlib.Path(tree) / 'usr/lib/ardia')))}
+{chr(10).join(f'Requires: {name}' for name in (*RPM_REQUIRES, *rpm_gpu_requires(sonames)))}
 {chr(10).join(f'Recommends: {name}' for name in RPM_RECOMMENDS)}
 Provides: webclient
 
@@ -587,6 +598,7 @@ cp -a '{tree}/.' %{{buildroot}}/
 
 def stage_rpm_tree(root, tree, version):
     usr = stage_usr(root, tree)
+    mark_package_manager(usr / 'lib/ardia', 'rpm')
     policy = usr / 'share/polkit-1/actions/dev.ardia.linux.policy'
     policy.write_text(without_update_action(policy.read_text()))
     licenses = usr / 'share/licenses/ardia'
@@ -635,7 +647,7 @@ def build_rpm(root, destination, version, payload=RPM_PAYLOAD):
         return rpmbuild(tree, destination, version, payload)
 
 
-def flatpak_manifest(source):
+def flatpak_manifest(source, bundle=True):
     if set(source) == {'dir'}:
         payload_source = {'type': 'dir', 'path': source['dir']}
     elif set(source) in ({'url', 'sha256'}, {'path', 'sha256'}) and re.fullmatch(r'[0-9a-f]{64}', source['sha256']):
@@ -660,6 +672,7 @@ def flatpak_manifest(source):
                 'install -d /app/lib /app/bin',
                 'cp -a lib/ardia /app/lib/ardia',
                 'chmod 0755 /app/lib/ardia/chrome-sandbox',
+                *([f"test -f /app/lib/ardia/{APP_LIBRARY_NAME} && echo {package_manager_line('flatpak')} > /app/lib/ardia/{PACKAGE_MANAGER_MARKER}"] if bundle else []),
                 'ln -s ../lib/ardia/ardia-launch /app/bin/ardia',
                 'install -Dm644 cobalt.ini /app/etc/cobalt.ini',
                 f'sed -e "s/^Icon=ardia$/Icon={FLATPAK_ID}/" share/applications/ardia.desktop > {FLATPAK_ID}.desktop',
@@ -800,11 +813,11 @@ def release_date(version, notes=RELEASE_NOTES):
     return min(built, datetime.datetime.strptime(note['date'], '%Y-%m-%d').replace(tzinfo=datetime.timezone.utc))
 
 
-def write_flatpak_manifest(folder, version, source, screenshots_ref=None):
+def write_flatpak_manifest(folder, version, source, screenshots_ref=None, bundle=True):
     rpm_version(version)
     folder.mkdir(parents=True, exist_ok=True)
     manifest = folder / f'{FLATPAK_ID}.json'
-    manifest.write_text(json.dumps(flatpak_manifest(source), indent=2) + '\n')
+    manifest.write_text(json.dumps(flatpak_manifest(source, bundle), indent=2) + '\n')
     (folder / f'{FLATPAK_ID}.metainfo.xml').write_text(flatpak_metainfo(version, release_date(version), screenshots_ref))
     (folder / 'cobalt.ini').write_text(COBALT_INI)
     (folder / 'flathub.json').write_text(json.dumps(FLATHUB_JSON, indent=2) + '\n')
@@ -1034,7 +1047,7 @@ def main():
         elif args.command == 'rpm':
             print(rpmbuild(args.tree.resolve(), args.destination.resolve(), args.version, RPM_FAST_PAYLOAD if args.fast else RPM_PAYLOAD))
         else:
-            print(write_flatpak_manifest(args.out, args.version, {'url': release_tarball_url(args.version), 'sha256': args.sha256}, args.screenshots_ref))
+            print(write_flatpak_manifest(args.out, args.version, {'url': release_tarball_url(args.version), 'sha256': args.sha256}, args.screenshots_ref, bundle=False))
     except (ValueError, OSError, subprocess.CalledProcessError) as error:
         parser.error(str(error))
 

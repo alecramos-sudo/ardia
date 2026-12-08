@@ -38,7 +38,7 @@ behave more like Dia is almost always welcome. A change that restyles it to tast
 
 Out of scope:
 
-- **AI features in the base browser.** AI ships only as a first-party plugin on the plugin host (#2462, #2463), off
+- **AI features in the base browser.** AI ships only as a first-party Plugins v3 plugin (#2462, #2463), off
   until the user enables it. Dia's AI rows in `spec/dia-parity.md` stay ⏸ until the plugin ships them.
 - **Accounts or sign-in of our own.** Sync goes through the user's iCloud Drive and nothing else.
 - **Telemetry that carries browsing data.** Crash reports are opt-in and never include sites or searches.
@@ -82,7 +82,7 @@ Where things live:
 | `apps/browser` | Repo conventions, security boundary table, and official plugins pin |
 | `packages/ardiacore` | Prebuilt engine index, fetch/strip scripts, and engine fixtures |
 | `packages/core` | Omnibox parsing and suggestions, pure TypeScript with tests |
-| `packages/core-rs`, `packages/sync`, `packages/plugin-broker`, `packages/plugin-sdk` | Shared Rust cores, iCloud sync, plugin host and SDK |
+| `packages/core-rs`, `packages/sync`, `packages/plugin-sdk` | Shared Rust cores, iCloud sync, plugin SDK |
 | `engine/` | Our patches to Chromium and our Chrome-side code |
 | `apps/site` | ardia.dev (Astro) |
 | `infra/<service>` | Deploy setups, one folder per service |
@@ -238,7 +238,8 @@ issue.
 - **Handle the review bots.** Greptile reviews every PR, and CodeRabbit joins once a maintainer starts it. Fix or
   answer each comment and resolve its thread.
 - **`ready` and `incomplete`.** A PR is `ready` when it has a screenshot or video, no open bot threads, no conflicts
-  with `main` and no failed check. Otherwise it is `incomplete`. The labels update on every push and once a day;
+  with `main` and no failed check (the Land gate doesn't count: it only says whether a maintainer can land the PR).
+  Otherwise it is `incomplete`. The labels update on every push and once a day;
   comment `/recheck` to update them now. We look at `ready` PRs first.
 - **3 open PRs per person**, unless you're vouched. A fourth gets `over-limit` and waits until one of your earlier
   ones is merged or closed.

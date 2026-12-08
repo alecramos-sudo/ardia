@@ -1,10 +1,12 @@
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
+mod freeze;
 mod hist;
 mod names;
 mod record;
 pub mod report;
 mod runloop;
+mod sampler;
 pub mod strict;
 pub mod trace;
 
@@ -15,6 +17,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value};
 
+pub use freeze::{
+    Frame, Image, MAX_FRAMES, RAW_FIELDS as FREEZE_RAW_FIELDS, Stack, set_app_active,
+};
 pub use hist::{BUCKETS, Histogram, Snapshot, bucket_of, bucket_range};
 pub use names::{FrameMetric, FrameSlot, InputKind, Span, field_name};
 pub use record::{
@@ -126,6 +131,7 @@ pub fn start(mode: Mode, data_dir: Option<&Path>) -> bool {
         log::info!(target: "ardia::strict", "strict mode on: main-thread blocking, frames over {} ms and allocation-heavy frames are logged (ARDIA_STRICT=0 silences)", strict::FRAME_LIMIT_US / 1_000);
     }
     let watching = runloop::install();
+    let sampling = watching && sampler::start();
     let _ = report_wake();
     let spawned = std::thread::Builder::new()
         .name("ardia-profile".into())
@@ -134,9 +140,10 @@ pub fn start(mode: Mode, data_dir: Option<&Path>) -> bool {
         log::warn!("profiling can't report: {problem}");
     }
     log::info!(
-        "profiling {} (main-thread stalls {}{})",
+        "profiling {} (main-thread stalls {}{}{})",
         mode.name(),
         if watching { "watched" } else { "not watched" },
+        if sampling { ", freezes sampled" } else { "" },
         crate::trace_path()
             .map(|p| format!(", trace at {}", p.display()))
             .unwrap_or_default()

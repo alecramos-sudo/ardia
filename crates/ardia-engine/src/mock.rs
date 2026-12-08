@@ -530,6 +530,12 @@ impl MockBrowserEngine {
         self.state.lock().lacks_sleep_if_unused = !natively;
     }
 
+    pub fn profile_loaded_at(&self, path: &str) -> bool {
+        self.state.lock().profiles.values().any(|profile| {
+            !profile.info.destroyed && !profile.released && profile.info.path == path
+        })
+    }
+
     pub fn set_profile_root(&self, root: impl Into<String>) {
         let root = root.into();
         let mut state = self.state.lock();

@@ -4,9 +4,10 @@ impl Tx<'_> {
     pub(crate) fn new_tab(
         &mut self,
         window: &WindowId,
-        spec: NewTab,
+        mut spec: NewTab,
     ) -> Result<TabId, ActionError> {
         let w = self.require_window(window)?;
+        spec.opener = spec.opener.and_then(|o| self.page_under_peek(o));
         if !w.kind.has_tabs() {
             return Err(ActionError::Invalid("this window doesn't hold tabs"));
         }
@@ -119,6 +120,14 @@ impl Tx<'_> {
         }
         self.out.tab = Some(id.clone());
         Ok(id)
+    }
+
+    fn page_under_peek(&self, opener: TabId) -> Option<TabId> {
+        if self.s.tabs.get(&opener).is_some_and(|t| t.live.peek) {
+            self.s.peek_source_of(&opener).cloned()
+        } else {
+            Some(opener)
+        }
     }
 
     fn group_with_opener(&mut self, id: &TabId, opener: &TabId, background: bool) {

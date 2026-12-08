@@ -22,10 +22,15 @@ pub(crate) fn insert_source<State: 'static>(
     connection: Connection,
     queue: EventQueue<State>,
     mut state: State,
+    mut after_dispatch: impl FnMut(&mut State) + 'static,
 ) -> Result<RegistrationToken, InsertError<WaylandSource<State>>> {
     handle.insert_source(
         WaylandSource::new(connection.clone(), queue),
-        move |_, queue, _| dispatch_pending(&connection, queue, &mut state),
+        move |_, queue, _| {
+            let result = dispatch_pending(&connection, queue, &mut state);
+            after_dispatch(&mut state);
+            result
+        },
     )
 }
 
@@ -95,7 +100,7 @@ mod tests {
             .unwrap();
 
         let mut event_loop = EventLoop::<()>::try_new().unwrap();
-        super::insert_source(&event_loop.handle(), connection, queue, State).unwrap();
+        super::insert_source(&event_loop.handle(), connection, queue, State, |_| {}).unwrap();
 
         // Before, no dispatch ever returned the error.
         let ended = (0..100).any(|_| {

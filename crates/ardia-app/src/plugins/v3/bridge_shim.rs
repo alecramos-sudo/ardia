@@ -2,11 +2,11 @@ use std::path::Path;
 
 use serde_json::{Map, Value, json};
 
-pub const SHIM_DIR: &str = "__ardia";
-pub const BACKGROUND_FILE: &str = "__ardia/background.js";
-pub const WORKER_FILE: &str = "__ardia/worker.js";
-pub const WORKER_BESIDE: &str = "__ardia_worker.js";
-pub const CONTENT_FILE: &str = "__ardia/content.js";
+pub const SHIM_DIR: &str = "ardia_bridge";
+pub const BACKGROUND_FILE: &str = "ardia_bridge/background.js";
+pub const WORKER_FILE: &str = "ardia_bridge/worker.js";
+pub const WORKER_BESIDE: &str = "ardia_bridge_worker.js";
+pub const CONTENT_FILE: &str = "ardia_bridge/content.js";
 pub const PORT_NAME: &str = "ardia-plugin-bridge";
 pub const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 
@@ -328,8 +328,12 @@ pub fn inject(dir: &Path, config: &BridgeConfig, scope: &str) -> Result<(), Stri
     let mut files = patch_manifest(&mut manifest, &config.plugin_id, scope)?;
     files.push((BACKGROUND_FILE.to_owned(), background_js(config)));
     let shim = dir.join(SHIM_DIR);
-    let _ = std::fs::remove_dir_all(&shim);
-    std::fs::create_dir_all(&shim).map_err(|error| error.to_string())?;
+    std::fs::create_dir(&shim).map_err(|error| match error.kind() {
+        std::io::ErrorKind::AlreadyExists => {
+            format!("the extension already has its own {SHIM_DIR}")
+        }
+        _ => error.to_string(),
+    })?;
     for (relative, body) in files {
         if !super::contributions::valid_relative(&relative) {
             return Err(format!("{relative:?} isn't a path inside the extension"));

@@ -173,7 +173,7 @@ mod tests {
     fn no_v2_plugin_name_reaches_a_v3_plugins_keychain_items() {
         use crate::plugins::secrets::{index_account, secret_account};
         let v2_name = "v3-foo";
-        assert!(crate::plugins::manifest::is_name(v2_name));
+        assert!(crate::plugins::folders::is_name(v2_name));
         let v3 = SecretStore::namespace("foo");
         assert_ne!(
             secret_account(v2_name, "token"),
@@ -194,7 +194,7 @@ mod tests {
             }
         }
         assert!(
-            !crate::plugins::manifest::is_name(&v3),
+            !crate::plugins::folders::is_name(&v3),
             "a v2 name can never contain the dot that starts every v3 namespace"
         );
         let dir = tempfile::tempdir().unwrap();
@@ -209,7 +209,7 @@ mod tests {
             shared.get(&v3, "token").unwrap().as_deref(),
             Some("v3 secret")
         );
-        shared.clear(v2_name).unwrap();
+        shared.delete(v2_name, "token").unwrap();
         assert_eq!(
             shared.get(&v3, "token").unwrap().as_deref(),
             Some("v3 secret")

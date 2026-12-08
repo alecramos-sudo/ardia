@@ -6,7 +6,7 @@ use crate::telemetry_events::{ago, bucket};
 
 pub const LAST_WINDOW_RESTORED_EVENT: &str = "last_window_restored";
 pub const LAST_WINDOW_QUITS: &str = "last_window_quits";
-pub const QUITS_WITH_LAST_WINDOW: bool = cfg!(target_os = "linux");
+pub const QUITS_WITH_LAST_WINDOW: bool = cfg!(not(target_os = "macos"));
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LastWindowSource {
@@ -201,6 +201,11 @@ mod tests {
     }
 
     #[test]
+    fn only_the_mac_keeps_running_once_its_last_window_closes() {
+        assert_eq!(QUITS_WITH_LAST_WINDOW, !cfg!(target_os = "macos"));
+    }
+
+    #[test]
     fn ardia_quits_once_its_last_window_closes_and_nothing_else_keeps_it() {
         let app = windowed_app(false);
         let first = app.store().snapshot().window_order[0].clone();
@@ -245,6 +250,23 @@ mod tests {
             app.take_effects()
                 .contains(&crate::coordinator::ShellEffect::WindowsRanOut),
             "the ended download hands the windowless check back to the shell"
+        );
+        app.quit_if_no_window_is_left();
+        assert!(quits(&app));
+    }
+
+    #[test]
+    fn removing_the_last_download_without_windows_hands_back_the_windowless_check() {
+        let app = windowed_app(false);
+        downloading(&app, "downloading");
+        close_all(&app);
+        app.take_effects();
+        app.engine_download_removed("d7140".to_owned());
+        assert_eq!(app.downloads_in_progress(), 0);
+        assert!(
+            app.take_effects()
+                .contains(&crate::coordinator::ShellEffect::WindowsRanOut),
+            "a removed download no longer keeps Ardia running without windows"
         );
         app.quit_if_no_window_is_left();
         assert!(quits(&app));

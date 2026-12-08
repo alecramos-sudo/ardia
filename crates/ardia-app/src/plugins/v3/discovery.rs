@@ -94,8 +94,9 @@ pub fn load(dir: &Path, name: &str) -> Option<Result<ManifestV3, Vec<String>>> {
     if !declares_v3(&text) {
         return None;
     }
-    Some(parse(&text).and_then(|manifest| {
+    Some(parse(&text).and_then(|mut manifest| {
         if manifest.id == name {
+            super::extension_access::load(dir, &mut manifest).map_err(|problem| vec![problem])?;
             Ok(manifest)
         } else {
             Err(vec![format!(

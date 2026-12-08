@@ -35,7 +35,6 @@ test("checkLayout requires chrome and libardia_app.so and refuses retired ardia-
   const layout = resolveAppLayout(dir);
   const info = checkLayout(layout);
   assert.equal(info.hasUbo, false);
-  assert.equal(info.hasPluginHost, false);
   assert.throws(() => checkLayout(layout, { requireUbo: true }), /Resources\/Extensions\/ublock\/manifest\.json/);
 
   mkdirSync(join(runtime, "Resources/Extensions/ublock"), { recursive: true });

@@ -29,7 +29,17 @@ fn open(browser: &Browser, cx: &mut TestAppContext) {
     );
 }
 
-fn picked_after(cx: &mut TestAppContext, keys: &str) -> ardia_state::TabId {
+fn slot(browser: &Browser) -> usize {
+    let active = browser.active();
+    browser
+        .state()
+        .view_tabs(browser.window.as_str(), None)
+        .iter()
+        .position(|tab| tab.id == active)
+        .expect("the active tab is in the strip")
+}
+
+fn picked_after(cx: &mut TestAppContext, keys: &str) -> usize {
     let browser = browser_with_tabs(cx);
     open(&browser, cx);
     if !keys.is_empty() {
@@ -41,7 +51,7 @@ fn picked_after(cx: &mut TestAppContext, keys: &str) -> ardia_state::TabId {
         browser.bounds(cx, "tab-switcher").is_none(),
         "Return picks and closes"
     );
-    browser.active()
+    slot(&browser)
 }
 
 #[gpui::test]
@@ -505,12 +515,12 @@ fn with_control_held_escape_cancels_and_return_or_the_arrows_act(cx: &mut TestAp
     open(&browser, cx);
     browser.keys(cx, "ctrl-right");
     browser.keys(cx, "ctrl-enter");
-    let moved = browser.active();
+    let moved = slot(&browser);
     let browser = browser_with_tabs(cx);
     open(&browser, cx);
     browser.keys(cx, "ctrl-tab");
     browser.keys(cx, "ctrl-enter");
-    assert_eq!(browser.active(), moved, "⌃→ moves the pick like ⌃Tab again");
+    assert_eq!(slot(&browser), moved, "⌃→ moves the pick like ⌃Tab again");
 }
 
 fn bar_field_focused(browser: &Browser, cx: &mut TestAppContext) -> bool {

@@ -433,9 +433,9 @@ impl AppCoordinator {
             self.note_pip_event(&event);
             self.note_reopened_page(&event);
             self.note_control_event_after_pages(&event, &mut commits);
-            self.note_plugin_page_commit(&event);
             self.settle_pending_link(&event);
             self.note_typed_redirect_event(&event);
+            self.note_resize_ack_event(&event);
             crate::pointer_hold::forget_ended(&event);
             if self.swallowed_by_internal_page(&event) {
                 continue;
@@ -489,6 +489,38 @@ impl AppCoordinator {
             return;
         };
         self.page_pressed_in(window);
+    }
+
+    pub(crate) fn ask_to_refocus_page(&self, tab: &TabId) {
+        let state = self.store.snapshot();
+        let Some(window) = state
+            .tab(tab.as_str())
+            .map(|listed| listed.window_id.clone())
+        else {
+            return;
+        };
+        if state
+            .window(window.as_str())
+            .is_none_or(|listed| listed.kind == WindowKind::LittleArdia)
+        {
+            return;
+        }
+        {
+            let mut bridge = self.bridge.lock();
+            if !bridge
+                .shown
+                .get(&window)
+                .is_some_and(|shown| shown.contains(tab))
+            {
+                return;
+            }
+            let asked = bridge.pages_to_refocus.entry(window).or_default();
+            if asked.contains(tab) {
+                return;
+            }
+            asked.push(tab.clone());
+        }
+        self.signal.emit(ardia_ui::host_data::HostTopics::PAGE);
     }
 
     pub(crate) fn page_pressed_in(&self, window: WindowId) {
@@ -564,10 +596,9 @@ impl AppCoordinator {
     }
 
     fn land_on_engine_new_tab(&self, tab: &TabId, info: &TabInfo) {
-        let other_page = self.shows_plugin_page(tab)
-            || self
-                .internal_page_of(tab)
-                .is_some_and(|page| page != ardia_ui::InternalPage::NewTab);
+        let other_page = self
+            .internal_page_of(tab)
+            .is_some_and(|page| page != ardia_ui::InternalPage::NewTab);
         if other_page {
             return;
         }
@@ -790,6 +821,7 @@ impl AppCoordinator {
                 if resync {
                     self.resync();
                 }
+                self.invalidate_resize_acks_after_overflow(resync);
                 self.hidden_reconcile();
                 self.post(|coordinator| {
                     crate::control_ops::devtools::reconcile(coordinator);
@@ -1104,8 +1136,7 @@ impl AppCoordinator {
                 url,
                 user_gesture,
             } => {
-                let app_page =
-                    ardia_ui::pages::is_internal(&url) || self.plugin_page_title(&url).is_some();
+                let app_page = ardia_ui::pages::is_internal(&url);
                 match (app_page, self.state_tab(engine_tab)) {
                     (true, Some(tab)) => {
                         if let Err(problem) =
@@ -1123,7 +1154,6 @@ impl AppCoordinator {
                         });
                         let trusted_source = tab.as_ref().is_some_and(|id| {
                             self.internal_page_of(id).is_none()
-                                && !self.shows_plugin_page(id)
                                 && self
                                     .engine_page(id)
                                     .is_some_and(|page| trusted_webui_source(&page.url))
@@ -1145,7 +1175,7 @@ impl AppCoordinator {
                 self.engine_download_changed(profile, *item);
             }
             EngineEvent::Download(DownloadEvent::Removed { id, .. }) => {
-                self.dispatch_quietly(Action::RemoveDownload { id });
+                self.engine_download_removed(id);
             }
             EngineEvent::OpenUrls { urls, sender } => {
                 if let Some(sender) = sender {
@@ -1309,6 +1339,9 @@ impl AppCoordinator {
             EngineEvent::PreferredSizeChanged { tab, size } => {
                 self.popup_resized(tab, size.width, size.height);
             }
+            EngineEvent::ResizeAcked { tab, latency_ms } => {
+                self.note_resize_ack(tab, latency_ms);
+            }
             EngineEvent::ExtensionSidePanel { tab, panel } => {
                 self.side_panel_requested(tab, &panel);
             }
@@ -1347,6 +1380,7 @@ impl AppCoordinator {
                 self.drop_app_link_asks_of_left_document(tab.as_ref(), Some(page));
                 if let Some(tab) = tab {
                     self.capture_document_committed(&tab);
+                    self.ask_to_refocus_page(&tab);
                 }
             }
             EngineEvent::PageScroll { .. } | EngineEvent::PageOverscroll { .. } => {
@@ -2397,7 +2431,6 @@ impl AppCoordinator {
             self.arrived_on_first_page(&state_tab, &info.url);
         }
         self.replay_unbound_commits(tab);
-        self.replay_unbound_plugin_commits(tab);
     }
 
     fn on_tab_will_close(&self, tab: EngineTabId) {
@@ -3120,8 +3153,7 @@ impl AppCoordinator {
             }
             let engine_new_tab = ardia_state::tabs::is_new_tab_address(&info.url);
             let left_new_tab = !engine_new_tab && self.bridge.lock().engine_new_tabs.remove(&tab);
-            let app_page = !left_new_tab
-                && (self.internal_page_of(&tab).is_some() || self.shows_plugin_page(&tab));
+            let app_page = !left_new_tab && self.internal_page_of(&tab).is_some();
             if engine_new_tab {
                 self.arrive_on_engine_new_tab(&tab, &info);
             } else if !app_page {

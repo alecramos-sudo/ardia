@@ -1,5 +1,6 @@
 import pathlib
 import re
+import tempfile
 import unittest
 
 from support import compile_and_run
@@ -247,6 +248,110 @@ class WaylandHostTests(unittest.TestCase):
         self.assertIn('browser != keep && hosted.parent == window_handle', release)
         self.assertIn('++hosted.focus_generation', release)
         self.assertIn('SetWaylandPageKeyboard(browser, false)', release)
+
+    def test_a_hosted_page_holds_the_full_screen_chromium_asks_for_until_it_leaves(self):
+        text = PATCH.read_text()
+        header = added_lines(text, 'ui/ozone/platform/wayland/host/wayland_hosted_window.h')
+        self.assertIn('void SetFullscreen(bool fullscreen, int64_t target_display_id) override;', header)
+        body = patched_function(text, 'ui/ozone/platform/wayland/host/wayland_hosted_window.cc',
+                                'void WaylandHostedWindow::SetFullscreen(')
+        self.assertNotIn('xdg_toplevel', body)
+        harness = '\n'.join([
+            '#include <cassert>',
+            '#include <cstdint>',
+            '#include <cstdio>',
+            '#include <utility>',
+            '#include <vector>',
+            'enum class PlatformWindowState { kNormal, kFullScreen };',
+            'struct PlatformWindowDelegate {',
+            '  struct State {',
+            '    PlatformWindowState window_state = PlatformWindowState::kNormal;',
+            '    int width = 800;',
+            '    int height = 600;',
+            '    bool operator==(const State& other) const {',
+            '      return window_state == other.window_state && width == other.width && height == other.height;',
+            '    }',
+            '  };',
+            '  const State* applied = nullptr;',
+            '  std::vector<std::pair<PlatformWindowState, PlatformWindowState>> transitions;',
+            '  void OnStateUpdate(const State& old_state, const State& latest_state) {',
+            '    assert(*applied == latest_state);',
+            '    if (old_state.window_state != latest_state.window_state) {',
+            '      transitions.emplace_back(old_state.window_state, latest_state.window_state);',
+            '    }',
+            '  }',
+            '};',
+            'class WaylandHostedWindow {',
+            ' public:',
+            '  WaylandHostedWindow() { delegate_.applied = &applied_state_; }',
+            '  void SetFullscreen(bool fullscreen, int64_t target_display_id);',
+            '  void SetBoundsInPixels(int width, int height) {',
+            '    PlatformWindowDelegate::State state = GetLatestRequestedState();',
+            '    state.width = width;',
+            '    state.height = height;',
+            '    RequestStateFromClient(state);',
+            '  }',
+            '  const PlatformWindowDelegate::State& applied_state() const { return applied_state_; }',
+            '  PlatformWindowDelegate::State GetLatestRequestedState() const {',
+            '    return in_flight_requests_.empty() ? applied_state_ : in_flight_requests_.back();',
+            '  }',
+            '  void RequestStateFromClient(PlatformWindowDelegate::State state) {',
+            '    in_flight_requests_.push_back(state);',
+            '    PlatformWindowDelegate::State old_state = applied_state_;',
+            '    applied_state_ = in_flight_requests_.back();',
+            '    delegate_.OnStateUpdate(old_state, applied_state_);',
+            '  }',
+            '  PlatformWindowDelegate* delegate() { return &delegate_; }',
+            ' private:',
+            '  PlatformWindowDelegate::State applied_state_;',
+            '  std::vector<PlatformWindowDelegate::State> in_flight_requests_;',
+            '  PlatformWindowDelegate delegate_;',
+            '};',
+            '#pragma GCC diagnostic push',
+            '#pragma GCC diagnostic ignored "-Wunused-parameter"',
+            body,
+            '#pragma GCC diagnostic pop',
+            'int main() {',
+            '  WaylandHostedWindow window;',
+            '  assert(window.applied_state().window_state == PlatformWindowState::kNormal);',
+            '  window.SetBoundsInPixels(900, 600);',
+            '  window.SetFullscreen(true, 0);',
+            '  assert(window.applied_state().window_state == PlatformWindowState::kFullScreen);',
+            '  assert(window.GetLatestRequestedState().window_state == PlatformWindowState::kFullScreen);',
+            '  assert(window.applied_state().width == 900);',
+            '  assert(window.delegate()->transitions.size() == 1);',
+            '  assert(window.delegate()->transitions[0].first == PlatformWindowState::kNormal);',
+            '  assert(window.delegate()->transitions[0].second == PlatformWindowState::kFullScreen);',
+            '  window.SetBoundsInPixels(1000, 600);',
+            '  assert(window.applied_state().window_state == PlatformWindowState::kFullScreen);',
+            '  assert(window.applied_state().width == 1000);',
+            '  assert(window.delegate()->transitions.size() == 1);',
+            '  window.SetFullscreen(true, 0);',
+            '  assert(window.applied_state().window_state == PlatformWindowState::kFullScreen);',
+            '  assert(window.delegate()->transitions.size() == 1);',
+            '  window.SetFullscreen(false, 0);',
+            '  assert(window.applied_state().window_state == PlatformWindowState::kNormal);',
+            '  assert(window.GetLatestRequestedState().window_state == PlatformWindowState::kNormal);',
+            '  assert(window.delegate()->transitions.size() == 2);',
+            '  assert(window.delegate()->transitions[1].first == PlatformWindowState::kFullScreen);',
+            '  assert(window.delegate()->transitions[1].second == PlatformWindowState::kNormal);',
+            '  window.SetBoundsInPixels(800, 600);',
+            '  assert(window.applied_state().window_state == PlatformWindowState::kNormal);',
+            '  assert(window.applied_state().width == 800);',
+            '  assert(window.delegate()->transitions.size() == 2);',
+            '  window.SetFullscreen(false, 0);',
+            '  assert(window.applied_state().window_state == PlatformWindowState::kNormal);',
+            '  assert(window.delegate()->transitions.size() == 2);',
+            '  std::puts("ok");',
+            '  return 0;',
+            '}',
+            '',
+        ])
+        with tempfile.TemporaryDirectory() as tmp:
+            source = pathlib.Path(tmp) / 'wayland_fullscreen_test.cc'
+            source.write_text(harness)
+            output = compile_and_run(self, 'wayland-fullscreen', [source])
+            self.assertEqual(output, 'ok\n')
 
 if __name__ == '__main__':
     unittest.main()

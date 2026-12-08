@@ -86,6 +86,8 @@ pub(crate) mod gesture_forwarding;
 mod gesture_present;
 pub(crate) mod hosted;
 pub(crate) mod key_appearance;
+pub(crate) mod layout_writes;
+use layout_writes::Writer;
 mod liquid_glass;
 pub(crate) mod native_views;
 mod snapshot;
@@ -889,18 +891,22 @@ impl MacWindowState {
                 }
 
                 if titlebar_container.frame() != titlebar_frame {
+                    layout_writes::record_in_window(Writer::TrafficLights, self.native_window());
                     titlebar_container.setFrame(titlebar_frame);
                     titlebar_container.updateTrackingAreas();
                 }
                 if buttons.close.frame().origin != close_origin {
+                    layout_writes::record_in_window(Writer::TrafficLights, self.native_window());
                     buttons.close.setFrameOrigin(close_origin);
                     buttons.close.updateTrackingAreas();
                 }
                 if buttons.minimize.frame().origin != minimize_origin {
+                    layout_writes::record_in_window(Writer::TrafficLights, self.native_window());
                     buttons.minimize.setFrameOrigin(minimize_origin);
                     buttons.minimize.updateTrackingAreas();
                 }
                 if buttons.zoom.frame().origin != zoom_origin {
+                    layout_writes::record_in_window(Writer::TrafficLights, self.native_window());
                     buttons.zoom.setFrameOrigin(zoom_origin);
                     buttons.zoom.updateTrackingAreas();
                 }
@@ -1008,18 +1014,22 @@ impl MacWindowState {
             };
 
             if buttons.close.frame() != frames.close {
+                layout_writes::record_in_window(Writer::TrafficLights, self.native_window());
                 buttons.close.setFrame(frames.close);
                 buttons.close.updateTrackingAreas();
             }
             if buttons.minimize.frame() != frames.minimize {
+                layout_writes::record_in_window(Writer::TrafficLights, self.native_window());
                 buttons.minimize.setFrame(frames.minimize);
                 buttons.minimize.updateTrackingAreas();
             }
             if buttons.zoom.frame() != frames.zoom {
+                layout_writes::record_in_window(Writer::TrafficLights, self.native_window());
                 buttons.zoom.setFrame(frames.zoom);
                 buttons.zoom.updateTrackingAreas();
             }
             if titlebar_container.frame() != frames.titlebar {
+                layout_writes::record_in_window(Writer::TrafficLights, self.native_window());
                 titlebar_container.setFrame(frames.titlebar);
                 titlebar_container.updateTrackingAreas();
             }
@@ -3213,7 +3223,8 @@ impl PlatformWindow for MacWindow {
     }
 
     fn start_window_move(&self) {
-        crate::fast::composition::start_window_move(&self.0);
+        let press = self.0.lock().last_left_mouse_down_event.clone();
+        crate::fast::composition::start_window_move(&self.0, press);
     }
 
     fn can_start_external_drag(&self) -> bool {

@@ -995,7 +995,7 @@ pub fn share_picker(
                 div()
                     .text_size(px(TypeSize::Small.points()))
                     .text_color(p.text_secondary)
-                    .child("To share a window or your entire screen, turn on Ardia in System Settings › Privacy & Security › Screen Recording, then quit and reopen Ardia."),
+                    .child(crate::i18n::t("To share a window or your entire screen, turn on Ardia in System Settings › Privacy & Security › Screen Recording, then quit and reopen Ardia.")),
             )
             .child(
                 div()
@@ -1035,7 +1035,7 @@ pub fn share_picker(
                         ardia_telemetry::counts::count("share_picker_screen_recording_asked");
                         host.screen_share_command(crate::host::ScreenShareCommand::RequestRecording)
                     })
-                    .child("Open System Settings"),
+                    .child(crate::i18n::t("Open System Settings")),
             )
             .into_any_element()
     } else if cards.is_empty() {

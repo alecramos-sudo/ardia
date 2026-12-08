@@ -3,11 +3,12 @@ use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 
 use super::folders::PinEntry;
+use super::folders::is_name;
 use super::legacy_install::{self, Adoption, LegacyInstall};
-use super::manifest::{MANIFEST_FILE, is_name};
 use super::official::{Pinned, PinnedHasher, discard, instance_value};
 use super::os_fs::{EntryKind, FileLock, is_real_folder, modified_secs, pointer, unique_tag};
 use super::records::approval_hash;
+use super::v3::manifest::MANIFEST_FILE;
 use crate::fs_modes::{NO_FOLLOW, NO_WAIT, OpenFlags, UnixMode, mode_of, set_file_mode, set_mode};
 
 pub const CURRENT: &str = "current";
@@ -23,6 +24,7 @@ const RESERVED: [&str; 3] = [LEASES, ".after-update", ".after-update-claim"];
 const CACHES: &str = "__pycache__";
 const STALE_SECONDS: u64 = 3600;
 const MANIFEST_LIMIT: u64 = 256 * 1024;
+pub use approved_files::FILES_CHANGED;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Program {
@@ -274,13 +276,6 @@ pub(crate) fn while_current<T>(
     let _held = plugin_lock(places, plugin)?;
     let store = places.plugin_store(plugin);
     (pointer::read(&store, CURRENT).as_deref() == Some(version)).then(|| run(&store.join(version)))
-}
-
-pub(crate) fn pinned_copy_of(
-    folder: &Path,
-    folder_id: &str,
-) -> Result<Option<std::sync::Arc<Pinned>>, String> {
-    official_pinned(folder, folder_id)
 }
 
 pub(crate) fn runnable(version_folder: &Path, relative: &str) -> bool {

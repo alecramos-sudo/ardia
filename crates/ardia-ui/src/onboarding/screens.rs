@@ -1586,10 +1586,7 @@ impl OnboardingWindowView {
             },
             QuestionId::Plugins => self
                 .plugins_step
-                .primary_title(
-                    &self.official_plugins(),
-                    self.plugin_consent_request().is_some(),
-                )
+                .primary_title(&self.official_plugins())
                 .to_owned(),
             QuestionId::Outro if self.flow.redo => "Done".to_owned(),
             QuestionId::Outro => "Get Started".to_owned(),

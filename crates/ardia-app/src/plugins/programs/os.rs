@@ -267,7 +267,7 @@ mod imp {
     }
 
     fn normalized(path: &Path) -> String {
-        crate::plugins::process::strip_verbatim_str(&path.to_string_lossy()).replace('\\', "/")
+        crate::plugins::os_fs::strip_verbatim_str(&path.to_string_lossy()).replace('\\', "/")
     }
 
     pub fn private_folder(path: &Path) -> bool {

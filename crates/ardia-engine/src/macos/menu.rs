@@ -435,6 +435,7 @@ pub fn dia_menu_bar(context: &MenuContext) -> MenuBar {
                 .item(),
             sep(),
             command("Save Page As…", "savePage").item(),
+            command("Install Page as App…", "installPageAsApp").item(),
             submenu(
                 "Share",
                 vec![command("Share…", "share").key("s", OPT | CMD).item(), sep()],

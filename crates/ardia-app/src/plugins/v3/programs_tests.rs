@@ -9,7 +9,7 @@ use super::env::{DevtoolsOp, Done, Guard, V3Env, Watcher};
 use super::manager::{Manager, ManagerConfig};
 use super::manifest::parse;
 use super::official::receipts_path;
-use super::programs::{LinkState, Linker, Request, SPOOFED_OFFICIAL, v3_places};
+use super::programs::{FILES_UNAPPROVED, LinkState, Linker, Request, SPOOFED_OFFICIAL, v3_places};
 use super::ui::{UiOp, UiSink};
 use crate::plugins::folders::{PinEntry, folder_id};
 use crate::plugins::official::tree_pinned;
@@ -248,6 +248,7 @@ fn reserved_names_official_and_claims_are_not_self_asserted() {
         manifest: parse(&text).unwrap(),
         official: false,
         approved_hash: parse(&text).unwrap().capability_hash(),
+        approved_files: None,
     });
     assert_eq!(state, Some(LinkState::Failed(SPOOFED_OFFICIAL.into())));
     assert!(std::fs::symlink_metadata(launcher(&bench.scratch, "ardia")).is_err());
@@ -383,6 +384,7 @@ fn after_update_runs_once_per_version_and_only_for_official_copies() {
             manifest: parse(text).unwrap(),
             official,
             approved_hash: parse(text).unwrap().capability_hash(),
+            approved_files: super::programs::files_now(&dir).ok(),
         })
     };
     let first = marking_plugin(&dir, "1.0.0", &marks);
@@ -443,6 +445,7 @@ fn an_official_plugin_takes_over_its_v2_launcher_without_a_gap() {
         manifest: parse(&text).unwrap(),
         official,
         approved_hash: parse(&text).unwrap().capability_hash(),
+        approved_files: None,
     };
     let refused = bench.manager.programs().link(request(false));
     assert_eq!(refused, Some(LinkState::Failed(SPOOFED_OFFICIAL.into())));
@@ -534,6 +537,7 @@ fn relink_rechecks_the_current_catalog_before_trusting_an_official_copy() {
         manifest: parse(&text).unwrap(),
         official: true,
         approved_hash: parse(&text).unwrap().capability_hash(),
+        approved_files: None,
     };
     let linked = bench.manager.programs().link(request);
     assert!(matches!(linked, Some(LinkState::Linked { .. })));
@@ -558,4 +562,103 @@ fn a_41_char_manifest_v3_id_links_its_programs() {
     assert!(std::fs::symlink_metadata(&entry).is_ok());
     bench.manager.disable(&id);
     assert!(std::fs::symlink_metadata(&entry).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn an_edited_program_stays_off_path_until_its_files_are_approved_again() {
+    let bench = bench();
+    let dir = bench.data.join("Plugins").join("tool");
+    write_plugin(
+        &dir,
+        &programs_manifest("tool", "1.0.0", &tool("tool"), ""),
+        &["tool"],
+    );
+    enable(&bench.manager, "tool");
+    let entry = launcher(&bench.scratch, "tool");
+    assert!(
+        std::fs::symlink_metadata(&entry).is_ok(),
+        "approved and linked"
+    );
+    write_script(&dir.join("bin").join(program_file("tool")), "edited");
+    let refused = bench.manager.programs().relink("tool").unwrap();
+    assert_eq!(refused, LinkState::Failed(FILES_UNAPPROVED.into()));
+    assert!(
+        std::fs::symlink_metadata(&entry).is_err(),
+        "an edit takes its programs off PATH"
+    );
+    assert!(bench.manager.disable("tool"));
+    bench
+        .manager
+        .set_toggle("tool", AccessToggle::Enabled, false, "");
+    assert!(
+        !bench.manager.turn_on_approved("tool"),
+        "turning it back on from Settings doesn't approve changed files"
+    );
+    bench.manager.enable("tool").unwrap_or(());
+    assert!(std::fs::symlink_metadata(&entry).is_err());
+    enable(&bench.manager, "tool");
+    assert!(
+        std::fs::symlink_metadata(&entry).is_ok(),
+        "approving it again pins the files as they are now"
+    );
+    let staged = std::fs::read_to_string(std::fs::canonicalize(&entry).unwrap()).unwrap();
+    assert!(staged.contains("edited"));
+}
+
+#[cfg(unix)]
+#[test]
+fn an_approval_without_a_files_digest_never_links_a_third_party_program() {
+    let bench = bench();
+    let dir = bench.config.join("plugins").join("kit");
+    let text = programs_manifest("kit", "1.0.0", &tool("kit"), "");
+    write_plugin(&dir, &text, &["kit"]);
+    let request = |files: Option<String>| Request {
+        id: "kit".into(),
+        dir: dir.clone(),
+        manifest: parse(&text).unwrap(),
+        official: false,
+        approved_hash: parse(&text).unwrap().capability_hash(),
+        approved_files: files,
+    };
+    for files in [None, Some("a".repeat(63)), Some("A".repeat(64))] {
+        let state = bench.manager.programs().link(request(files.clone()));
+        assert_eq!(
+            state,
+            Some(LinkState::Failed(FILES_UNAPPROVED.into())),
+            "{files:?}"
+        );
+        assert!(std::fs::symlink_metadata(launcher(&bench.scratch, "kit")).is_err());
+    }
+    let other = "b".repeat(64);
+    let stale = bench.manager.programs().link(request(Some(other)));
+    assert_eq!(stale, Some(LinkState::Failed(FILES_UNAPPROVED.into())));
+    let now = super::programs::files_now(&dir).ok();
+    let linked = bench.manager.programs().link(request(now));
+    assert!(matches!(linked, Some(LinkState::Linked { .. })));
+    assert!(std::fs::symlink_metadata(launcher(&bench.scratch, "kit")).is_ok());
+}
+
+#[cfg(unix)]
+#[test]
+fn the_access_card_says_a_third_party_plugins_files_are_pinned() {
+    let bench = bench();
+    let dir = bench.data.join("Plugins").join("tool");
+    write_plugin(
+        &dir,
+        &programs_manifest("tool", "1.0.0", &tool("tool"), ""),
+        &["tool"],
+    );
+    bench.manager.discover();
+    let card = bench
+        .manager
+        .disclosures()
+        .into_iter()
+        .find(|card| card.id == "tool")
+        .unwrap();
+    assert!(
+        card.items
+            .iter()
+            .any(|item| item.detail == super::programs::FILES_PINNED)
+    );
 }

@@ -846,6 +846,20 @@
   "synced": false
  },
  {
+  "key": "language",
+  "schema": {
+   "type": "string",
+   "enum": [
+    "system",
+    "en",
+    "zh-Hans"
+   ]
+  },
+  "default": "system",
+  "writable": true,
+  "synced": false
+ },
+ {
   "key": "sidebarTextSize",
   "schema": {
    "type": "string",

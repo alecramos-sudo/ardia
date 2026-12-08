@@ -959,6 +959,94 @@ mod mac {
         }
     }
 
+    fn settings_shot(language: &str, pane: ardia_ui::settings::rows::Pane) -> Shot {
+        let platform = gpui_platform::current_platform(true);
+        let mut cx = HeadlessAppContext::with_platform(
+            platform.text_system(),
+            Arc::new(()),
+            gpui_platform::current_headless_renderer,
+        );
+        cx.update(bind_global_keybindings);
+        let host = MockUiHost::fresh();
+        host.open_window(WindowKind::Main, Some("https://example.com/docs/start"))
+            .expect("a window");
+        host.dispatch(Action::UpdateSettings {
+            patch: SettingsPatch::new()
+                .set("appearance", "light")
+                .set("language", language),
+            from_sync: false,
+        });
+        let shared: Arc<dyn UiHost> = host.clone();
+        let handle = cx
+            .update(|cx| {
+                ardia_ui::settings::request_pane(pane, cx);
+                ardia_ui::open_settings_window(shared, cx)
+            })
+            .expect("settings open");
+        let mut shot = Shot {
+            cx,
+            host,
+            window: WindowId::new("settings"),
+            handle,
+        };
+        shot.settle();
+        shot
+    }
+
+    fn shoot_settings_in_each_language() {
+        use ardia_ui::settings::rows::Pane;
+        for (language, query) in [("en", "downloads"), ("zh-Hans", "下载")] {
+            for (pane, name) in [(Pane::General, "general"), (Pane::Tabs, "tabs")] {
+                let mut shot = settings_shot(language, pane);
+                shot.save(&format!("settings-{name}-{language}"), 0, 2000);
+            }
+            let mut shot = settings_shot(language, Pane::General);
+            shot.cx
+                .update_window(shot.handle, |root, _, cx| {
+                    let view = root
+                        .downcast::<ardia_ui::settings::SettingsWindowView>()
+                        .expect("the settings view");
+                    view.update(cx, |view, cx| view.search_for(query, cx));
+                })
+                .expect("the window is open");
+            shot.settle();
+            shot.save(&format!("settings-search-{language}"), 0, 2000);
+        }
+        ardia_ui::i18n::set(ardia_ui::i18n::Locale::English);
+    }
+
+    fn shoot_the_browser_window_in_each_language() {
+        for language in ["en", "zh-Hans"] {
+            let mut shot = Shot::open(|host, window| {
+                host.dispatch(Action::UpdateSettings {
+                    patch: SettingsPatch::new()
+                        .set("appearance", "light")
+                        .set("language", language),
+                    from_sync: false,
+                });
+                for url in ["https://example.com/news", "https://example.org/mail"] {
+                    host.store()
+                        .dispatch(Action::NewTab {
+                            window: window.clone(),
+                            tab: NewTab {
+                                url: Some(url.to_owned()),
+                                ..NewTab::default()
+                            },
+                        })
+                        .expect("a new tab");
+                }
+                host.store()
+                    .dispatch(Action::NewTab {
+                        window: window.clone(),
+                        tab: NewTab::default(),
+                    })
+                    .expect("a blank tab");
+            });
+            shot.save(&format!("browser-{language}"), 0, 2000);
+        }
+        ardia_ui::i18n::set(ardia_ui::i18n::Locale::English);
+    }
+
     fn shoot_sleeping_and_live_tabs_side_by_side() {
         let titles = [
             "Inbox (live)",
@@ -1461,12 +1549,74 @@ mod mac {
         }
     }
 
+    fn grainy_space(host: &MockUiHost, dark: bool) {
+        let mode = if dark { "dark" } else { "light" };
+        host.dispatch(Action::UpdateSettings {
+            patch: SettingsPatch::new()
+                .set("appearance", mode)
+                .set("spacesFollowAppearance", false),
+            from_sync: false,
+        });
+        let theme: Arc<ardia_theme::ProfileTheme> = Arc::new(
+            serde_json::from_value(serde_json::json!({
+                "angle": 135, "grain": 1, "intensity": 1, "mode": mode, "texture": "grain", "translucency": 0,
+                "stops": [
+                    {"color": {"a": 1, "r": 0.48, "g": 0.25, "b": 0.86}, "x": 0.2, "y": 0.2},
+                    {"color": {"a": 1, "r": 0.96, "g": 0.55, "b": 0.24}, "x": 0.8, "y": 0.8}
+                ]
+            }))
+            .expect("a profile theme"),
+        );
+        let profiles: Vec<_> = host.store().snapshot().profile_order.to_vec();
+        for profile in profiles {
+            host.dispatch(Action::UpdateProfile {
+                profile,
+                patch: ardia_state::ProfilePatch {
+                    theme: Some(Some(Arc::clone(&theme))),
+                    ..Default::default()
+                },
+            });
+        }
+    }
+
+    fn shoot_the_sidebar_grain_without_native_materials() {
+        for dark in [false, true] {
+            let mode = if dark { "dark" } else { "light" };
+            let mut shot = Shot::open(|host, window| {
+                grainy_space(host, dark);
+                titled_tabs(host, window, 5);
+            });
+            shot.film_frame(&format!("docked-sidebar-grain-{mode}"), 0, 360, 460);
+            let window = shot.window.clone();
+            shot.act(Action::ToggleSidebar { window });
+            shot.pointer(Point {
+                x: Pixels::from(300.0),
+                y: Pixels::from(300.0),
+            });
+            shot.pointer(Point {
+                x: Pixels::from(1.0),
+                y: Pixels::from(300.0),
+            });
+            shot.settle();
+            shot.film_frame(&format!("peek-sidebar-grain-{mode}"), 0, 360, 460);
+        }
+    }
+
     pub fn main() {
         if std::env::var_os("ARDIA_SHOTS").is_none() {
             eprintln!("shots: set ARDIA_SHOTS=<dir> and ARDIA_SHOT_LABEL=<label> to render them");
             return;
         }
         let films: &[(&str, fn())] = &[
+            ("settings-languages", shoot_settings_in_each_language),
+            (
+                "browser-languages",
+                shoot_the_browser_window_in_each_language,
+            ),
+            (
+                "sidebar-grain",
+                shoot_the_sidebar_grain_without_native_materials,
+            ),
             ("plugin-chrome", shoot_plugin_chrome_slots_and_docks),
             (
                 "site-auto-pip",

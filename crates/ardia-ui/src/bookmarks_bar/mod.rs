@@ -10,7 +10,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::primitives::a11y::Accessible;
+use crate::primitives::a11y::{Accessible, Role};
 use crate::scale::px;
 use ardia_state::bookmarks::{BookmarkNode, BookmarkTree};
 use ardia_state::settings::{BookmarksBar as BarMode, SettingsPatch};
@@ -29,7 +29,7 @@ use crate::look::Palette;
 use crate::msg::{Emit, Msg};
 use crate::pages::bookmarks::edits;
 use crate::pages::bookmarks::open::{self, OpenAll, OpenMode};
-use crate::primitives::controls::tooltip;
+use crate::primitives::controls::tooltip_raw;
 use crate::primitives::favicon::{Favicon, favicon_of, render_favicon, resolve_favicon};
 use crate::window::chrome::{Chrome, TabDrag};
 use crate::window::layout::{ChromeLayout, Rect};
@@ -1020,7 +1020,11 @@ impl RenderOnce for BarView {
         let spot = ui.spot.clone();
         let dragging = ui.dragging.clone();
         let other_width = if has_other {
-            1.0 + 12.0 + fit::chip_width(Some(text_width("Other Bookmarks", window)), fit::ICON_BOX)
+            1.0 + 12.0
+                + fit::chip_width(
+                    Some(text_width(crate::i18n::t("Other Bookmarks"), window)),
+                    fit::ICON_BOX,
+                )
         } else {
             0.0
         };
@@ -1219,6 +1223,7 @@ impl RenderOnce for BarView {
                     false,
                     &p,
                     Some("More bookmarks".into()),
+                    false,
                     move |_, _, cx| {
                         let Some(anchor) = opener.ui.read(cx).rect("overflow") else {
                             return;
@@ -1268,6 +1273,7 @@ impl RenderOnce for BarView {
                             ring,
                             &p,
                             None,
+                            false,
                             move |_, _, cx| {
                                 let Some(anchor) = opener.ui.read(cx).rect("other") else {
                                     return;
@@ -1376,13 +1382,25 @@ fn chip(
     ring: bool,
     p: &Palette,
     tip: Option<SharedString>,
+    verbatim: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> gpui::Stateful<gpui::Div> {
     let p = *p;
+    let title = if verbatim {
+        title
+    } else {
+        title.map(crate::i18n::shared)
+    };
+    let tip = if verbatim {
+        tip
+    } else {
+        tip.map(crate::i18n::shared)
+    };
     let titled = title.is_some();
+    let label = title.clone().or_else(|| tip.clone()).unwrap_or_default();
     let base = div()
         .id(id)
-        .a11y_button(title.clone().or_else(|| tip.clone()).unwrap_or_default())
+        .a11y_raw(Role::Button, label)
         .h(px(fit::ITEM))
         .flex_none()
         .max_w(px(fit::ITEM_MAX_WIDTH))
@@ -1427,7 +1445,7 @@ fn chip(
                     .child(title),
             )
         })
-        .when_some(tip, |this, tip| this.tooltip(tooltip(tip, &p)))
+        .when_some(tip, |this, tip| this.tooltip(tooltip_raw(tip, &p)))
         .on_click(on_click)
 }
 
@@ -1528,6 +1546,7 @@ fn bar_item(
                     ring,
                     &p,
                     Some(tip),
+                    true,
                     move |event, _, cx| {
                         if folder {
                             let Some(anchor) = clicker.ui.read(cx).rect(&format!("bar:{id}"))
@@ -1598,6 +1617,7 @@ fn import_button(ctx: &BarCtx, ink: ToolbarInk, window_handle: AnyWindowHandle) 
             false,
             &ctx.p,
             Some("Add bookmarks from another browser".into()),
+            false,
             move |_, _, _| host.open_utility_window(UtilityWindowKind::Import),
         ))
         .into_any_element()

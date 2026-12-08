@@ -1248,12 +1248,18 @@ impl WaylandWindowStatePtr {
         self.schedule_frame();
     }
 
-    fn update_ime_enabled(&self) {
+    pub(crate) fn update_ime_enabled(&self) {
         let mut state = self.state.borrow_mut();
-        if !state.active {
+        let active = state.active;
+        let client = state.client.clone();
+        if !crate::linux::should_sync_ime_for_window(
+            active,
+            self.native_keyboard(),
+            client.ime_waiting_for_host_release(),
+            client.text_input_entered(),
+        ) {
             return;
         }
-        let client = state.client.clone();
         let ime_enabled = if let Some(mut input_handler) = state.input_handler.take() {
             drop(state);
             let accepts_text_input = input_handler.query_accepts_text_input();
@@ -1831,6 +1837,9 @@ impl WaylandWindowStatePtr {
         }
         if let Some(adapter) = self.state.borrow_mut().accesskit_adapter.as_mut() {
             adapter.update_window_focus_state(focus);
+        }
+        if focus {
+            self.update_ime_enabled();
         }
     }
 

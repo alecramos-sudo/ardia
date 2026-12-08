@@ -5,8 +5,8 @@ use serde_json::Value;
 
 use super::github::parse_time;
 use super::{
-    LiveError, LiveErrorKind, LiveFilters, LiveItem, LiveSourceId, Mergeable, PullRequestInfo,
-    PullRequestLabel, PullRequestSection, ReviewState,
+    GithubSessionStatus, LiveError, LiveErrorKind, LiveFilters, LiveItem, LiveSourceId, Mergeable,
+    PullRequestInfo, PullRequestLabel, PullRequestSection, ReviewState,
 };
 
 pub const PULLS_PAGE_URL: &str = "https://github.com/pulls/authored";
@@ -237,6 +237,20 @@ pub fn parse_pulls_page(value: &Value) -> Result<PullsPage, LiveError> {
         ));
     }
     Ok(page)
+}
+
+pub fn session_status(raw: &Value) -> Option<GithubSessionStatus> {
+    let Ok(page) = serde_json::from_value::<PullsPage>(raw.clone()) else {
+        return None;
+    };
+    if page.signed_out {
+        return Some(GithubSessionStatus::SignedOut);
+    }
+    page.login
+        .as_deref()
+        .map(|login| GithubSessionStatus::SignedIn {
+            login: login.to_owned(),
+        })
 }
 
 fn safe_github_url(url: &str) -> bool {

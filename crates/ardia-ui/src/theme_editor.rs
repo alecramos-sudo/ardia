@@ -680,7 +680,7 @@ impl ThemeEditor {
                                 .text_color(p.accent)
                                 .hover(|s| s.underline())
                                 .on_click(move |_, window, cx| reset(window, cx))
-                                .child("Reset"),
+                                .child(crate::i18n::t("Reset")),
                         )
                     })
                     .child(stepper(

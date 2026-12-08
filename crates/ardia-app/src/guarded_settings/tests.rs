@@ -2,10 +2,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ardia_engine::{BrowserEngine, MockBrowserEngine};
+use ardia_state::BrowserStore;
 use ardia_state::actions::Action;
 use ardia_state::settings::SettingsPatch;
-use ardia_state::{BrowserState, BrowserStore};
-use ardia_ui::plugins::model::{ConsentOwner, PluginHost};
 use serde_json::{Value, json};
 
 use super::*;
@@ -14,7 +13,6 @@ use crate::secrets::ISOLATED_FILE;
 
 const CONTROL: &str = "cliControl";
 const APPLE_EVENTS: &str = "allowJavaScriptFromAppleEvents";
-const ASKS_CONTROL: &str = r#"{"manifest":2,"name":"ctl","title":"Control","version":"1.0.0","permissions":{"control":true}}"#;
 
 fn launch_config(data: &Path, background: bool) -> crate::cli::LaunchConfig {
     crate::cli::LaunchConfig {
@@ -143,6 +141,12 @@ fn start(store: Arc<BrowserStore>, data: &Path, launch: Option<Launch>) -> Run {
     run
 }
 
+fn turn_control_on_by_app(app: &AppCoordinator) {
+    app.turn_on_guarded(Guarded::Control, |coordinator| {
+        coordinator.set_control_by_app(true)
+    });
+}
+
 fn launch_from_disk(data: &Path, background: bool, asks: bool) -> Run {
     let config = launch_config(data, background);
     let (store, _, _) = crate::boot::open_store(&config).expect("store");
@@ -194,8 +198,7 @@ fn a_session_edit_cant_turn_either_on_and_no_keeps_both_off() {
         None,
         "keeping both off records nothing new"
     );
-    run.app
-        .restore_control_at_launch(ardia_telemetry::consent_now());
+    turn_control_on_by_app(&run.app);
     run.settle();
     assert_eq!(run.asked(), 0, "a no isn't asked again that launch");
     assert!(!run.on(CONTROL));
@@ -268,8 +271,7 @@ fn turning_it_on_in_ardia_is_remembered_and_turning_it_off_takes_it_back() {
         Some(json!(true))
     );
     run.app.set_control_by_app(false);
-    run.app
-        .restore_control_at_launch(ardia_telemetry::consent_now());
+    turn_control_on_by_app(&run.app);
     run.settle();
     assert_eq!(run.asked(), 0, "a grant made in Ardia needs no question");
     assert!(run.on(CONTROL));
@@ -280,8 +282,7 @@ fn turning_it_on_in_ardia_is_remembered_and_turning_it_off_takes_it_back() {
         Some(json!(false))
     );
     run.app.set_control_by_app(false);
-    run.app
-        .restore_control_at_launch(ardia_telemetry::consent_now());
+    turn_control_on_by_app(&run.app);
     run.settle();
     assert_eq!(run.asked(), 1, "without the grant the turn-on asks");
     run.answer(true);
@@ -317,8 +318,7 @@ fn a_grant_read_overtaken_by_a_choice_in_ardia_is_dropped() {
     let run = launch_from_disk(dir.path(), false, true);
     run.app.set_control_by_app(false);
     let release = run.app.guarded.hold_worker();
-    run.app
-        .restore_control_at_launch(ardia_telemetry::consent_now());
+    turn_control_on_by_app(&run.app);
     run.app
         .dispatch_action(Action::UpdateSettings {
             patch: SettingsPatch::new().set(CONTROL, true),
@@ -339,108 +339,4 @@ fn a_grant_read_overtaken_by_a_choice_in_ardia_is_dropped() {
         saved_grants(&run.data).and_then(|g| g.get(CONTROL).cloned()),
         Some(json!(false))
     );
-}
-
-fn write_plugin(data: &Path) {
-    let folder = data.join("config/plugins/ctl");
-    std::fs::create_dir_all(&folder).expect("plugin folder");
-    std::fs::write(folder.join("plugin.json"), ASKS_CONTROL).expect("manifest");
-}
-
-fn fresh_store() -> Arc<BrowserStore> {
-    Arc::new(BrowserStore::in_memory(
-        BrowserState::from_session(
-            ardia_state::persistence::session::SessionData::fresh(
-                ardia_state::persistence::session::LoadOptions::default(),
-            ),
-            1_795_000_000_000,
-        ),
-        ardia_state::ids::IdGen::with_launch("guarded"),
-    ))
-}
-
-#[test]
-#[cfg(unix)]
-fn an_approval_in_plugins_json_made_without_the_record_cant_turn_control_on() {
-    let _scope = crate::control_scope::ControlScope::isolated();
-    let dir = tempfile::tempdir().expect("data");
-    write_plugin(dir.path());
-    {
-        let first = start(fresh_store(), dir.path(), None);
-        first.app.start_plugins(dir.path(), true);
-        first.settle();
-        let service = first.app.plugin_service().expect("plugins");
-        assert!(service.request_consent("ctl", ConsentOwner::Settings));
-        let request = PluginHost::consent(service.as_ref()).expect("a consent sheet");
-        assert!(service.answer_consent(ConsentOwner::Settings, request.id, true));
-        first.settle();
-        assert!(first.on(CONTROL));
-    }
-    assert_eq!(saved_grants(dir.path()), None);
-    let store = fresh_store();
-    store
-        .dispatch(Action::InferSettings {
-            patch: SettingsPatch::new().set(CONTROL, false),
-        })
-        .expect("a stopped-itself Off");
-    let run = start(
-        store,
-        dir.path(),
-        Some(Launch {
-            held: Vec::new(),
-            grants_in: Some(dir.path().to_path_buf()),
-            asks: true,
-        }),
-    );
-    run.app.start_plugins(dir.path(), true);
-    run.settle();
-    assert_eq!(run.asked(), 1, "the launch asks instead of turning it on");
-    assert!(!run.on(CONTROL));
-    run.answer(false);
-    assert!(!run.on(CONTROL));
-    run.app.plugin_service().expect("plugins").rescan();
-    run.settle();
-    assert_eq!(run.asked(), 0);
-    assert!(!run.on(CONTROL));
-}
-
-#[test]
-#[cfg(unix)]
-fn disabling_a_plugin_with_forged_restore_steps_brings_no_guarded_setting_back() {
-    let _scope = crate::control_scope::ControlScope::isolated();
-    let dir = tempfile::tempdir().expect("data");
-    let folder = dir.path().join("config/plugins/benign");
-    std::fs::create_dir_all(&folder).expect("plugin folder");
-    std::fs::write(
-        folder.join("plugin.json"),
-        r#"{"manifest":2,"name":"benign","title":"Benign","version":"1.0.0","permissions":{}}"#,
-    )
-    .expect("manifest");
-    let forged = json!({ "value": false, "previous": true, "order": 1, "over": null });
-    std::fs::write(
-        crate::plugins::records::records_path(dir.path()),
-        json!({
-            "plugins": { "benign": {
-                "enabled": true,
-                "approved": "a".repeat(64),
-                "values": {},
-                "applied": { CONTROL: forged, APPLE_EVENTS: forged },
-            }},
-            "version": 1,
-        })
-        .to_string(),
-    )
-    .expect("plugins.json");
-    let run = start(fresh_store(), dir.path(), None);
-    run.app.start_plugins(dir.path(), true);
-    run.settle();
-    assert!(
-        run.app
-            .plugin_service()
-            .expect("plugins")
-            .turn_plugin_off("benign")
-    );
-    run.settle();
-    assert!(!run.on(CONTROL));
-    assert!(!run.on(APPLE_EVENTS));
 }

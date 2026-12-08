@@ -14,6 +14,7 @@ use super::super::grants;
 use super::super::host::{self, PluginCtx, ThemeInfo};
 use super::super::manifest::{MANIFEST_FILE, valid_id};
 use super::super::pillars::Pillars;
+use super::super::programs;
 use super::super::ui::{DockMount, ShortcutBind, SlotMount, UiOp, ViewMount};
 use super::{
     Manager, PushedPalette, Running, SHUTDOWN_BUDGET, STALE_REVIEW, STOP_TIMEOUT, WorkGuard,
@@ -31,6 +32,11 @@ impl Manager {
         on: bool,
         reviewed: Option<&str>,
     ) -> Result<bool, String> {
+        let files = if toggle == AccessToggle::Enabled && on {
+            self.files_to_approve(id)?
+        } else {
+            None
+        };
         let mut book = self.book.lock();
         let manifest = self.manifest(id);
         if on && let Some(reviewed) = reviewed {
@@ -46,7 +52,7 @@ impl Manager {
             }
         }
         let changed = match manifest {
-            Some(manifest) => book.set(&manifest, toggle, on),
+            Some(manifest) => book.set(&manifest, toggle, on, files.as_deref()),
             None if toggle == AccessToggle::Enabled && !on => book.turn_off(id),
             None => Ok(false),
         };
@@ -150,8 +156,9 @@ impl Manager {
     pub fn install_from(self: &Arc<Self>, source: &Path) -> Result<String, String> {
         let text = discovery::read_manifest_text(source)
             .ok_or_else(|| format!("{} has no readable {MANIFEST_FILE}", source.display()))?;
-        let manifest =
+        let mut manifest =
             super::super::manifest::parse(&text).map_err(|problems| problems.join("; "))?;
+        super::super::extension_access::load(source, &mut manifest)?;
         let target = self.roots()[0].0.join(&manifest.id);
         let _serial = self.lifecycle.lock();
         self.stop_locked(&manifest.id, false);
@@ -308,6 +315,7 @@ impl Manager {
     }
 
     pub fn disclosures(&self) -> Vec<AccessDisclosure> {
+        let receipts = super::super::official::read_receipts(&self.config.data_dir);
         let book = self.book.lock();
         self.plugins
             .lock()
@@ -319,7 +327,13 @@ impl Manager {
                         title: manifest.name.clone(),
                         version: manifest.version.clone(),
                         description: manifest.description.clone(),
-                        items: grants::access_items(manifest),
+                        items: grants::access_items(
+                            manifest,
+                            programs::pins_files(
+                                manifest,
+                                manifest.official || receipts.contains_key(&manifest.id),
+                            ),
+                        ),
                         toggles: grants::toggles(manifest, book.get(&manifest.id)),
                         running: entry.running.is_some(),
                         needs_review: (entry.announced && book.get(&manifest.id).is_none())

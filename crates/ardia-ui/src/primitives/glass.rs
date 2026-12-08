@@ -1,6 +1,10 @@
 use ardia_state::settings::Settings;
 use ardia_theme::{RgbaColor, Theme};
-use gpui::{Div, LiquidGlassStyle, ParentElement, Rgba, Styled, div, liquid_glass, prelude::*};
+use gpui::{
+    App, Bounds, Corners, Div, Element, ElementId, GlobalElementId, InspectorElementId, LayoutId,
+    LiquidGlassStyle, PaintLiquidGlass, ParentElement, Pixels, Position, Rgba, SharedString, Style,
+    Styled, Window, div, liquid_glass, prelude::*,
+};
 
 use crate::look::Look;
 use crate::primitives::glass_glow::gradient_rim;
@@ -165,25 +169,106 @@ pub fn grouped_control_glass(look: &Look, radius: f32, state: GlassState, group:
     control_glass_in(look, radius, state, Some(group))
 }
 
+struct ControlGlassLayer {
+    radius: Pixels,
+    tint: Rgba,
+    painted_fill: Rgba,
+    dark: bool,
+    group: Option<u64>,
+}
+
+impl Element for ControlGlassLayer {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        Some(ElementId::Name(SharedString::new_static(CONTROL_GLASS_ID)))
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let mut style = Style {
+            position: Position::Absolute,
+            ..Default::default()
+        };
+        style.inset.top = gpui::Length::Definite(gpui::DefiniteLength::Absolute(
+            gpui::AbsoluteLength::Pixels(gpui::px(0.)),
+        ));
+        style.inset.right = style.inset.top;
+        style.inset.bottom = style.inset.top;
+        style.inset.left = style.inset.top;
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> Self::PrepaintState {
+    }
+
+    fn paint(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        _cx: &mut App,
+    ) {
+        if window.composites_liquid_glass() {
+            let corner_radii = Corners::all(self.radius).clamp_radii_for_quad_size(bounds.size);
+            window.paint_liquid_glass(PaintLiquidGlass {
+                id: crate::primitives::glass_states::glass_id(id),
+                bounds,
+                corner_radius: corner_radii.top_left,
+                tint: Some(self.tint),
+                style: LiquidGlassStyle::Clear,
+                group_id: self.group,
+                alpha: CONTROL_GLASS_STRENGTH,
+                triangle: None,
+            });
+        } else {
+            crate::primitives::glass_states::paint_surface_glass(
+                bounds,
+                self.radius,
+                self.painted_fill,
+                self.dark,
+                window,
+            );
+        }
+    }
+}
+
 fn control_glass_in(look: &Look, radius: f32, state: GlassState, group: Option<u64>) -> Div {
     let tint = GlassLook::of_look(look).tint;
-    let glass = liquid_glass()
-        .id(CONTROL_GLASS_ID)
-        .absolute()
-        .inset_0()
-        .corner_radius(px(radius))
-        .style(LiquidGlassStyle::Clear)
-        .alpha(CONTROL_GLASS_STRENGTH)
-        .tint(glass_rgba(control_glass_tint(&look.theme, state, tint)));
+    let color = control_glass_tint(&look.theme, state, tint);
     div()
         .absolute()
         .inset_0()
         .rounded(px(radius))
         .shadow(glass_shadow(GlassShadowSize::Control))
         .shadow_outside_only()
-        .child(match group {
-            Some(group) => glass.group_id(group),
-            None => glass,
+        .child(ControlGlassLayer {
+            radius: px(radius),
+            tint: glass_rgba(color),
+            painted_fill: glass_rgba(color.with_alpha(color.a * CONTROL_GLASS_STRENGTH)),
+            dark: look.dark,
+            group,
         })
 }
 
@@ -506,7 +591,10 @@ mod tests {
         let state = BrowserState::from_session(SessionData::fresh(LoadOptions::default()), 0);
         let look = Look::new(&state, "missing", gpui::WindowAppearance::Dark);
         assert!(look.glass);
-        let window = cx.add_window(|_, _| GlassRow { look, lead: true });
+        let window = cx.add_window(|_, _| GlassRow {
+            look: look.clone(),
+            lead: true,
+        });
         cx.run_until_parked();
         window
             .update(cx, |row, _, cx| {
@@ -547,5 +635,71 @@ mod tests {
     fn glass_ids_and_the_pinned_group_are_distinct() {
         assert_ne!(CONTROL_GLASS_ID, PANEL_GLASS_ID);
         assert_ne!(PINNED_GRID_GLASS_GROUP, 0);
+    }
+
+    #[gpui::test]
+    fn control_glass_uses_native_when_composited_and_calibrated_surface_otherwise(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::tests::support::MacGlass;
+        use ardia_state::BrowserState;
+        use ardia_state::persistence::session::{LoadOptions, SessionData};
+        let state = BrowserState::from_session(SessionData::fresh(LoadOptions::default()), 0);
+        let look = Look::new(&state, "missing", gpui::WindowAppearance::Dark);
+        let window = cx.add_window(|_, _| GlassRow {
+            look: look.clone(),
+            lead: true,
+        });
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+
+        let tint = GlassLook::of_look(&look).tint;
+        visual.composite_mac_glass(false);
+        visual.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+            let scene = window.rendered_scene();
+            assert!(scene.liquid_glass_regions.is_empty());
+            let knocked_out = scene
+                .shadows
+                .iter()
+                .filter(|shadow| shadow.knocked_out_box().is_some())
+                .count();
+            assert_eq!(knocked_out, 8);
+            assert!(scene.paths.len() >= 7);
+            let has_solid = |expected: RgbaColor| {
+                let target = gpui::Hsla::from(glass_rgba(expected));
+                scene.quads.iter().any(|quad| {
+                    quad.background.as_solid().is_some_and(|color| {
+                        close(color.h, target.h)
+                            && close(color.s, target.s)
+                            && close(color.l, target.l)
+                            && close(color.a, target.a)
+                    })
+                })
+            };
+            for state in [GlassState::Rest, GlassState::Active] {
+                let calibrated = painted_control_glass_fill(&look.theme, state, tint);
+                let unscaled = control_glass_tint(&look.theme, state, tint);
+                assert!(has_solid(calibrated), "missing calibrated {state:?} fill");
+                assert!(
+                    !has_solid(unscaled),
+                    "unexpected unscaled {state:?} fill without CONTROL_GLASS_STRENGTH"
+                );
+            }
+        });
+
+        visual.composite_mac_glass(true);
+        visual.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+            let scene = window.rendered_scene();
+            assert_eq!(scene.liquid_glass_regions.len(), 4);
+            let grouped = scene
+                .liquid_glass_regions
+                .iter()
+                .filter(|region| region.group_id == Some(PINNED_GRID_GLASS_GROUP))
+                .count();
+            assert_eq!(grouped, 2);
+        });
     }
 }

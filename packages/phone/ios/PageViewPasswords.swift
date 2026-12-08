@@ -105,15 +105,15 @@ final class PagePasswordAttempt {
       let confirmed = await answer.wait()
       if confirmed {
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        let field: AutoFillCounts.Field = viaSuggestion ? .fillsSuggestion : .fillsList
-        PendingCounts.add(field.rawValue, sampledWindow: sampledWindow)
+        let field = viaSuggestion ? PendingCounts.autofillFillsSuggestion : PendingCounts.autofillFillsList
+        PendingCounts.add(field, sampledWindow: sampledWindow)
       }
       return current() && confirmed
     }
     var error: NSError?
     guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &error) else {
       if PhoneTestBuild.isOn { NSLog("PAGELAB password auth-unavailable=%ld", error?.code ?? 0) }
-      PendingCounts.add(AutoFillCounts.Field.authFailed.rawValue, sampledWindow: sampledWindow)
+      PendingCounts.add(PendingCounts.autofillAuthFailed, sampledWindow: sampledWindow)
       return false
     }
     guard current() else { return false }
@@ -124,14 +124,14 @@ final class PagePasswordAttempt {
       guard current() else { return false }
       let authenticated = try await context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: String(localized: "Fill a password for \(origin)"))
       guard authenticated else {
-        PendingCounts.add(AutoFillCounts.Field.authFailed.rawValue, sampledWindow: sampledWindow)
+        PendingCounts.add(PendingCounts.autofillAuthFailed, sampledWindow: sampledWindow)
         return false
       }
     } catch {
       if let error = error as? LAError, [.userCancel, .systemCancel, .appCancel].contains(error.code) {
-        PendingCounts.add(AutoFillCounts.Field.authCancelled.rawValue, sampledWindow: sampledWindow)
+        PendingCounts.add(PendingCounts.autofillAuthCancelled, sampledWindow: sampledWindow)
       } else {
-        PendingCounts.add(AutoFillCounts.Field.authFailed.rawValue, sampledWindow: sampledWindow)
+        PendingCounts.add(PendingCounts.autofillAuthFailed, sampledWindow: sampledWindow)
       }
       return false
     }
@@ -151,14 +151,14 @@ final class PagePasswordAttempt {
     }
     guard case .filled = outcome else {
       answer.finish(false)
-      if case .refused(.open) = outcome { PendingCounts.add(AutoFillCounts.Field.openFailed.rawValue, sampledWindow: sampledWindow) }
+      if case .refused(.open) = outcome { PendingCounts.add(PendingCounts.passwordsOpenFailed, sampledWindow: sampledWindow) }
       return false
     }
     let confirmed = await answer.wait()
     if confirmed {
       UIImpactFeedbackGenerator(style: .light).impactOccurred()
-      let field: AutoFillCounts.Field = viaSuggestion ? .fillsSuggestion : .fillsList
-      PendingCounts.add(field.rawValue, sampledWindow: sampledWindow)
+      let field = viaSuggestion ? PendingCounts.autofillFillsSuggestion : PendingCounts.autofillFillsList
+      PendingCounts.add(field, sampledWindow: sampledWindow)
     }
     return current() && confirmed
   }

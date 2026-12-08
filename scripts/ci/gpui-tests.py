@@ -41,8 +41,6 @@ MACOS_HARNESSES = {
         "applescript_main_thread",
         "hosted_input",
         "native_windows",
-        "plugin_offline_page",
-        "plugin_page_files",
         "quit_question_attached",
         "webkit_exit_teardown",
         "webkit_native",
@@ -87,6 +85,8 @@ def expected_macos_harnesses(packages, *, run_visual=False, run_attached=False, 
     harnesses = []
     for package in packages:
         known = set(MACOS_HARNESSES.get(package, ())) | set(NON_MACOS_HARNESSES.get(package, ()))
+        if package == "gpui_platform":
+            known |= {"attached_macos", "attached_linux", "attached_windows"}
         actual = manifest_custom_harnesses(package, root=root)
         unknown = sorted(actual - known)
         if unknown:
@@ -276,8 +276,13 @@ def parse_toml_test_entries(text):
     return json.loads(result.stdout)
 
 
+def package_dir(package, root=REPO):
+    vendored = root / "third_party" / "gpui" / package
+    return vendored if vendored.is_dir() else root / "crates" / package
+
+
 def manifest_custom_harnesses(package, root=REPO):
-    manifest = root / "crates" / package / "Cargo.toml"
+    manifest = package_dir(package, root) / "Cargo.toml"
     if not manifest.exists():
         return set()
     return {
@@ -460,7 +465,7 @@ def scan_macos_source_tree(root):
 
 
 def discover_macos_selectors(package, root=REPO):
-    crate_dir = root / "crates" / package
+    crate_dir = package_dir(package, root)
     src_prefixes, src_tests = scan_macos_source_tree(crate_dir / "src")
     targets = {package.replace("-", "_"): (src_prefixes, src_tests)}
     tests_dir = crate_dir / "tests"
@@ -828,7 +833,8 @@ def run_windows(packages, output, *, run_harnesses=False):
 def start_clippy(packages, target_dir):
     env = os.environ.copy()
     env["CARGO_TARGET_DIR"] = str(target_dir)
-    command = [str(REPO / "scripts" / "gpui-checks.sh"), "--crates", ",".join(packages), "clippy"]
+    crates = [package for package in packages if not package.startswith("gpui")]
+    command = [str(REPO / "scripts" / "gpui-checks.sh"), "--crates", ",".join(crates) or "none", "clippy"]
     print("+", *command, flush=True)
     log = tempfile.TemporaryFile(mode="w+", **UTF8_OUTPUT)
     process = subprocess.Popen(command, cwd=REPO, env=env, text=True, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
@@ -916,7 +922,7 @@ def run_macos(packages, output, *, all_tests=False, run_visual=False, run_attach
             if details["ignored"]:
                 continue
             name = f"{package}/{target}/{test}"
-            if all_tests or is_macos_selected(selectors.get(package, {}), target, test):
+            if all_tests or package.startswith("gpui") or is_macos_selected(selectors.get(package, {}), target, test):
                 selected.add(name)
                 by_binary.setdefault(binary_id, []).append(test)
 

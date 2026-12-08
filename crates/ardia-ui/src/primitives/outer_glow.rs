@@ -20,9 +20,6 @@ pub fn outer_glow(radius: Pixels, shadows: Vec<BoxShadow>) -> AnyElement {
 }
 
 fn supports_native_knockout(shadows: &[BoxShadow], scale_factor: f32) -> bool {
-    if !(cfg!(target_os = "macos") || cfg!(test)) {
-        return false;
-    }
     if !scale_factor.is_finite() || scale_factor <= 0.0 {
         return false;
     }

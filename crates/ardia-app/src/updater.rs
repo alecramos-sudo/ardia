@@ -347,7 +347,11 @@ pub fn peek_backend_start() -> Option<BackendStart> {
     })
 }
 
-pub const STARTS_ON_LAUNCH: bool = cfg!(any(target_os = "macos", target_os = "windows"));
+pub const STARTS_ON_LAUNCH: bool = cfg!(any(
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "linux"
+));
 
 pub fn build_configured() -> bool {
     configured_from(platform::info_string)
@@ -2418,7 +2422,14 @@ mod platform {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(target_os = "linux")]
+#[path = "updater_linux.rs"]
+mod platform;
+
+#[cfg(target_os = "linux")]
+pub(crate) use platform::{present_notice, relaunch_into_update};
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 mod platform {
     pub fn attach(_coordinator: &std::sync::Arc<crate::coordinator::AppCoordinator>) {}
     pub fn held_update_dropped() {}

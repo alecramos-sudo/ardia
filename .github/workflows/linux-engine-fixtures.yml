@@ -73,7 +73,6 @@ on:
       - "packages/core-rs/Cargo.toml"
       - "packages/core-rs/Cargo.lock"
       - "packages/core-rs/rust-toolchain.toml"
-      - "packages/plugin-broker/Cargo.toml"
       - "packages/core-rs/crates/ardia-crypto/**"
       - "packages/core-rs/crates/ardia-update-core/**"
       - "packages/core-rs/crates/ardia-update-verify/**"

@@ -1702,6 +1702,10 @@ static void EmitTitle(ArdiaCoreTab *tab, NSString *event) {
   Emit(@{@"event" : @"preferredSize", @"tab" : @(TabIdent(tab)), @"width" : @(size.width), @"height" : @(size.height)});
 }
 
+- (void)tab:(ArdiaCoreTab *)tab resizeAcknowledgedAfter:(double)milliseconds {
+  Emit(@{@"event" : @"resizeAck", @"tab" : @(TabIdent(tab)), @"ms" : @(milliseconds)});
+}
+
 - (void)tab:(ArdiaCoreTab *)tab externalAppRequest:(NSDictionary<NSString *, id> *)request {
   if ([ABPopupWindow askExternalApp:request forTab:tab]) return;
   if (OptStr(request, @"id").length && OptStr(request, @"app").length) {

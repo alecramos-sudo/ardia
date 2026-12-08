@@ -889,17 +889,12 @@ impl WindowsWindowInner {
             return None;
         }
 
-        unsafe {
-            let params = lparam.0 as *mut NCCALCSIZE_PARAMS;
-            let saved_top = (*params).rgrc[0].top;
-            let result = DefWindowProcW(handle, WM_NCCALCSIZE, wparam, lparam);
-            (*params).rgrc[0].top = saved_top;
-            if self.state.is_maximized() {
-                let dpi = GetDpiForWindow(handle);
-                (*params).rgrc[0].top += get_frame_thicknessx(dpi);
-            }
-            Some(result.0 as isize)
-        }
+        let top_inset = if self.state.is_maximized() {
+            get_frame_thicknessx(unsafe { GetDpiForWindow(handle) })
+        } else {
+            0
+        };
+        Some(crate::window_frame::keep_client_top(handle, wparam, lparam, top_inset).0)
     }
 
     fn handle_activate_msg(self: &Rc<Self>, wparam: WPARAM) -> Option<isize> {

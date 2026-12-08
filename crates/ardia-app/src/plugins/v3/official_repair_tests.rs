@@ -201,3 +201,46 @@ fn a_newer_install_of_the_same_plugin_cancels_the_earlier_one() {
     assert!(bench.manager.is_verified_official("cli"));
     assert!(!bench.manager.installing_official("cli"));
 }
+
+#[test]
+fn removing_a_migrated_official_plugin_clears_its_legacy_copy_and_secrets_so_it_stays_gone() {
+    let bench = bench();
+    let good = archive("1.0.0", "");
+    bench.manager.set_official_catalog(vec![entry(&good, None)]);
+    approve_v2(&bench);
+    let secrets = crate::plugins::secrets::PluginSecrets::isolated(bench.data.clone());
+    secrets.set("cli", "token", "legacy-secret").unwrap();
+    secrets.set("v3.cli", "token", "v3-secret").unwrap();
+    secrets.set("other", "token", "keep").unwrap();
+    bench
+        .manager
+        .set_official_transport(Some(Arc::new(Served(good))));
+    bench.manager.start();
+    assert!(bench.manager.is_verified_official("cli"));
+    assert!(bench.manager.is_running("cli"));
+
+    let identity = bench.manager.removal_identity("cli").unwrap();
+    let removal = bench.manager.remove_confirmed_official("cli", &identity);
+    assert!(removal.removed);
+    assert_eq!(removal.reason, None);
+    assert!(bench.manager.legacy_upgrades_due().is_empty());
+    assert!(
+        !bench
+            .data
+            .join(crate::plugins::folders::OFFICIAL_FOLDER)
+            .join("cli")
+            .exists()
+    );
+    assert!(!crate::plugins::records::read_records(&bench.data).contains_key("cli"));
+    assert_eq!(secrets.get("cli", "token").unwrap(), None);
+    assert_eq!(secrets.get("v3.cli", "token").unwrap(), None);
+    assert_eq!(
+        secrets.get("other", "token").unwrap().as_deref(),
+        Some("keep")
+    );
+
+    bench.manager.upgrade_legacy_officials();
+    assert!(!bench.manager.is_verified_official("cli"));
+    assert!(!bench.manager.is_running("cli"));
+    bench.manager.shutdown();
+}

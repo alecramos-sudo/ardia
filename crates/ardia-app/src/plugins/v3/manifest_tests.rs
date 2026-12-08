@@ -92,7 +92,8 @@ fn a_new_name_or_description_needs_a_fresh_review() {
         book.set(
             &approved,
             ardia_ui::plugins::disclosure::AccessToggle::Enabled,
-            true
+            true,
+            None
         ),
         Ok(true)
     );

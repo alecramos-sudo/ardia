@@ -177,7 +177,6 @@ echo "ok   /etc/yum.repos.d/ardia.repo and /etc/zypp/repos.d/ardia.repo are %con
 test -f /usr/lib/ardia/libardia_app.so || fail "no libardia_app.so"
 test ! -e /usr/lib/ardia/ardia-ui || fail "retired ardia-ui folder is present"
 check_bins=(/usr/lib/ardia/ardia /usr/lib/ardia/chrome_crashpad_handler /usr/lib/ardia/libardia_app.so)
-if [ -x /usr/lib/ardia/ardia-plugin-host ]; then check_bins+=(/usr/lib/ardia/ardia-plugin-host); fi
 linked=$(LD_LIBRARY_PATH=/usr/lib/ardia ldd "${check_bins[@]}" 2>&1) || fail "ldd could not inspect ${check_bins[*]}: $linked"
 missing=$(grep "not found" <<<"$linked" || true)
 [ -z "$missing" ] || fail "unresolved libraries: $missing"
@@ -205,6 +204,8 @@ command -v curl >/dev/null || fail "no curl, which the bundled CLI installer nee
 kind=$(/usr/lib/ardia/ardia-update kind) || fail "ardia-update kind exited $?"
 [ "$kind" = managed ] || fail "ardia-update kind says $kind, not managed"
 echo "ok   updates are left to $family (ardia-update kind: managed)"
+grep -qx rpm /usr/lib/ardia/package-manager || fail "the app is not told rpm installed Ardia: $(cat /usr/lib/ardia/package-manager 2>&1)"
+echo "ok   the update dialog is told rpm installed it"
 if [ -e /etc/apparmor.d/abi/4.0 ]; then
   grep -q "profile ardia /usr/lib/ardia/ardia " /etc/apparmor.d/ardia || fail "no AppArmor profile for /usr/lib/ardia/ardia"
   echo "ok   AppArmor profile installed"

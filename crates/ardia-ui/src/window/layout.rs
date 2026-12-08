@@ -72,6 +72,7 @@ pub struct ChromeLayout {
     pub header: f32,
     pub first_row_top: f32,
     pub card: Rect,
+    pub(crate) undocked_card_width: f32,
     pub toolbar: f32,
     pub toolbar_row: f32,
     pub custom_bar: bool,
@@ -83,6 +84,7 @@ pub struct ChromeLayout {
     pub peek: Option<Rect>,
     pub edge_band: f32,
     pub resize: Option<Rect>,
+    pub(crate) dock_left_room: f32,
 }
 
 pub const DOCK_ROOM_SHARE: f32 = 0.6;
@@ -98,12 +100,17 @@ impl ChromeLayout {
     }
 
     pub(crate) fn reserve_side_panel_room(&mut self, room: f32) {
+        self.reserve_side_panel_room_beside(room, room);
+    }
+
+    fn reserve_side_panel_room_beside(&mut self, room: f32, undocked_room: f32) {
         let narrowed = (self.card.w - room).max(0.0);
         if let Some(corner) = self.caption_corner.as_mut() {
             corner[0] = (corner[0] - (self.card.w - narrowed))
                 .max(crate::window::caption_buttons::corner_floor());
         }
         self.card.w = narrowed;
+        self.undocked_card_width = (self.undocked_card_width - undocked_room).max(0.0);
     }
 
     pub fn reserve_dock_room(&mut self, sizes: [f32; 4]) -> [Option<Rect>; 4] {
@@ -140,6 +147,10 @@ impl ChromeLayout {
         let [left, right] = [drop_empty(left), drop_empty(right)];
         let [top, bottom] = fit([room(sizes[2]), room(sizes[3])], card.h);
         let [top, bottom] = [drop_empty(top), drop_empty(bottom)];
+        let undocked_span = (self.undocked_card_width - side_room.max(0.0)).max(0.0);
+        let [undocked_left, undocked_right] = fit([room(sizes[0]), room(sizes[1])], undocked_span);
+        let [undocked_left, undocked_right] =
+            [drop_empty(undocked_left), drop_empty(undocked_right)];
         let inner_x = card.x + left;
         let inner_w = (card.w - left - right).max(0.0);
         let rail = |extent: f32| (extent - gap).max(0.0);
@@ -157,6 +168,9 @@ impl ChromeLayout {
             inner_w,
             (card.h - top - bottom).max(0.0),
         );
+        self.undocked_card_width =
+            (self.undocked_card_width - undocked_left - undocked_right).max(0.0);
+        self.dock_left_room += undocked_left;
         rects
     }
 
@@ -172,10 +186,26 @@ impl ChromeLayout {
         };
         let rails = self.reserve_dock_room_with_side_room(dock_sizes, side_room);
         let room = side_room.clamp(0.0, self.card.w);
-        self.reserve_side_panel_room(room);
+        let undocked_room = side_room.clamp(0.0, self.undocked_card_width);
+        self.reserve_side_panel_room_beside(room, undocked_room);
         let side =
             (room > 0.0).then(|| Rect::new(self.card.right(), self.card.y, room, self.card.h));
         (rails, side)
+    }
+
+    pub(crate) fn native_page(&self, dock_sliding: bool) -> Rect {
+        let page = self.page();
+        let width = self.undocked_card_width;
+        if dock_sliding && self.layout != EffectiveLayout::TopStrip && width > page.w {
+            Rect::new(
+                self.frame.inset + self.dock_left_room,
+                page.y,
+                width,
+                page.h,
+            )
+        } else {
+            page
+        }
     }
 
     pub fn resting_peek(&self) -> Rect {
@@ -360,6 +390,7 @@ fn docked_layout(input: LayoutInput) -> ChromeLayout {
             header,
             first_row_top,
             card,
+            undocked_card_width: card.w,
             toolbar: row.height,
             toolbar_row: row.height,
             custom_bar: false,
@@ -372,8 +403,10 @@ fn docked_layout(input: LayoutInput) -> ChromeLayout {
             caption_corner: wants_corner(
                 if strip.is_some() {
                     crate::window::caption_buttons::Spot::Strip
-                } else {
+                } else if arc {
                     crate::window::caption_buttons::Spot::Bare
+                } else {
+                    crate::window::caption_buttons::Spot::BareToolbar
                 },
                 input.full_screen,
             )
@@ -385,6 +418,7 @@ fn docked_layout(input: LayoutInput) -> ChromeLayout {
             peek: None,
             edge_band: frame.edge_watch_band(),
             resize: None,
+            dock_left_room: 0.0,
         };
     }
     let dock = ease(input.dock);
@@ -474,6 +508,7 @@ fn docked_layout(input: LayoutInput) -> ChromeLayout {
         header,
         first_row_top,
         card,
+        undocked_card_width: (width - 2.0 * inset).max(0.0),
         toolbar: if arc { 0.0 } else { row.height },
         toolbar_row: if arc { 0.0 } else { row.height },
         custom_bar: false,
@@ -483,7 +518,8 @@ fn docked_layout(input: LayoutInput) -> ChromeLayout {
         controls: on_screen_spot,
         caption_corner: wants_corner(
             match on_screen_spot {
-                None => crate::window::caption_buttons::Spot::Bare,
+                None if arc => crate::window::caption_buttons::Spot::Bare,
+                None => crate::window::caption_buttons::Spot::BareToolbar,
                 Some(_) if arc => crate::window::caption_buttons::Spot::ArcSidebar,
                 Some(_) => crate::window::caption_buttons::Spot::DiaSidebar,
             },
@@ -494,6 +530,7 @@ fn docked_layout(input: LayoutInput) -> ChromeLayout {
         peek: peek_rect,
         edge_band: frame.edge_watch_band(),
         resize,
+        dock_left_room: 0.0,
     }
 }
 
@@ -1153,6 +1190,61 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn held_dock_viewport_keeps_the_undocked_page_through_the_slide() {
+        for layout in [EffectiveLayout::Sidebar, EffectiveLayout::ArcSidebar] {
+            for trailing in [false, true] {
+                for (width, extension_room, plugin_room) in [
+                    (1512.0, 372.0, 0.0),
+                    (1512.0, 0.0, 284.0),
+                    (1240.0, 422.0, 324.0),
+                    (1240.0, 0.0, 0.0),
+                    (600.0, 422.0, 324.0),
+                ] {
+                    for rails in [[0.0, 0.0], [400.0, 300.0], [700.0, 0.0], [0.0, 520.0]] {
+                        let mut parameters = input(layout, 9.0);
+                        parameters.width = width;
+                        parameters.trailing = trailing;
+                        let frame = |dock| {
+                            let mut laid = chrome_layout(LayoutInput { dock, ..parameters });
+                            laid.reserve_docks_and_side_panels(
+                                [rails[0], rails[1], 0.0, 0.0],
+                                extension_room + plugin_room,
+                            );
+                            laid
+                        };
+                        let undocked = frame(0.0).page();
+                        let mut held_widths = Vec::new();
+                        for step in (0..=100).chain((0..100).rev()) {
+                            let dock = step as f32 / 100.0;
+                            let laid = frame(dock);
+                            let held = laid.native_page(true);
+                            let case = format!(
+                                "{layout:?} dock {dock}, right {trailing}, window {width}, rails {rails:?}"
+                            );
+                            assert!(held.w <= undocked.w + 1e-3, "{case}");
+                            if laid.page().w < undocked.w {
+                                assert_eq!(held, undocked, "{case}");
+                            }
+                            held_widths.push(held.w.max(laid.page().w));
+                            assert_eq!(laid.native_page(false), laid.page());
+                        }
+                        held_widths.dedup_by(|a, b| (*a - *b).abs() < 1e-3);
+                        assert_eq!(
+                            held_widths,
+                            vec![undocked.w],
+                            "{layout:?} right {trailing}, window {width}, rails {rails:?}: the held page changed width"
+                        );
+                    }
+                }
+            }
+        }
+        let mut top = input(EffectiveLayout::TopStrip, 9.0);
+        top.dock = 0.5;
+        let laid = chrome_layout(top);
+        assert_eq!(laid.native_page(true), laid.page());
     }
 
     #[test]

@@ -1170,7 +1170,12 @@ impl DesktopShared {
         let Some(urls) = urls else {
             return self.reject("a relaunch without a list of urls");
         };
-        self.deliver_bridge(&json!({ "event": "openUrls", "urls": urls }).to_string());
+        let event = if urls.as_array().is_some_and(Vec::is_empty) {
+            json!({ "event": "openWindow" })
+        } else {
+            json!({ "event": "openUrls", "urls": urls })
+        };
+        self.deliver_bridge(&event.to_string());
     }
 
     fn deliver_bridge(&self, json: &str) {
@@ -4649,6 +4654,24 @@ mod tests {
                 ],
                 sender: None,
             }]
+        );
+    }
+
+    #[test]
+    fn a_relaunch_without_links_asks_for_a_window() {
+        let (engine, host, _window, _profile) = desktop();
+        let events = engine.subscribe();
+        send(&host, "relaunch", json!({ "urls": [] }));
+        send(&host, "relaunch", json!({ "urls": ["https://ardia.dev/"] }));
+        assert_eq!(
+            events.drain(),
+            [
+                EngineEvent::WindowRequested,
+                EngineEvent::OpenUrls {
+                    urls: vec!["https://ardia.dev/".to_owned()],
+                    sender: None,
+                },
+            ]
         );
     }
 

@@ -811,7 +811,7 @@ fn add_chip(c: &Chrome) -> AnyElement {
                 .relative()
                 .text_size(px(font_panel()))
                 .text_color(p.chip_text)
-                .child("Open a tab or file"),
+                .child(crate::i18n::t("Open a tab or file")),
         )
         .into_any_element()
 }

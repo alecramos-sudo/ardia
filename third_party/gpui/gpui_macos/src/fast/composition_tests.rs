@@ -1,9 +1,11 @@
-use super::whole_scene_layer;
+use super::{whole_scene_layer, window_move_follows_press};
 use gpui::{
     AppContext as _, Bounds, ComposedSceneLayer, CompositionSurfaceId, ContentMask, Context,
     DevicePixels, IntoElement, ParentElement as _, PlatformHeadlessRenderer as _, Quad, Render,
     ScaledPixels, Scene, Styled as _, TestAppContext, Window, div, point, px, size,
 };
+
+use objc2_app_kit::NSEventType;
 
 use crate::metal_renderer::MetalHeadlessRenderer;
 
@@ -125,4 +127,18 @@ fn partial_or_split_layers_require_replay_even_when_primitives_match() {
         assert!(std::ptr::eq(borrowed, &empty));
     }
     assert!(whole_scene_layer(&empty, &[layer(vec![0..0]), layer(vec![0..0])]).is_none());
+}
+
+#[test]
+fn a_window_move_started_by_a_drag_follows_the_press_that_began_it() {
+    assert!(window_move_follows_press(NSEventType::LeftMouseDragged));
+    for current in [
+        NSEventType::LeftMouseDown,
+        NSEventType::RightMouseDown,
+        NSEventType::LeftMouseUp,
+        NSEventType::MouseMoved,
+        NSEventType::KeyDown,
+    ] {
+        assert!(!window_move_follows_press(current), "{current:?}");
+    }
 }

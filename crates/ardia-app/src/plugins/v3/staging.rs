@@ -221,7 +221,7 @@ pub fn stage(plugin_root: &Path, relative: &str, target: &Path) -> Result<(), St
     swap_in(&staged, target)
 }
 
-pub fn read_plugin_file(plugin_root: &Path, relative: &str, max: u64) -> Result<String, String> {
+pub fn plugin_file(plugin_root: &Path, relative: &str) -> Result<PathBuf, String> {
     if !super::contributions::valid_relative(relative) {
         return Err(format!("{relative} isn't a path inside the plugin"));
     }
@@ -231,6 +231,11 @@ pub fn read_plugin_file(plugin_root: &Path, relative: &str, max: u64) -> Result<
         refuse_link(&walked)?;
     }
     inside(plugin_root, &walked)?;
+    Ok(walked)
+}
+
+pub fn read_plugin_file(plugin_root: &Path, relative: &str, max: u64) -> Result<String, String> {
+    let walked = plugin_file(plugin_root, relative)?;
     crate::plugins::folders::read_regular_capped(&walked, max).map_err(|problem| match problem {
         crate::plugins::folders::ReadProblem::Missing => format!("{relative} is missing"),
         crate::plugins::folders::ReadProblem::TooLarge => {

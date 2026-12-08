@@ -106,6 +106,10 @@ impl TooltipView {
     }
 
     pub fn with_glass(text: SharedString, dark: bool, glass: bool, glass_tint: Hsla) -> Self {
+        Self::with_glass_raw(crate::i18n::shared(text), dark, glass, glass_tint)
+    }
+
+    pub fn with_glass_raw(text: SharedString, dark: bool, glass: bool, glass_tint: Hsla) -> Self {
         let now = Instant::now();
         let (fill, color) = native_tooltip_colors(dark);
         let wait = tooltip_reveal_after(LAST_TOOLTIP_SHOWN.with(Cell::get), now);
@@ -206,6 +210,20 @@ pub fn tooltip(
     move |_, cx| {
         let text = text.clone();
         cx.new(|_| TooltipView::with_glass(text, dark, glass, glass_tint))
+            .into()
+    }
+}
+
+pub fn tooltip_raw(
+    text: SharedString,
+    p: &Palette,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let dark = p.surface_dark;
+    let glass = p.glass;
+    let glass_tint = p.glass_panel_tint;
+    move |_, cx| {
+        let text = text.clone();
+        cx.new(|_| TooltipView::with_glass_raw(text, dark, glass, glass_tint))
             .into()
     }
 }
@@ -332,7 +350,7 @@ pub fn section_label(text: impl Into<SharedString>, p: &Palette) -> impl IntoEle
         .text_size(px(crate::primitives::tokens::type_size::caption()))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(p.text_tertiary)
-        .child(text.into())
+        .child(crate::i18n::shared(text.into()))
 }
 
 pub const TOOLTIP_PAD_X: f32 = 6.5;
@@ -347,6 +365,10 @@ pub const TOOLTIP_SHOW_DELAY_MS: u64 = 500;
 pub const TOOLTIP_FADE_MS: u64 = 100;
 
 pub fn tooltip_above_plate(text: impl Into<SharedString>, p: &Palette) -> gpui::Div {
+    tooltip_above_plate_raw(crate::i18n::shared(text.into()), p)
+}
+
+pub fn tooltip_above_plate_raw(text: impl Into<SharedString>, p: &Palette) -> gpui::Div {
     let radius = ardia_theme::tokens::radius::control();
     div()
         .p(px(TOOLTIP_RING))

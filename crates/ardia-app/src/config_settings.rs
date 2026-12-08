@@ -94,6 +94,7 @@ pub const DESCRIBED: &[(&str, &str)] = &[
         "interfaceScale",
         "must be 0.8, 0.85, 0.9, 0.95, 1, 1.05, 1.1, 1.15, 1.2, 1.25, 1.3, 1.35, 1.4, 1.45 or 1.5",
     ),
+    ("language", "must be system, en or zh-Hans"),
     ("sidebarTextSize", "must be default, large or larger"),
     ("sidebarTextContrast", "must be auto, standard or high"),
     ("selectedTopApp", "must be ring, fill or outline"),

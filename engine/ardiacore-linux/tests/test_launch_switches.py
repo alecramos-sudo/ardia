@@ -110,6 +110,14 @@ inline std::vector<std::string> SplitString(std::string_view text, std::string_v
   }
   return parts;
 }
+inline std::string JoinString(const std::vector<std::string>& parts, std::string_view separator) {
+  std::string joined;
+  for (const std::string& part : parts) {
+    if (!joined.empty()) joined += separator;
+    joined += part;
+  }
+  return joined;
+}
 class CommandLine {
  public:
   static CommandLine* ForCurrentProcess() { static CommandLine command; return &command; }
@@ -128,6 +136,26 @@ class CommandLine {
     if (!value.empty()) argument += "=" + value;
     argv_.insert(argv_.begin() + begin_args_, std::move(argument));
     ++begin_args_;
+  }
+  void RemoveSwitch(std::string_view name) {
+    switches_.erase(std::string(name));
+    const std::string bare = "--" + std::string(name);
+    for (size_t i = 1; i < begin_args_;) {
+      if (argv_[i] == bare || argv_[i].starts_with(bare + "=")) {
+        argv_.erase(argv_.begin() + i);
+        --begin_args_;
+      } else {
+        ++i;
+      }
+    }
+  }
+  size_t SwitchCount(std::string_view name) const {
+    const std::string bare = "--" + std::string(name);
+    size_t count = 0;
+    for (size_t i = 1; i < begin_args_; ++i) {
+      count += argv_[i] == bare || argv_[i].starts_with(bare + "=");
+    }
+    return count;
   }
   void AppendArgNative(const std::string& argument) { argv_.push_back(argument); }
   const std::vector<std::string>& argv() const { return argv_; }
@@ -175,6 +203,7 @@ inline constexpr char kNoFirstRun[] = "no-first-run";
 inline constexpr char kNoDefaultBrowserCheck[] = "no-default-browser-check";
 inline constexpr char kHideCrashRestoreBubble[] = "hide-crash-restore-bubble";
 inline constexpr char kProcessType[] = "type";
+inline constexpr char kEnableFeatures[] = "enable-features";
 inline constexpr char kGpuProcess[] = "gpu-process";
 }
 '''
@@ -258,6 +287,7 @@ int main(int argc, char** argv) {
   if (scenario == "defaults") {
     assert(!ardiacore::TestFlag("mediaRouteProvider"));
     assert(command->GetSwitchValueASCII("disable-features") == "DevToolsAcceptDebuggingConnections");
+    assert(command->SwitchCount("disable-features") == 1);
     assert(!ardiacore::BackgroundInstance());
     assert(!config.At("isolated").boolean);
     assert(config.At("instance").dict->values.empty());
@@ -295,6 +325,23 @@ int main(int argc, char** argv) {
     assert(!config.At("isolated").boolean);
   } else if (scenario == "approval") {
     assert(command->GetSwitchValueASCII("disable-features") == "Example,DevToolsAcceptDebuggingConnections");
+    assert(command->SwitchCount("disable-features") == 1);
+  } else if (scenario == "user-features") {
+    assert(command->GetSwitchValueASCII("disable-features") ==
+           "HardwareMediaKeyHandling,DevToolsAcceptDebuggingConnections");
+    assert(command->SwitchCount("disable-features") == 1);
+    ardiacore::MergeLinuxFeatures(command, "enable-features",
+                                  "BrowserInitiatedAutomaticPictureInPicture,WebContentsDiscard");
+    ardiacore::MergeLinuxFeatures(command, "enable-features", "WebContentsDiscard, WebUICodeCache");
+    assert(command->GetSwitchValueASCII("enable-features") ==
+           "Example,BrowserInitiatedAutomaticPictureInPicture,WebContentsDiscard,WebUICodeCache");
+    assert(command->SwitchCount("enable-features") == 1);
+    ardiacore::MergeLinuxFeatures(command, "disable-features", "HardwareMediaKeyHandling");
+    assert(command->GetSwitchValueASCII("disable-features") ==
+           "HardwareMediaKeyHandling,DevToolsAcceptDebuggingConnections");
+    assert(command->SwitchCount("disable-features") == 1);
+    ardiacore::MergeLinuxFeatures(command, "force-fieldtrials", "");
+    assert(!command->HasSwitch("force-fieldtrials") && command->SwitchCount("force-fieldtrials") == 0);
   } else if (scenario == "child") {
     assert(!command->HasSwitch("disable-features"));
     assert(!ardiacore::BackgroundInstance());
@@ -377,6 +424,28 @@ int main(int argc, char** argv) {
   } else {
     assert(false);
   }
+}
+'''
+
+STARTUP_HARNESS = r'''
+#include <cassert>
+#include "fixture.h"
+void BasicStartupComplete() {
+STARTUP_FEATURES
+}
+int main() {
+  auto* command = base::CommandLine::ForCurrentProcess();
+  command->AppendSwitchNative("enable-features", "Stale");
+  command->AppendSwitchNative("enable-features", "WebContentsDiscardV2,Example,WebContentsDiscard");
+  const std::string expected =
+      "WebContentsDiscardV2,Example,WebContentsDiscard,BrowserInitiatedAutomaticPictureInPicture,WebUICodeCache";
+  BasicStartupComplete();
+  assert(command->GetSwitchValueASCII("enable-features") == expected);
+  assert(command->SwitchCount("enable-features") == 1);
+  BasicStartupComplete();
+  BasicStartupComplete();
+  assert(command->GetSwitchValueASCII("enable-features") == expected);
+  assert(command->SwitchCount("enable-features") == 1);
 }
 '''
 
@@ -487,6 +556,24 @@ class LaunchSwitchTests(unittest.TestCase):
 
     def test_chrome_inspect_approval_mode_never_replaces_the_control_server(self):
         self.run_case('approval', 'disable-features=Example')
+
+    def test_a_user_disabled_feature_survives_ardias_feature_switches_in_one_switch_each(self):
+        self.run_case('user-features', 'disable-features=HardwareMediaKeyHandling', 'enable-features=Example',
+                      'disable-features=HardwareMediaKeyHandling,DevToolsAcceptDebuggingConnections')
+
+    def test_chromes_startup_features_stay_one_switch_without_repeats_across_relaunches(self):
+        patch = (SOURCE.parents[1] / 'patches/chromium-linux-auto-pip.patch').read_text()
+        hunk = patch[patch.index(' std::optional<int> ChromeMainDelegate::BasicStartupComplete() {'):]
+        block = hunk[hunk.index('+#if BUILDFLAG(IS_LINUX)\n') + len('+#if BUILDFLAG(IS_LINUX)\n'):hunk.index('+#endif')]
+        startup = ''.join(line[1:] + '\n' for line in block.splitlines())
+        harness = self.root / 'startup_features.cc'
+        harness.write_text(STARTUP_HARNESS.replace('STARTUP_FEATURES', startup))
+        binary = self.root / 'startup-features'
+        built = subprocess.run([shutil.which('clang++') or 'c++', '-std=c++20', '-Wall', '-Wextra', '-Werror', '-I', str(self.root),
+                                str(harness), '-o', str(binary)], capture_output=True, text=True, timeout=30)
+        self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+        ran = subprocess.run([str(binary)], capture_output=True, text=True, timeout=10)
+        self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)
 
     def test_well_formed_versions(self):
         self.run_case('versions')

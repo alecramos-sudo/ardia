@@ -53,9 +53,26 @@ pub fn capture_badge(c: &Chrome, badge: CaptureBadge, size: f32) -> AnyElement {
     }
 }
 
+pub fn capture_frame(c: &Chrome, tab: &Tab) -> crate::sidebar::tab_badge_motion::CaptureFrame {
+    crate::sidebar::tab_badge_motion::capture(
+        c.window.id.as_str(),
+        &tab.id,
+        c.host.tab_capture(&tab.id),
+    )
+}
+
 pub fn with_badges(c: &Chrome, tab: &Tab, size: f32, favicon: AnyElement) -> AnyElement {
+    with_capture_frame(c, tab, size, favicon, capture_frame(c, tab))
+}
+
+pub fn with_capture_frame(
+    c: &Chrome,
+    tab: &Tab,
+    size: f32,
+    favicon: AnyElement,
+    frame: crate::sidebar::tab_badge_motion::CaptureFrame,
+) -> AnyElement {
     let active = c.host.tab_capture(&tab.id);
-    let frame = crate::sidebar::tab_badge_motion::capture(c.window.id.as_str(), &tab.id, active);
     match frame.badge.filter(|_| frame.visible()) {
         Some(badge) => div()
             .when(active.is_some(), |this| {

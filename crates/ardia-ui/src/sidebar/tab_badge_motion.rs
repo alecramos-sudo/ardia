@@ -468,6 +468,23 @@ pub fn speaker(window: &str, tab: &TabId, shown: bool, muted: bool) -> SpeakerFr
     })
 }
 
+pub fn speaker_held(window: &str, tab: &TabId, muted: bool) -> SpeakerFrame {
+    let now = motion_clock::now();
+    with_window(window, |wb| {
+        wb.tab_mut(tab).speaker = Some(SpeakerState {
+            presence: Presence::settled(false, now),
+            muted,
+            swap_at: None,
+        });
+    });
+    SpeakerFrame {
+        presence: 0.0,
+        muted,
+        swap: 1.0,
+        moving: false,
+    }
+}
+
 pub fn pip(window: &str, tab: &TabId, shown: bool) -> PipFrame {
     let now = motion_clock::now();
     let still = motion_clock::still();
@@ -612,6 +629,37 @@ pub fn engine_mark(window: &str, tab: &TabId, engine: Option<PageEngine>) -> Eng
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_held_speaker_returns_with_a_fresh_fade_in() {
+        motion_clock::step_by_hand();
+        let win = "badge-test-speaker-held";
+        let tab = TabId::from("tab-1");
+        forget_window(win);
+
+        let _ = speaker(win, &tab, true, false);
+        let leaving = speaker(win, &tab, false, false);
+        assert!(leaving.moving && leaving.presence > 0.95);
+
+        motion_clock::advance(Duration::from_millis(BADGE_MS / 4));
+        let held = speaker_held(win, &tab, true);
+        assert!(!held.visible());
+        assert!(held.muted);
+
+        motion_clock::advance(Duration::from_millis(BADGE_MS / 4));
+        let back = speaker(win, &tab, true, true);
+        assert!(back.moving);
+        assert!(back.muted);
+        assert_eq!(back.swap, 1.0, "a held mute change never swaps on return");
+        assert!(
+            back.presence < 0.01,
+            "the return starts from zero, not from {}",
+            back.presence
+        );
+
+        forget_window(win);
+        motion_clock::run_freely();
+    }
 
     #[test]
     fn speaker_animates_in_mutes_and_animates_out_smoothly() {

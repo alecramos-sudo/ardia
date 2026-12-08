@@ -202,7 +202,7 @@ fn main_world_scripts_get_no_bridge_and_no_window_relay() {
             bridge_shim::WORKER_FILE.to_owned()
         ]
     );
-    let exposing = r#"{"manifest_version":3,"web_accessible_resources":[{"resources":["__ardia/content.js"],"matches":["<all_urls>"]}]}"#;
+    let exposing = r#"{"manifest_version":3,"web_accessible_resources":[{"resources":["ardia_bridge/content.js"],"matches":["<all_urls>"]}]}"#;
     let mut exposing = serde_json::from_str::<serde_json::Map<String, Value>>(exposing).unwrap();
     assert!(bridge_shim::patch_manifest(&mut exposing, "p", "companion").is_err());
 }

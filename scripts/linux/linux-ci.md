@@ -127,15 +127,12 @@ package job red after almost every merge.
 - **`gpui-x64`.** In order, it:
   1. reads the version from `version.env` (the `identity` job), or takes the release's version;
   2. restores the uBlock Origin that the `ubo` job prepared with `crates/ardia-app/resources/ubo.sh`;
-  3. builds `libardia_app_host.so` from `crates/ardia-app-host` and `ardia-plugin-host` against glibc 2.28 with
-     `scripts/linux/build-gpui.sh`, the static `ardia-plugin-launcher` with `scripts/linux/build-gpui.sh plugin-launcher`
-     (built as `packages/plugin-broker/plugins.md` says), and `ardia-update-verify` beside them, all at once: the plugin
-     host builds into `target/plugin-host` so Cargo's lock on `target` never makes it wait for the app library;
+  3. builds `libardia_app_host.so` from `crates/ardia-app-host` against glibc 2.28 with
+     `scripts/linux/build-gpui.sh`, and `ardia-update-verify` beside it, at once;
   4. fetches the engine (cached per engine key and table): the exact one for a release, else the nearest;
   5. runs `scripts/linux/package.py --out <engine> --app-lib <libardia_app_host.so>
-     --content-blocker <uBlock Origin> --plugin-host <path> --plugin-launcher <path> --update-verify <path> --deb <path>
-     --rpm <path> --appimage <path> --fast` (package.py refuses to build without `--plugin-launcher` unless
-     `--without-plugin-launcher` is passed; a release runs `scripts/linux/release.sh`, which also adds `--version` and
+     --content-blocker <uBlock Origin> --update-verify <path> --deb <path>
+     --rpm <path> --appimage <path> --fast` (a release runs `scripts/linux/release.sh`, which also adds `--version` and
      the pinned `ardia` command). `--fast` compresses every format at its quickest level (`xz -0`, a zstd `-1` `.deb`,
      AppImage and `.rpm`), since CI packages are tested and thrown away; `release.sh` never passes it, so releases keep
      `xz -6`, `dpkg-deb -Zxz`, zstd 19 squashfs and `w19T.zstdio`. package.py prints how long each format took;

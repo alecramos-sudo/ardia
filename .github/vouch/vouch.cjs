@@ -687,6 +687,8 @@ mutation VouchMinimize($id: ID!, $classifier: ReportedContentClassifiers!) {
 }`;
 
 const RETIRED_CHECK_WORKFLOWS = new Map([["Linked issue", "pull_request_target"]]);
+const LAND_GATE_CHECK = "Land gate";
+const ACTIONS_APP = "github-actions";
 
 function nodesOf(connection) {
   return (connection && connection.nodes) || [];
@@ -714,8 +716,9 @@ function rollupChecks(commit) {
     const run = node.__typename === "CheckRun" && node.checkSuite && node.checkSuite.workflowRun;
     return Boolean(run && run.workflow && RETIRED_CHECK_WORKFLOWS.get(run.workflow.name) === run.event);
   };
+  const landVerdict = (node) => node.__typename === "CheckRun" && node.name === LAND_GATE_CHECK && Boolean(node.checkSuite && node.checkSuite.app && node.checkSuite.app.slug === ACTIONS_APP);
   return latestChecks(
-    contexts.filter((node) => !ownStatus(node) && !retired(node)).map((node) => {
+    contexts.filter((node) => !ownStatus(node) && !retired(node) && !landVerdict(node)).map((node) => {
       if (node.__typename === "StatusContext") {
         return { key: `status:${node.context}`, name: node.context, conclusion: node.state, startedAt: node.createdAt };
       }
@@ -1465,6 +1468,7 @@ module.exports = {
   CLAIM_QUIET_DAYS,
   OPEN_PR_LIMIT,
   BUG_FIX_STATUS_CONTEXT,
+  LAND_GATE_CHECK,
   loadRepoFiles,
   parseVouchedList,
   listStatus,

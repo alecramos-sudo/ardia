@@ -13,7 +13,6 @@ on:
       - "crates/ardia-theme/**"
       - "crates/ardia-ui/**"
       - "third_party/gpui/**"
-      - "packages/plugin-broker/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - "rust-toolchain.toml"
@@ -264,18 +263,6 @@ jobs:
           ) >"$work/app.log" 2>&1 &
           app_pid=$!
           builds=("app:$app_pid")
-          if [ -f packages/plugin-broker/crates/host/Cargo.toml ]; then
-            (
-              plugin_host=$(scripts/linux/build-gpui.sh plugin-host --target-dir target/plugin-host)
-              printf '%s\n' "$plugin_host" >"$work/plugin-host.path"
-            ) >"$work/host.log" 2>&1 &
-            builds+=("host:$!")
-          fi
-          (
-            launcher=$(scripts/linux/build-gpui.sh plugin-launcher)
-            printf '%s\n' "$launcher" >"$work/plugin-launcher.path"
-          ) >"$work/launcher.log" 2>&1 &
-          launcher_pid=$!
           (
             verify=$(scripts/linux/update-verify.sh)
             printf '%s\n' "$verify" >"$work/update-verify.path"
@@ -324,7 +311,7 @@ jobs:
             done
           fi
           failed=0
-          for entry in "${builds[@]}" "launcher:$launcher_pid" "verify:$verify_pid" "tests:$tests_pid" "engine:$engine_pid"; do
+          for entry in "${builds[@]}" "verify:$verify_pid" "tests:$tests_pid" "engine:$engine_pid"; do
             name=${entry%%:*}
             pid=${entry#*:}
             rc=0
@@ -339,8 +326,6 @@ jobs:
           done
           [ "$failed" = 0 ] || exit 1
           app_lib=$(cat "$work/app-lib.path")
-          plugin_host=$(cat "$work/plugin-host.path" 2>/dev/null || true)
-          plugin_launcher=$(cat "$work/plugin-launcher.path")
           update_verify=$(cat "$work/update-verify.path")
           engine_dir=$(cat "$work/engine.dir")
           has_loader=$(cat "$work/engine.loader")
@@ -353,8 +338,6 @@ jobs:
           fi
           {
             echo "app_lib=$app_lib"
-            echo "plugin_host=$plugin_host"
-            echo "plugin_launcher=$plugin_launcher"
             echo "update_verify=$update_verify"
             echo "engine_dir=$engine_dir"
             echo "has_loader=$has_loader"
@@ -377,14 +360,10 @@ jobs:
             "$VERSION"
             --engine "${{ steps.build.outputs.engine_dir }}"
             --app-lib "${{ steps.build.outputs.app_lib }}"
-            --plugin-launcher "${{ steps.build.outputs.plugin_launcher }}"
             --ubo-dir "${{ steps.ubo.outputs.ext_dir }}"
             --update-verify "${{ steps.build.outputs.update_verify }}"
             --out "$RUNNER_TEMP/linux"
           )
-          if [ -n "${{ steps.build.outputs.plugin_host }}" ]; then
-            args+=(--plugin-host "${{ steps.build.outputs.plugin_host }}")
-          fi
           scripts/linux/release.sh "${args[@]}"
           if [ -f "$RUNNER_TEMP/linux/smoke/smoke-gpui.md" ]; then
             cat "$RUNNER_TEMP/linux/smoke/smoke-gpui.md" >> "$GITHUB_STEP_SUMMARY"
@@ -399,7 +378,6 @@ jobs:
           args=(
             --out "${{ steps.build.outputs.engine_dir }}"
             --app-lib "${{ steps.build.outputs.app_lib }}"
-            --plugin-launcher "${{ steps.build.outputs.plugin_launcher }}"
             --content-blocker "${{ steps.ubo.outputs.ext_dir }}"
             --version "$VERSION"
             --update-verify "${{ steps.build.outputs.update_verify }}"
@@ -408,9 +386,6 @@ jobs:
             --appimage "$out/Ardia-$VERSION-linux-x64.AppImage"
             --fast
           )
-          if [ -n "${{ steps.build.outputs.plugin_host }}" ]; then
-            args+=(--plugin-host "${{ steps.build.outputs.plugin_host }}")
-          fi
           if [ "$FULL" = true ] && command -v rpmbuild >/dev/null; then
             args+=(--rpm "$out/Ardia-$VERSION-linux-x64.rpm")
           fi

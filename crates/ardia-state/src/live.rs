@@ -482,6 +482,13 @@ pub struct MeetingGroup {
     pub ended_at: Option<i64>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GithubSessionStatus {
+    SignedIn { login: String },
+    SignedOut,
+    CheckFailed { message: String },
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct LiveState {
@@ -500,6 +507,10 @@ pub struct LiveState {
     pub meeting_groups: BTreeMap<String, MeetingGroup>,
     pub dismissed_alerts: Vec<String>,
     pub dismissed_now: BTreeMap<String, i64>,
+    #[serde(default)]
+    pub github_session_off: bool,
+    #[serde(skip)]
+    pub github_sessions: BTreeMap<String, GithubSessionStatus>,
     #[serde(skip)]
     pub completing: BTreeMap<String, Vec<String>>,
     #[serde(skip)]
@@ -1252,6 +1263,17 @@ impl LiveState {
         }
     }
 
+    pub fn record_github_session(&mut self, profile: &str, status: Option<GithubSessionStatus>) {
+        match status {
+            Some(status) => {
+                self.github_sessions.insert(profile.to_owned(), status);
+            }
+            None => {
+                self.github_sessions.remove(profile);
+            }
+        }
+    }
+
     pub fn connected_sources(&self, kind: LiveFolderKind) -> Vec<LiveSourceId> {
         let wanted: &[LiveSourceId] = match kind {
             LiveFolderKind::PullRequests => &[LiveSourceId::Github, LiveSourceId::Bitbucket],
@@ -1264,7 +1286,12 @@ impl LiveState {
         wanted
             .iter()
             .copied()
-            .filter(|s| self.accounts.contains_key(s))
+            .filter(|s| {
+                self.accounts.contains_key(s)
+                    || (*s == LiveSourceId::Github
+                        && !self.github_session_off
+                        && !self.accounts.contains_key(&LiveSourceId::Github))
+            })
             .collect()
     }
 
@@ -1495,6 +1522,12 @@ pub enum LiveCommand {
     Disconnect {
         source: LiveSourceId,
     },
+    SetGithubSession {
+        on: bool,
+    },
+    CheckGithubSession {
+        profile: String,
+    },
     UpdateCalendar {
         patch: CalendarPatch,
     },
@@ -1604,6 +1637,9 @@ impl LiveState {
                 self.arrange_folders(&placed);
             }
             LiveCommand::UpdateCalendar { patch } => self.calendar.apply(patch),
+            LiveCommand::SetGithubSession { on } => {
+                self.github_session_off = !on;
+            }
             LiveCommand::DismissAlert { occurrence } => self.dismiss_alert(&occurrence),
             LiveCommand::DismissNowBadge { occurrence, end } => {
                 self.dismiss_now_badge(&occurrence, end, now)

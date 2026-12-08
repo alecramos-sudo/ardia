@@ -5,7 +5,7 @@ usage="usage: GPUI_TREE=<port checkout> scripts/release/gpui-archive.sh <dist> <
   Builds the GPUI app (crates/ardia-app) with the port's scripts/build-gpui-macos.sh and lays it out as
   <dist>/Ardia.xcarchive, the archive the React Native build makes: Ardia.app as com.ardia.browser with the
   executable Ardia, the release version and build number, Sparkle.framework and the update keys, and
-  dSYMs/Ardia.app.dSYM plus dSYMs/ArdiaPluginHost.dSYM. The sign phase (export-sign.sh, verify.sh) takes it unchanged.
+  dSYMs/Ardia.app.dSYM. The sign phase (export-sign.sh, verify.sh) takes it unchanged.
   GPUI_TREE defaults to this checkout; GPUI_SKIP_BUILD=1 packages the binaries already in the target dir;
   SPARKLE_TARBALL names a local copy of the pinned Sparkle tarball instead of downloading it.
   ARDIA_ARCH=x86_64 builds the Intel app (--target x86_64-apple-darwin, the mac-x64 engine) whose SUFeedURL is
@@ -66,14 +66,13 @@ build_args=(--release --brand release --framework "$framework" --out "$work/out"
   || { grep -E -A12 "^(error|warning: unused)" "$dist/gpui-build.log" | awk 'NR <= 80' >&2; tail -15 "$dist/gpui-build.log" >&2; die "the GPUI app didn't build ($dist/gpui-build.log)"; }
 built="$work/out/Ardia.app"
 [ -x "$built/Contents/MacOS/ardia" ] || die "build-gpui-macos.sh made no Contents/MacOS/ardia"
-[ -x "$built/Contents/Helpers/ardia-plugin-host" ] || die "build-gpui-macos.sh made no Contents/Helpers/ardia-plugin-host"
 [ -f "$built/Contents/Resources/Extensions/ublock/manifest.json" ] || die "the GPUI app has no uBlock Origin (no network for ubo.sh?)"
 node "$root/scripts/release/ubo-phishing.mjs" "$built/Contents/Resources/Extensions/ublock" || die "the bundled uBlock Origin doesn't turn its phishing list on (crates/ardia-app/resources/ubo.sh)"
 [ -f "$built/Contents/Resources/ContentRules/rulesets.json" ] || die "the GPUI app has no WebKit content rules"
 [ -d "$built/Contents/Resources/HSTS" ] || die "the GPUI app has no HSTS preload list"
 [ -L "$built/Contents/Frameworks/Chromium Framework.framework" ] && die "the engine is linked, not bundled"
 [ -x "$built/Contents/Frameworks/Chromium Framework.framework/Chromium Framework" ] || die "the GPUI app has no Chromium Framework"
-for binary in "$built/Contents/MacOS/ardia" "$built/Contents/Helpers/ardia-plugin-host" "$built/Contents/Frameworks/Chromium Framework.framework/Chromium Framework"; do
+for binary in "$built/Contents/MacOS/ardia" "$built/Contents/Frameworks/Chromium Framework.framework/Chromium Framework"; do
   slices="$(lipo -archs "$binary" 2>/dev/null || true)"
   [[ " $slices " == *" $arch "* ]] || die "${binary#"$built/"} is ${slices:-not Mach-O}, with no $arch slice for the $arch app"
 done
@@ -83,7 +82,6 @@ rm -rf "$archive"
 mkdir -p "$(dirname "$app")" "$archive/dSYMs"
 ditto "$built" "$app"
 mv "$app/Contents/MacOS/ardia" "$app/Contents/MacOS/Ardia"
-mv "$app/Contents/Helpers/ardia-plugin-host" "$app/Contents/Helpers/ArdiaPluginHost"
 rm -rf "$app/Contents/_CodeSignature"
 
 echo "==> Sparkle $sparkle_version"
@@ -143,43 +141,13 @@ dsym="$archive/dSYMs/Ardia.app.dSYM"
 ditto "$dsym_src" "$dsym"
 mv "$dsym/Contents/Resources/DWARF/ardia" "$dsym/Contents/Resources/DWARF/Ardia"
 plutil -replace CFBundleIdentifier -string com.apple.xcode.dsym.com.ardia.browser "$dsym/Contents/Info.plist" 2>/dev/null || true
-host_dsym_src=""
-for candidate in "$release_dir/ardia-plugin-host.dSYM" "$release_dir/ardia_plugin_host.dSYM"; do
-  if [ -d "$candidate" ]; then
-    host_dsym_src="$candidate"
-    break
-  fi
-done
-if [ -z "$host_dsym_src" ]; then
-  dsymutil "$release_dir/ardia-plugin-host" -o "$work/ardia-plugin-host.dSYM" > "$dist/dsymutil-plugin-host.log" 2>&1 \
-    || die "no ardia-plugin-host.dSYM and dsymutil failed ($dist/dsymutil-plugin-host.log)"
-  host_dsym_src="$work/ardia-plugin-host.dSYM"
-fi
-host_dsym="$archive/dSYMs/ArdiaPluginHost.dSYM"
-ditto "$host_dsym_src" "$host_dsym"
-host_dwarf_src=""
-for candidate in "$host_dsym/Contents/Resources/DWARF/ardia-plugin-host" "$host_dsym/Contents/Resources/DWARF/ardia_plugin_host"; do
-  if [ -f "$candidate" ]; then
-    host_dwarf_src="$candidate"
-    break
-  fi
-done
-[ -n "$host_dwarf_src" ] || die "no DWARF binary inside $host_dsym"
-mv "$host_dwarf_src" "$host_dsym/Contents/Resources/DWARF/ArdiaPluginHost"
-plutil -replace CFBundleIdentifier -string com.apple.xcode.dsym.com.ardia.browser.plugin-host "$host_dsym/Contents/Info.plist" 2>/dev/null || true
 codesign --remove-signature "$app/Contents/MacOS/Ardia" 2>/dev/null || true
-codesign --remove-signature "$app/Contents/Helpers/ArdiaPluginHost" 2>/dev/null || true
 strip "$app/Contents/MacOS/Ardia" || die "strip failed on Contents/MacOS/Ardia"
-strip "$app/Contents/Helpers/ArdiaPluginHost" || die "strip failed on Contents/Helpers/ArdiaPluginHost"
 binary_uuids="$(dwarfdump --uuid "$app/Contents/MacOS/Ardia" | awk '{ print $2 }' | sort)"
 dsym_uuids="$(dwarfdump --uuid "$dsym/Contents/Resources/DWARF/Ardia" | awk '{ print $2 }' | sort)"
 [ -n "$binary_uuids" ] && [ "$binary_uuids" = "$dsym_uuids" ] || die "the dSYM ($dsym_uuids) isn't the executable's ($binary_uuids)"
-host_binary_uuids="$(dwarfdump --uuid "$app/Contents/Helpers/ArdiaPluginHost" | awk '{ print $2 }' | sort)"
-host_dsym_uuids="$(dwarfdump --uuid "$host_dsym/Contents/Resources/DWARF/ArdiaPluginHost" | awk '{ print $2 }' | sort)"
-[ -n "$host_binary_uuids" ] && [ "$host_binary_uuids" = "$host_dsym_uuids" ] || die "the helper dSYM ($host_dsym_uuids) isn't ArdiaPluginHost's ($host_binary_uuids)"
 
 echo "==> Sign ad hoc (the sign phase signs it Developer ID)"
-codesign --force --sign - "$app/Contents/Helpers/ArdiaPluginHost"
 codesign --force --sign - "$app"
 codesign --verify --strict "$app" || die "the archived GPUI app doesn't verify"
 {

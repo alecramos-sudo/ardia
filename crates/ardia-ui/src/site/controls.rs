@@ -706,11 +706,6 @@ pub fn site_controls_panel(
                 )),
             ));
         }
-        if let Some(plugins) = c.host.plugins() {
-            body.extend(crate::plugins::site_switches::site_switch_rows(
-                &plugins, &tab.id, url, p,
-            ));
-        }
         if engine_choice && switchable {
             let choice = crate::site::menus::EngineChoice::of(c.state, tab);
             body.push(setting_row(
@@ -810,6 +805,23 @@ pub fn site_controls_panel(
                     vec![Msg::Site(SiteMsg::TogglePageEngine(tab.id.clone()))],
                 ))
                 .render(c),
+            );
+        }
+        if origin.is_some()
+            && page_engine == ardia_state::model::PageEngine::Chromium
+            && !tab.profile_id.is_incognito()
+        {
+            body.push(
+                PanelRow::new("site-install-app", "Install Page as App…")
+                    .icon("square.and.arrow.down.on.square")
+                    .on_click(close_then(
+                        c,
+                        vec![Msg::Command(SharedString::from(format!(
+                            "installPageAsApp:{}",
+                            tab.id
+                        )))],
+                    ))
+                    .render(c),
             );
         }
         if origin.is_some() {

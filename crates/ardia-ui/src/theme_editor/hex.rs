@@ -206,7 +206,7 @@ impl RenderOnce for HexEntry {
                     .flex_none()
                     .text_size(px(crate::primitives::tokens::type_size::caption()))
                     .text_color(p.text_secondary)
-                    .child("Hex"),
+                    .child(crate::i18n::t("Hex")),
             )
             .child(
                 crate::primitives::controls::field_box(&p)
