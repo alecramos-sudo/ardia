@@ -1,8 +1,8 @@
 # Building the engine from source
 
 Ardia runs on ArdiaCore: Chrome's own framework (`//chrome:chrome_framework`) built from our Chromium tree, with our
-layers linked in. The tree is **Chromium 158.0.8127.88** (`CHROMIUM_VERSION` in
-`env.sh`), plus **Helium** 0.22.4 (helium-chromium) and 0.22.4.1 (helium-macos) minus a short skip list, then our
+layers linked in. The tree is **Chromium 159.0.8154.58** (`CHROMIUM_VERSION` in
+`env.sh`), plus **Helium** 0.23.0 (helium-chromium) and 0.23.0.1 (helium-macos) minus a short skip list, then our
 patch series. Nothing of CEF's is checked out or built. CEF left the tree
 on 2026-10-09. The [patch inventory](#cefs-117-patches) records the remaining Mac fixes,
 shared private-profile lifetime, empty-strip colour and background-mode build fixes, and the
@@ -64,7 +64,6 @@ What the build adds:
 | `chromium-side-panel-hook.patch` | `side_panel_util` asks ArdiaCore first for an extension's side panel (`g_ardia_extension_side_panel`) | Never: Ardia feature (extension side panels in its own UI) |
 | `chromium-ntp-promo-without-side-panel.patch` | `NewTabPageFeaturePromoHelper::MaybeTriggerAutomaticCustomizeChromePromo` returns when the tab's browser has no `SidePanelUI`, which ArdiaCore's browsers don't: Chrome's WebUI New Tab page crashed the browser (`SIGSEGV`) there on Helium | Chromium checks for a missing `SidePanelUI` there itself, or ArdiaCore's browsers get one |
 | `chromium-storage-pressure-bubble-without-browser-view.patch` | `StoragePressureBubbleView::ShowBubble` returns when the last active browser has no `BrowserView`, which ArdiaCore's browsers don't: when the disk ran low, Chrome's storage pressure bubble dereferenced the missing view and crashed the browser (`SIGSEGV` in `toolbar_button_provider()`, 0.2.42 to 0.2.44-nightly.3). Ardia shows no storage pressure bubble | Chromium checks for a missing `BrowserView` in `ShowBubble` itself |
-| `chromium-remoting-dialog-without-browser-view.patch` | `MediaRemotingDialogCoordinatorViews::Show` refuses remoting (its permission callback gets false) when the tab's browser has no `BrowserView`, which ArdiaCore's browsers don't: a video starting Cast media remoting dereferenced the missing view and crashed the browser (`SIGSEGV` in `toolbar_button_provider()`, 0.2.43, #951) | Chromium checks for a missing `BrowserView` in `MediaRemotingDialogCoordinatorViews::Show` itself |
 | `chromium-action-open-popup-without-active-tab.patch` | Returns false from `HasPopupOnActiveTab` for an empty strip. Hosted desktop and Mac private Browsers can remain empty, and regular Mac Browsers can be empty while closing | Chromium handles missing active tabs upstream |
 | `chromium-active-web-contents-without-active-tab.patch` | Skips missing active tabs when collecting extension badge targets, including empty hosted desktop and Mac private Browsers and regular Mac Browsers waiting for deletion | Chromium handles missing active tabs upstream |
 | `chromium-tpm-metrics-off.patch` | Chrome's TPM latency measurement (`crypto::MaybeMeasureTpmOperations`) is compiled out on the Mac. It only feeds a usage-stats histogram Ardia never sends, but on the unknown channel Chrome samples it on every launch: 45 s in, it created Secure Enclave keys in the login keychain and deleted them with `SecItemCopyMatching` over the keychain, about 0.6 s of browser-process CPU per launch, which on Chromium 157 landed in the idle window and failed the 0.2.45 perf gate (idle CPU at 1 tab, browser process 0.87 → 2.16 %) | Chromium stops sampling TPM latency on the unknown channel, or moves it off the launch path |
@@ -86,7 +85,6 @@ What the build adds:
 | `chromium-devtools-redock-display.patch` | A `RenderWidgetHostViewMac` that a `views::WebView` gives up (`SetParentUiLayer(nullptr)`) draws into its own NSView again. Chrome switched it to the Views compositor for good the first time it was attached, so DevTools docked back from their own window stayed blank in the client's view | Chromium gives a `RenderWidgetHostViewMac` its own NSView back when a `views::WebView` releases it |
 | `chromium-window-hosted.patch` | Retains the Browser that owns a Linux or Windows host and the Mac Browser that keeps a private session alive. Regular Mac hosts create a Browser when opening a tab and let Chromium close it after the last tab leaves | Hosted desktop windows and primary private profiles can outlive their last Browser |
 | `chromium-window-hosted-mac.patch` | The Mac half of the hosted window patch: `BridgedContentView.ardiaEmbeddedView`, a subview the embedder adds over the widget's views, which hit testing and accessibility ask first while it is visible | Never while ArdiaCore draws its UI over Chrome's window views |
-| `chromium-mac-secure-input-window-focus.patch` | A backport of upstream Chromium [998a3a35](https://chromium.googlesource.com/chromium/src/+/998a3a35d72973ec86b288064cd2bc920b646d4b) (CL 8681398) with its regression test: `RenderWidgetHostViewMac` releases Secure Input when a window with a focused password field loses focus | The Chromium we build contains 998a3a35 |
 | `chromium-devtools-window-title.patch` | DevTools' title is Dia's, "Developer Tools - <url>" (`DevToolsUIBindings` `kTitleFormat`), so Chrome's own undocked DevTools window says so too | Never: Dia's title, Ardia's choice |
 | `chromium-global-trace-id-64bit.patch` | `base::trace_event::GetNextGlobalTraceId()` counts with a 64-bit atomic instead of a 32-bit `AtomicSequenceNumber`, so trace ids don't repeat within a process. The drag gate compares a press's trace id for as long as the press is held | Chromium makes `GetNextGlobalTraceId` 64-bit, or the drag gate stops comparing trace ids |
 | `chromium-drag-start-event-id.patch` | Blink tells the browser which press a drag came from. `WidgetBaseInputHandler::HandleInputEvent` makes the `LatencyInfo` trace id of the event it is handling current (`WidgetBaseClient::ExchangeCurrentInputEventId`, read through `FrameWidget::CurrentInputEventId`) and restores the outer event's id when it returns, so nested input (a debugger pause inside a listener) doesn't lose it. `MouseEventManager` records that id whenever it stores a press as `mouse_down_` (a buttonless press, or one `EventHandler` swallows, never gets there). `TryStartDrag` copies that press id into the page's `DragState` before `dragstart`, with whether the event starting the drag came from DevTools (`kFromDebugger`; coalesced mouse moves share their modifiers). `WebFrameWidgetImpl::StartDragging` sends both as `DragEventSourceInfo.press_event_id` and `trigger_from_debugger` and clears them | Chromium tells the browser which press a drag came from itself, or the drag gate goes |
@@ -763,7 +761,8 @@ Rules for editing the tree after the first build:
      checkout first and syncing again took 3.5 minutes in all, so do that up front.
   5. Step 3's `guard` stage fails when a skipped patch has left Helium's series (check what replaced it) or an
      applied one now touches what a skip protects (Safe Storage, password saving, Sparkle, the product dir, mDNS);
-     `GUARD_ALLOWED` in `03-helium.py` lists the hits reviewed for 0.19.4 (unchanged through 0.22.4). A patch that no longer applies without
+     `GUARD_ALLOWED` in `03-helium.py` lists the hits reviewed for 0.19.4 (unchanged through 0.23.0), and `GUARD_MOUNTED`
+     the copied Helium sources reviewed for 0.23.0. A patch that no longer applies without
      fuzz fails `patches`, and names any skipped patch that shares its files.
   6. Our patches and the hooks may need their context refreshed; `series.py check` and `apply.sh --check` say
      which. A patch whose file moved is rewritten for the new path, and the new path's file goes into the series
@@ -771,10 +770,15 @@ Rules for editing the tree after the first build:
 
 ## Helium
 
-[Helium](https://github.com/imputnet/helium-chromium) is built on ungoogled-chromium. Step 3 (`03-helium.py`) applies
-helium-chromium 0.22.4's series and then helium-macos 0.22.4.1's, as `patch -p1 -l -N` with no fuzz (Helium allows 2).
-Helium's build-time downloads (its uBlock Origin, the onboarding page, the non-free search engine data) are never
-fetched, and the hunks of its patches that edit them are left out.
+[Helium](https://github.com/imputnet/helium-chromium) is built on ungoogled-chromium. Since 0.23.0 the files Helium
+writes itself live in helium-chromium's `chromium/` folder rather than in patches, and every platform's patches
+(`helium/macos/`, `helium/linux/`, `helium/windows/`, gated in code with `is_mac` and the like) are in helium-chromium's
+one series; helium-macos keeps only `helium/macos/updater/sparkle-sources`, for Sparkle's own downloaded sources. Step 3
+(`03-helium.py`) copies `chromium/` into the tree (`mount`: plain copies, never links, and none may replace a file
+already there), then applies helium-chromium 0.23.0's series and helium-macos 0.23.0.1's, as `patch -p1 -l -N` with
+no fuzz (Helium allows 2). Helium's build-time downloads (its uBlock Origin, the onboarding page, the non-free search
+engine data) are never fetched; their files in `chromium/` aren't copied and the hunks of its patches that edit them
+are left out.
 
 **Skipped** (`SKIP` in `03-helium.py`; each is a leaf, so the rest of the series applies without it):
 
@@ -789,10 +793,16 @@ fetched, and the hunks of its patches that edit them are left out.
 | `helium/ui/crash-dialog` | a startup infobar asking to upload crashes to `crash.helium.computer` |
 | `helium/core/use-system-python3`, `helium/core/rbe-nativelink-config`, `helium/macos/rbe-linux-clang-wrapper` | Helium's build setup (`.gn`'s `script_executable` would rerun every action; its remote build) |
 | `helium/macos/chromium-signing` | Helium's signing flow; `scripts/release.sh` signs Ardia |
-| `helium/core/pins/{pin-state,pin-sync,sync-splits,sync-drags,hibernate-on-close,pinned-url,open-links-outside,migrate-legacy-pins,persistent-pins-pref}`, `helium/ui/{pins-ui,drag-to-pin}` | Helium 0.22.2's shared pinned tabs (and 0.22.4's pref that turns them off), their tab-strip UI and 0.22.4's pinning by drag in that tab strip; Ardia keeps its own pins in the sidebar |
+| `helium/core/pins/{pin-state,pin-sync,sync-splits,sync-drags,hibernate-on-close,pinned-url,open-links-outside,persistent-pins-pref}`, `helium/ui/{pins-ui,drag-to-pin}` | Helium 0.22.2's shared pinned tabs (and 0.22.4's pref that turns them off), their tab-strip UI and 0.22.4's pinning by drag in that tab strip; Ardia keeps its own pins in the sidebar |
+| `helium/windows/updater/{glue,build-wiring,register,helper,update-notifications}` | WinSparkle, Helium's Windows updater, and its update helper; the app has its own updater |
+| `helium/linux/{change-chromium-branding,rename-chrome-binary}` | Helium's Linux identity; Ardia's launcher and data dir are its own. Skipped on every platform, since 0.23.0 puts them in the shared series |
+| `helium/macos/updater/sparkle-sources` (helium-macos) | edits Sparkle's downloaded sources, which Ardia never fetches |
 
 The `guard` stage checks, before anything is applied, that every skipped patch is still in Helium's series and that no
-applied patch's added lines touch what a skip protects, beyond the reviewed hits in `GUARD_ALLOWED`. Some patches
+applied patch's added lines touch what a skip protects, beyond the reviewed hits in `GUARD_ALLOWED`. It reads the files
+`mount` copies whole: one that names what a skip protects must be listed in `GUARD_MOUNTED` with why it stays inert
+(today Sparkle's and WinSparkle's sources and Helium's Windows update helper, which only skipped patches build), and a
+listed file that stops naming it fails too. Some patches
 can't be skipped because later ones build on them (`proxy-extension-downloads`, `spoof-extension-downloader-platform`,
 ungoogled's `disable-webstore-urls` and `fix-building-with-prunned-binaries`, Helium's uBlock patches); our series
 undoes what they do instead (below).
@@ -898,6 +908,45 @@ step is checked against the bot's own comments, so a run that failed halfway is 
 repeated comment. Run it locally with `GITHUB_TOKEN=$(gh auth token) node scripts/engine/upstream-pins.mjs` (add
 `--issue --dry-run` with `GITHUB_REPOSITORY` to see the issue plan; real writes come only from the workflow), or
 dispatch the workflow with `dry_run`. The script and the workflow sit outside every engine key.
+
+### 0.22.6 → 0.23.0 (Chromium 159.0.8154.58, 2026-12-08)
+
+A new Chromium milestone, through Helium 0.23.0, helium-macos 0.23.0.1, helium-linux 0.23.0.1 and helium-windows
+0.23.0.1 (all four pin helium-chromium `1d1ed34`). Made on the fork's Mac builder; the Linux and Windows engines and
+their step-3 tooling weren't rebuilt (see below). What changed in Helium, and what we did:
+
+- **Layout.** Helium moved the files it writes into helium-chromium's `chromium/` folder (302 files; its uBlock
+  build files are the 3 left out) and every platform's patches into helium-chromium's series. Step 3 gains a `mount`
+  stage that copies them before the patches, and `series_base.STEP3_STAGES` records it, so a series base from a step 3
+  without it is refused. Helium's own `utils/mount.py` isn't used: it links by default, writes a manifest into the
+  tree, and would copy the omitted uBlock files.
+- **Skips.** Every platform now applies the same Helium series, so the skips are one set: the Mac ones (unchanged),
+  Linux's two identity patches, Helium's WinSparkle updater (`helium/windows/updater/*`, whose wiring names Sparkle)
+  and helium-macos's `sparkle-sources`. `migrate-legacy-pins` left Helium's series and its skip went with it. The guard
+  stage passes: 32 skips, 395 applied patches, the same 4 allowlisted hits, 13 reviewed copied sources.
+- **Series.** Added: `disable-payment-apis` (Payment Request, Secure Payment Confirmation and service-worker payment
+  apps off by default), `disable-google-features`, `remove-dead-web-apis`, `disable-top-chrome-webui-preload`,
+  `widevine-vmp` (CDM host verification only when a build turns it on; Ardia's GN args don't), `ublock-selector-tokens`,
+  `compact-profile-menu`, `disable-depot-tools-telemetry` and ungoogled's Windows patches. Removed or moved into
+  `chromium/`: Brave's containers, Helium's sync vault and provider, `disable-privacy-sandbox`, `crlset-compact-serials`,
+  `quic-v2-flag`, `ignore-system-proxy-server-flag`, `fixups-chrome-webstore-script`, `frame-radius-helper` and
+  `licenses-in-credits`. `deps.ini` moves its uBlock Origin to 1.77.4-4, which we omit; `flags.gn` is unchanged.
+- **Branding.** The Linux settings string naming `helium.desktop` is now in every platform's tree, so
+  `brand-namesub` renames it everywhere.
+- **Our series.** 93 patches applied unchanged, 22 needed their context refreshed or were rewritten for 159, and two
+  left: `chromium-mac-secure-input-window-focus` (159 has the upstream fix and its test) and
+  `chromium-remoting-dialog-without-browser-view` (159 deleted the remoting permission dialog; `CastRemotingConnector`
+  reads only its pref). Rewritten for 159: `chromium-autoplay-policy` (`LocalFrame::NotifyUserActivation` takes a
+  third argument; `AudioContext::resume` can complete in a posted task behind `AudioContextAsyncStateTransitions`, and
+  that task now keeps a context suspended with its promise pending when the block is live, as the other completion
+  path does), `chromium-video-super-resolution` (159 split `CommitContentsToCA` out of `CommitToCA`),
+  `chromium-autofill-address-bubble-window` (159 moved `GetAutofillBubbleHandler` into the controller base, which
+  tolerates a missing browser), `chromium-side-panel-hook` (159 dropped the organizer panel path),
+  `chromium-freeze-spares-live-connections` (one freezing condition now; a page with a live connection is spared
+  under it), `chromium-helium-branding` (the privacy page is `privacy_page.html.ts` in Lit; the copy-URL rewrite moved
+  to `GetUrlForCopyOfUnmodifiedText`) and `chromium-helium-branding-mac` (Helium's new `middle-click-paste-enabled`
+  flag id is renamed as on Linux). `series.py check`: 117 steps reproduce 363 paths.
+- **Layers.** `//chrome/browser/ardia` follows 159's rename of `components/dom_distiller` to `components/web_distiller`.
 
 ### 0.22.2 → 0.22.4 (Chromium 158.0.8127.88, 2026-11-24)
 

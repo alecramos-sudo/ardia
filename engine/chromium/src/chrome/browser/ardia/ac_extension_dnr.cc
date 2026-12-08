@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "base/barrier_callback.h"
+#include "base/containers/span.h"
 #include "base/functional/bind.h"
 #include "base/memory/scoped_refptr.h"
 #include "base/values.h"
@@ -99,10 +100,7 @@ void NotifyAddedRules(Profile* profile,
 const dnr::DNRManifestData::RulesetInfo* RulesetNamed(
     const extensions::Extension& extension,
     const std::string& public_id) {
-  const dnr::DNRManifestData::ManifestIDToRulesetMap& rulesets =
-      dnr::DNRManifestData::GetManifestIDToRulesetMap(extension);
-  auto it = rulesets.find(public_id);
-  return it == rulesets.end() ? nullptr : it->second.get();
+  return dnr::DNRManifestData::FindRulesetByManifestID(extension, public_id);
 }
 
 std::string InvalidRuleset(const std::string& public_id) {
@@ -246,8 +244,8 @@ AC_PROFILE_CALL(ac_extension_dnr_get_disabled_rule_ids,
   if (!service) {
     return;
   }
-  const ardia::dnr::DNRManifestData::ManifestIDToRulesetMap& rulesets =
-      ardia::dnr::DNRManifestData::GetManifestIDToRulesetMap(*extension);
+  base::span<const ardia::dnr::DNRManifestData::RulesetInfo> rulesets =
+      ardia::dnr::DNRManifestData::GetRulesets(*extension);
   using Disabled = std::pair<std::string, std::vector<int>>;
   auto collect = base::BarrierCallback<Disabled>(
       rulesets.size(),
@@ -264,16 +262,16 @@ AC_PROFILE_CALL(ac_extension_dnr_get_disabled_rule_ids,
             reply.Send(base::DictValue().Set("rulesets", std::move(all)));
           },
           std::move(reply)));
-  for (const auto& [public_id, info] : rulesets) {
+  for (const ardia::dnr::DNRManifestData::RulesetInfo& info : rulesets) {
     service->GetDisabledRuleIds(
-        *extension, info->id,
+        *extension, info.id,
         base::BindOnce(
             [](std::string public_id,
                base::OnceCallback<void(Disabled)> collect,
                std::vector<int> ids) {
               std::move(collect).Run({std::move(public_id), std::move(ids)});
             },
-            public_id, collect));
+            info.manifest_id, collect));
   }
 }
 

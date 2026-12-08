@@ -324,7 +324,6 @@ a Windows build needs.
 | `chromium-page-prompt-hooks.patch` | applies | OS-neutral | `//ardia/win`'s `external_apps.cc` sets `g_ardia_external_protocol_dialog`, so a link to another app asks the app; the other three hooks stay null and Chrome shows its own prompts |
 | `chromium-ntp-promo-without-side-panel.patch` | applies | OS-neutral | Shared; for ArdiaCore's windows and hooks, inert until a Windows ArdiaCore uses them |
 | `chromium-storage-pressure-bubble-without-browser-view.patch` | applies | OS-neutral | Shared; for ArdiaCore's windows and hooks, inert until a Windows ArdiaCore uses them |
-| `chromium-remoting-dialog-without-browser-view.patch` | applies | OS-neutral | Shared; for ArdiaCore's windows and hooks, inert until a Windows ArdiaCore uses them |
 | `chromium-action-open-popup-without-active-tab.patch` | applies | OS-neutral | Handles an empty strip when resolving an extension popup |
 | `chromium-initial-document-access.patch` | applies | OS-neutral | Shared; nothing more |
 | `chromium-hidden-window-current-window.patch` | applies | OS-neutral | Shared; for ArdiaCore's windows and hooks, inert until a Windows ArdiaCore uses them |
@@ -387,7 +386,6 @@ a Windows build needs.
 | `chromium-window-docked-devtools.patch` | applies | OS-neutral | Shared; for ArdiaCore's windows and hooks, inert until a Windows ArdiaCore uses them |
 | `chromium-window-hosted.patch` | applies | OS-neutral | Keeps the Browser that owns a hosted Windows window open with no tabs |
 | `chromium-window-hosted-mac.patch` | left out (`mac`) | Mac only | Changes AppKit hit testing in the Remote Cocoa content view |
-| `chromium-mac-secure-input-window-focus.patch` | left out (`mac`) | Mac only | Its files are `render_widget_host_view_mac.mm` and its unit test `render_widget_host_view_mac_unittest.mm`, neither of which Windows builds |
 | `chromium-linux-document-close.patch` | applies (`linux,win`) | OS-neutral | The close gate (`GateLinuxClose`, cancellation tokens) in `BrowserCloseManager`, `UnloadController` and `RenderFrameHostImpl`; its GN deps are `is_linux \|\| is_win`, and `linux-hooks.gn` gives Windows `//ardia/linux:close_hooks`. With no `g_ardia_linux_close_hooks.defer` registered, every gate answers no and closing runs as stock |
 | `chromium-linux-devtools-authority.patch` | applies (`linux,win`) | OS-neutral | Its DevTools lease code is all behind `IS_LINUX` and its GN dep is `is_linux`, so Windows compiles stock DevTools; it rides along so `-devtools-open-tab` and `chromium-win-devtools-other-clients.patch` (content, no shared file) apply on the same tree |
 | `chromium-extension-installed-bubble.patch` | applies | OS-neutral | Keeps install confirmations anchored in the hosted Windows browser |

@@ -11,7 +11,7 @@ font, which isn't shipped.
 
 --- a/chrome/app/generated_resources.grd
 +++ b/chrome/app/generated_resources.grd
-@@ -286,8 +286,6 @@
+@@ -291,8 +291,6 @@
        <!-- Global Media Controls specific strings -->
        <part file="gmc_strings.grdp" />
  
@@ -29,7 +29,7 @@ font, which isn't shipped.
 -components/helium_onboarding/helium_onboarding_strings.grdp
 --- a/chrome/browser/BUILD.gn
 +++ b/chrome/browser/BUILD.gn
-@@ -2269,7 +2269,6 @@
+@@ -2271,7 +2271,6 @@
      "//chrome/browser/web_applications/mojom:mojom_web_apps_enum",
      "//chrome/common",
      "//chrome/common/request_header_integrity:buildflags",
@@ -39,15 +39,15 @@ font, which isn't shipped.
      "//components/input",
 --- a/chrome/browser/ui/startup/startup_browser_creator_impl.cc
 +++ b/chrome/browser/ui/startup/startup_browser_creator_impl.cc
-@@ -63,7 +63,6 @@
+@@ -65,7 +65,6 @@
  #include "chrome/common/pref_names.h"
  #include "chrome/common/webui_url_constants.h"
  #include "components/custom_handlers/protocol_handler_registry.h"
 -#include "components/helium_services/pref_names.h"
  #include "components/prefs/pref_service.h"
- #include "components/signin/public/base/signin_switches.h"
- #include "components/tab_groups/tab_group_id.h"
-@@ -647,15 +646,6 @@
+ #include "content/public/browser/storage_partition.h"
+ #include "content/public/common/content_switches.h"
+@@ -651,15 +650,6 @@
        provider.GetCommandLineTabs(*command_line_, cur_dir_, profile_);
    LaunchResult launch_result =
        tabs.empty() ? LaunchResult::kNormally : LaunchResult::kWithGivenUrls;
@@ -65,7 +65,7 @@ font, which isn't shipped.
                              is_incognito_or_guest || is_post_crash_launch)) {
 --- a/chrome/browser/ui/webui/BUILD.gn
 +++ b/chrome/browser/ui/webui/BUILD.gn
-@@ -44,7 +44,6 @@
+@@ -45,7 +45,6 @@
      ":gcm_internals_ui",
      ":net_export_ui",
      ":ntp_tiles_internals_ui",
@@ -73,7 +73,7 @@ font, which isn't shipped.
      ":signin_internals_ui",
      ":webui",
      "//chrome/browser/actor/ui:actor_overlay",
-@@ -705,37 +704,6 @@
+@@ -707,37 +706,6 @@
        "//ash/webui/vc_background_ui",
      ]
    }
@@ -123,7 +123,7 @@ font, which isn't shipped.
  #include "chrome/browser/ui/webui/regional_capabilities_internals/regional_capabilities_internals_ui.h"
 --- a/chrome/chrome_paks.gni
 +++ b/chrome/chrome_paks.gni
-@@ -497,13 +497,11 @@
+@@ -498,13 +498,11 @@
        sources += [
          "$root_gen_dir/chrome/default_browser_modal_resources.pak",
          "$root_gen_dir/chrome/profile_picker_resources.pak",
@@ -139,7 +139,7 @@ font, which isn't shipped.
  
 --- a/chrome/common/webui_url_constants.cc
 +++ b/chrome/common/webui_url_constants.cc
-@@ -173,7 +173,6 @@
+@@ -136,7 +136,6 @@
        kChromeUIPrefsInternalsHost,
        kChromeUIProfileInternalsHost,
        content::kChromeUIQuotaInternalsHost,

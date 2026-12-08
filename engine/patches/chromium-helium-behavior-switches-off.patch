@@ -20,7 +20,7 @@ the bookmarks bar, and split view drag and drop at the window edge. The prefs st
    <settings-toggle-button class="hr" id="shiftRightClickContextMenu"
        pref-key="helium.browser.shift_right_click_context_menu"
        label="$i18n{shiftRightClickContextMenu}">
-@@ -21,19 +16,4 @@
+@@ -21,21 +16,6 @@
        label="$i18n{copyPageUrlShortcut}">
    </settings-toggle-button>
  
@@ -39,4 +39,6 @@ the bookmarks bar, and split view drag and drop at the window edge. The prefs st
 -      label="$i18n{allowSplitViewDragAndDrop}">
 -  </settings-toggle-button>
 -
- </settings-section>
+   <settings-toggle-button class="hr" id="persistentPins"
+       pref-key="helium.browser.persistent_pins"
+       label="$i18n{keepPins}"

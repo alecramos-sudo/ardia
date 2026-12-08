@@ -9,9 +9,9 @@
  #include "chrome/browser/tab_list/tab_list_interface.h"
  #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
  #include "chrome/browser/ui/side_panel/side_panel_entry.h"
-@@ -20,6 +22,14 @@
- #include "chrome/browser/ui/tabs/organizer/organizer_panel_utils.h"
- #endif
+@@ -14,6 +16,14 @@
+ #include "content/public/browser/web_contents.h"
+ #include "extensions/common/extension_id.h"
  
 +// Ardia: ArdiaCore (engine/ardiacore) shows extension side panels in its own
 +// panel for the tabs it hosts.
@@ -24,7 +24,7 @@
  namespace extensions::side_panel_util {
  
  namespace {
-@@ -63,6 +73,13 @@
+@@ -57,6 +67,13 @@
      return;
    }
  
@@ -35,10 +35,10 @@
 +    return;
 +  }
 +
- #if BUILDFLAG(ENABLE_EXTENSIONS)
-   auto* organizer_controller =
-       organizer_panel::IsShowExtensionsSidePanelUiInOrganizerPanelEnabled()
-@@ -88,6 +105,13 @@
+   SidePanelUI* side_panel_ui = SidePanelUI::From(browser_window);
+   if (!side_panel_ui) {
+     return;
+@@ -71,6 +88,13 @@
  void OpenGlobalExtensionSidePanel(BrowserWindowInterface& browser_window,
                                    content::WebContents* web_contents,
                                    const ExtensionId& extension_id) {
@@ -49,10 +49,10 @@
 +    return;
 +  }
 +
- #if BUILDFLAG(ENABLE_EXTENSIONS)
-   auto* organizer_controller =
-       organizer_panel::IsShowExtensionsSidePanelUiInOrganizerPanelEnabled()
-@@ -172,6 +196,13 @@
+   SidePanelUI* side_panel_ui = SidePanelUI::From(&browser_window);
+   if (!side_panel_ui) {
+     return;
+@@ -144,6 +168,13 @@
  void OpenContextualExtensionSidePanel(BrowserWindowInterface& browser_window,
                                        content::WebContents& web_contents,
                                        const ExtensionId& extension_id) {
@@ -63,10 +63,10 @@
 +    return;
 +  }
 +
- #if BUILDFLAG(ENABLE_EXTENSIONS)
-   auto* organizer_controller =
-       organizer_panel::IsShowExtensionsSidePanelUiInOrganizerPanelEnabled()
-@@ -214,6 +245,13 @@
+   SidePanelEntry::Key extension_key =
+       SidePanelEntry::Key(SidePanelEntry::Id::kExtension, extension_id);
+ 
+@@ -175,6 +206,13 @@
      return;
    }
  
@@ -77,10 +77,10 @@
 +    return;
 +  }
 +
- #if BUILDFLAG(ENABLE_EXTENSIONS)
-   auto* organizer_controller =
-       organizer_panel::IsShowExtensionsSidePanelUiInOrganizerPanelEnabled()
-@@ -262,6 +300,13 @@
+   SidePanelUI* side_panel_ui = SidePanelUI::From(browser_window);
+   SidePanelEntry::Key extension_key =
+       SidePanelEntry::Key(SidePanelEntry::Id::kExtension, extension_id);
+@@ -212,6 +250,13 @@
      return;
    }
  
@@ -91,6 +91,6 @@
 +    return;
 +  }
 +
- #if BUILDFLAG(ENABLE_EXTENSIONS)
-   auto* organizer_controller =
-       organizer_panel::IsShowExtensionsSidePanelUiInOrganizerPanelEnabled()
+   const SidePanelEntry::Key extension_key(SidePanelEntry::Id::kExtension,
+                                           extension_id);
+ 

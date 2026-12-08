@@ -58,12 +58,8 @@ const char* NameOfMode(int value) {
 }
 
 bool IsValidSite(const std::string& site) {
-  url_matcher::util::FilterComponents components;
   return !site.empty() &&
-         url_matcher::util::FilterToComponents(
-             site, &components.scheme, &components.host,
-             &components.match_subdomains, &components.port, &components.path,
-             &components.query);
+         url_matcher::util::FilterToComponents(site).has_value();
 }
 
 class KeptActiveSites : public ProfileManagerObserver {

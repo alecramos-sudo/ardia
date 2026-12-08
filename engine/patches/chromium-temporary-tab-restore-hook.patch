@@ -1,9 +1,9 @@
 --- a/components/sessions/core/tab_restore_service_helper.cc
 +++ b/components/sessions/core/tab_restore_service_helper.cc
-@@ -46,6 +46,11 @@
- #include "components/tab_groups/tab_group_visual_data.h"
+@@ -47,6 +47,11 @@
+ #include "components/web_distiller/core/url_constants.h"
+ #include "ui/base/mojom/window_open_disposition.mojom.h"
  #include "ui/base/mojom/window_show_state.mojom.h"
- #include "ui/base/window_open_disposition.h"
 +
 +#include "ardia/core/ac_content_hooks.h"  // nogncheck
 +
@@ -12,7 +12,7 @@
  
  namespace sessions {
  namespace {
-@@ -323,13 +328,37 @@
+@@ -368,13 +373,37 @@
    window->user_title = context->GetUserTitle();
    window->extra_data = context->GetExtraDataForWindow();
  
@@ -51,8 +51,8 @@
 +    tab->tabstrip_index = kept;
      tab->browser_id = context->GetSessionID().id();
  
-     if (tab->is_group_ephemeral) {
-@@ -360,6 +389,11 @@
+     if (tab->group.has_value() &&
+@@ -398,6 +427,11 @@
      return std::nullopt;
    }
  
@@ -64,7 +64,7 @@
    window->selected_tab_index = std::min(
        static_cast<int>(window->tabs.size() - 1), window->selected_tab_index);
    const SessionID id = window->id;
-@@ -1533,7 +1567,10 @@
+@@ -1626,7 +1660,10 @@
                                            LiveTabContext* context,
                                            LiveTab* live_tab) {
    tab->current_navigation_index = 0;

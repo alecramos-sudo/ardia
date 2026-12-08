@@ -13,7 +13,6 @@
 #include "chrome/browser/media/webrtc/media_capture_devices_dispatcher.h"
 #include "chrome/browser/media/webrtc/media_stream_capture_indicator.h"
 #include "chrome/browser/ui/tabs/public/tab_dialog_manager.h"
-#include "chrome/browser/ui/tabs/public/tab_features.h"
 #include "components/permissions/permission_request_manager.h"
 #include "components/tabs/public/tab_interface.h"
 #include "content/public/browser/visibility.h"
@@ -43,11 +42,9 @@ bool g_reading_for_tab_dialogs = false;
 void UpdateTabDialogs(content::WebContents* contents) {
   base::AutoReset<bool> for_dialogs(&g_reading_for_tab_dialogs, true);
   if (auto* tab = tabs::TabInterface::MaybeGetFromContents(contents)) {
-    if (auto* features = tab->GetTabFeatures()) {
-      if (auto* dialogs = features->tab_dialog_manager()) {
-        if (dialogs->UpdateDialogVisibility()) {
-          dialogs->UpdateModalDialogBounds();
-        }
+    if (auto* dialogs = tabs::TabDialogManager::From(tab)) {
+      if (dialogs->UpdateDialogVisibility()) {
+        dialogs->UpdateModalDialogBounds();
       }
     }
   }

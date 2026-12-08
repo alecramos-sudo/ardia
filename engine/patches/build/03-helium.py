@@ -9,6 +9,8 @@ entirely: no stage fetches them, and the hunks of Helium's patches that edit the
                  downloads nothing Ardia doesn't omit
   guard          every skipped patch is still in Helium's series, and no applied patch's added lines touch what a
                  skip protects (Safe Storage, passwords, Sparkle, the product dir, mDNS) beyond the reviewed allowlist
+  mount          helium-chromium's own sources (its chromium/ folder) copied into the tree, minus the omitted
+                 downloads' files; none may replace a file already there
   patches        helium-chromium's series, then helium-macos's, minus SKIP and minus the omitted downloads' files;
                  patch -p1 -l -N with no fuzz (Helium allows 2; a patch that needs it fails here instead)
   fixups         saving passwords, addresses and cards on by default
@@ -67,7 +69,6 @@ SKIP = {
     'helium/core/pins/hibernate-on-close.patch': 'Helium\'s shared pinned tabs: closing a pin hibernates it',
     'helium/core/pins/pinned-url.patch': 'Helium\'s shared pinned tabs: a pin returns to the URL it was pinned at',
     'helium/core/pins/open-links-outside.patch': 'Helium\'s shared pinned tabs: other sites open from a pin in new tabs',
-    'helium/core/pins/migrate-legacy-pins.patch': 'Helium\'s shared pinned tabs: per-window pins merged into one set',
     'helium/core/pins/persistent-pins-pref.patch': 'Helium\'s shared pinned tabs: a pref and Settings toggle for them',
     'helium/ui/pins-ui.patch': 'Helium\'s tab strip UI for its shared pins; Ardia draws its own sidebar',
     'helium/ui/drag-to-pin.patch':
@@ -78,6 +79,18 @@ SKIP = {
         'exposes controls for the unsupported clear-data-on-exit behavior',
 }
 
+MAC_REPO_SKIP = {
+    'helium/macos/updater/sparkle-sources.patch': 'edits Sparkle\'s own downloaded sources, which Ardia never fetches',
+}
+
+WINDOWS_UPDATER_SKIP = {
+    'helium/windows/updater/glue.patch': 'WinSparkle, Helium\'s Windows updater; Ardia has its own updater',
+    'helium/windows/updater/build-wiring.patch': 'builds WinSparkle into Chrome and its installer',
+    'helium/windows/updater/register.patch': 'starts WinSparkle with the browser',
+    'helium/windows/updater/helper.patch': 'Helium\'s Windows update helper',
+    'helium/windows/updater/update-notifications.patch': 'WinSparkle\'s update notifications',
+}
+
 LINUX_SKIP = {
     'helium/linux/change-chromium-branding.patch': 'Ardia supplies its own desktop identity and isolated user-data directory',
     'helium/linux/rename-chrome-binary.patch': 'Ardia packages the chrome executable and Chromium crashpad handler under its own launcher',
@@ -85,8 +98,7 @@ LINUX_SKIP = {
 
 
 def platform_skips(platform):
-    common = {name: reason for name, reason in SKIP.items() if '/macos/' not in name}
-    return SKIP if platform == 'mac' else dict(common, **LINUX_SKIP)
+    return dict(SKIP, **WINDOWS_UPDATER_SKIP, **LINUX_SKIP, **(MAC_REPO_SKIP if platform == 'mac' else {}))
 
 
 GUARD_MARKERS = [
@@ -117,10 +129,28 @@ FIXUPS = [
      '      kAutofillCreditCardEnabled, false,', '      kAutofillCreditCardEnabled, true,'),
 ]
 
+GUARD_MOUNTED = {
+    'third_party/sparkle/BUILD.gn': 'Sparkle\'s build, reached only through the skipped sparkle2-integration',
+    'third_party/sparkle/README.chromium': 'Sparkle\'s readme',
+    'third_party/sparkle/build_sparkle_framework.py': 'Sparkle\'s build, reached only through the skipped sparkle2-integration',
+    'chrome/updater/sparkle.gni': 'Sparkle\'s GN args, imported only by the skipped sparkle-glue and sparkle2-integration',
+    'chrome/browser/mac/sparkle_glue.h': 'Sparkle glue, built only by the skipped sparkle-glue',
+    'chrome/browser/mac/sparkle_glue.mm': 'Sparkle glue, built only by the skipped sparkle-glue',
+    'third_party/winsparkle/BUILD.gn': 'WinSparkle, Windows only, reached only through the skipped Windows updater patches',
+    'third_party/winsparkle/README.chromium': 'WinSparkle\'s readme',
+    'chrome/updater/winsparkle.gni': 'WinSparkle\'s GN args, Windows only, imported only by the skipped Windows updater patches',
+    'chrome/browser/win/winsparkle_glue.h': 'WinSparkle glue, Windows only, built only by the skipped Windows updater patches',
+    'chrome/browser/win/winsparkle_glue.cc': 'WinSparkle glue, Windows only, built only by the skipped Windows updater patches',
+    'chrome/installer/helium_update_helper/BUILD.gn': 'Helium\'s Windows update helper, wired only by the skipped Windows updater patches',
+    'chrome/installer/helium_update_helper/payload_verifier.cc': 'Helium\'s Windows update helper',
+}
+
+SOURCES_DIR = 'chromium'
+
 OMITTED = ('third_party/ublock/', 'components/helium_onboarding/', 'third_party/search_engines_data/resources_internal/')
 
-STAGES = ['pins', 'guard', 'patches', 'fixups', 'domsub', 'namesub', 'brand-namesub', 'version', 'resources']
-MUTATING = {'patches', 'fixups', 'domsub', 'namesub', 'brand-namesub', 'version', 'resources'}
+STAGES = ['pins', 'guard', 'mount', 'patches', 'fixups', 'domsub', 'namesub', 'brand-namesub', 'version', 'resources']
+MUTATING = {'mount', 'patches', 'fixups', 'domsub', 'namesub', 'brand-namesub', 'version', 'resources'}
 
 
 class StageError(Exception):
@@ -134,7 +164,10 @@ def pins():
 
 
 def series(repo):
-    for line in (repo / 'patches/series').read_text().splitlines():
+    listing = repo / 'patches/series'
+    if not listing.is_file():
+        return
+    for line in listing.read_text().splitlines():
         line = line.strip()
         if line and not line.startswith('#'):
             yield line
@@ -202,18 +235,19 @@ def stage_pins(ctx):
     print(f'Helium {config["helium-chromium"]["tag"]} / {ctx.platform_repo} {config[ctx.platform_repo]["tag"]} on Chromium {chromium}')
 
 
-def guard_hits(name, path):
+def guard_hits(name, path, added_only=True):
     target = None
-    for raw in open(path, encoding='utf-8', errors='replace'):
-        line = raw.rstrip('\n')
-        m = re.match(r'^\+\+\+ (?:b/)?(\S+)', line)
-        if m:
-            target = m.group(1)
-        if not line.startswith('+'):
-            continue
-        for marker, any_case in GUARD_MARKERS:
-            if (marker.lower() in line.lower()) if any_case else (marker in line):
-                yield name, marker, line, target
+    with open(path, encoding='utf-8', errors='replace') as lines:
+        for raw in lines:
+            line = raw.rstrip('\n')
+            m = re.match(r'^\+\+\+ (?:b/)?(\S+)', line)
+            if m:
+                target = m.group(1)
+            if added_only and not line.startswith('+'):
+                continue
+            for marker, any_case in GUARD_MARKERS:
+                if (marker.lower() in line.lower()) if any_case else (marker in line):
+                    yield name, marker, line, target
 
 
 def stage_guard(ctx):
@@ -232,13 +266,45 @@ def stage_guard(ctx):
             seen.add(key)
             if key not in GUARD_ALLOWED:
                 problems.append(f'{name} ({target}) touches what a skip protects [{marker}]: {line[:160]}')
-    allowed = {key for key in GUARD_ALLOWED if ctx.platform == 'mac' or '/macos/' not in key[0]}
+    allowed = set(GUARD_ALLOWED)
     for key in sorted(allowed - seen):
         problems.append(f'allowlisted guard hit is gone (re-review and update GUARD_ALLOWED): {key}')
+    mounted_hits = set()
+    for rel in mounted_sources(ctx):
+        if rel.startswith(OMITTED):
+            continue
+        for _, marker, line, _ in guard_hits(rel, ctx.hc / SOURCES_DIR / rel, added_only=False):
+            mounted_hits.add(rel)
+            if rel not in GUARD_MOUNTED:
+                problems.append(f'mounted {rel} touches what a skip protects [{marker}]: {line.strip()[:160]}')
+    for rel in sorted(set(GUARD_MOUNTED) - mounted_hits):
+        problems.append(f'reviewed mounted file no longer hits a guard marker (re-review GUARD_MOUNTED): {rel}')
     if problems:
         raise StageError('\n'.join(problems))
     print(f'{len(skips)} skips guarded; {len(candidates)} applied patches checked, '
-          f'{len(allowed)} allowlisted hits')
+          f'{len(allowed)} allowlisted hits; {len(mounted_hits)} reviewed mounted sources')
+
+
+def mounted_sources(ctx):
+    root = ctx.hc / SOURCES_DIR
+    if not root.is_dir():
+        return []
+    return sorted(p.relative_to(root).as_posix() for p in root.rglob('*') if p.is_file())
+
+
+def stage_mount(ctx):
+    root = ctx.hc / SOURCES_DIR
+    wanted = [rel for rel in mounted_sources(ctx) if not rel.startswith(OMITTED)]
+    left_out = [rel for rel in mounted_sources(ctx) if rel.startswith(OMITTED)]
+    clashes = [rel for rel in wanted if (ctx.tree / rel).exists() or (ctx.tree / rel).is_symlink()]
+    if clashes:
+        raise StageError('Helium sources would replace files already in the tree: ' + ', '.join(clashes[:20]))
+    for rel in wanted:
+        target = ctx.tree / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(root / rel, target)
+    print(f'mounted {len(wanted)} Helium sources from {SOURCES_DIR}/; left out the omitted downloads\' '
+          f'{len(left_out)}: {", ".join(left_out) or "none"}')
 
 
 def file_sections(text):
@@ -414,11 +480,10 @@ def stage_brand_namesub(ctx):
         return
     if not script.exists():
         raise StageError(f'{script} is missing; --no-brand skips the Ardia branding')
-    if ctx.platform == 'linux':
-        strings = ctx.tree / 'chrome/app/settings_chromium_strings.grdp'
-        text = strings.read_text()
-        if 'helium.desktop' in text:
-            strings.write_text(text.replace('helium.desktop', 'ardia.desktop'))
+    strings = ctx.tree / 'chrome/app/settings_chromium_strings.grdp'
+    text = strings.read_text()
+    if 'helium.desktop' in text:
+        strings.write_text(text.replace('helium.desktop', 'ardia.desktop'))
     p = subprocess.run([sys.executable, str(script), '--tree', str(ctx.tree), '--helium', str(ctx.hc)],
                        cwd=ctx.work, capture_output=True, text=True)
     if p.returncode:
@@ -525,7 +590,7 @@ def write_marker(marker, lines):
 
 
 HANDLERS = {
-    'pins': stage_pins, 'guard': stage_guard, 'patches': stage_patches, 'fixups': stage_fixups,
+    'pins': stage_pins, 'guard': stage_guard, 'mount': stage_mount, 'patches': stage_patches, 'fixups': stage_fixups,
     'domsub': stage_domsub, 'namesub': stage_namesub, 'brand-namesub': stage_brand_namesub,
     'version': stage_version, 'resources': stage_resources,
 }

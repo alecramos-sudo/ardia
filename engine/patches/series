@@ -22,7 +22,6 @@ chromium chromium-side-panel-hook.patch
 chromium chromium-page-prompt-hooks.patch
 chromium chromium-ntp-promo-without-side-panel.patch
 chromium chromium-storage-pressure-bubble-without-browser-view.patch
-chromium chromium-remoting-dialog-without-browser-view.patch
 chromium chromium-action-open-popup-without-active-tab.patch
 chromium chromium-initial-document-access.patch
 chromium chromium-hidden-window-current-window.patch
@@ -89,7 +88,6 @@ chromium chromium-os-crypt-decrypt-erase.patch
 chromium chromium-window-docked-devtools.patch
 chromium chromium-window-hosted.patch
 chromium chromium-window-hosted-mac.patch mac
-chromium chromium-mac-secure-input-window-focus.patch mac
 chromium chromium-linux-document-close.patch linux,win
 chromium chromium-linux-devtools-authority.patch linux,win
 chromium chromium-extension-installed-bubble.patch

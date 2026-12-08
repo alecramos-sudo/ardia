@@ -465,12 +465,58 @@ cp "$here/../external.h" "$src/shared/external.h"
 
 
 class HeliumTests(unittest.TestCase):
-    def test_linux_skips_have_no_macos_requirements(self):
-        skips = helium.platform_skips('linux')
-        self.assertFalse(any('/macos/' in name for name in skips))
-        self.assertIn('helium/linux/rename-chrome-binary.patch', skips)
-        self.assertIn('helium/linux/change-chromium-branding.patch', skips)
-        self.assertIn('helium/macos/change-keychain-name.patch', helium.platform_skips('mac'))
+    def test_shared_series_skips_hold_on_every_platform(self):
+        mac, linux = helium.platform_skips('mac'), helium.platform_skips('linux')
+        for skips in (mac, linux):
+            self.assertIn('helium/macos/change-keychain-name.patch', skips)
+            self.assertIn('helium/linux/rename-chrome-binary.patch', skips)
+            self.assertIn('helium/linux/change-chromium-branding.patch', skips)
+            self.assertIn('helium/windows/updater/build-wiring.patch', skips)
+        self.assertIn('helium/macos/updater/sparkle-sources.patch', mac)
+        self.assertNotIn('helium/macos/updater/sparkle-sources.patch', linux)
+
+    def mount_context(self, root):
+        sources = root / 'helium' / helium.SOURCES_DIR
+        for rel in ('chrome/browser/helium_new.cc', 'third_party/ublock/BUILD.gn'):
+            (sources / rel).parent.mkdir(parents=True, exist_ok=True)
+            (sources / rel).write_text(rel)
+        tree = root / 'src'
+        tree.mkdir()
+        return argparse.Namespace(hc=root / 'helium', tree=tree)
+
+    def test_mount_copies_helium_sources_but_not_omitted_downloads(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            ctx = self.mount_context(pathlib.Path(scratch))
+            helium.stage_mount(ctx)
+            self.assertEqual((ctx.tree / 'chrome/browser/helium_new.cc').read_text(), 'chrome/browser/helium_new.cc')
+            self.assertFalse((ctx.tree / 'third_party/ublock/BUILD.gn').exists())
+            self.assertFalse((ctx.tree / 'chrome/browser/helium_new.cc').is_symlink())
+
+    def test_mount_refuses_to_replace_a_file_in_the_tree(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            ctx = self.mount_context(pathlib.Path(scratch))
+            (ctx.tree / 'chrome/browser').mkdir(parents=True)
+            (ctx.tree / 'chrome/browser/helium_new.cc').write_text('chromium')
+            with self.assertRaisesRegex(helium.StageError, 'would replace files already in the tree'):
+                helium.stage_mount(ctx)
+            self.assertEqual((ctx.tree / 'chrome/browser/helium_new.cc').read_text(), 'chromium')
+
+    def test_guard_reviews_mounted_sources_that_touch_a_skip(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = pathlib.Path(scratch)
+            ctx = self.mount_context(root)
+            (ctx.hc / 'patches').mkdir()
+            (ctx.hc / 'patches/series').write_text(''.join(name + '\n' for name in helium.platform_skips('mac')))
+            ctx.hm = root / 'helium-macos'
+            (ctx.hm / 'patches').mkdir(parents=True)
+            ctx.platform, ctx.platform_repo, ctx.guard_extra = 'mac', 'helium-macos', []
+            sneaky = ctx.hc / helium.SOURCES_DIR / 'chrome/browser/sneaky_sparkle.mm'
+            sneaky.write_text('#include "chrome/browser/mac/sparkle_glue.h"\n')
+            with mock.patch.object(helium, 'GUARD_ALLOWED', set()), mock.patch.object(helium, 'GUARD_MOUNTED', {}):
+                with self.assertRaisesRegex(helium.StageError, 'mounted chrome/browser/sneaky_sparkle.mm touches what a skip protects'):
+                    helium.stage_guard(ctx)
+            with mock.patch.object(helium, 'GUARD_ALLOWED', set()), mock.patch.object(helium, 'GUARD_MOUNTED', {'chrome/browser/sneaky_sparkle.mm': 'reviewed'}):
+                helium.stage_guard(ctx)
 
     def test_linux_icon_generation_never_calls_sips(self):
         with mock.patch.object(helium.shutil, 'which', side_effect=lambda name: '/usr/bin/' + name if name in ('sips', 'magick') else None), mock.patch.object(helium.subprocess, 'run', return_value=argparse.Namespace(returncode=0)) as run:

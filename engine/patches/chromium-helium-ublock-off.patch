@@ -12,8 +12,8 @@ syncs) an extension it doesn't have.
 
 --- a/chrome/browser/extensions/BUILD.gn
 +++ b/chrome/browser/extensions/BUILD.gn
-@@ -649,7 +649,6 @@
-     "//net:extras",
+@@ -651,7 +651,6 @@
+     "//services/device/public/mojom",
      "//services/metrics/public/cpp:ukm_builders",
      "//storage/browser",
 -    "//third_party/ublock",
@@ -30,8 +30,8 @@ syncs) an extension it doesn't have.
  #include "ui/webui/buildflags.h"
  
  #if BUILDFLAG(ENABLE_WEBUI_NTP)
-@@ -140,7 +139,6 @@
-           extensions_features::kApiContextualTasksPrivate)) {
+@@ -142,7 +141,6 @@
+           extensions_features::kApiContextualTasksPrivateAba)) {
      AddComponentResourceEntries(kContextualTasksExtensionResources);
    }
 -  AddComponentResourceEntries(kUblockResources);
@@ -66,7 +66,7 @@ syncs) an extension it doesn't have.
  #include "ui/webui/buildflags.h"
  
  #if BUILDFLAG(IS_CHROMEOS)
-@@ -642,22 +641,7 @@
+@@ -644,22 +643,7 @@
          l10n_util::GetStringUTF8(IDS_WEBSTORE_APP_DESCRIPTION));
    }
  }
@@ -89,7 +89,7 @@ syncs) an extension it doesn't have.
  void ComponentLoader::AddExtstoreFixups() {
    Add(IDR_EXTSTORE_FIXUPS_MANIFEST_JSON,
        base::FilePath(FILE_PATH_LITERAL("extstore_fixups")));
-@@ -740,7 +724,6 @@
+@@ -742,7 +726,6 @@
  
    if (!skip_session_components) {
      AddWebStoreApp();
@@ -127,7 +127,7 @@ syncs) an extension it doesn't have.
      ]
 --- a/extensions/browser/extension_prefs.cc
 +++ b/extensions/browser/extension_prefs.cc
-@@ -2271,7 +2271,6 @@
+@@ -2311,7 +2311,6 @@
      user_prefs::PrefRegistrySyncable* registry) {
    registry->RegisterDictionaryPref(pref_names::kExtensions);
    registry->RegisterListPref(pref_names::kPinnedExtensions,

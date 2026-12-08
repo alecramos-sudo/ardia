@@ -131,18 +131,7 @@ Includes CEF's chrome_autofill_bubble_3796, folded in when CEF left the tree.
    UpdatePageActionIcon();
 --- a/chrome/browser/ui/autofill/payments/save_card_bubble_controller_impl.cc
 +++ b/chrome/browser/ui/autofill/payments/save_card_bubble_controller_impl.cc
-@@ -899,7 +899,9 @@ SaveCardBubbleControllerImpl::GetAutofillBubbleHandler() {
-     return nullptr;
-   }
-   BrowserWindowInterface* browser = tab->GetBrowserWindowInterface();
--  CHECK(browser);
-+  if (!browser) {
-+    return nullptr;
-+  }
-   return AutofillBubbleHandler::Get(browser->GetUnownedUserDataHost());
- }
- 
-@@ -909,7 +911,9 @@ void SaveCardBubbleControllerImpl::DoShowBubble() {
+@@ -862,7 +862,9 @@
    }
  
    AutofillBubbleHandler* autofill_bubble_handler = GetAutofillBubbleHandler();

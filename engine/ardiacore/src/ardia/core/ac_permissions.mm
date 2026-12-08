@@ -59,7 +59,6 @@ NSString* KindName(permissions::RequestType type) {
     case RequestType::kIdleDetection:
       return @"idleDetection";
     case RequestType::kStorageAccess:
-    case RequestType::kTopLevelStorageAccess:
       return @"storageAccess";
     case RequestType::kWindowManagement:
       return @"windowManagement";
