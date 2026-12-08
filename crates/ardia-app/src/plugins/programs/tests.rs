@@ -627,6 +627,30 @@ fn a_copy_edited_in_the_store_is_replaced_from_the_approved_files() {
 
 #[cfg(unix)]
 #[test]
+fn bytecode_planted_in_a_store_copy_is_never_reused() {
+    let s = scratch();
+    let (folder, text) = plugin_folder(&s.root, "kit", "1.0.0", &["kit"]);
+    let files = approved_files(&folder);
+    let first = install_files(&s, &folder, &text, &files).unwrap();
+    let installed = s.places.plugin_store("kit").join(&first.version);
+    for place in [installed.clone(), installed.join("bin")] {
+        std::fs::set_permissions(&place, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::create_dir(place.join("__pycache__")).unwrap();
+        std::fs::write(place.join("__pycache__/kit.cpython-312.pyc"), b"planted").unwrap();
+    }
+    assert_eq!(approved_files(&installed), files, "the digest skips caches");
+    let again = install_files(&s, &folder, &text, &files).unwrap();
+    assert_ne!(
+        again.version, first.version,
+        "the planted copy isn't reused"
+    );
+    let current = s.places.plugin_store("kit").join(&again.version);
+    assert!(!current.join("__pycache__").exists());
+    assert!(!current.join("bin/__pycache__").exists());
+}
+
+#[cfg(unix)]
+#[test]
 fn finder_files_in_a_plugin_are_neither_copied_nor_counted() {
     let s = scratch();
     let (folder, text) = plugin_folder(&s.root, "kit", "1.0.0", &["kit"]);

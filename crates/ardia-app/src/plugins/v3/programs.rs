@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 
 use parking_lot::{Mutex, RwLock};
@@ -25,6 +26,7 @@ pub const UNREVIEWED: &str = "its plugin.json changed since you approved it, so 
 pub const FILES_UNAPPROVED: &str = "its files changed since you approved them, so its programs stay off PATH until you turn it off and back on to approve its files as they are now";
 pub const FILES_UNREADABLE: &str = "Its files can't be approved";
 pub const FILES_PINNED: &str = "approves its files as they are now: if any of them changes, its programs stay off PATH until you approve it again";
+pub const PROGRAMS_UNPINNABLE: &str = "its programs stay off PATH on this system, because Ardia can't check their files against your approval here yet";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LinkState {
@@ -64,6 +66,7 @@ pub struct Linker {
     book: Arc<Mutex<Book>>,
     serial: Mutex<()>,
     after_updates: Mutex<Vec<JoinHandle<()>>>,
+    pins_here: AtomicBool,
 }
 
 pub fn v3_places(legacy: Places) -> Places {
@@ -90,7 +93,21 @@ fn programs_of(manifest: &ManifestV3) -> Vec<Program> {
 }
 
 pub fn pins_files(manifest: &ManifestV3, official: bool) -> bool {
-    cfg!(unix) && !official && !manifest.contributions.programs.is_empty()
+    !official && !manifest.contributions.programs.is_empty()
+}
+
+pub fn file_pin_note(manifest: &ManifestV3, official: bool, here: bool) -> Option<&'static str> {
+    pins_files(manifest, official).then_some(if here {
+        FILES_PINNED
+    } else {
+        PROGRAMS_UNPINNABLE
+    })
+}
+
+pub fn holds_files(dir: &Path, files: Option<&str>) -> bool {
+    files.is_some_and(|files| {
+        well_formed_files(files) && files_now(dir).is_ok_and(|now| now == files)
+    })
 }
 
 #[cfg(unix)]
@@ -113,25 +130,33 @@ pub fn well_formed_files(_: &str) -> bool {
     false
 }
 
-fn approved_files(request: &Request, official: bool) -> Result<Option<&str>, String> {
+fn approved_files(request: &Request, official: bool, here: bool) -> Result<Option<&str>, String> {
     if !pins_files(&request.manifest, official) {
         return Ok(None);
     }
-    request
-        .approved_files
-        .as_deref()
-        .filter(|files| well_formed_files(files))
-        .filter(|files| files_now(&request.dir).is_ok_and(|now| now == *files))
-        .map(Some)
-        .ok_or_else(|| FILES_UNAPPROVED.to_owned())
+    if !here {
+        return Err(PROGRAMS_UNPINNABLE.to_owned());
+    }
+    let files = request.approved_files.as_deref();
+    if holds_files(&request.dir, files) {
+        Ok(files)
+    } else {
+        Err(FILES_UNAPPROVED.to_owned())
+    }
 }
 
 fn still_reviewed(request: &Request, text: &str) -> bool {
-    manifest::parse(text).is_ok_and(|live| {
-        live.id == request.id
-            && live.capability_hash() == request.approved_hash
-            && live.contributions.programs == request.manifest.contributions.programs
-    })
+    manifest::parse(text)
+        .ok()
+        .and_then(|mut live| {
+            super::extension_access::load(&request.dir, &mut live).ok()?;
+            Some(live)
+        })
+        .is_some_and(|live| {
+            live.id == request.id
+                && live.capability_hash() == request.approved_hash
+                && live.contributions.programs == request.manifest.contributions.programs
+        })
 }
 
 pub fn refusal(request: &Request, official: bool, pin: &[PinEntry]) -> Option<String> {
@@ -168,7 +193,17 @@ impl Linker {
             book: Arc::default(),
             serial: Mutex::new(()),
             after_updates: Mutex::new(Vec::new()),
+            pins_here: AtomicBool::new(cfg!(unix)),
         }
+    }
+
+    pub fn pins_here(&self) -> bool {
+        self.pins_here.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub fn pin_files_here(&self, here: bool) {
+        self.pins_here.store(here, Ordering::Release);
     }
 
     pub fn set_places(&self, places: Result<Places, String>) {
@@ -256,8 +291,13 @@ impl Linker {
             Ok(state) => state,
             Err(reason) => {
                 ardia_telemetry::counts::count("plugin_v3_programs_refused");
-                if [TAMPERED_OFFICIAL, SPOOFED_OFFICIAL, FILES_UNAPPROVED]
-                    .contains(&reason.as_str())
+                if [
+                    TAMPERED_OFFICIAL,
+                    SPOOFED_OFFICIAL,
+                    FILES_UNAPPROVED,
+                    PROGRAMS_UNPINNABLE,
+                ]
+                .contains(&reason.as_str())
                 {
                     self.withdraw_untrusted(&request.id);
                 }
@@ -298,7 +338,7 @@ impl Linker {
         if !still_reviewed(request, &text) {
             return Err(UNREVIEWED.into());
         }
-        let files = approved_files(request, official)?;
+        let files = approved_files(request, official, self.pins_here())?;
         let approved = approval_hash(&text, &folder_id);
         let version = Some(request.manifest.version.as_str()).filter(|v| !v.is_empty());
         let adoption = official
@@ -325,6 +365,11 @@ impl Linker {
         })?;
         if linked.adoption == Adoption::Busy {
             return Err(ADOPTION_BUSY.into());
+        }
+        if official {
+            programs::withdraw_retired(&places, |owner, name| {
+                owner == request.id && !linked.refused.contains_key(name)
+            });
         }
         if let Some(pinned) = pinned {
             self.after_update(request, &places, &linked.version, pinned, generation);
@@ -453,6 +498,27 @@ impl Linker {
         Ok(self.link_locked(&request, pinned))
     }
 
+    pub fn recheck(&self, id: &str) -> Option<LinkState> {
+        let _serial = self.serial.lock();
+        let (request, pinned) = self.book.lock().requests.get(id).cloned()?;
+        if pinned.is_some() || !pins_files(&request.manifest, request.official) {
+            return None;
+        }
+        let reason = approved_files(&request, false, self.pins_here()).err()?;
+        ardia_telemetry::counts::count("plugin_v3_programs_refused");
+        let generation = self.begin(id);
+        self.withdraw_untrusted(id);
+        Some(self.finish(id, generation, LinkState::Failed(reason)))
+    }
+
+    pub fn installed_holds(&self, id: &str, files: Option<&str>) -> bool {
+        self.pins_here()
+            && files.is_some_and(well_formed_files)
+            && self
+                .places()
+                .is_ok_and(|places| programs::current_holds(id, &places, files))
+    }
+
     fn forget(&self, id: &str) {
         let mut book = self.book.lock();
         book.generation += 1;
@@ -482,6 +548,10 @@ impl Linker {
         let Ok(places) = self.places() else {
             return;
         };
+        let receipts = read_receipts(&self.data_dir);
+        programs::withdraw_retired(&places, |owner, _| {
+            !(eligible.contains(owner) && receipts.contains_key(owner))
+        });
         if !places.store.exists() {
             return;
         }

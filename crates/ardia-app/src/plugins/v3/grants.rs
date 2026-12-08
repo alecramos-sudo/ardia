@@ -289,7 +289,7 @@ fn detail_items(blast: Blast, details: Option<&Vec<String>>, fallback: &str) -> 
     }
 }
 
-pub fn access_items(manifest: &ManifestV3, pins_files: bool) -> Vec<AccessItem> {
+pub fn access_items(manifest: &ManifestV3, file_pin: Option<&str>) -> Vec<AccessItem> {
     let caps = &manifest.capabilities;
     let mut items = Vec::new();
     items.extend(detail_items(
@@ -313,10 +313,10 @@ pub fn access_items(manifest: &ManifestV3, pins_files: bool) -> Vec<AccessItem> 
             blast: Blast::Subprocesses,
             detail,
         });
-        if pins_files {
+        if let Some(file_pin) = file_pin {
             items.push(AccessItem {
                 blast: Blast::Subprocesses,
-                detail: super::programs::FILES_PINNED.to_owned(),
+                detail: file_pin.to_owned(),
             });
         }
     }
@@ -636,7 +636,7 @@ mod tests {
         let declared = manifest(
             r#"{"process":["opencode"],"fs":true,"net":["api.example.com"],"cdp":true,"tabs":true,"secrets":true,"clipboard":true,"webview":["https://*.example.com"]}"#,
         );
-        let blasts: std::collections::BTreeSet<Blast> = access_items(&declared, false)
+        let blasts: std::collections::BTreeSet<Blast> = access_items(&declared, None)
             .into_iter()
             .map(|item| item.blast)
             .collect();

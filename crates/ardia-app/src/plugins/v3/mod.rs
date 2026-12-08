@@ -59,6 +59,8 @@ mod page_scripts_tests;
 mod park_tests;
 #[cfg(test)]
 mod pillars_tests;
+#[cfg(all(test, unix))]
+mod pinning_tests;
 #[cfg(test)]
 mod programs_tests;
 #[cfg(test)]

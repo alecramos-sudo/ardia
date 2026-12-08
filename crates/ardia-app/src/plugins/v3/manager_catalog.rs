@@ -4,14 +4,16 @@ use std::sync::Arc;
 
 use ardia_shell::HostModule;
 use ardia_ui::host::{LinkedProgram, OfficialPlugin, OfficialPluginState, PluginDetail};
-use ardia_ui::plugins::disclosure::AccessToggle;
+use ardia_ui::plugins::disclosure::{AccessToggle, reviewed};
 use ardia_ui::plugins::model::{PluginPrograms, ProgramsStatus, RemovalIdentity};
 
 use super::super::host::{self, PluginCtx};
 use super::super::manifest::ManifestV3;
 use super::super::migrate;
 use super::super::official::{self, Receipt, TAMPERED_OFFICIAL};
-use super::super::programs::{FILES_UNREADABLE, LinkState, Linker, Request, files_now, pins_files};
+use super::super::programs::{
+    FILES_UNREADABLE, LinkState, Linker, Request, files_now, holds_files, pins_files,
+};
 use super::Manager;
 use crate::plugins::folders::PinEntry;
 use crate::plugins::official::Download;
@@ -87,7 +89,7 @@ impl Manager {
         let Some(manifest) = self.manifest(id) else {
             return Ok(None);
         };
-        if !pins_files(&manifest, self.pins(id, manifest.official)) {
+        if !self.programs.pins_here() || !pins_files(&manifest, self.pins(id, manifest.official)) {
             return Ok(None);
         }
         let dir = self.folder(id).ok_or_else(|| FILES_UNREADABLE.to_owned())?;
@@ -138,15 +140,39 @@ impl Manager {
         let eligible: BTreeSet<String> = installed
             .iter()
             .filter(|id| {
-                self.manifest(id)
-                    .is_some_and(|manifest| !manifest.contributions.programs.is_empty())
-                    && self
-                        .effective(id)
-                        .is_some_and(|effective| effective.enabled)
+                self.manifest(id).is_some_and(|manifest| {
+                    !manifest.contributions.programs.is_empty()
+                        && self.files_verified_at_start(id, &manifest)
+                }) && self
+                    .effective(id)
+                    .is_some_and(|effective| effective.enabled)
             })
             .cloned()
             .collect();
         self.programs.reconcile(&eligible, &installed);
+    }
+
+    fn files_verified_at_start(&self, id: &str, manifest: &ManifestV3) -> bool {
+        if !pins_files(manifest, self.pins(id, manifest.official)) {
+            return true;
+        }
+        let Some(dir) = self.folder(id) else {
+            return false;
+        };
+        let files = self
+            .book
+            .lock()
+            .get(id)
+            .and_then(|grants| grants.files.clone());
+        self.programs.pins_here()
+            && holds_files(&dir, files.as_deref())
+            && self.programs.installed_holds(id, files.as_deref())
+    }
+
+    pub fn recheck_programs(&self, id: &str) {
+        if self.programs.recheck(id).is_some() {
+            self.env.changed();
+        }
     }
 
     pub(super) fn migrate_at_start(self: &Arc<Self>) {
@@ -436,14 +462,16 @@ impl Manager {
             return false;
         };
         let hash = manifest.capability_hash();
-        let approved = self
+        let saved = self
             .book
             .lock()
             .get(id)
-            .is_some_and(|grants| grants.approved == hash);
-        approved
-            && self.files_still_approved(id)
-            && self.set_toggle(id, AccessToggle::Enabled, true, &hash)
+            .filter(|grants| grants.approved == hash)
+            .map(|grants| reviewed(&hash, grants.files.as_deref()));
+        saved.is_some_and(|reviewed| {
+            self.files_still_approved(id)
+                && self.set_toggle(id, AccessToggle::Enabled, true, &reviewed)
+        })
     }
 
     pub(super) fn unlink_programs(&self, id: &str, uninstalled: bool) {

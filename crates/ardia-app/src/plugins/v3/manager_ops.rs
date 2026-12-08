@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use ardia_shell::{MountSpec, ShellRuntime, ThemePalette};
 use ardia_telemetry::plugins_v3::{self as telemetry, Event};
 use ardia_ui::chrome_slots::SlotId;
-use ardia_ui::plugins::disclosure::{AccessDisclosure, AccessToggle, ToggleState};
+use ardia_ui::plugins::disclosure::{AccessDisclosure, AccessToggle, ToggleState, split_reviewed};
 use serde_json::json;
 
 use super::super::discovery;
@@ -40,6 +40,10 @@ impl Manager {
         let mut book = self.book.lock();
         let manifest = self.manifest(id);
         if on && let Some(reviewed) = reviewed {
+            let (reviewed, files_seen) = split_reviewed(reviewed);
+            if toggle == AccessToggle::Enabled && files_seen != files.as_deref() {
+                return Err(super::STALE_REVIEW.to_owned());
+            }
             let matches = |manifest: &super::super::manifest::ManifestV3| {
                 manifest.capability_hash() == reviewed
             };
@@ -329,11 +333,19 @@ impl Manager {
                         description: manifest.description.clone(),
                         items: grants::access_items(
                             manifest,
-                            programs::pins_files(
+                            programs::file_pin_note(
                                 manifest,
                                 manifest.official || receipts.contains_key(&manifest.id),
+                                self.programs.pins_here(),
                             ),
                         ),
+                        files: (self.programs.pins_here()
+                            && programs::pins_files(
+                                manifest,
+                                manifest.official || receipts.contains_key(&manifest.id),
+                            ))
+                        .then(|| programs::files_now(&entry.found.dir).ok())
+                        .flatten(),
                         toggles: grants::toggles(manifest, book.get(&manifest.id)),
                         running: entry.running.is_some(),
                         needs_review: (entry.announced && book.get(&manifest.id).is_none())

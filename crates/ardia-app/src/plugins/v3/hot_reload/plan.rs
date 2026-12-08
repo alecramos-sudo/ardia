@@ -19,12 +19,21 @@ pub struct Plan {
     pub runtime: bool,
     pub page_assets: bool,
     pub extensions: BTreeSet<String>,
+    pub programs: bool,
     pub files: Vec<String>,
 }
 
 impl Plan {
     pub fn is_empty(&self) -> bool {
-        !self.manifest && !self.runtime && !self.page_assets && self.extensions.is_empty()
+        !self.manifest
+            && !self.runtime
+            && !self.page_assets
+            && self.extensions.is_empty()
+            && !self.programs
+    }
+
+    pub fn reloads_pillars(&self) -> bool {
+        self.page_assets || !self.extensions.is_empty()
     }
 
     pub fn restarts_runtime(&self) -> bool {
@@ -87,7 +96,10 @@ pub fn classify(manifest: &ManifestV3, relative: &str) -> Change {
 }
 
 pub fn plan(manifest: &ManifestV3, changed: &[String]) -> Plan {
-    let mut plan = Plan::default();
+    let mut plan = Plan {
+        programs: !manifest.contributions.programs.is_empty() && !changed.is_empty(),
+        ..Plan::default()
+    };
     for relative in changed {
         match classify(manifest, relative) {
             Change::Manifest => plan.manifest = true,
@@ -163,6 +175,10 @@ mod tests {
         ];
         let plan = plan(&manifest, &changed);
         assert!(!plan.restarts_runtime());
+        assert!(
+            !plan.programs,
+            "the kitchen sink has no programs to recheck"
+        );
         assert!(plan.page_assets);
         assert_eq!(
             plan.extensions.iter().cloned().collect::<Vec<_>>(),
@@ -183,6 +199,23 @@ mod tests {
         assert!(plan.restarts_runtime());
         assert_eq!(plan.files, vec!["plugin.json", "styles/page.css"]);
         assert!(unparsed(&[".git/HEAD".to_owned()]).is_empty());
+    }
+
+    #[test]
+    fn any_change_in_a_folder_with_programs_rechecks_its_files() {
+        let manifest = super::super::super::manifest::parse(
+            r#"{"manifest":3,"id":"tool","name":"tool","capabilities":{"programs":true},"contributes":{"programs":[{"name":"tool","path":"bin/tool"}]}}"#,
+        )
+        .expect("it parses");
+        for edited in ["bin/tool", "bin/.hidden", "README.md"] {
+            let plan = plan(&manifest, &[edited.to_owned()]);
+            assert!(plan.programs && !plan.is_empty(), "{edited}");
+            assert!(
+                !plan.restarts_runtime() && !plan.reloads_pillars(),
+                "{edited}"
+            );
+        }
+        assert!(plan(&manifest, &[]).is_empty());
     }
 
     #[test]

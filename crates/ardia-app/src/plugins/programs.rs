@@ -939,7 +939,7 @@ fn check_tree(folder: &Path, root: bool) -> bool {
             return false;
         };
         if meta.is_dir() {
-            check_tree(&entry.path(), false)
+            name != CACHES && check_tree(&entry.path(), false)
         } else {
             meta.is_file()
                 && os::plain_mode(&meta)
@@ -1587,6 +1587,38 @@ pub fn remove(plugin: &str, places: &Places) -> bool {
     }
     discard(&plugin_store);
     true
+}
+
+pub fn current_holds(plugin: &str, places: &Places, files: Option<&str>) -> bool {
+    let plugin_store = places.plugin_store(plugin);
+    link_target(&plugin_store.join(CURRENT))
+        .map(|version| plugin_store.join(version))
+        .is_some_and(|copy| {
+            is_real_folder(&copy) && check_tree(&copy, true) && approved_files::held(&copy, files)
+        })
+}
+
+pub fn withdraw_retired(places: &Places, sweep: impl Fn(&str, &str) -> bool) {
+    let Some(retired) = places.handoff.as_deref() else {
+        return;
+    };
+    let mut old = places.clone();
+    old.store = retired.to_path_buf();
+    old.handoff = None;
+    let Some(_bin_held) = bin_lock(&old).or_else(|| bin_lock(places)) else {
+        return;
+    };
+    let Ok(bin) = Bin::open(&old, false) else {
+        return;
+    };
+    let stale: Vec<(String, Vec<u8>)> = bin
+        .links_into_store(&old)
+        .into_iter()
+        .filter(|(name, target)| {
+            launcher_owner(target, retired).is_some_and(|owner| sweep(&owner, name))
+        })
+        .collect();
+    remove_still_held(&bin, &stale);
 }
 
 pub fn withdraw_all_but(

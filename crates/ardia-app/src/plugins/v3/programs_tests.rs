@@ -662,3 +662,60 @@ fn the_access_card_says_a_third_party_plugins_files_are_pinned() {
             .any(|item| item.detail == super::programs::FILES_PINNED)
     );
 }
+
+#[test]
+fn a_third_party_program_stays_off_path_where_its_files_cant_be_pinned() {
+    let bench = bench();
+    bench.manager.programs().pin_files_here(false);
+    write_plugin(
+        &bench.data.join("Plugins").join("tool"),
+        &programs_manifest("tool", "1.0.0", &tool("tool"), ""),
+        &["tool"],
+    );
+    enable(&bench.manager, "tool");
+    assert!(bench.manager.is_running("tool"), "the plugin itself runs");
+    assert!(std::fs::symlink_metadata(launcher(&bench.scratch, "tool")).is_err());
+    assert_eq!(
+        bench.manager.programs().state("tool"),
+        Some(LinkState::Failed(
+            super::programs::PROGRAMS_UNPINNABLE.into()
+        ))
+    );
+    let details: Vec<String> = bench
+        .manager
+        .disclosures()
+        .into_iter()
+        .find(|card| card.id == "tool")
+        .unwrap()
+        .items
+        .into_iter()
+        .map(|item| item.detail)
+        .collect();
+    assert!(
+        details
+            .iter()
+            .any(|detail| detail == super::programs::PROGRAMS_UNPINNABLE)
+    );
+    assert!(
+        !details
+            .iter()
+            .any(|detail| detail == super::programs::FILES_PINNED)
+    );
+
+    let dir = bench.config.join("plugins").join("cli");
+    let text = programs_manifest("cli", "1.0.0", &tool("ardia"), r#","official":true"#);
+    write_plugin(&dir, &text, &["ardia"]);
+    trust(&bench, "cli", &dir);
+    let official = bench.manager.programs().link(Request {
+        id: "cli".into(),
+        dir,
+        manifest: parse(&text).unwrap(),
+        official: true,
+        approved_hash: parse(&text).unwrap().capability_hash(),
+        approved_files: None,
+    });
+    assert!(
+        matches!(official, Some(LinkState::Linked { .. })),
+        "official copies keep their signed digest: {official:?}"
+    );
+}
