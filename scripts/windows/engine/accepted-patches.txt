@@ -11,7 +11,6 @@ chromium-side-panel-hook.patch
 chromium-page-prompt-hooks.patch
 chromium-ntp-promo-without-side-panel.patch
 chromium-storage-pressure-bubble-without-browser-view.patch
-chromium-remoting-dialog-without-browser-view.patch
 chromium-action-open-popup-without-active-tab.patch
 chromium-initial-document-access.patch
 chromium-hidden-window-current-window.patch

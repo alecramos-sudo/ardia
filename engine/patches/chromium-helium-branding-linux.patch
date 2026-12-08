@@ -39,7 +39,6 @@ index 549c9c81cd96d22cf6cb675b41f527a8be9c888a..1f6236893841ccb35b1238dabd8b8b65
  
  #endif /* CHROME_BROWSER_HELIUM_FLAG_CHOICES_H_ */
 diff --git a/chrome/browser/helium_flag_entries.h b/chrome/browser/helium_flag_entries.h
-index b847416a4a652cd2c8c85a8b63295d71633923c5..bb82de30ef2f428df96224eb5a32fe98fd7d07d2 100644
 --- a/chrome/browser/helium_flag_entries.h
 +++ b/chrome/browser/helium_flag_entries.h
 @@ -10,25 +10,14 @@
@@ -132,7 +131,7 @@ index b847416a4a652cd2c8c85a8b63295d71633923c5..bb82de30ef2f428df96224eb5a32fe98
       kOsAll, SINGLE_VALUE_TYPE_AND_VALUE(switches::kQuicVersion, "RFCv2")},
      {helium::kHeliumSplitClientHelloCommandLine,
       "Random TLS ClientHello splitting",
-@@ -86,30 +75,29 @@
+@@ -86,32 +75,31 @@
       "filtering, but it does not hide DNS queries or destination IP addresses "
       "and makes TLS traffic unusual and potentially recognizable. Some "
       "middleboxes and TLS endpoints mishandle this behavior and may become "
@@ -164,8 +163,10 @@ index b847416a4a652cd2c8c85a8b63295d71633923c5..bb82de30ef2f428df96224eb5a32fe98
 +     "overflow instead of shrinking them further. Ardia flag.",
       kOsDesktop, FEATURE_VALUE_TYPE(tabs::kTabStripUnification)},
      // platform
+ #if BUILDFLAG(IS_LINUX)
      {helium::kMiddleClickPasteEnabledCommandLine, "Middle Click Paste",
 -     "Controls middle click paste functionality. Helium flag.", kOsLinux,
 +     "Controls middle click paste functionality. Ardia flag.", kOsLinux,
       FEATURE_VALUE_TYPE(features::kMiddleClickPasteEnabled)},
+ #endif
  #endif  // CHROME_BROWSER_HELIUM_FLAG_ENTRIES_H_

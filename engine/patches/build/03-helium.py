@@ -286,10 +286,11 @@ def stage_guard(ctx):
 
 
 def mounted_sources(ctx):
-    root = ctx.hc / SOURCES_DIR
-    if not root.is_dir():
-        return []
-    return sorted(p.relative_to(root).as_posix() for p in root.rglob('*') if p.is_file())
+    listed = git(ctx.hc, 'ls-tree', '-r', '-z', '--name-only', 'HEAD', '--', f'{SOURCES_DIR}/')
+    if listed.returncode:
+        raise StageError(f'cannot list {SOURCES_DIR}/ at {ctx.hc} HEAD: {listed.stderr.strip()}')
+    prefix = f'{SOURCES_DIR}/'
+    return sorted(name[len(prefix):] for name in listed.stdout.split('\0') if name.startswith(prefix))
 
 
 def stage_mount(ctx):

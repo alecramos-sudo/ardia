@@ -475,14 +475,30 @@ class HeliumTests(unittest.TestCase):
         self.assertIn('helium/macos/updater/sparkle-sources.patch', mac)
         self.assertNotIn('helium/macos/updater/sparkle-sources.patch', linux)
 
-    def mount_context(self, root):
+    def mount_context(self, root, extra=()):
         sources = root / 'helium' / helium.SOURCES_DIR
-        for rel in ('chrome/browser/helium_new.cc', 'third_party/ublock/BUILD.gn'):
+        for rel in ('chrome/browser/helium_new.cc', 'third_party/ublock/BUILD.gn', *extra):
             (sources / rel).parent.mkdir(parents=True, exist_ok=True)
             (sources / rel).write_text(rel)
+        self.commit_helium(root / 'helium')
         tree = root / 'src'
         tree.mkdir()
         return argparse.Namespace(hc=root / 'helium', tree=tree)
+
+    def commit_helium(self, repo):
+        env = dict(os.environ, GIT_AUTHOR_NAME='t', GIT_AUTHOR_EMAIL='t@example.com',
+                   GIT_COMMITTER_NAME='t', GIT_COMMITTER_EMAIL='t@example.com')
+        for args in (['init', '-q'], ['add', '-A'], ['commit', '-q', '--allow-empty', '-m', 'helium']):
+            subprocess.run(['git', '-C', str(repo), *args], check=True, env=env, capture_output=True)
+
+    def test_mount_copies_only_files_in_the_pinned_commit(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            ctx = self.mount_context(pathlib.Path(scratch))
+            stray = ctx.hc / helium.SOURCES_DIR / 'chrome/browser/stray.cc'
+            stray.write_text('not in the commit')
+            helium.stage_mount(ctx)
+            self.assertTrue((ctx.tree / 'chrome/browser/helium_new.cc').is_file())
+            self.assertFalse((ctx.tree / 'chrome/browser/stray.cc').exists())
 
     def test_mount_copies_helium_sources_but_not_omitted_downloads(self):
         with tempfile.TemporaryDirectory() as scratch:
@@ -512,6 +528,7 @@ class HeliumTests(unittest.TestCase):
             ctx.platform, ctx.platform_repo, ctx.guard_extra = 'mac', 'helium-macos', []
             sneaky = ctx.hc / helium.SOURCES_DIR / 'chrome/browser/sneaky_sparkle.mm'
             sneaky.write_text('#include "chrome/browser/mac/sparkle_glue.h"\n')
+            self.commit_helium(ctx.hc)
             with mock.patch.object(helium, 'GUARD_ALLOWED', set()), mock.patch.object(helium, 'GUARD_MOUNTED', {}):
                 with self.assertRaisesRegex(helium.StageError, 'mounted chrome/browser/sneaky_sparkle.mm touches what a skip protects'):
                     helium.stage_guard(ctx)

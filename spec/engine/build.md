@@ -774,8 +774,8 @@ Rules for editing the tree after the first build:
 writes itself live in helium-chromium's `chromium/` folder rather than in patches, and every platform's patches
 (`helium/macos/`, `helium/linux/`, `helium/windows/`, gated in code with `is_mac` and the like) are in helium-chromium's
 one series; helium-macos keeps only `helium/macos/updater/sparkle-sources`, for Sparkle's own downloaded sources. Step 3
-(`03-helium.py`) copies `chromium/` into the tree (`mount`: plain copies, never links, and none may replace a file
-already there), then applies helium-chromium 0.23.0's series and helium-macos 0.23.0.1's, as `patch -p1 -l -N` with
+(`03-helium.py`) copies `chromium/` into the tree (`mount`: the files in helium-chromium's pinned commit, so a stray
+file in the checkout never becomes an input; plain copies, never links, and none may replace a file already there), then applies helium-chromium 0.23.0's series and helium-macos 0.23.0.1's, as `patch -p1 -l -N` with
 no fuzz (Helium allows 2). Helium's build-time downloads (its uBlock Origin, the onboarding page, the non-free search
 engine data) are never fetched; their files in `chromium/` aren't copied and the hunks of its patches that edit them
 are left out.
@@ -946,7 +946,14 @@ their step-3 tooling weren't rebuilt (see below). What changed in Helium, and wh
   under it), `chromium-helium-branding` (the privacy page is `privacy_page.html.ts` in Lit; the copy-URL rewrite moved
   to `GetUrlForCopyOfUnmodifiedText`) and `chromium-helium-branding-mac` (Helium's new `middle-click-paste-enabled`
   flag id is renamed as on Linux). `series.py check`: 117 steps reproduce 363 paths.
-- **Layers.** `//chrome/browser/ardia` follows 159's rename of `components/dom_distiller` to `components/web_distiller`.
+- **Layers.** `//chrome/browser/ardia` follows 159's rename of `components/dom_distiller` to `components/web_distiller`;
+  `//ardia/core` and `//ardia/linux` drop the removed `RequestType::kTopLevelStorageAccess`.
+- **Linux and Windows.** Not built here. `chromium-helium-branding-linux.patch`'s flag-entries hunk is remade for the
+  shared header, where Helium now wraps Middle Click Paste in `#if BUILDFLAG(IS_LINUX)`. The Windows step 3 wrapper
+  keeps the shared skips (the macOS patches are in every platform's series now), adds its own (`windows-disable-encryption`,
+  `rbe-linux-workers`) and replaces helium-macos's with helium-windows' four WinSparkle source patches; its guard passes
+  (37 skips, 394 applied patches, 15 allowlisted hits, 14 reviewed copied sources, Helium sync's `sync_client.cc` among
+  them for its encryptor). A Linux engine, a Windows engine and published series bases for these pins are still to come.
 
 ### 0.22.2 → 0.22.4 (Chromium 158.0.8127.88, 2026-11-24)
 

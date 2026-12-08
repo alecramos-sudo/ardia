@@ -345,8 +345,10 @@ a Windows build needs.
 | `chromium-linux-native-messaging-hosts.patch` | left out (`linux`) | OS-neutral | Linux only |
 | `chromium-linux-extension-keybindings.patch` | applies (`linux,win`) | OS-neutral | Its keybinding changes sit behind `IS_LINUX`, so Windows compiles stock behavior; the WebUI host widens them when it owns extension shortcuts |
 | `chromium-webstore-direct.patch` | applies | OS-neutral | Shared; nothing more |
+| `chromium-extension-content-verification.patch` | applies | OS-neutral | Shared; extension content verification is enforced on Windows too |
 | `chromium-extension-updates.patch` | applies | OS-neutral | Shared; nothing more |
 | `chromium-component-updater-security-only.patch` | applies | OS-neutral | Shared; nothing more |
+| `chromium-static-key-pins.patch` | applies | OS-neutral | Shared; Chrome's static key pins are enforced on Windows too |
 | `chromium-linux-widevine-component.patch` | left out (`linux`) | OS-neutral | Linux only |
 | `chromium-no-clear-data-on-exit-flag.patch` | applies | OS-neutral | Shared; nothing more |
 | `chromium-captive-portal.patch` | applies | OS-neutral | Shared; nothing more |
@@ -415,6 +417,7 @@ a Windows build needs.
 | `chromium-linux-devtools-open-tab.patch` | applies (`linux,win`) | OS-neutral | `g_ardia_linux_devtools_opened_tab`/`-open_url`, widened; with both null the open-in-tab path is stock |
 | `chromium-media-session-main-frame-handler.patch` | applies | OS-neutral | Shared; nothing more |
 | `chromium-pip-user-agent-ignores-page-opt-out.patch` | applies | OS-neutral | Shared; nothing more |
+| `chromium-autoplay-policy.patch` | left out (`mac`) | Mac only | Windows blocks autoplay through `chromium-win-autoplay-policy.patch` |
 | `chromium-widevine-without-cdm.patch` | applies | OS-neutral | Shared; nothing more |
 | `chromium-angle-metal-shader-cache.patch` | left out (`mac`) | Mac only | Adds ANGLE Metal shader data to the macOS framework bundle |
 | `chromium-ungoogled-disable-default-extensions.patch` | applies | OS-neutral | Shared; nothing more |
