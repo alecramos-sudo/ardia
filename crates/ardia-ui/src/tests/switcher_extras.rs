@@ -9,6 +9,7 @@ use gpui::{
 
 use super::support::Browser;
 use super::usage_sharing::sharing_on;
+use crate::UiHost as _;
 use crate::sidebar::tab_switcher;
 
 fn setting(browser: &Browser, cx: &mut TestAppContext, key: &str, value: &str) {
@@ -169,17 +170,17 @@ fn nightly3_one_destination_waits_for_control_up_without_showing_a_panel(cx: &mu
 }
 
 #[gpui::test]
-fn nightly3_hidden_and_holderless_pages_are_left_out_of_both_switcher_orders(
+fn restored_tabs_stay_in_both_switcher_orders_but_unloaded_pins_and_hidden_items_do_not(
     cx: &mut TestAppContext,
 ) {
     let browser = Browser::open(cx);
     let first = browser.active();
-    let unloaded = browser.new_tab(cx, "https://unloaded.example/");
+    let restored = browser.new_tab(cx, "https://restored.example/");
     let item = browser.new_tab(cx, "https://item.example/");
     browser.act(
         cx,
         ardia_state::Action::SetTabLiveItem {
-            tab: item,
+            tab: item.clone(),
             live_item: Some(ardia_state::model::LiveItem {
                 folder_id: "lf".into(),
                 item_id: "1".into(),
@@ -188,20 +189,46 @@ fn nightly3_hidden_and_holderless_pages_are_left_out_of_both_switcher_orders(
             home: None,
         },
     );
-    browser.act(cx, ardia_state::Action::ActivateTab { tab: first.clone() });
+    setting(&browser, cx, "tabSwitcherView", "thumbnails");
+    let unload_and_leave = |browser: &Browser, cx: &mut TestAppContext| {
+        browser.act(cx, ardia_state::Action::ActivateTab { tab: first.clone() });
+        browser.act(
+            cx,
+            ardia_state::Action::ForgetPages {
+                tabs: vec![restored.clone()],
+            },
+        );
+        assert!(ardia_state::pin_share::is_page_unloaded(
+            &browser.state(),
+            &restored
+        ));
+    };
+    for order in ["recent", "inOrder"] {
+        setting(&browser, cx, "tabSwitcherOrder", order);
+        unload_and_leave(&browser, cx);
+        start_switching(&browser, cx);
+        let ids = open_now(&browser).expect("the switcher opens").ids;
+        assert!(ids.contains(&restored) && !ids.contains(&item), "{ids:?}");
+        let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+        visual.simulate_modifiers_change(gpui::Modifiers::none());
+        visual.run_until_parked();
+        assert_eq!(browser.active(), restored, "{order}");
+    }
     browser.act(
         cx,
-        ardia_state::Action::ForgetPages {
-            tabs: vec![unloaded],
+        ardia_state::Action::SetPin {
+            tab: restored.clone(),
+            pin: Some(ardia_state::model::TabPin::Row),
         },
     );
     for order in ["recent", "inOrder"] {
         setting(&browser, cx, "tabSwitcherOrder", order);
+        unload_and_leave(&browser, cx);
         assert!(matches!(
             step_from_snapshot(&browser),
             tab_switcher::Step::Nothing
         ));
-        assert_eq!(browser.active(), first);
+        assert_eq!(browser.active(), first, "{order}");
     }
 }
 
@@ -296,7 +323,11 @@ fn the_close_key_closes_the_focused_row_not_the_active_tab(cx: &mut TestAppConte
         count - 1,
         "a held key closes no second row"
     );
-    tab_switcher::close_key_up(browser.window.as_str());
+    let mut visual = gpui::VisualTestContext::from_window(browser.handle.into(), cx);
+    visual.simulate_event(gpui::KeyUpEvent {
+        keystroke: gpui::Keystroke::parse("cmd-w").expect("a key"),
+    });
+    visual.run_until_parked();
     browser.keys(cx, "ctrl-w");
     browser.redraw(cx);
     assert_eq!(
@@ -383,6 +414,109 @@ fn cards_show_page_pictures_and_count_ones_that_come_late(cx: &mut TestAppContex
     );
 }
 
+fn in_atlas(browser: &Browser, cx: &mut TestAppContext, image: &gpui::RenderImage) -> bool {
+    browser
+        .handle
+        .update(cx, |_, window, _| window.has_image_atlas_entry(image))
+        .expect("the window is open")
+}
+
+#[gpui::test]
+#[cfg(target_os = "macos")]
+fn a_replaced_or_closed_cards_picture_leaves_the_atlas(cx: &mut TestAppContext) {
+    let browser = Browser::open(cx);
+    let opened = tabs(&browser, cx, 3);
+    let first = picture();
+    browser.host.set_tab_picture(&opened[0], Arc::clone(&first));
+    cx.run_until_parked();
+    show(&browser, cx);
+    assert!(
+        in_atlas(&browser, cx, &first),
+        "the card painted its picture"
+    );
+
+    let second = picture();
+    browser
+        .host
+        .set_tab_picture(&opened[0], Arc::clone(&second));
+    cx.run_until_parked();
+    browser.redraw(cx);
+    assert!(in_atlas(&browser, cx, &second));
+    assert!(
+        !in_atlas(&browser, cx, &first),
+        "a replaced picture is dropped from the atlas"
+    );
+
+    browser.act(
+        cx,
+        ardia_state::Action::CloseTabs {
+            tabs: vec![opened[0].clone()],
+            last_closes_window: false,
+        },
+    );
+    browser.redraw(cx);
+    assert!(browser.state().tab(opened[0].as_str()).is_none());
+    assert!(
+        !in_atlas(&browser, cx, &second),
+        "a closed tab's picture is dropped from the atlas"
+    );
+}
+
+#[gpui::test]
+#[cfg(target_os = "macos")]
+fn a_picture_retired_after_the_switcher_closes_still_leaves_the_atlas(cx: &mut TestAppContext) {
+    let browser = Browser::open(cx);
+    let opened = tabs(&browser, cx, 3);
+    let painted = picture();
+    browser
+        .host
+        .set_tab_picture(&opened[0], Arc::clone(&painted));
+    cx.run_until_parked();
+    show(&browser, cx);
+    assert!(in_atlas(&browser, cx, &painted));
+    browser.keys(cx, "escape");
+    cx.run_until_parked();
+    assert!(open_now(&browser).is_none(), "the switcher is closed");
+
+    browser.host.set_tab_picture(&opened[0], picture());
+    cx.run_until_parked();
+    assert!(
+        !in_atlas(&browser, cx, &painted),
+        "a picture retired while the switcher is closed is dropped without waiting for it to reopen"
+    );
+}
+
+#[gpui::test]
+#[cfg(target_os = "macos")]
+fn only_the_shown_cards_and_a_few_beside_them_ask_for_pictures(cx: &mut TestAppContext) {
+    let browser = Browser::open(cx);
+    tabs(&browser, cx, 15);
+    show(&browser, cx);
+    let open = tab_switcher::peek(browser.window.as_str()).expect("the switcher is open");
+    assert!(open.ids.len() > tab_switcher::MAX_CARDS + 2 * tab_switcher::PICTURE_LOOK_AHEAD);
+    let wanted: std::collections::HashSet<_> = browser.host.wanted_pictures().into_iter().collect();
+    let asked: Vec<usize> = open
+        .ids
+        .iter()
+        .enumerate()
+        .filter(|(_, id)| wanted.contains(*id))
+        .map(|(i, _)| i)
+        .collect();
+    assert!(asked.contains(&open.index), "the focused card asks");
+    let (first, last) = (asked[0], asked[asked.len() - 1]);
+    assert_eq!(
+        asked.len(),
+        last - first + 1,
+        "the asked cards sit together"
+    );
+    assert!(
+        asked.len() <= tab_switcher::MAX_CARDS + 2 * tab_switcher::PICTURE_LOOK_AHEAD,
+        "{} of {} cards asked for pictures",
+        asked.len(),
+        open.ids.len()
+    );
+}
+
 #[gpui::test]
 fn a_tab_kept_in_front_for_a_moment_gets_its_picture_taken(cx: &mut TestAppContext) {
     let browser = Browser::open(cx);
@@ -448,4 +582,311 @@ fn a_loading_page_gets_its_picture_once_it_has_loaded(cx: &mut TestAppContext) {
         .advance_clock(tab_switcher::PICTURE_SETTLE + Duration::from_millis(50));
     cx.run_until_parked();
     assert!(browser.host.remembered_pictures().contains(&tab));
+}
+
+fn switch_once(
+    browser: &Browser,
+    cx: &mut TestAppContext,
+    keys: &str,
+) -> Option<Vec<ardia_state::TabId>> {
+    browser.keys(cx, keys);
+    let listed = open_now(browser).map(|open| open.ids);
+    if listed.is_some() {
+        browser.keys(cx, "enter");
+    }
+    browser.redraw(cx);
+    assert!(open_now(browser).is_none(), "the switch lands");
+    listed
+}
+
+fn ctrl_tab_once(browser: &Browser, cx: &mut TestAppContext) -> Option<Vec<ardia_state::TabId>> {
+    switch_once(browser, cx, "ctrl-tab")
+}
+
+struct Clock(std::cell::Cell<ardia_state::Millis>);
+
+impl Clock {
+    fn new() -> Self {
+        Clock(std::cell::Cell::new(
+            ardia_state::store::now_ms() + 60 * 60 * 1000,
+        ))
+    }
+
+    fn focus(&self, browser: &Browser, cx: &mut TestAppContext, tab: &ardia_state::TabId) {
+        self.0.set(self.0.get() + 1000);
+        browser
+            .host
+            .store()
+            .dispatch_at(
+                ardia_state::Action::ActivateTab { tab: tab.clone() },
+                self.0.get(),
+            )
+            .expect("the tab shows");
+        cx.run_until_parked();
+        browser.redraw(cx);
+    }
+}
+
+fn split_of(browser: &Browser, cx: &mut TestAppContext, panes: &[&ardia_state::TabId]) {
+    browser.act(
+        cx,
+        ardia_state::Action::SplitTabs {
+            tabs: panes.iter().map(|pane| (*pane).clone()).collect(),
+            orientation: ardia_state::model::Orientation::Horizontal,
+        },
+    );
+    browser.redraw(cx);
+}
+
+fn switching(cx: &mut TestAppContext, order: &str, view: &str) -> Browser {
+    let browser = Browser::open(cx);
+    setting(&browser, cx, "tabSwitcherOrder", order);
+    setting(&browser, cx, "tabSwitcherView", view);
+    browser
+}
+
+#[gpui::test]
+fn ctrl_tab_leaves_a_split_instead_of_flipping_to_its_other_pane(cx: &mut TestAppContext) {
+    for (order, view) in [
+        ("recent", "thumbnails"),
+        ("recent", "compactList"),
+        ("recent", "none"),
+        ("inOrder", "thumbnails"),
+        ("inOrder", "none"),
+    ] {
+        let browser = switching(cx, order, view);
+        let clock = Clock::new();
+        let outside = browser.active();
+        let left = browser.new_tab(cx, "https://left.example/");
+        let right = browser.new_tab(cx, "https://right.example/");
+        split_of(&browser, cx, &[&left, &right]);
+        let mode = format!("{order}/{view}");
+        for (pane, other) in [(&left, &right), (&right, &left)] {
+            clock.focus(&browser, cx, &outside);
+            clock.focus(&browser, cx, other);
+            clock.focus(&browser, cx, pane);
+            let listed = ctrl_tab_once(&browser, cx);
+            assert_eq!(
+                browser.active(),
+                outside,
+                "{mode}: ⌃Tab from a pane leaves the split rather than flipping to its sibling"
+            );
+            if let Some(listed) = listed {
+                assert_eq!(listed.len(), 2, "{mode}: the split is one entry");
+                assert!(listed.contains(pane) && !listed.contains(other), "{mode}");
+            }
+            ctrl_tab_once(&browser, cx);
+            assert_eq!(
+                &browser.active(),
+                pane,
+                "{mode}: going back to the split focuses the pane it had"
+            );
+        }
+    }
+}
+
+#[gpui::test]
+fn shift_ctrl_tab_leaves_a_split_backwards_too(cx: &mut TestAppContext) {
+    for order in ["recent", "inOrder"] {
+        let browser = switching(cx, order, "thumbnails");
+        let clock = Clock::new();
+        let first = browser.active();
+        let left = browser.new_tab(cx, "https://left.example/");
+        let right = browser.new_tab(cx, "https://right.example/");
+        let last = browser.new_tab(cx, "https://last.example/");
+        split_of(&browser, cx, &[&left, &right]);
+        for tab in [&left, &last, &first, &right] {
+            clock.focus(&browser, cx, tab);
+        }
+        let listed = switch_once(&browser, cx, "ctrl-shift-tab").expect("the switcher opens");
+        assert_eq!(listed.len(), 3, "{order}: the split is one entry");
+        let expected = if order == "recent" { &last } else { &first };
+        assert_eq!(
+            &browser.active(),
+            expected,
+            "{order}: ⇧⌃Tab from a pane steps back past the split, not to its sibling"
+        );
+    }
+}
+
+#[gpui::test]
+fn ctrl_tab_treats_a_three_pane_split_and_a_second_split_as_one_entry_each(
+    cx: &mut TestAppContext,
+) {
+    for order in ["recent", "inOrder"] {
+        let browser = switching(cx, order, "thumbnails");
+        let clock = Clock::new();
+        let outside = browser.active();
+        let a = browser.new_tab(cx, "https://a.example/");
+        let b = browser.new_tab(cx, "https://b.example/");
+        let c = browser.new_tab(cx, "https://c.example/");
+        let d = browser.new_tab(cx, "https://d.example/");
+        let e = browser.new_tab(cx, "https://e.example/");
+        split_of(&browser, cx, &[&a, &b, &c]);
+        split_of(&browser, cx, &[&d, &e]);
+        for tab in [&outside, &e, &d, &a, &c, &b] {
+            clock.focus(&browser, cx, tab);
+        }
+        let listed = ctrl_tab_once(&browser, cx).expect("the switcher opens");
+        assert_eq!(listed.len(), 3, "{order}: {listed:?}");
+        assert!(listed.contains(&b) && listed.contains(&d), "{order}");
+        assert_eq!(
+            browser.active(),
+            d,
+            "{order}: the next split, on its last pane"
+        );
+        ctrl_tab_once(&browser, cx);
+        if order == "inOrder" {
+            assert_eq!(browser.active(), outside, "{order}");
+            ctrl_tab_once(&browser, cx);
+        }
+        assert_eq!(
+            browser.active(),
+            b,
+            "{order}: the three-pane split comes back on the pane it had"
+        );
+    }
+}
+
+#[gpui::test]
+fn closing_the_pane_a_split_entry_shows_keeps_the_split_in_the_open_switcher(
+    cx: &mut TestAppContext,
+) {
+    for panes in [2usize, 3] {
+        let browser = switching(cx, "recent", "thumbnails");
+        let clock = Clock::new();
+        let outside = browser.active();
+        let tabs: Vec<ardia_state::TabId> = (0..panes)
+            .map(|i| browser.new_tab(cx, &format!("https://pane{i}.example/")))
+            .collect();
+        let refs: Vec<&ardia_state::TabId> = tabs.iter().collect();
+        split_of(&browser, cx, &refs);
+        for tab in tabs.iter().chain([&outside]) {
+            clock.focus(&browser, cx, tab);
+        }
+        let shown = tabs.last().expect("a pane").clone();
+        let survivor = tabs[panes - 2].clone();
+        browser.keys(cx, "ctrl-tab");
+        let open = open_now(&browser).expect("the switcher opens");
+        assert_eq!(open.ids, [outside.clone(), shown.clone()], "{panes} panes");
+        assert_eq!(open.index, 1);
+        browser.act(
+            cx,
+            ardia_state::Action::CloseTabs {
+                tabs: vec![shown],
+                last_closes_window: false,
+            },
+        );
+        browser.redraw(cx);
+        let open = open_now(&browser).expect("the switcher stays open");
+        assert_eq!(
+            open.ids,
+            [outside, survivor.clone()],
+            "{panes} panes: a surviving pane takes the closed pane's place"
+        );
+        assert_eq!(open.index, 1, "{panes} panes: the pick stays on the split");
+        browser.keys(cx, "enter");
+        browser.redraw(cx);
+        assert_eq!(browser.active(), survivor, "{panes} panes");
+    }
+}
+
+#[gpui::test]
+fn a_pane_taken_out_of_the_split_never_takes_the_split_entry_back(cx: &mut TestAppContext) {
+    let browser = switching(cx, "recent", "thumbnails");
+    let clock = Clock::new();
+    let outside = browser.active();
+    let tabs: Vec<ardia_state::TabId> = (0..4)
+        .map(|i| browser.new_tab(cx, &format!("https://pane{i}.example/")))
+        .collect();
+    let (stays, moved, shown, other) = (&tabs[0], &tabs[1], &tabs[2], &tabs[3]);
+    split_of(&browser, cx, &[stays, moved, shown]);
+    for tab in [other, stays, moved, shown, &outside] {
+        clock.focus(&browser, cx, tab);
+    }
+    browser.keys(cx, "ctrl-tab");
+    assert_eq!(
+        open_now(&browser).expect("the switcher opens").ids,
+        [outside.clone(), shown.clone(), other.clone()]
+    );
+    split_of(&browser, cx, &[moved, other]);
+    browser.act(
+        cx,
+        ardia_state::Action::CloseTabs {
+            tabs: vec![shown.clone()],
+            last_closes_window: false,
+        },
+    );
+    browser.redraw(cx);
+    let open = open_now(&browser).expect("the switcher stays open");
+    assert_eq!(
+        open.ids,
+        [outside, stays.clone(), other.clone()],
+        "the pane left behind takes the entry, not the one moved into another split"
+    );
+    assert_eq!(open.index, 1);
+}
+
+#[gpui::test]
+fn a_split_that_gains_a_pane_while_the_switcher_is_open_keeps_its_entry(cx: &mut TestAppContext) {
+    let browser = switching(cx, "recent", "thumbnails");
+    let clock = Clock::new();
+    let outside = browser.active();
+    let a = browser.new_tab(cx, "https://a.example/");
+    let b = browser.new_tab(cx, "https://b.example/");
+    let joins = browser.new_tab(cx, "https://joins.example/");
+    split_of(&browser, cx, &[&a, &b]);
+    for tab in [&joins, &a, &b, &outside] {
+        clock.focus(&browser, cx, tab);
+    }
+    browser.keys(cx, "ctrl-tab");
+    assert_eq!(
+        open_now(&browser).expect("the switcher opens").ids,
+        [outside.clone(), b.clone(), joins.clone()]
+    );
+    browser.act(
+        cx,
+        ardia_state::Action::DropIntoSplit {
+            tab: joins.clone(),
+            anchor: b.clone(),
+            side: ardia_state::splits::SplitSide::Right,
+        },
+    );
+    assert_eq!(
+        browser.state().split_of(b.as_str()).map(|s| s.pane_count()),
+        Some(3)
+    );
+    browser.act(
+        cx,
+        ardia_state::Action::CloseTabs {
+            tabs: vec![b.clone()],
+            last_closes_window: false,
+        },
+    );
+    browser.redraw(cx);
+    let open = open_now(&browser).expect("the switcher stays open");
+    assert_eq!(
+        open.ids,
+        [outside, a.clone(), joins],
+        "the grown split keeps its entry on a pane still in it"
+    );
+    assert_eq!(open.index, 1);
+}
+
+#[gpui::test]
+fn ctrl_tab_still_steps_through_tabs_that_are_not_split(cx: &mut TestAppContext) {
+    for order in ["recent", "inOrder"] {
+        let browser = switching(cx, order, "thumbnails");
+        let clock = Clock::new();
+        let first = browser.active();
+        let second = browser.new_tab(cx, "https://second.example/");
+        let third = browser.new_tab(cx, "https://third.example/");
+        clock.focus(&browser, cx, &first);
+        clock.focus(&browser, cx, &second);
+        clock.focus(&browser, cx, &third);
+        let listed = ctrl_tab_once(&browser, cx).expect("the switcher opens");
+        assert_eq!(listed.len(), 3, "{order}");
+        let expected = if order == "recent" { &second } else { &first };
+        assert_eq!(&browser.active(), expected, "{order}");
+    }
 }

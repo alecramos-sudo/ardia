@@ -3,6 +3,7 @@
 #include <utility>
 
 #include "ardia/core/ac_launch_switches.h"
+#include "ardia/linux/ac_linux_launch_config.h"
 #include "ardia/linux/ac_linux_open_urls.h"
 #include "base/command_line.h"
 #include "base/files/file_path.h"
@@ -24,6 +25,11 @@ LinuxOpenUrlsSink& Sink() {
   return *sink;
 }
 
+bool& WindowRequested() {
+  static bool requested = false;
+  return requested;
+}
+
 }
 
 LinuxOpenUrlsSink::LinuxOpenUrlsSink() = default;
@@ -40,10 +46,20 @@ bool TakeLinuxLaunchUrls(const base::CommandLine& command_line, const std::vecto
   launch.background = ardiacore::BackgroundInstance();
   launch.process_startup = process_startup;
   launch.has_window = !process_startup && Sink().has_window && Sink().has_window.Run();
-  for (const auto& [name, value] : command_line.GetSwitches()) launch.switches.push_back(name);
+  const bool app_library = ardiacore::LinuxAppLibraryMode();
+  if (app_library && process_startup) return false;
+  for (const auto& [name, value] : command_line.GetSwitches()) {
+    if (app_library && name == "no-startup-window") continue;
+    launch.switches.push_back(name);
+  }
   for (const GURL& url : urls) {
     if (!url.is_valid()) return false;
     launch.urls.push_back(url.spec());
+  }
+  if (app_library && linux_open_urls::ShellOpensWindowFor(launch)) {
+    WindowRequested() = true;
+    if (Sink().arrived) Sink().arrived.Run();
+    return true;
   }
   if (!linux_open_urls::ShellTakesLaunch(launch)) return false;
   if (Pending().Add(launch.urls) != launch.urls.size()) {
@@ -60,11 +76,15 @@ base::CommandLine LinuxLaunchWithoutUrls(const base::CommandLine& command_line) 
 }
 
 bool LinuxOpenUrlsPending() {
-  return !Pending().empty();
+  return !Pending().empty() || WindowRequested();
 }
 
 std::vector<std::string> TakeLinuxOpenUrls() {
   return Pending().Take();
+}
+
+bool TakeLinuxWindowRequest() {
+  return std::exchange(WindowRequested(), false);
 }
 
 }

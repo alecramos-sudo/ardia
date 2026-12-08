@@ -7,12 +7,13 @@ extension PhonePages {
   func share(_ pageID: String, address: String, title: String) async -> String? {
     guard BrowserURL.isSyncable(address), let target = URL(string: address) else { return nil }
     var items: [Any] = [SharedPageLink(url: target, title: title)]
-    if let webView = page(pageID)?.webView {
+    if let page = page(pageID), let webView = page.webView {
       let info = UIPrintInfo.printInfo()
       info.outputType = .general
       info.jobName = title.isEmpty ? (BrowserURL.host(of: address) ?? address) : title
       items.append(info)
       items.append(webView.viewPrintFormatter())
+      if !page.isPrivate { items.append(webView) }
     }
     let controller = UIActivityViewController(activityItems: items, applicationActivities: nil)
     return await withCheckedContinuation { continuation in
@@ -54,11 +55,14 @@ extension PhonePages {
     Self.present(UIActivityViewController(activityItems: [request], applicationActivities: nil))
   }
 
-  static func present(_ controller: UIViewController) {
+  @discardableResult
+  static func present(_ controller: UIViewController, shown: (@MainActor () -> Void)? = nil) -> Bool {
     let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-    guard var top = scenes.flatMap(\.windows).first(where: \.isKeyWindow)?.rootViewController else { return }
-    while let presented = top.presentedViewController { top = presented }
-    top.present(controller, animated: true)
+    guard var top = scenes.flatMap(\.windows).first(where: \.isKeyWindow)?.rootViewController else { return false }
+    while let presented = top.presentedViewController, !presented.isBeingDismissed { top = presented }
+    guard top.presentedViewController == nil, top.viewIfLoaded?.window != nil else { return false }
+    top.present(controller, animated: true) { MainActor.assumeIsolated { shown?() } }
+    return true
   }
 }
 

@@ -24,7 +24,10 @@ internal object ListRegex {
         filter.isRegex && filter.includeDomains.isEmpty() && Tokens.regexCandidates(filter.pattern).isEmpty()
 
     fun stepsFor(length: Int): Int = BASE_STEPS + STEPS_PER_CHARACTER * minOf(length, MAX_INPUT_LENGTH)
-    private const val MAX_REPEAT_PRODUCT = 1_000
+    const val MAX_TREE_DEPTH = 1_536L
+    const val MAX_EXPANSION = 16_384L
+    private const val CHECK_VERSION = 2L
+    val POLICY: Int = listOf(CHECK_VERSION, MAX_SOURCE_LENGTH.toLong(), MAX_PROGRAM_SIZE.toLong(), MAX_TREE_DEPTH, MAX_EXPANSION).hashCode()
     private val budgetSkips = java.util.concurrent.atomic.AtomicLong()
 
     val rulesSkippedForBudget: Long get() = budgetSkips.get()
@@ -33,16 +36,31 @@ internal object ListRegex {
         budgetSkips.incrementAndGet()
     }
 
-    fun compile(source: String, matchCase: Boolean): com.google.re2j.Pattern? {
-        if (source.isEmpty() || source.length > MAX_SOURCE_LENGTH || usesQuoting(source) || repeatProduct(source) > MAX_REPEAT_PRODUCT) return null
-        val pattern = try {
-            com.google.re2j.Pattern.compile(withoutCaptures(source), if (matchCase) 0 else com.google.re2j.Pattern.CASE_INSENSITIVE)
+    sealed interface Checked {
+        class Ready(val pattern: com.google.re2j.Pattern) : Checked
+
+        data object Unsupported : Checked
+
+        data object OverBudget : Checked
+    }
+
+    fun compile(source: String, matchCase: Boolean): com.google.re2j.Pattern? = (check(source, matchCase) as? Checked.Ready)?.pattern
+
+    fun check(source: String, matchCase: Boolean): Checked {
+        if (source.isEmpty() || source.length > MAX_SOURCE_LENGTH || usesQuoting(source)) return Checked.Unsupported
+        val expression = withoutCaptures(source)
+        return try {
+            val cost = com.google.re2j.ArdiaRegexCosts.of(if (matchCase) expression else "(?i)$expression") ?: return Checked.Unsupported
+            if (cost.depth > MAX_TREE_DEPTH || cost.expansion > MAX_EXPANSION) return Checked.OverBudget
+            val pattern = com.google.re2j.Pattern.compile(expression, if (matchCase) 0 else com.google.re2j.Pattern.CASE_INSENSITIVE)
+            if (pattern.programSize() <= MAX_PROGRAM_SIZE) Checked.Ready(pattern) else Checked.Unsupported
         } catch (error: com.google.re2j.PatternSyntaxException) {
-            return null
+            Checked.Unsupported
         } catch (error: RuntimeException) {
-            return null
+            Checked.Unsupported
+        } catch (overflow: StackOverflowError) {
+            Checked.OverBudget
         }
-        return pattern.takeIf { it.programSize() <= MAX_PROGRAM_SIZE }
     }
 
     internal fun usesQuoting(source: String): Boolean {
@@ -131,68 +149,5 @@ internal object ListRegex {
             index++
         }
         return out.toString()
-    }
-
-    private fun repeatProduct(source: String): Long {
-        var index = 0
-
-        fun count(close: Int): Long =
-            source.substring(index + 1, close).split(',').mapNotNull { it.trim().toLongOrNull() }.maxOrNull() ?: 1L
-
-        fun repeatAfter(): Long {
-            if (index >= source.length) return 1L
-            return when (source[index]) {
-                '*', '+', '?' -> {
-                    index++
-                    if (index < source.length && (source[index] == '?' || source[index] == '+')) index++
-                    1L
-                }
-                '{' -> {
-                    val close = source.indexOf('}', index)
-                    if (close < 0) return 1L
-                    val value = count(close)
-                    index = close + 1
-                    if (index < source.length && (source[index] == '?' || source[index] == '+')) index++
-                    maxOf(1L, value)
-                }
-                else -> 1L
-            }
-        }
-
-        fun group(): Long {
-            var worst = 1L
-            while (index < source.length && source[index] != ')') {
-                val element = when (source[index]) {
-                    '\\' -> {
-                        index += 2
-                        1L
-                    }
-                    '[' -> {
-                        val end = classEnd(source, index)
-                        index = if (end < 0) source.length else end + 1
-                        1L
-                    }
-                    '(' -> {
-                        index++
-                        val inner = group()
-                        index++
-                        inner
-                    }
-                    else -> {
-                        index++
-                        1L
-                    }
-                }
-                worst = maxOf(worst, minOf(element * repeatAfter(), Long.MAX_VALUE / 4))
-            }
-            return worst
-        }
-
-        var worst = 1L
-        while (index < source.length) {
-            worst = maxOf(worst, group())
-            index++
-        }
-        return worst
     }
 }

@@ -83,7 +83,11 @@ fn password_update_offers_username_choices(cx: &mut TestAppContext) {
     browser.click(cx, "password-save");
     assert!(browser.host.calls().iter().any(|call| matches!(
         call,
-        HostCall::Password { action, username: Some(name), .. } if action == "update" && name == "grace"
+        HostCall::Password {
+            action: ardia_engine::PasswordPromptAction::Update,
+            username: Some(name),
+            ..
+        } if name == "grace"
     )));
 }
 
@@ -115,7 +119,11 @@ fn autofill_external_app_and_engine_offer_answer(cx: &mut TestAppContext) {
     browser.click(cx, "autofill-fill");
     assert!(browser.host.calls().iter().any(|call| matches!(
         call,
-        HostCall::Autofill { prompt: 9, action, .. } if action == "accept"
+        HostCall::Autofill {
+            prompt: 9,
+            action: ardia_engine::AutofillPromptAction::Accept,
+            ..
+        }
     )));
     browser.click(cx, "external-app-remember");
     browser.click(cx, "external-app-open");
@@ -135,13 +143,58 @@ fn autofill_external_app_and_engine_offer_answer(cx: &mut TestAppContext) {
     browser.click(cx, "engine-offer-stay");
     let answers = answers(&browser);
     assert!(answers.contains(&SiteAnswer::ExternalApp {
+        id: "x1".into(),
         open: true,
-        remember: true
+        remember: true,
     }));
     assert!(answers.contains(&SiteAnswer::EngineOffer {
         accept: false,
         remember: true
     }));
+}
+
+#[gpui::test]
+fn external_app_remember_label_wraps_inside_the_prompt(cx: &mut TestAppContext) {
+    let (browser, tab) = web_browser(cx);
+    browser.host.set_site_page(
+        tab,
+        Some(SitePage {
+            external_app: Some(ExternalAppAsk {
+                id: "music-label".into(),
+                title: "Open Music?".into(),
+                remember: Some(
+                    "Always allow http://127.0.0.1:43885 to open links of this type in Music"
+                        .into(),
+                ),
+                ..ExternalAppAsk::default()
+            }),
+            ..SitePage::default()
+        }),
+    );
+    browser.redraw(cx);
+    let prompt = browser
+        .bounds(cx, "site-external-app-prompt")
+        .expect("the same-tab prompt");
+    let label = browser
+        .bounds(cx, "external-app-remember-label")
+        .expect("the checkbox label");
+    let open = browser.bounds(cx, "external-app-open").expect("Open");
+    assert!(
+        label.right() <= prompt.right() - gpui::px(16.),
+        "the complete label must stay within the prompt inset: {label:?}, {prompt:?}"
+    );
+    assert!(label.size.height > gpui::px(20.), "the long label wraps");
+    assert!(label.bottom() < open.top(), "buttons stay below the label");
+    browser.click(cx, "external-app-remember");
+    browser.click(cx, "external-app-open");
+    assert!(answers(&browser).iter().any(|answer| matches!(
+        answer,
+        SiteAnswer::ExternalApp {
+            open: true,
+            remember: true,
+            ..
+        }
+    )));
 }
 
 #[gpui::test]
@@ -518,6 +571,88 @@ fn zoom_bubble_opens_with_the_address_field_in_the_sidebar(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+fn a_zoom_reset_at_100_percent_still_reaches_the_page(cx: &mut TestAppContext) {
+    let (browser, tab) = web_browser(cx);
+    let resets = |browser: &Browser| {
+        browser
+            .host
+            .calls()
+            .into_iter()
+            .filter(|call| {
+                *call
+                    == HostCall::ZoomStep {
+                        tab: tab.clone(),
+                        direction: 0,
+                    }
+            })
+            .count()
+    };
+    assert_eq!(browser.state().tab(tab.as_str()).expect("tab").zoom, 1.0);
+    browser.keys(cx, "cmd-0");
+    assert_eq!(
+        resets(&browser),
+        1,
+        "⌘0 at 100% still resets the page, which is what clears a trackpad pinch"
+    );
+    send(&browser, cx, Msg::TogglePopover(Popover::SiteControls));
+    browser.click(cx, "site-more");
+    browser.click(cx, "site-zoom-reset");
+    assert_eq!(
+        resets(&browser),
+        2,
+        "Site Controls' Reset at 100% resets the page too"
+    );
+}
+
+#[gpui::test]
+fn command_zero_returns_to_the_default_page_zoom_and_only_other_zooms_show(
+    cx: &mut TestAppContext,
+) {
+    let (browser, tab) = web_browser(cx);
+    browser.act(
+        cx,
+        ardia_state::Action::UpdateSettings {
+            patch: ardia_state::settings::SettingsPatch::new()
+                .set("defaultPageZoom", 1.25)
+                .set("addressBarButtons", "always"),
+            from_sync: false,
+        },
+    );
+    let zoom = |browser: &Browser| browser.state().tab(tab.as_str()).expect("tab").zoom;
+    assert_eq!(
+        zoom(&browser),
+        1.25,
+        "the open page follows the new default"
+    );
+    browser.redraw(cx);
+    assert!(
+        browser.bounds(cx, "url-zoom").is_none(),
+        "the default zoom is not marked as zoomed"
+    );
+    browser.keys(cx, "cmd-=");
+    assert_eq!(zoom(&browser), 1.5);
+    send(&browser, cx, Msg::TogglePopover(Popover::Zoom));
+    browser.redraw(cx);
+    assert!(browser.bounds(cx, "url-zoom").is_some(), "150% is marked");
+    browser.keys(cx, "cmd-0");
+    assert_eq!(
+        zoom(&browser),
+        1.25,
+        "⌘0 goes back to the default, not 100%"
+    );
+    browser.keys(cx, "cmd--");
+    assert_eq!(zoom(&browser), 1.1);
+    send(&browser, cx, Msg::TogglePopover(Popover::SiteControls));
+    browser.click(cx, "site-more");
+    browser.click(cx, "site-zoom-reset");
+    assert_eq!(
+        zoom(&browser),
+        1.25,
+        "Site Controls' Reset goes to the default too"
+    );
+}
+
+#[gpui::test]
 fn a_menu_zoom_handed_to_the_window_zooms_once_and_shows_the_bubble(cx: &mut TestAppContext) {
     let (browser, tab) = web_browser(cx);
     let zooms = |browser: &Browser| {
@@ -525,7 +660,7 @@ fn a_menu_zoom_handed_to_the_window_zooms_once_and_shows_the_bubble(cx: &mut Tes
             .host
             .calls()
             .into_iter()
-            .filter(|call| matches!(call, HostCall::Zoom { tab: t, .. } if *t == tab))
+            .filter(|call| matches!(call, HostCall::ZoomStep { tab: t, .. } if *t == tab))
             .count()
     };
     let before = zooms(&browser);
@@ -621,4 +756,123 @@ fn the_toolbar_translate_button_toggles_and_opens_its_menu(cx: &mut TestAppConte
         browser.bounds(cx, "url-translate").is_some(),
         "a translated page keeps its button so you can show the original"
     );
+}
+
+fn auto_pip_panel(browser: &Browser, tab: &ardia_state::TabId, site_off: bool) {
+    browser.host.set_site_panel(
+        tab.clone(),
+        SitePanel {
+            video: true,
+            settings: Some(SiteSettings::from_json(&serde_json::json!({
+                crate::site::model::AUTO_PIP: {
+                    "value": if site_off { "block" } else { "allow" },
+                    "isDefault": !site_off
+                }
+            }))),
+            ..SitePanel::default()
+        },
+    );
+}
+
+fn open_auto_pip_menu(browser: &Browser, cx: &mut TestAppContext) {
+    send(browser, cx, Msg::CloseOverlays);
+    send(browser, cx, Msg::TogglePopover(Popover::SiteControls));
+    browser.click(cx, "site-auto-pip");
+    browser.redraw(cx);
+}
+
+fn auto_pip_row_shown(browser: &Browser, cx: &mut TestAppContext) -> bool {
+    send(browser, cx, Msg::CloseOverlays);
+    send(browser, cx, Msg::TogglePopover(Popover::SiteControls));
+    browser.bounds(cx, "site-auto-pip").is_some()
+}
+
+#[gpui::test]
+fn site_controls_turn_automatic_picture_in_picture_off_for_a_site_or_everywhere(
+    cx: &mut TestAppContext,
+) {
+    let (browser, tab) = web_browser(cx);
+    send(&browser, cx, Msg::TogglePopover(Popover::SiteControls));
+    assert!(browser.bounds(cx, "site-auto-pip").is_none());
+    browser.host.set_site_panel(
+        tab.clone(),
+        SitePanel {
+            video: true,
+            settings: Some(SiteSettings::from_json(&serde_json::json!({
+                "javascript": {"value": "allow", "isDefault": true}
+            }))),
+            ..SitePanel::default()
+        },
+    );
+    assert!(
+        !auto_pip_row_shown(&browser, cx),
+        "an engine that doesn't report the setting can't save it, so the row stays out"
+    );
+    auto_pip_panel(&browser, &tab, false);
+    assert!(auto_pip_row_shown(&browser, cx));
+    open_auto_pip_menu(&browser, cx);
+    browser.click(cx, "menu-site-auto-pip:offForSite");
+    assert!(answers(&browser).contains(&SiteAnswer::SetPermission {
+        kind: crate::site::model::AUTO_PIP.into(),
+        value: SettingValue::Block,
+    }));
+    assert!(browser.state().settings.auto_picture_in_picture);
+    auto_pip_panel(&browser, &tab, true);
+    assert!(auto_pip_row_shown(&browser, cx));
+    open_auto_pip_menu(&browser, cx);
+    browser.click(cx, "menu-site-auto-pip:offEverywhere");
+    assert!(!browser.state().settings.auto_picture_in_picture);
+    assert!(answers(&browser).contains(&SiteAnswer::AutoPipOffEverywhere));
+    assert!(auto_pip_row_shown(&browser, cx));
+    open_auto_pip_menu(&browser, cx);
+    browser.click(cx, "menu-site-auto-pip:on");
+    assert!(browser.state().settings.auto_picture_in_picture);
+    assert!(answers(&browser).contains(&SiteAnswer::SetPermission {
+        kind: crate::site::model::AUTO_PIP.into(),
+        value: SettingValue::Default,
+    }));
+}
+
+#[gpui::test]
+fn private_windows_offer_no_per_site_automatic_picture_in_picture(cx: &mut TestAppContext) {
+    let browser = Browser::open_kind(cx, ardia_state::windows::WindowKind::Incognito, |_| {});
+    let tab = browser.new_tab(cx, "https://video.example/watch");
+    auto_pip_panel(&browser, &tab, false);
+    assert!(!auto_pip_row_shown(&browser, cx));
+}
+
+#[gpui::test]
+fn off_for_this_site_leaves_auto_pip_off_everywhere_until_the_site_block_is_saved(
+    cx: &mut TestAppContext,
+) {
+    let (browser, tab) = web_browser(cx);
+    auto_pip_panel(&browser, &tab, false);
+    send(
+        &browser,
+        cx,
+        Msg::Store(ardia_state::Action::UpdateSettings {
+            patch: ardia_state::settings::SettingsPatch::new()
+                .set(crate::site::model::AUTO_PIP, false),
+            from_sync: false,
+        }),
+    );
+    assert!(!browser.state().settings.auto_picture_in_picture);
+    open_auto_pip_menu(&browser, cx);
+    browser.click(cx, "menu-site-auto-pip:offForSite");
+    assert!(answers(&browser).contains(&SiteAnswer::AutoPipOffOnlyHere));
+    assert!(!answers(&browser).iter().any(|answer| matches!(
+        answer,
+        SiteAnswer::SetPermission { kind, .. } if kind == crate::site::model::AUTO_PIP
+    )));
+    assert!(
+        !browser.state().settings.auto_picture_in_picture,
+        "the switch turns on only after the engine saves the site block"
+    );
+    open_auto_pip_menu(&browser, cx);
+    browser.click(cx, "menu-site-auto-pip:offEverywhere");
+    assert!(
+        answers(&browser).contains(&SiteAnswer::AutoPipOffEverywhere),
+        "choosing Off Everywhere while it already reads off still cancels the pending turn-on"
+    );
+    assert!(!browser.state().settings.auto_picture_in_picture);
 }

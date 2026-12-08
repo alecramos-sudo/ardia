@@ -4,6 +4,7 @@ use gpui::AppContext as _;
 use gpui::Focusable as _;
 use gpui::TestAppContext;
 
+use super::support::MacGlass;
 use crate::UiHost;
 use crate::media::session::{MediaAction, NowPlaying};
 use crate::mock::HostCall;
@@ -286,7 +287,10 @@ fn a_shared_tab_shows_the_share_bar_until_dismissed(cx: &mut TestAppContext) {
     assert!(browser.bounds(cx, "share-bar").is_some());
     browser
         .host
-        .dismiss_share_bar(capturer.clone(), tab.clone());
+        .screen_share_command(crate::host::ScreenShareCommand::DismissBar {
+            capturer: capturer.clone(),
+            tab: tab.clone(),
+        });
     browser.redraw(cx);
     std::thread::sleep(std::time::Duration::from_millis(200));
     browser.redraw(cx);
@@ -1628,8 +1632,7 @@ fn a_drop_installs_nothing_unless_every_file_is_a_crx_on_disk(cx: &mut TestAppCo
 #[gpui::test]
 fn the_sidebar_players_glass_shadow_is_not_cut_at_the_card(cx: &mut TestAppContext) {
     let browser = Browser::open(cx);
-    gpui::VisualTestContext::from_window(browser.handle.into(), cx)
-        .set_composites_liquid_glass(true);
+    gpui::VisualTestContext::from_window(browser.handle.into(), cx).composite_mac_glass(true);
     crate::look::note_liquid_glass_available(true);
     browser.act(
         cx,

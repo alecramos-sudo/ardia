@@ -5,13 +5,13 @@
 
 #include <memory>
 #include <optional>
-#include <vector>
 
-#include "base/callback_list.h"
 #include "base/memory/raw_ptr.h"
 #include "base/time/time.h"
 #include "base/timer/timer.h"
 #include "chrome/browser/ui/views/overlay/video_overlay_window_views.h"
+
+extern bool g_ardia_pip_close_pauses_video;
 
 class ArdiaProgressBar;
 
@@ -49,7 +49,6 @@ class ArdiaVideoOverlayWindow : public VideoOverlayWindowViews {
   void MaybeSaveBounds();
   void SavePendingBounds();
   void FinishHide();
-  void PresentNativeControls();
 
   raw_ptr<ArdiaProgressBar> ac_progress_bar_ = nullptr;
   base::TimeDelta ac_hide_fade_;
@@ -57,7 +56,6 @@ class ArdiaVideoOverlayWindow : public VideoOverlayWindowViews {
   std::optional<gfx::Rect> ac_pending_bounds_;
   std::optional<gfx::Rect> ac_opening_work_area_;
   base::OneShotTimer ac_save_bounds_timer_;
-  std::vector<base::CallbackListSubscription> ac_button_state_subscriptions_;
 };
 
 std::unique_ptr<VideoOverlayWindowViews> NewArdiaVideoOverlayWindow(

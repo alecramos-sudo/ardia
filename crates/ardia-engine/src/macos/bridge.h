@@ -68,6 +68,12 @@ ArdiaBridgeStatus ardia_bridge_window_object(uint64_t window, uint32_t which, vo
 
 ArdiaBridgeStatus ardia_bridge_tab_call(uint64_t tab, const char *json, char **out_json);
 ArdiaBridgeStatus ardia_bridge_tab_async(uint64_t tab, const char *json, uint64_t request);
+ArdiaBridgeStatus ardia_bridge_capture_copy(uint64_t frame, const char *json, uint64_t request);
+ArdiaBridgeStatus ardia_bridge_capture_copy_image(const uint8_t *bytes, size_t length, double points_width, double points_height, uint64_t job, uint64_t request);
+ArdiaBridgeStatus ardia_bridge_capture_begin_copy(uint64_t tab, uint64_t job);
+ArdiaBridgeStatus ardia_bridge_capture_cancel_copy(uint64_t job);
+ArdiaBridgeStatus ardia_bridge_capture_copy_is_live(uint64_t job);
+ArdiaBridgeStatus ardia_bridge_capture_release(uint64_t frame);
 ArdiaBridgeStatus ardia_bridge_tab_view(uint64_t tab, uint32_t which, void **out_view);
 ArdiaBridgeStatus ardia_bridge_tab_password(uint64_t tab, const char *action, const char *username, const uint8_t *password, size_t length);
 ArdiaBridgeStatus ardia_bridge_tab_object_sleep_if_unused(void *tab, double seconds, char **out_json);
@@ -92,6 +98,7 @@ ArdiaBridgeStatus ardia_bridge_dock_menu_install(const char *json);
 ArdiaBridgeStatus ardia_bridge_alert(const char *json, void *window, uint64_t request);
 ArdiaBridgeStatus ardia_bridge_alert_take_away(uint64_t request);
 ArdiaBridgeStatus ardia_bridge_alert_describe(const char *json, char **out_json);
+ArdiaBridgeStatus ardia_bridge_alert_dismiss(const char *tag);
 ArdiaBridgeStatus ardia_bridge_file_panel(const char *json, void *window, uint64_t request);
 ArdiaBridgeStatus ardia_bridge_share(const char *json, void *view, double x, double y, double width, double height);
 ArdiaBridgeStatus ardia_bridge_workspace(const char *json, char **out_json);

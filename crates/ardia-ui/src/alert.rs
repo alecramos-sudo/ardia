@@ -4,7 +4,7 @@ use std::rc::Rc;
 use gpui::{
     App, AppContext as _, Bounds, Context, FocusHandle, FontWeight, IntoElement, KeyDownEvent,
     ParentElement, Pixels, Render, SharedString, Styled, Subscription, TitlebarOptions, Window,
-    WindowBounds, WindowHandle, WindowKind, WindowOptions, div, point, prelude::*, size,
+    WindowBounds, WindowHandle, WindowOptions, div, point, prelude::*, size,
 };
 
 use crate::look::{Look, Palette};
@@ -358,7 +358,7 @@ pub fn window_options(bounds: Bounds<Pixels>) -> WindowOptions {
         }),
         focus: true,
         show: true,
-        kind: WindowKind::Normal,
+        kind: crate::window::floating_kind(),
         is_resizable: false,
         is_minimizable: false,
         ..WindowOptions::default()

@@ -40,6 +40,7 @@ float pick_corner_radius(float2 center_to_point, Corners_ScaledPixels corner_rad
 float quad_sdf(float2 point, Bounds_ScaledPixels bounds,
                Corners_ScaledPixels corner_radii);
 float quad_sdf_impl(float2 center_to_point, float corner_radius);
+float continuous_corner_sdf(float2 corner_center_to_point, float corner_radius);
 float4 over(float4 below, float4 above);
 float radians(float degrees);
 
@@ -84,7 +85,8 @@ vertex QuadFragmentInput quad_vertex(
     [[buffer(GlobalInputIndex_ViewportSize)]],
     constant float *depth_scale [[buffer(GlobalInputIndex_DepthScale)]]) {
   Quad quad = quads[quad_id];
-  if (is_opaque_rectangle(quad)) {
+  // A fast rounded-clip child draws opaque quads in its masked color pass.
+  if (*depth_scale != 0.0 && is_opaque_rectangle(quad)) {
     QuadFragmentInput culled = {};
     culled.position = CULLED_POSITION;
     return culled;
@@ -181,7 +183,9 @@ fragment float4 quad_fragment(QuadFragmentInput input [[stage_in]],
   }
 
   // Signed distance of the point to the outside edge of the quad's border
-  float outer_sdf = quad_sdf_impl(corner_center_to_point, corner_radius);
+  float outer_sdf = quad.border_style == 2
+      ? continuous_corner_sdf(corner_center_to_point, corner_radius)
+      : quad_sdf_impl(corner_center_to_point, corner_radius);
 
   // Approximate signed distance of the point to the inside edge of the quad's
   // border. It is negative outside this edge (within the border), and
@@ -199,6 +203,10 @@ fragment float4 quad_fragment(QuadFragmentInput input [[stage_in]],
   } else if (is_beyond_inner_straight_border) {
     // Fast path for points that must be outside the inner edge
     inner_sdf = -1.0;
+  } else if (quad.border_style == 2) {
+    float width = dot(reduced_border, corner_center_to_point) /
+                  (corner_center_to_point.x + corner_center_to_point.y);
+    inner_sdf = -(outer_sdf + width);
   } else if (reduced_border.x == reduced_border.y) {
     // Fast path for circular inner edge.
     inner_sdf = -(outer_sdf + reduced_border.x);
@@ -1274,6 +1282,17 @@ float quad_sdf(float2 point, Bounds_ScaledPixels bounds,
     return quad_sdf_impl(corner_center_to_point, corner_radius);
 }
 
+float continuous_corner_sdf(float2 corner_center_to_point, float corner_radius) {
+    const float exponent = 3.25;
+    if (corner_radius == 0.0 || any(corner_center_to_point <= 0.0)) {
+        return quad_sdf_impl(corner_center_to_point, corner_radius);
+    }
+    float2 scaled = corner_center_to_point / corner_radius;
+    float norm = pow(pow(scaled.x, exponent) + pow(scaled.y, exponent), 1.0 / exponent);
+    float slope = length(pow(scaled / norm, float2(exponent - 1.0)));
+    return (norm - 1.0) * corner_radius / slope;
+}
+
 // Implementation of quad signed distance field
 float quad_sdf_impl(float2 corner_center_to_point, float corner_radius) {
     if (corner_radius == 0.0) {
@@ -1412,12 +1431,12 @@ float4 background_color(PreparedBackground prepared, Background background,
 
       // Dither to reduce banding in gradients (especially dark/alpha).
       float dither = dither_offset(position);
-      color.rgb += dither * 1.0 / 255.0;
-      color.a += dither * 1.5 / 255.0;
+      color.rgb = saturate(color.rgb + dither * (1.0 / 255.0));
+      color.a = saturate(color.a + dither * min(1.5 / 255.0, color.a));
       break;
     }
     case 2: {
-      float pattern_height_encoded = background.gradient_angle_or_pattern_height;
+      float pattern_height_encoded = abs(background.gradient_angle_or_pattern_height);
       float pattern_width = (pattern_height_encoded / 65535.0) / 255.0;
       float pattern_interval = fmod(pattern_height_encoded, 65535.0) / 255.0;
       float pattern_height = pattern_width + pattern_interval;
@@ -1427,7 +1446,11 @@ float4 background_color(PreparedBackground prepared, Background background,
       float2 stripe_direction = float2(cos(stripe_angle), sin(stripe_angle));
       float pattern_period = pattern_height * sin(stripe_angle);
       float threshold = pattern_period * (pattern_width / pattern_height) / 2.0;
-      float pattern = fmod(dot(position - origin, stripe_direction), pattern_period);
+      float2 relative = position - origin;
+      if (background.gradient_angle_or_pattern_height < 0.0) {
+        relative.y = size.y - relative.y;
+      }
+      float pattern = fmod(dot(relative, stripe_direction), pattern_period);
       float distance = min(pattern, pattern_period - pattern) - threshold;
       color.a *= saturate(0.5 - distance);
       break;

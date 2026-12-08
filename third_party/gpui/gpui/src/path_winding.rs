@@ -27,6 +27,7 @@
 
 use crate::{Bounds, PathCurve, PathTile, Point, ScaledPixels, point};
 use std::cell::RefCell;
+use std::sync::Arc;
 
 /// A tile lists every curve within this distance of its bounds. Any other curve
 /// is more than half a pixel away from the tile, so it cannot contribute partial winding.
@@ -85,6 +86,43 @@ impl PathTiles {
 
     pub(crate) fn curves(&self) -> &[PathCurve] {
         &self.curves
+    }
+
+    /// These tiles moved by `delta` device pixels, as gpui-fast's layers
+    /// move what they reuse. Curves keep their shape: only their end points
+    /// carry a position.
+    pub(crate) fn translated(&self, delta: Point<f32>) -> Self {
+        let mv = |p: Point<f32>| point(p.x + delta.x, p.y + delta.y);
+        Self {
+            bounds: Bounds {
+                origin: point(
+                    self.bounds.origin.x + ScaledPixels(delta.x),
+                    self.bounds.origin.y + ScaledPixels(delta.y),
+                ),
+                size: self.bounds.size,
+            },
+            tiles: self
+                .tiles
+                .iter()
+                .map(|tile| PathTile {
+                    top_left: mv(tile.top_left),
+                    bottom_right: mv(tile.bottom_right),
+                    reference: mv(tile.reference),
+                    curves_top_left: mv(tile.curves_top_left),
+                    curves_bottom_right: mv(tile.curves_bottom_right),
+                    ..*tile
+                })
+                .collect(),
+            curves: self
+                .curves
+                .iter()
+                .map(|curve| PathCurve {
+                    p0: mv(curve.p0),
+                    p1: mv(curve.p1),
+                    ..*curve
+                })
+                .collect(),
+        }
     }
 
     /// Drops the tiles that lie entirely outside `mask`.
@@ -239,6 +277,99 @@ fn cell_size(curves: f32, length: f32, size: Point<f32>) -> f32 {
     }
 }
 
+pub(crate) fn device_outline(curves: &[PathCurve], scale: f32) -> Arc<[PathCurve]> {
+    curves.iter().map(|curve| curve.scaled(scale)).collect()
+}
+
+pub(crate) fn moved_outline(
+    curves: &[PathCurve],
+    scale: Point<f32>,
+    translation: Point<ScaledPixels>,
+) -> Option<Arc<[PathCurve]>> {
+    if !(scale.x > 0.0 && scale.y > 0.0 && scale.x.is_finite() && scale.y.is_finite()) {
+        return None;
+    }
+    let move_point = |p: Point<f32>| {
+        point(
+            p.x * scale.x + translation.x.0,
+            p.y * scale.y + translation.y.0,
+        )
+    };
+    let scale_vector = |v: Point<f32>| point(v.x * scale.x, v.y * scale.y);
+    Some(
+        curves
+            .iter()
+            .map(|curve| PathCurve {
+                p0: move_point(curve.p0),
+                p1: move_point(curve.p1),
+                a: scale_vector(curve.a),
+                b: scale_vector(curve.b),
+                ..*curve
+            })
+            .collect(),
+    )
+}
+
+pub(crate) fn filled_spans(
+    curves: &[&PathCurve],
+    even_odd: bool,
+    y: f32,
+    crossings: &mut Vec<(f32, i32)>,
+    spans: &mut Vec<(f32, f32)>,
+) {
+    crossings.clear();
+    crossings.extend(
+        curves
+            .iter()
+            .filter(|curve| curve.crosses(y))
+            .map(|curve| (curve.x_at_y(y), curve.step())),
+    );
+    crossings.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut winding = 0;
+    let mut start = None;
+    for &(x, step) in crossings.iter() {
+        winding += step;
+        match (start, fills(winding, even_odd)) {
+            (None, true) => start = Some(x),
+            (Some(from), false) => {
+                if x > from {
+                    spans.push((from, x));
+                }
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(from) = start {
+        spans.push((from, f32::INFINITY));
+    }
+}
+
+pub(crate) fn reaches(curve: &PathCurve, top: f32, bottom: f32, right: f32) -> bool {
+    curve.p0.y <= bottom && curve.p1.y >= top && curve.min_x() < right
+}
+
+pub(crate) fn heights_at_x(curves: &[&PathCurve], x: f32, heights: &mut Vec<f32>) {
+    for curve in curves {
+        if !(curve.min_x() < x && x < curve.max_x()) {
+            continue;
+        }
+        let x_at = |t: f32| (curve.a.x * t + curve.b.x) * t + curve.p0.x;
+        let rising = curve.p1.x > curve.p0.x;
+        let (mut from, mut to) = (0.0f32, 1.0f32);
+        for _ in 0..32 {
+            let middle = (from + to) / 2.0;
+            if (x_at(middle) < x) == rising {
+                from = middle;
+            } else {
+                to = middle;
+            }
+        }
+        let t = (from + to) / 2.0;
+        heights.push((curve.a.y * t + curve.b.y) * t + curve.p0.y);
+    }
+}
+
 fn fills(winding: i32, even_odd: bool) -> bool {
     if even_odd {
         winding % 2 != 0
@@ -286,7 +417,8 @@ impl Binner {
         let mut length = 0.0;
         self.input.clear();
         self.input.extend(curves.iter().map(|curve| {
-            let curve = curve.scaled(scale);
+            // fast: end points on the grid fast::layers moves paths into layers on.
+            let curve = crate::fast::layers::paint::snap_curve(curve.scaled(scale));
             // The extents of a monotone curve can be computed from its endpoints.
             min.x = min.x.fast_min(curve.min_x());
             max.x = max.x.fast_max(curve.max_x());

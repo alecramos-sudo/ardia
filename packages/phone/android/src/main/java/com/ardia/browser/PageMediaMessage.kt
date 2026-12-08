@@ -22,18 +22,41 @@ data class PageMediaReport(
     val canPrevious: Boolean = false,
     val canNext: Boolean = false,
     val plays: Int = 0,
+    val ended: Boolean = false,
+    val playback: Int = 0,
+    val isFullscreen: Boolean = false,
+    val aspect: Double = 0.0,
+    val systemPause: Int = 0,
+    val systemPlay: Int = 0,
+    val element: Int = 0,
 )
+
+enum class PageMediaLeaveOutcome(val wire: String) {
+    Held("held"),
+    Resumed("resumed"),
+    Refused("refused"),
+}
 
 sealed interface PageMediaMessage {
     val token: String
 
-    data class Report(val report: PageMediaReport) : PageMediaMessage {
+    data class Report(val report: PageMediaReport, val keepsPlaying: Boolean? = null, val revokedPause: Int = 0) : PageMediaMessage {
         override val token: String get() = report.token
     }
 
-    data class Hello(override val token: String) : PageMediaMessage
+    data class Hello(override val token: String, val keepsPlaying: Boolean? = null) : PageMediaMessage
 
     data class Gone(override val token: String) : PageMediaMessage
+
+    data class Left(override val token: String, val outcome: PageMediaLeaveOutcome, val departure: Int = 0) : PageMediaMessage
+
+    data class Undone(override val token: String, val generation: Int, val resumed: Int, val refused: Int) : PageMediaMessage
+
+    data class Answer(override val token: String, val asked: Int, val value: Int) : PageMediaMessage
+
+    data class ControlAnswer(override val token: String, val request: Int, val playback: Int, val accepted: Boolean, val receipt: PageMediaReport? = null, val confirmed: Boolean = false) : PageMediaMessage
+
+    data class ControlGone(override val token: String, val request: Int, val playback: Int) : PageMediaMessage
 
     companion object {
         const val LONGEST_MESSAGE = 16_384
@@ -42,6 +65,9 @@ sealed interface PageMediaMessage {
         const val LONGEST_DURATION = 7.0 * 24 * 3600
         const val FASTEST_RATE = 16.0
         const val MOST_PLAYS = 1_000_000
+        const val MOST_COUNTED = 1_000
+        const val NARROWEST_ASPECT = 0.01
+        const val WIDEST_ASPECT = 100.0
 
         private const val FIRST_REPORT_HEAD = PageMediaScript.PREFIX + "{\"type\":\"media\",\"token\":\""
         private const val SHORTEST_TOKEN = 6
@@ -63,12 +89,53 @@ sealed interface PageMediaMessage {
             val fields = runCatching { JSONObject(data.substring(PageMediaScript.PREFIX.length)) }.getOrNull() ?: return null
             val token = token(fields.opt("token")) ?: return null
             return when (fields.opt("type")) {
-                "hello" -> Hello(token)
+                "hello" -> Hello(token, setting(fields.opt("keepsPlaying")))
                 "gone" -> Gone(token)
-                "media" -> report(token, fields)?.let(::Report)
+                "media" -> report(token, fields)?.let { Report(it, setting(fields.opt("keepsPlaying")), exactCount(fields.opt("revokedPause"))) }
+                "left" -> PageMediaLeaveOutcome.entries.firstOrNull { it.wire == fields.opt("outcome") }?.let { Left(token, it, exactCount(fields.opt("departure"))) }
+                "undone" -> undone(token, fields)
+                "answer" -> answer(token, fields)
+                "controlAnswer", "controlConfirmed" -> {
+                    val request = exactCount(fields.opt("request"))
+                    val playback = exactCount(fields.opt("playback"))
+                    if (request == 0 || playback == 0 || fields.opt("accepted") !is Boolean) null
+                    else ControlAnswer(token, request, playback, fields.opt("accepted") == true, fields.optJSONObject("receipt")?.let { report(token, it) }, fields.opt("type") == "controlConfirmed")
+                }
+                "controlGone" -> {
+                    val request = exactCount(fields.opt("request"))
+                    val playback = exactCount(fields.opt("playback"))
+                    if (request == 0 || playback == 0) null else ControlGone(token, request, playback)
+                }
                 else -> null
             }
         }
+
+        private fun undone(token: String, fields: JSONObject): Undone? {
+            val generation = wholeCount(fields.opt("generation"), Int.MAX_VALUE)
+            val resumed = wholeCount(fields.opt("resumed"), MOST_COUNTED)
+            val refused = wholeCount(fields.opt("refused"), MOST_COUNTED)
+            if (generation <= 0 || resumed + refused <= 0) return null
+            return Undone(token, generation, resumed, refused)
+        }
+
+        private fun answer(token: String, fields: JSONObject): Answer? {
+            val asked = wholeCount(fields.opt("answer"), Int.MAX_VALUE)
+            if (asked <= 0) return null
+            return Answer(token, asked, wholeCount(fields.opt("value"), MOST_COUNTED))
+        }
+
+        fun exactCount(value: Any?): Int {
+            val number = finite(value) ?: return 0
+            return if (number >= 1 && number <= Int.MAX_VALUE && number == kotlin.math.floor(number)) number.toInt() else 0
+        }
+
+        fun wholeCount(value: Any?, most: Int): Int {
+            val number = finite(value) ?: return 0
+            if (number < 1) return 0
+            return minOf(kotlin.math.floor(number), most.toDouble()).toInt()
+        }
+
+        private fun setting(value: Any?): Boolean? = value as? Boolean
 
         private fun report(token: String, fields: JSONObject): PageMediaReport? {
             val state = PageMediaState.entries.firstOrNull { it.wire == fields.opt("state") } ?: return null
@@ -86,6 +153,13 @@ sealed interface PageMediaMessage {
                 canPrevious = flag(fields.opt("canPrevious")),
                 canNext = flag(fields.opt("canNext")),
                 plays = (finite(fields.opt("plays")) ?: 0.0).coerceIn(0.0, MOST_PLAYS.toDouble()).toInt(),
+                ended = state == PageMediaState.Paused && flag(fields.opt("ended")),
+                playback = exactCount(fields.opt("playback")),
+                isFullscreen = flag(fields.opt("isFullscreen")),
+                systemPause = exactCount(fields.opt("systemPause")),
+                systemPlay = exactCount(fields.opt("systemPlay")),
+                element = exactCount(fields.opt("element")),
+                aspect = (finite(fields.opt("aspect")) ?: 0.0).takeIf { it >= NARROWEST_ASPECT && it <= WIDEST_ASPECT } ?: 0.0,
             )
         }
 

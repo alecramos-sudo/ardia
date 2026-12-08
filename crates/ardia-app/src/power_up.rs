@@ -127,6 +127,9 @@ struct Job {
 }
 
 static PLAYER: Mutex<Option<Running>> = Mutex::new(None);
+
+#[cfg(test)]
+static ONE_PLAYER: parking_lot::ReentrantMutex<()> = parking_lot::ReentrantMutex::new(());
 static WORKER: Mutex<Option<std::sync::mpsc::Sender<Job>>> = Mutex::new(None);
 
 pub fn oklab([r, g, b, a]: [f32; 4]) -> [f32; 4] {
@@ -158,6 +161,8 @@ pub fn halo_colors(palette: &[[f32; 4]]) -> [[f32; 4]; 2] {
 }
 
 pub fn frame(request: &PowerUpRequest) -> Option<PowerUpFrame> {
+    #[cfg(test)]
+    let _one = ONE_PLAYER.lock();
     frame_at(request, Instant::now())
 }
 
@@ -1276,7 +1281,7 @@ mod rays {
 
     #[test]
     fn the_rays_play_on_the_old_apps_sixtieths() {
-        let _one = super::glow_timing::ONE_PLAYER.lock();
+        let _one = super::ONE_PLAYER.lock();
         let request = request("rays-timing");
         let start = Instant::now() + Duration::from_secs(1);
         let mut checked = Vec::new();
@@ -1327,8 +1332,6 @@ mod glow_timing {
     const STALL_AT_TICK: usize = 90;
     const STALL: Duration = Duration::from_millis(150);
     const RENDER_DEADLINE: Duration = Duration::from_secs(60);
-
-    pub(super) static ONE_PLAYER: Mutex<()> = Mutex::new(());
 
     fn request(key: &str) -> PowerUpRequest {
         PowerUpRequest {
@@ -1433,6 +1436,28 @@ mod glow_timing {
             shader_time(last) >= PAGE_SECONDS,
             "the intro ended at frame {last}, before the old app's {PAGE_SECONDS}s"
         );
+    }
+
+    #[test]
+    fn a_window_test_waits_for_the_intro_test_that_owns_the_player() {
+        let one = ONE_PLAYER.lock();
+        let key = "glow-owner";
+        let start = Instant::now() + Duration::from_secs(1);
+        super::frame_at(&request(key), start).expect("the intro starts");
+        let (shown, intruder_shown) = std::sync::mpsc::channel();
+        let intruder = std::thread::spawn(move || {
+            let _ = super::frame(&request("window-test-tab"));
+            let _ = shown.send(());
+        });
+        assert!(
+            intruder_shown
+                .recv_timeout(Duration::from_millis(200))
+                .is_err(),
+            "another test's new tab took the player while an intro test owned it"
+        );
+        rendered_ahead(key);
+        drop(one);
+        intruder.join().expect("the window test's frame returns");
     }
 
     #[test]

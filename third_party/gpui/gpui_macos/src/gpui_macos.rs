@@ -7,6 +7,7 @@
 mod display;
 mod display_link;
 mod events;
+mod fast;
 mod keyboard;
 mod metal_prewarm;
 mod pasteboard;

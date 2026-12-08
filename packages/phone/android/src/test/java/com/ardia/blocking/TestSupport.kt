@@ -28,12 +28,13 @@ internal fun FilterEngine.blocks(
     mainFrame: Boolean = false,
     type: RequestType? = null,
     mask: Int = ALL_CATEGORIES_MASK,
+    accept: String? = null,
 ): Boolean {
     val context = RequestContext.current()
     if (!context.loadRequest(url)) return false
     context.loadPage(page, mainFrame)
     context.categoryMask = mask
-    context.type = type ?: context.inferType(mainFrame)
+    context.type = type ?: context.inferType(mainFrame, accept)
     return blocks(context)
 }
 

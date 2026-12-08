@@ -17,7 +17,43 @@ const OFFSET_NR: u32 = 0;
 const OFFSET_ARCH: u32 = 4;
 const X32_SYSCALL_BIT: u32 = 0x4000_0000;
 
-const AUDIT_ARCH: u32 = 0xc000_003e;
+#[cfg(target_arch = "x86_64")]
+mod arch {
+    pub const AUDIT_ARCH: u32 = 0xc000_003e;
+
+    pub const DENIED_FOR_EVERY_PLUGIN: &[libc::c_long] =
+        &[libc::SYS_uselib, libc::SYS_iopl, libc::SYS_ioperm];
+
+    pub const HOST_ALLOWED: &[libc::c_long] =
+        &[libc::SYS_poll, libc::SYS_select, libc::SYS_epoll_wait];
+
+    pub const NEVER_ALLOWED_IN_HOST: &[libc::c_long] = &[
+        libc::SYS_fork,
+        libc::SYS_vfork,
+        libc::SYS_open,
+        libc::SYS_creat,
+        libc::SYS_rename,
+        libc::SYS_unlink,
+        libc::SYS_mkdir,
+        libc::SYS_link,
+        libc::SYS_symlink,
+    ];
+}
+
+#[cfg(target_arch = "aarch64")]
+mod arch {
+    pub const AUDIT_ARCH: u32 = 0xc000_00b7;
+
+    pub const DENIED_FOR_EVERY_PLUGIN: &[libc::c_long] = &[];
+
+    pub const HOST_ALLOWED: &[libc::c_long] = &[];
+
+    pub const NEVER_ALLOWED_IN_HOST: &[libc::c_long] = &[];
+}
+
+pub use arch::AUDIT_ARCH;
+
+pub const MAX_INSTRUCTIONS: usize = 4096;
 
 const SET_MODE_FILTER: libc::c_ulong = 1;
 const FILTER_FLAG_TSYNC: libc::c_ulong = 1;
@@ -215,10 +251,8 @@ impl Assembler {
             };
             program.push(instruction);
         }
-        if program.len() > 4096 {
-            return Err(sys::invalid(
-                "the seccomp program is over 4096 instructions",
-            ));
+        if program.len() > MAX_INSTRUCTIONS {
+            return Err(too_long());
         }
         Ok(program)
     }
@@ -290,6 +324,10 @@ pub fn compile(filter: &Filter) -> io::Result<Vec<libc::sock_filter>> {
     asm.assemble()
 }
 
+fn too_long() -> io::Error {
+    sys::invalid("the seccomp program is over 4096 instructions")
+}
+
 pub fn to_bytes(program: &[libc::sock_filter]) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(program.len() * 8);
     for instruction in program {
@@ -307,8 +345,13 @@ pub fn from_bytes(bytes: &[u8]) -> io::Result<Vec<libc::sock_filter>> {
             "a seccomp program isn't a whole number of instructions",
         ));
     }
+    if bytes.len() / 8 > MAX_INSTRUCTIONS {
+        return Err(too_long());
+    }
     Ok(bytes
-        .chunks_exact(8)
+        .as_chunks::<8>()
+        .0
+        .iter()
         .map(|chunk| libc::sock_filter {
             code: u16::from_ne_bytes([chunk[0], chunk[1]]),
             jt: chunk[2],
@@ -319,9 +362,13 @@ pub fn from_bytes(bytes: &[u8]) -> io::Result<Vec<libc::sock_filter>> {
 }
 
 pub fn install(program: &[libc::sock_filter], every_thread: bool) -> io::Result<()> {
+    if program.len() > MAX_INSTRUCTIONS {
+        return Err(too_long());
+    }
+    let len = libc::c_ushort::try_from(program.len()).map_err(|_| too_long())?;
     sys::set_no_new_privs()?;
     let header = libc::sock_fprog {
-        len: program.len() as libc::c_ushort,
+        len,
         filter: program.as_ptr() as *mut _,
     };
     let flags = if every_thread { FILTER_FLAG_TSYNC } else { 0 };
@@ -344,7 +391,7 @@ pub fn install(program: &[libc::sock_filter], every_thread: bool) -> io::Result<
     Err(sys::last_error())
 }
 
-pub const DENIED_FOR_EVERY_PLUGIN: &[libc::c_long] = &[
+const DENIED_ON_EVERY_ARCH: &[libc::c_long] = &[
     libc::SYS_ptrace,
     libc::SYS_process_vm_readv,
     libc::SYS_process_vm_writev,
@@ -386,15 +433,18 @@ pub const DENIED_FOR_EVERY_PLUGIN: &[libc::c_long] = &[
     libc::SYS_reboot,
     libc::SYS_syslog,
     libc::SYS_quotactl,
-    libc::SYS_uselib,
-    libc::SYS_iopl,
-    libc::SYS_ioperm,
 ];
 
-pub fn baseline() -> Filter {
-    let mut rules: Vec<Rule> = DENIED_FOR_EVERY_PLUGIN
+pub fn denied_for_every_plugin() -> impl Iterator<Item = libc::c_long> {
+    DENIED_ON_EVERY_ARCH
         .iter()
-        .map(|nr| Rule::plain(*nr, DENY))
+        .chain(arch::DENIED_FOR_EVERY_PLUGIN)
+        .copied()
+}
+
+pub fn baseline() -> Filter {
+    let mut rules: Vec<Rule> = denied_for_every_plugin()
+        .map(|nr| Rule::plain(nr, DENY))
         .collect();
     rules.push(Rule::plain(libc::SYS_clone3, NOT_IMPLEMENTED));
     rules.push(Rule::when(
@@ -463,6 +513,44 @@ pub fn sidecar_offline(landlock_abi: u32) -> Filter {
     }
 }
 
+pub fn sidecar_online(landlock_abi: u32) -> Filter {
+    let mut rules = vec![
+        Rule::when(
+            libc::SYS_socket,
+            vec![
+                LowWordMatch::one_of(0, &[libc::AF_INET as u32, libc::AF_INET6 as u32]),
+                LowWordMatch::masked(
+                    1,
+                    !SOCKET_TYPE_FLAGS,
+                    &[libc::SOCK_STREAM as u32, libc::SOCK_DGRAM as u32],
+                ),
+            ],
+            Action::Allow,
+        ),
+        Rule::plain(libc::SYS_socket, DENY),
+        Rule::when(
+            libc::SYS_socketpair,
+            vec![
+                LowWordMatch::equals(0, libc::AF_UNIX as u32),
+                LowWordMatch::masked(
+                    1,
+                    !SOCKET_TYPE_FLAGS,
+                    &[libc::SOCK_STREAM as u32, libc::SOCK_SEQPACKET as u32],
+                ),
+            ],
+            Action::Allow,
+        ),
+        Rule::plain(libc::SYS_socketpair, DENY),
+    ];
+    if landlock_abi < 3 {
+        rules.push(Rule::plain(libc::SYS_truncate, DENY));
+    }
+    Filter {
+        default: Action::Allow,
+        rules,
+    }
+}
+
 const HOST_ALLOWED: &[libc::c_long] = &[
     libc::SYS_read,
     libc::SYS_write,
@@ -499,13 +587,10 @@ const HOST_ALLOWED: &[libc::c_long] = &[
     libc::SYS_getegid,
     libc::SYS_sched_yield,
     libc::SYS_sched_getaffinity,
-    libc::SYS_poll,
     libc::SYS_ppoll,
-    libc::SYS_select,
     libc::SYS_pselect6,
     libc::SYS_epoll_create1,
     libc::SYS_epoll_ctl,
-    libc::SYS_epoll_wait,
     libc::SYS_epoll_pwait,
     libc::SYS_epoll_pwait2,
     libc::SYS_eventfd2,
@@ -539,6 +624,7 @@ const HOST_IOCTLS: &[u32] = &[
 pub fn host_final(own_pid: i32) -> Filter {
     let mut rules: Vec<Rule> = HOST_ALLOWED
         .iter()
+        .chain(arch::HOST_ALLOWED)
         .map(|nr| Rule::plain(*nr, Action::Allow))
         .collect();
     let no_exec_memory = || vec![LowWordMatch::none_of_bits(2, libc::PROT_EXEC as u32)];
@@ -582,7 +668,7 @@ pub fn host_final(own_pid: i32) -> Filter {
     }
 }
 
-pub const NEVER_ALLOWED_IN_HOST: &[libc::c_long] = &[
+const NEVER_ALLOWED_IN_HOST_ON_EVERY_ARCH: &[libc::c_long] = &[
     libc::SYS_socket,
     libc::SYS_socketpair,
     libc::SYS_connect,
@@ -592,29 +678,27 @@ pub const NEVER_ALLOWED_IN_HOST: &[libc::c_long] = &[
     libc::SYS_accept4,
     libc::SYS_execve,
     libc::SYS_execveat,
-    libc::SYS_fork,
-    libc::SYS_vfork,
-    libc::SYS_open,
     libc::SYS_openat,
     libc::SYS_openat2,
-    libc::SYS_creat,
     libc::SYS_truncate,
     libc::SYS_kill,
     libc::SYS_ptrace,
-    libc::SYS_rename,
     libc::SYS_renameat,
     libc::SYS_renameat2,
-    libc::SYS_unlink,
     libc::SYS_unlinkat,
-    libc::SYS_mkdir,
     libc::SYS_mkdirat,
-    libc::SYS_link,
     libc::SYS_linkat,
-    libc::SYS_symlink,
     libc::SYS_symlinkat,
     libc::SYS_io_uring_setup,
     libc::SYS_fcntl,
 ];
+
+pub fn never_allowed_in_host() -> impl Iterator<Item = libc::c_long> {
+    NEVER_ALLOWED_IN_HOST_ON_EVERY_ARCH
+        .iter()
+        .chain(arch::NEVER_ALLOWED_IN_HOST)
+        .copied()
+}
 
 #[cfg(test)]
 mod tests {
@@ -746,11 +830,10 @@ mod tests {
         assert_eq!(call(&launcher, libc::SYS_unshare, new_mount_ns), RET_ALLOW);
         assert_eq!(call(&launcher, libc::SYS_unshare, new_user_ns), DENY.code());
         assert_eq!(call(&full, libc::SYS_unshare, new_mount_ns), DENY.code());
-        for nr in DENIED_FOR_EVERY_PLUGIN
-            .iter()
-            .filter(|nr| **nr != libc::SYS_mount && **nr != libc::SYS_unshare)
+        for nr in denied_for_every_plugin()
+            .filter(|nr| *nr != libc::SYS_mount && *nr != libc::SYS_unshare)
         {
-            assert_eq!(call(&launcher, *nr, [0; 6]), DENY.code(), "syscall {nr}");
+            assert_eq!(call(&launcher, nr, [0; 6]), DENY.code(), "syscall {nr}");
         }
     }
 
@@ -822,8 +905,8 @@ mod tests {
     #[test]
     fn the_host_allowlist_refuses_sockets_children_exec_and_files() {
         let program = compile(&host_final(4242)).unwrap();
-        for nr in NEVER_ALLOWED_IN_HOST {
-            assert_eq!(call(&program, *nr, [0; 6]), DENY.code(), "syscall {nr}");
+        for nr in never_allowed_in_host() {
+            assert_eq!(call(&program, nr, [0; 6]), DENY.code(), "syscall {nr}");
         }
         assert_eq!(call(&program, libc::SYS_read, [0; 6]), RET_ALLOW);
         assert_eq!(
@@ -898,12 +981,309 @@ mod tests {
     }
 
     #[test]
+    fn online_sidecars_allow_ip_streams_and_datagrams_only() {
+        let program = compile(&sidecar_online(4)).unwrap();
+        let nonblock = (libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC) as u64;
+        assert_eq!(
+            call(
+                &program,
+                libc::SYS_socket,
+                [
+                    libc::AF_INET as u64,
+                    libc::SOCK_STREAM as u64 | nonblock,
+                    0,
+                    0,
+                    0,
+                    0
+                ]
+            ),
+            RET_ALLOW
+        );
+        assert_eq!(
+            call(
+                &program,
+                libc::SYS_socket,
+                [libc::AF_INET6 as u64, libc::SOCK_DGRAM as u64, 0, 0, 0, 0]
+            ),
+            RET_ALLOW
+        );
+        assert_eq!(
+            call(
+                &program,
+                libc::SYS_socket,
+                [libc::AF_UNIX as u64, libc::SOCK_STREAM as u64, 0, 0, 0, 0]
+            ),
+            DENY.code()
+        );
+        assert_eq!(
+            call(
+                &program,
+                libc::SYS_socket,
+                [libc::AF_INET as u64, libc::SOCK_RAW as u64, 0, 0, 0, 0]
+            ),
+            DENY.code()
+        );
+        assert_eq!(
+            call(
+                &program,
+                libc::SYS_socket,
+                [libc::AF_PACKET as u64, libc::SOCK_RAW as u64, 0, 0, 0, 0]
+            ),
+            DENY.code()
+        );
+        assert_eq!(
+            call(
+                &program,
+                libc::SYS_socketpair,
+                [libc::AF_UNIX as u64, libc::SOCK_STREAM as u64, 0, 0, 0, 0]
+            ),
+            RET_ALLOW
+        );
+    }
+
+    #[test]
+    fn every_filter_kills_calls_from_another_architecture() {
+        let foreign = [0xc000_003e_u32, 0xc000_00b7, 0x4000_0003, 0x4000_0028]
+            .into_iter()
+            .filter(|arch| *arch != AUDIT_ARCH);
+        let programs = [
+            compile(&baseline()).unwrap(),
+            compile(&launcher_baseline()).unwrap(),
+            compile(&sidecar_offline(2)).unwrap(),
+            compile(&sidecar_online(4)).unwrap(),
+            compile(&host_final(4242)).unwrap(),
+        ];
+        for arch in foreign {
+            for program in &programs {
+                assert_eq!(
+                    run(program, libc::SYS_read as u32, arch, [0; 6]),
+                    RET_KILL_PROCESS,
+                    "arch {arch:#x}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_syscall_lists_hold_no_duplicates() {
+        let mut denied: Vec<libc::c_long> = denied_for_every_plugin().collect();
+        let count = denied.len();
+        denied.sort_unstable();
+        denied.dedup();
+        assert_eq!(denied.len(), count);
+        let mut host: Vec<libc::c_long> = HOST_ALLOWED
+            .iter()
+            .chain(arch::HOST_ALLOWED)
+            .copied()
+            .collect();
+        let count = host.len();
+        host.sort_unstable();
+        host.dedup();
+        assert_eq!(host.len(), count);
+        for nr in never_allowed_in_host() {
+            assert!(
+                !host.contains(&nr),
+                "syscall {nr} is both allowed and refused"
+            );
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn aarch64_numbers_match_the_generic_linux_table() {
+        let generic: &[(&str, libc::c_long, libc::c_long)] = &[
+            ("eventfd2", libc::SYS_eventfd2, 19),
+            ("epoll_create1", libc::SYS_epoll_create1, 20),
+            ("epoll_ctl", libc::SYS_epoll_ctl, 21),
+            ("epoll_pwait", libc::SYS_epoll_pwait, 22),
+            ("dup", libc::SYS_dup, 23),
+            ("dup3", libc::SYS_dup3, 24),
+            ("fcntl", libc::SYS_fcntl, 25),
+            ("ioctl", libc::SYS_ioctl, 29),
+            ("mkdirat", libc::SYS_mkdirat, 34),
+            ("unlinkat", libc::SYS_unlinkat, 35),
+            ("symlinkat", libc::SYS_symlinkat, 36),
+            ("linkat", libc::SYS_linkat, 37),
+            ("renameat", libc::SYS_renameat, 38),
+            ("umount2", libc::SYS_umount2, 39),
+            ("mount", libc::SYS_mount, 40),
+            ("pivot_root", libc::SYS_pivot_root, 41),
+            ("truncate", libc::SYS_truncate, 45),
+            ("ftruncate", libc::SYS_ftruncate, 46),
+            ("chroot", libc::SYS_chroot, 51),
+            ("openat", libc::SYS_openat, 56),
+            ("close", libc::SYS_close, 57),
+            ("pipe2", libc::SYS_pipe2, 59),
+            ("quotactl", libc::SYS_quotactl, 60),
+            ("getdents64", libc::SYS_getdents64, 61),
+            ("lseek", libc::SYS_lseek, 62),
+            ("read", libc::SYS_read, 63),
+            ("write", libc::SYS_write, 64),
+            ("readv", libc::SYS_readv, 65),
+            ("writev", libc::SYS_writev, 66),
+            ("pselect6", libc::SYS_pselect6, 72),
+            ("ppoll", libc::SYS_ppoll, 73),
+            ("fstat", libc::SYS_fstat, 80),
+            ("timerfd_create", libc::SYS_timerfd_create, 85),
+            ("timerfd_settime", libc::SYS_timerfd_settime, 86),
+            ("timerfd_gettime", libc::SYS_timerfd_gettime, 87),
+            ("acct", libc::SYS_acct, 89),
+            ("capset", libc::SYS_capset, 91),
+            ("personality", libc::SYS_personality, 92),
+            ("exit", libc::SYS_exit, 93),
+            ("exit_group", libc::SYS_exit_group, 94),
+            ("set_tid_address", libc::SYS_set_tid_address, 96),
+            ("unshare", libc::SYS_unshare, 97),
+            ("futex", libc::SYS_futex, 98),
+            ("set_robust_list", libc::SYS_set_robust_list, 99),
+            ("get_robust_list", libc::SYS_get_robust_list, 100),
+            ("nanosleep", libc::SYS_nanosleep, 101),
+            ("kexec_load", libc::SYS_kexec_load, 104),
+            ("init_module", libc::SYS_init_module, 105),
+            ("delete_module", libc::SYS_delete_module, 106),
+            ("clock_gettime", libc::SYS_clock_gettime, 113),
+            ("clock_getres", libc::SYS_clock_getres, 114),
+            ("clock_nanosleep", libc::SYS_clock_nanosleep, 115),
+            ("syslog", libc::SYS_syslog, 116),
+            ("ptrace", libc::SYS_ptrace, 117),
+            ("sched_getaffinity", libc::SYS_sched_getaffinity, 123),
+            ("sched_yield", libc::SYS_sched_yield, 124),
+            ("restart_syscall", libc::SYS_restart_syscall, 128),
+            ("kill", libc::SYS_kill, 129),
+            ("tgkill", libc::SYS_tgkill, 131),
+            ("sigaltstack", libc::SYS_sigaltstack, 132),
+            ("rt_sigaction", libc::SYS_rt_sigaction, 134),
+            ("rt_sigprocmask", libc::SYS_rt_sigprocmask, 135),
+            ("rt_sigreturn", libc::SYS_rt_sigreturn, 139),
+            ("reboot", libc::SYS_reboot, 142),
+            ("getrusage", libc::SYS_getrusage, 165),
+            ("prctl", libc::SYS_prctl, 167),
+            ("gettimeofday", libc::SYS_gettimeofday, 169),
+            ("getpid", libc::SYS_getpid, 172),
+            ("getppid", libc::SYS_getppid, 173),
+            ("getuid", libc::SYS_getuid, 174),
+            ("geteuid", libc::SYS_geteuid, 175),
+            ("getgid", libc::SYS_getgid, 176),
+            ("getegid", libc::SYS_getegid, 177),
+            ("gettid", libc::SYS_gettid, 178),
+            ("socket", libc::SYS_socket, 198),
+            ("socketpair", libc::SYS_socketpair, 199),
+            ("bind", libc::SYS_bind, 200),
+            ("listen", libc::SYS_listen, 201),
+            ("accept", libc::SYS_accept, 202),
+            ("connect", libc::SYS_connect, 203),
+            ("sendto", libc::SYS_sendto, 206),
+            ("recvfrom", libc::SYS_recvfrom, 207),
+            ("getsockopt", libc::SYS_getsockopt, 209),
+            ("shutdown", libc::SYS_shutdown, 210),
+            ("sendmsg", libc::SYS_sendmsg, 211),
+            ("recvmsg", libc::SYS_recvmsg, 212),
+            ("brk", libc::SYS_brk, 214),
+            ("munmap", libc::SYS_munmap, 215),
+            ("mremap", libc::SYS_mremap, 216),
+            ("add_key", libc::SYS_add_key, 217),
+            ("request_key", libc::SYS_request_key, 218),
+            ("keyctl", libc::SYS_keyctl, 219),
+            ("clone", libc::SYS_clone, 220),
+            ("execve", libc::SYS_execve, 221),
+            ("mmap", libc::SYS_mmap, 222),
+            ("swapon", libc::SYS_swapon, 224),
+            ("swapoff", libc::SYS_swapoff, 225),
+            ("mprotect", libc::SYS_mprotect, 226),
+            ("madvise", libc::SYS_madvise, 233),
+            ("perf_event_open", libc::SYS_perf_event_open, 241),
+            ("accept4", libc::SYS_accept4, 242),
+            ("fanotify_init", libc::SYS_fanotify_init, 262),
+            ("name_to_handle_at", libc::SYS_name_to_handle_at, 264),
+            ("open_by_handle_at", libc::SYS_open_by_handle_at, 265),
+            ("setns", libc::SYS_setns, 268),
+            ("process_vm_readv", libc::SYS_process_vm_readv, 270),
+            ("process_vm_writev", libc::SYS_process_vm_writev, 271),
+            ("kcmp", libc::SYS_kcmp, 272),
+            ("finit_module", libc::SYS_finit_module, 273),
+            ("renameat2", libc::SYS_renameat2, 276),
+            ("seccomp", libc::SYS_seccomp, 277),
+            ("getrandom", libc::SYS_getrandom, 278),
+            ("bpf", libc::SYS_bpf, 280),
+            ("execveat", libc::SYS_execveat, 281),
+            ("userfaultfd", libc::SYS_userfaultfd, 282),
+            ("membarrier", libc::SYS_membarrier, 283),
+            ("statx", libc::SYS_statx, 291),
+            ("rseq", libc::SYS_rseq, 293),
+            ("kexec_file_load", libc::SYS_kexec_file_load, 294),
+            ("pidfd_send_signal", libc::SYS_pidfd_send_signal, 424),
+            ("io_uring_setup", libc::SYS_io_uring_setup, 425),
+            ("io_uring_enter", libc::SYS_io_uring_enter, 426),
+            ("io_uring_register", libc::SYS_io_uring_register, 427),
+            ("open_tree", libc::SYS_open_tree, 428),
+            ("move_mount", libc::SYS_move_mount, 429),
+            ("fsopen", libc::SYS_fsopen, 430),
+            ("fsconfig", libc::SYS_fsconfig, 431),
+            ("fsmount", libc::SYS_fsmount, 432),
+            ("fspick", libc::SYS_fspick, 433),
+            ("pidfd_open", libc::SYS_pidfd_open, 434),
+            ("clone3", libc::SYS_clone3, 435),
+            ("close_range", libc::SYS_close_range, 436),
+            ("openat2", libc::SYS_openat2, 437),
+            ("pidfd_getfd", libc::SYS_pidfd_getfd, 438),
+            ("epoll_pwait2", libc::SYS_epoll_pwait2, 441),
+            ("mount_setattr", libc::SYS_mount_setattr, 442),
+            (
+                "landlock_create_ruleset",
+                libc::SYS_landlock_create_ruleset,
+                444,
+            ),
+            ("landlock_add_rule", libc::SYS_landlock_add_rule, 445),
+            (
+                "landlock_restrict_self",
+                libc::SYS_landlock_restrict_self,
+                446,
+            ),
+        ];
+        for (name, from_libc, expected) in generic {
+            assert_eq!(from_libc, expected, "{name}");
+        }
+        let listed: Vec<libc::c_long> = generic.iter().map(|(_, nr, _)| *nr).collect();
+        for nr in denied_for_every_plugin()
+            .chain(never_allowed_in_host())
+            .chain(HOST_ALLOWED.iter().copied())
+        {
+            assert!(
+                listed.contains(&nr),
+                "syscall {nr} isn't checked against the table"
+            );
+        }
+        assert_eq!(AUDIT_ARCH, 0xc000_00b7);
+        assert_eq!(TIOCSTI, libc::TIOCSTI as u32);
+    }
+
+    #[test]
     fn programs_survive_a_byte_round_trip() {
         let program = compile(&baseline()).unwrap();
         let back = from_bytes(&to_bytes(&program)).unwrap();
         assert_eq!(program.len(), back.len());
         for (a, b) in program.iter().zip(back.iter()) {
             assert_eq!((a.code, a.jt, a.jf, a.k), (b.code, b.jt, b.jf, b.k));
+        }
+    }
+
+    #[test]
+    fn programs_over_the_instruction_limit_never_reach_the_kernel() {
+        let allow = libc::sock_filter {
+            code: RETURN,
+            jt: 0,
+            jf: 0,
+            k: RET_ALLOW,
+        };
+        let longest = vec![allow; MAX_INSTRUCTIONS];
+        assert_eq!(
+            from_bytes(&to_bytes(&longest)).unwrap().len(),
+            MAX_INSTRUCTIONS
+        );
+        for count in [MAX_INSTRUCTIONS + 1, 65_537] {
+            let program = vec![allow; count];
+            assert!(from_bytes(&to_bytes(&program)).is_err(), "{count}");
+            assert!(install(&program, false).is_err(), "{count}");
         }
     }
 }

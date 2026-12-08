@@ -9,14 +9,13 @@ use super::github::{
 };
 use super::*;
 
-const FIXTURES: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../apps/browser/src/state/live/fixtures/"
-);
+const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/live/fixtures/");
 
-fn fixture(name: &str) -> Option<Value> {
-    let text = std::fs::read_to_string(format!("{FIXTURES}{name}")).ok()?;
-    serde_json::from_str(&text).ok()
+fn fixture(name: &str) -> Value {
+    let path = format!("{FIXTURES}{name}");
+    let text =
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("missing fixture {path}: {e}"));
+    serde_json::from_str(&text).unwrap_or_else(|e| panic!("invalid fixture json {path}: {e}"))
 }
 
 fn item(id: &str, source: LiveSourceId) -> LiveItem {
@@ -48,10 +47,12 @@ fn pr(id: &str, repo: &str, head: &str, base: &str, number: u64) -> LiveItem {
             mergeable: Mergeable::Unknown,
             checks: Vec::new(),
             comments: 0,
+            comments_unknown: false,
             unresolved_threads: 0,
             additions: 0,
             deletions: 0,
             changed_files: 0,
+            labels: Vec::new(),
             stack: None,
         }),
         ..item(id, LiveSourceId::Github)
@@ -239,9 +240,7 @@ fn checks_and_badges() {
 
 #[test]
 fn github_fixture_maps_like_the_old_app() {
-    let Some(github) = fixture("github.json") else {
-        return;
-    };
+    let github = fixture("github.json");
     let authored = json!({"data": {"search": {"nodes": github["data"]["authored"]["nodes"]}}});
     let review = json!({"data": {"search": {"nodes": github["data"]["review"]["nodes"]}}});
     let direct = json!({"data": {"search": {"nodes": github["data"]["direct"]["nodes"]}}});
@@ -263,30 +262,27 @@ fn github_fixture_maps_like_the_old_app() {
 
 #[test]
 fn document_fixtures_map() {
-    if let Some(notion) = fixture("notion-search.json") {
-        let users = fixture("notion-users.json");
-        let items = map_notion(&notion, users.as_ref(), Some("Acme"));
-        assert_eq!(items[0].title, "Q4 Roadmap");
-        assert_eq!(items[0].icon.as_deref(), Some("🗺️"));
-        assert_eq!(items[0].subtitle, "Acme");
-    }
-    if let Some(drive) = fixture("drive-files.json") {
-        let items = map_drive(&drive);
-        assert_eq!(items[0].subtitle, "Document");
-        assert_eq!(
-            items[0].doc.as_ref().and_then(|d| d.edited_by.as_deref()),
-            Some("Mira Chen")
-        );
-    }
-    if let Some(confluence) = fixture("confluence-search.json") {
-        let items = map_confluence(&confluence, "https://acme.atlassian.net");
-        assert_eq!(items[0].subtitle, "Engineering");
-        assert!(
-            items[0]
-                .url
-                .starts_with("https://acme.atlassian.net/wiki/spaces/ENG")
-        );
-    }
+    let notion = fixture("notion-search.json");
+    let users = fixture("notion-users.json");
+    let items = map_notion(&notion, Some(&users), Some("Acme"));
+    assert_eq!(items[0].title, "Q4 Roadmap");
+    assert_eq!(items[0].icon.as_deref(), Some("🗺️"));
+    assert_eq!(items[0].subtitle, "Acme");
+    let drive = fixture("drive-files.json");
+    let items = map_drive(&drive);
+    assert_eq!(items[0].subtitle, "Document");
+    assert_eq!(
+        items[0].doc.as_ref().and_then(|d| d.edited_by.as_deref()),
+        Some("Mira Chen")
+    );
+    let confluence = fixture("confluence-search.json");
+    let items = map_confluence(&confluence, "https://acme.atlassian.net");
+    assert_eq!(items[0].subtitle, "Engineering");
+    assert!(
+        items[0]
+            .url
+            .starts_with("https://acme.atlassian.net/wiki/spaces/ENG")
+    );
     let bb = map_bitbucket(&json!({"id": 7, "title": "Fix", "updated_on": "2026-01-01T00:00:00Z", "comment_count": 2, "author": {"display_name": "Ann"}, "source": {"branch": {"name": "fix"}}, "destination": {"branch": {"name": "main"}, "repository": {"full_name": "acme/app"}}, "links": {"html": {"href": "https://bitbucket.org/acme/app/pull-requests/7"}}, "participants": [{"role": "REVIEWER", "state": "approved"}]}), None).expect("bitbucket");
     assert_eq!(bb.id, "bitbucket:acme/app#7");
     assert_eq!(bb.pr.and_then(|p| p.review), Some(ReviewState::Approved));

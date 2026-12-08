@@ -11,7 +11,7 @@ use gpui::{
 
 use crate::host::ReplaceNote;
 use crate::msg::{FindMsg, Msg};
-use crate::primitives::controls::{IconButton, shadow};
+use crate::primitives::controls::IconButton;
 use crate::primitives::icons::{Icon, icon};
 use crate::primitives::text_input::TextInput;
 use crate::window::chrome::Chrome;
@@ -80,6 +80,7 @@ fn counter(find: &FindState, c: &Chrome) -> Option<AnyElement> {
                 .items_center()
                 .gap(px(6.))
                 .text_size(px(crate::primitives::tokens::type_size::small()))
+                .font_features(crate::primitives::fade_label::tabular_digits())
                 .child(div().text_color(p.text).child(active.to_string()))
                 .child(divider(12., p.divider))
                 .child(div().text_color(p.text_secondary).child(count.to_string()))
@@ -317,7 +318,8 @@ pub fn find_bar(
     let live = pane.input.is_some();
     let p = c.p;
     let none = find.count.unwrap_or(0) == 0;
-    let left = page.right() - FIND_RIGHT - FIND_WIDTH;
+    let width = FIND_WIDTH.min(page.w - 2.0 * FIND_RIGHT).max(0.0);
+    let left = page.right() - FIND_RIGHT - width;
     let top = page.y + FIND_TOP;
     let has_query = !find.query.is_empty();
     let search = div()
@@ -378,38 +380,36 @@ pub fn find_bar(
                 .tooltip("Done (Esc)", p)
                 .on_click(c.emit.click(Msg::FindIn(pane.tab.clone(), FindMsg::Close))),
         );
-    div()
-        .id(SharedString::from(format!("find-bar:{}", pane.tab)))
-        .relative()
-        .occlude()
-        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_mouse_down(gpui::MouseButton::Right, |_, _, cx| cx.stop_propagation())
-        .rounded(px(FIND_RADIUS))
-        .bg(p.panel)
-        .border(px(0.5))
-        .border_color(p.panel_border)
-        .shadow(vec![shadow(p.shadow.opacity(0.8), 6., 16.)])
-        .debug_selector(move || if live { "find-bar" } else { "find-bar-pane" }.into())
-        .absolute()
-        .top(px(top))
-        .left(px(left))
-        .w(px(FIND_WIDTH))
-        .flex()
-        .flex_col()
-        .overflow_hidden()
-        .text_color(p.text)
-        .child(search)
-        .when_some(replace.filter(|_| find.replace), |this, row| {
-            this.child(div().w_full().h(px(1.)).bg(p.divider))
-                .child(replace_row(c, row, has_query, live))
-        })
-        .with_animation(
-            SharedString::from(format!("find-bar-appear:{}", pane.tab)),
-            Animation::new(FIND_APPEAR)
-                .with_easing(|t| ardia_theme::motion::ease_out_cubic(f64::from(t)) as f32),
-            move |bar, progress| bar.opacity(progress).top(px(top + appear_offset(progress))),
-        )
-        .into_any_element()
+    crate::primitives::controls::glass_panel(
+        SharedString::from(format!("find-bar:{}", pane.tab)),
+        p.glass,
+        FIND_RADIUS,
+        p,
+    )
+    .occlude()
+    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+    .on_mouse_down(gpui::MouseButton::Right, |_, _, cx| cx.stop_propagation())
+    .debug_selector(move || if live { "find-bar" } else { "find-bar-pane" }.into())
+    .absolute()
+    .top(px(top))
+    .left(px(left))
+    .w(px(width))
+    .flex()
+    .flex_col()
+    .overflow_hidden()
+    .text_color(p.text)
+    .child(search)
+    .when_some(replace.filter(|_| find.replace), |this, row| {
+        this.child(div().w_full().h(px(1.)).bg(p.divider))
+            .child(replace_row(c, row, has_query, live))
+    })
+    .with_animation(
+        SharedString::from(format!("find-bar-appear:{}", pane.tab)),
+        Animation::new(FIND_APPEAR)
+            .with_easing(|t| crate::primitives::tokens::Curve::Enter.ease(t)),
+        move |bar, progress| bar.opacity(progress).top(px(top + appear_offset(progress))),
+    )
+    .into_any_element()
 }
 
 #[cfg(test)]

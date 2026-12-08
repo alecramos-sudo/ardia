@@ -78,6 +78,24 @@ impl<T: Default> PerScope<T> {
         run(&mut guard)
     }
 
+    pub fn each_scoped<R>(&self, mut run: impl FnMut(ControlScope, &mut T) -> R) -> Vec<R> {
+        let entries: Vec<(ControlScope, Arc<Mutex<T>>)> = {
+            let mut books = self.books.lock();
+            books
+                .get_or_insert_with(HashMap::new)
+                .iter()
+                .map(|(scope, book)| (*scope, Arc::clone(book)))
+                .collect()
+        };
+        entries
+            .into_iter()
+            .map(|(scope, book)| {
+                let mut guard = book.lock();
+                run(scope, &mut guard)
+            })
+            .collect()
+    }
+
     pub fn each<R>(&self, mut run: impl FnMut(&mut T) -> R) -> Vec<R> {
         let entries: Vec<Arc<Mutex<T>>> = {
             let mut books = self.books.lock();
@@ -235,8 +253,15 @@ mod tests {
                 ]
                 .iter()
                 .any(|kind| ty.contains(kind));
+                let immutable_lazy = ty.contains("LazyLock<")
+                    && !ty.contains("Mutex<")
+                    && !ty.contains("RwLock<")
+                    && !ty.contains("RefCell<")
+                    && !ty.contains("Cell<")
+                    && !ty.contains("Atomic");
                 let control_atomic = control_file && ty.contains("Atomic");
-                if (collection || control_atomic) && !ty.contains("PerScope<") {
+                if ((collection && !immutable_lazy) || control_atomic) && !ty.contains("PerScope<")
+                {
                     found.push(format!("{relative} {}", name.trim()));
                 }
             }

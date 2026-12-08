@@ -474,7 +474,10 @@ impl OnboardingWindowView {
                 .unwrap_or("");
                 let body = vec![self.radios(id, "ctrltab", &copy::CTRL_TAB_CHOICES, answer, cx)];
                 section_layout(
-                    &format!("What does {} do?", copy::SWITCH_TABS_KEY),
+                    &format!(
+                        "What does {} do?",
+                        crate::settings::rows::shown_keys(copy::SWITCH_TABS_KEY)
+                    ),
                     Some("How you switch tabs from the keyboard."),
                     None,
                     body,
@@ -834,7 +837,7 @@ impl OnboardingWindowView {
                     .flex()
                     .flex_col()
                     .gap(px(space::M))
-                    .child(parts::section_label("Found on this Mac", &ink))
+                    .child(parts::section_label(super::source::found_label(), &ink))
                     .child(self.source_grid(&found, selected, false, cx))
                     .into_any_element(),
             );
@@ -1401,11 +1404,14 @@ impl OnboardingWindowView {
             QuestionId::CtrlTab => {
                 let picked = match ctrl_tab_answer(&s("tabSwitcherOrder"), &s("tabSwitcherView")) {
                     Some("step") => {
-                        vec![format!("{} steps through your tabs", copy::SWITCH_TABS_KEY)]
+                        vec![format!(
+                            "{} steps through your tabs",
+                            crate::settings::rows::shown_keys(copy::SWITCH_TABS_KEY)
+                        )]
                     }
                     Some(_) => vec![format!(
                         "{} opens the recent tabs switcher",
-                        copy::SWITCH_TABS_KEY
+                        crate::settings::rows::shown_keys(copy::SWITCH_TABS_KEY)
                     )],
                     None => Vec::new(),
                 };

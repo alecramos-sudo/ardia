@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "ardia/linux/ac_linux_app_activation.h"
+#include "ardia/linux/ac_linux_app_host.h"
 #include "ardia/desktop/ac_desktop_policy.h"
 #include "ardia/linux/ac_linux_contract.h"
 #include "ardia/desktop/ac_desktop_page_keys.h"
@@ -93,6 +94,7 @@
 #include "ardia/linux/ac_linux_profile_service.h"
 #include "ardia/linux/ac_linux_profiles.h"
 #include "ardia/core/ac_host_visibility.h"
+#include "chrome/browser/ardia/ac_load_signals.h"
 #include "ardia/core/ac_launch_switches.h"
 #include "ardia/linux/ac_linux_session.h"
 #include "ardia/linux/ac_linux_startup_tab.h"
@@ -153,8 +155,12 @@
 #include "base/uuid.h"
 #include "base/unguessable_token.h"
 #include "base/values.h"
+#include "ardia/core/ac_hooks.h"
 #include "chrome/browser/ardia/ac_cli_console_ring.h"
+#include "chrome/browser/ardia/ac_cli_lean_mode.h"
+#include "chrome/browser/ardia/ac_cli_network_ring.h"
 #include "chrome/browser/ardia/ac_cli_owned_tabs.h"
+#include "chrome/browser/ardia/ac_cli_tab_interceptors.h"
 #include "chrome/browser/ardia/ac_cli_visible_tabs.h"
 #include "chrome/browser/ardia/public/ac_engine.h"
 #include "chrome/browser/content_settings/host_content_settings_map_factory.h"
@@ -322,7 +328,7 @@ extern bool (*g_ardia_linux_off_the_record_navigation)(content::WebContents*, co
 extern void (*g_ardia_linux_devtools_opened_tab)(content::WebContents*, content::WebContents*, const GURL&);
 extern void (*g_ardia_linux_devtools_open_url)(Profile*, const GURL&);
 extern void (*g_ardia_linux_drag_ended)(BrowserWindowInterface*);
-extern void (*g_ardia_linux_unhandled_key)(content::WebContents*, const input::NativeWebKeyboardEvent&);
+extern bool (*g_ardia_linux_unhandled_key)(content::WebContents*, const input::NativeWebKeyboardEvent&);
 extern void (*g_ardia_linux_minimum_size)(const BrowserWindowInterface*, gfx::Size* minimum);
 extern bool (*g_ardia_linux_pins_window_size)(const BrowserWindowInterface*);
 extern const char* (*g_ardia_linux_window_class)(const BrowserWindowInterface*);
@@ -1254,6 +1260,7 @@ class TabBinding : public content::WebContentsObserver {
   ViewportView* viewport() const { return viewport_; }
   base::DictValue Navigation() const;
   void ReportNavigation();
+  void ReportLoadingChange();
   ardiacore::LinuxPageState* page() const { return page_.get(); }
   uint64_t contents_generation() const { return contents_generation_; }
   void AttachPage(std::unique_ptr<ardiacore::LinuxPageState> page);
@@ -1347,6 +1354,7 @@ class TabBinding : public content::WebContentsObserver {
   bool host_focusing_ = false;
   uint64_t contents_generation_ = 1;
   ardiacore::LinuxPageCommits commits_;
+  mutable ardia::LoadSignals reported_;
   std::unique_ptr<ardiacore::LinuxPageState> page_;
   base::WeakPtrFactory<TabBinding> weak_factory_{this};
 };
@@ -2532,9 +2540,9 @@ class HostMessageHandler : public content::WebUIMessageHandler,
         auto* binding = host_->BindingForKey(String(input, "tabId"));
         if (!binding || !binding->contents()) return Fail(id, "ERR_ENGINE", "The tab is not owned by this window");
         if (name == "tabs.devFocusPage") binding->contents()->Focus();
-        base::Value value = name == "tabs.devFocusPage" ? base::Value(true) :
+        base::Value answer = name == "tabs.devFocusPage" ? base::Value(true) :
             base::Value(name == "tabs.devBrowserId" ? TabId(binding->contents()) : host_->id());
-        return Resolve(id, std::move(value));
+        return Resolve(id, std::move(answer));
       }
       if (name == "autofill.showSuggestions") {
         auto* binding = host_->BindingForKey(String(input, "tabId"));
@@ -6230,7 +6238,7 @@ void ShellHostView::CreateTabIn(
   std::string text = String(args, "url");
   if (text.starts_with("ardia://")) text.replace(0, 8, "chrome://");
   const GURL url(text.empty() ? "about:blank" : text);
-  if (!url.is_valid() || url.SchemeIs("javascript") ||
+  if (!url.is_valid() || url.SchemeIs("javascript") || desktop_policy::IsJavaScriptUrl(text) ||
       (url.SchemeIs("chrome") && url.host() == "ardia")) {
     return std::move(done).Run(false, base::Value("Invalid or reserved tab URL"));
   }
@@ -6470,7 +6478,7 @@ void ShellHostView::TabCommand(
     std::string text = ArgumentString(values, 0);
     if (text.starts_with("ardia://")) text.replace(0, 8, "chrome://");
     const GURL url(text);
-    if (!url.is_valid() || url.SchemeIs("javascript") ||
+    if (!url.is_valid() || url.SchemeIs("javascript") || desktop_policy::IsJavaScriptUrl(text) ||
         (url.SchemeIs("chrome") && url.host() == "ardia")) {
       return std::move(done).Run(false, base::Value("Invalid or reserved tab URL"));
     }
@@ -8508,6 +8516,11 @@ void TabBinding::WasDiscarded() {
 }
 
 void TabBinding::DidStartNavigation(content::NavigationHandle* handle) {
+  if (contents_ && handle->IsInPrimaryMainFrame()) {
+    const auto weak = GetWeakPtr();
+    ReportLoadingChange();
+    if (!weak) return;
+  }
   if (!contents_ || !discard_reported || !handle->IsInPrimaryMainFrame() || contents_->WasDiscarded()) return;
   discard_reported = false;
   wake_ready_pending = !PresentNow("ready", base::DictValue());
@@ -8519,6 +8532,7 @@ void TabBinding::Rebind(content::WebContents* contents) {
   if (contents_ != contents) ardiacore::ForgetDeferredLinuxHangs(contents_);
   ++contents_generation_;
   commits_.Reset();
+  reported_ = ardia::LoadSignals();
   ResetPageCommands();
   devtools_watch.reset();
   devtools_had_focus = false;
@@ -8631,12 +8645,15 @@ void TabBinding::MatchLinkTab(base::WeakPtr<content::WebContents> opened, std::s
 base::DictValue TabBinding::Navigation() const {
   if (!contents_) return {};
   auto& controller = contents_->GetController();
+  const bool shows_loading_ui = contents_->ShouldShowLoadingUI();
+  reported_.NoteLoadingUi(shows_loading_ui);
+  reported_.NoteHistory(controller.CanGoBack(), controller.CanGoForward());
   auto state = base::DictValue()
       .Set("url", contents_->GetVisibleURL().spec())
       .Set("title", contents_->GetTitle())
       .Set("canGoBack", controller.CanGoBack())
       .Set("canGoForward", controller.CanGoForward())
-      .Set("isLoading", contents_->IsLoading());
+      .Set("isLoading", shows_loading_ui);
   const GURL& committed = contents_->GetLastCommittedURL();
   if (committed.is_valid()) state.Set("committedUrl", committed.spec());
   if (owner_ && owner_->ReportsCommits()) commits_.Report(state);
@@ -8647,8 +8664,19 @@ void TabBinding::ReportNavigation() {
   if (page_) page_->EmitNavigation();
 }
 
+void TabBinding::ReportLoadingChange() {
+  if (!contents_) return;
+  auto& controller = contents_->GetController();
+  const bool loading_changed = reported_.NoteLoadingUi(contents_->ShouldShowLoadingUI());
+  const bool history_changed = reported_.NoteHistory(controller.CanGoBack(), controller.CanGoForward());
+  if (loading_changed || history_changed) ReportNavigation();
+}
+
 void TabBinding::DidFinishNavigation(content::NavigationHandle* handle) {
-  if (!handle->IsInPrimaryMainFrame()) return;
+  if (!handle->IsInPrimaryMainFrame()) {
+    if (handle->HasCommitted()) ReportLoadingChange();
+    return;
+  }
   if (handle->HasCommitted() && !handle->IsSameDocument()) {
     const net::HttpResponseHeaders* headers = handle->GetResponseHeaders();
     commits_.Note(static_cast<double>(base::Time::Now().InMillisecondsSinceUnixEpoch()),
@@ -8660,7 +8688,7 @@ void TabBinding::DidFinishNavigation(content::NavigationHandle* handle) {
   }
   ReportNavigation();
 }
-void TabBinding::DidStartLoading() { ReportNavigation(); }
+void TabBinding::DidStartLoading() { ReportLoadingChange(); }
 
 void TabBinding::FocusFromHost() {
   base::AutoReset<bool> focusing(&host_focusing_, true);
@@ -8672,10 +8700,19 @@ void TabBinding::OnWebContentsFocused(content::RenderWidgetHost*) {
   if (host_focusing_ || !contents_ || !presented || !viewport_ || !viewport_->GetVisible()) return;
   ReportPresentation("focus", base::DictValue());
 }
-void TabBinding::DidStopLoading() { ReportNavigation(); }
+void TabBinding::DidStopLoading() { ReportLoadingChange(); }
 void TabBinding::LoadProgressChanged(double progress) {
-  ReportPresentation("progress", base::DictValue()
-      .Set("progress", std::clamp(progress, 0.0, 1.0)));
+  if (!contents_) return;
+  const auto weak = GetWeakPtr();
+  const ardia::LoadSignals::ProgressStep step =
+      reported_.NoteProgressTick(progress, contents_->ShouldShowLoadingUI());
+  if (step.progress && step.progress_before_loading) {
+    ReportPresentation("progress", base::DictValue().Set("progress", *step.progress));
+  }
+  if (!weak) return;
+  if (step.loading_changed) ReportNavigation();
+  if (!weak || !step.progress || step.progress_before_loading) return;
+  ReportPresentation("progress", base::DictValue().Set("progress", *step.progress));
 }
 void TabBinding::TitleWasSet(content::NavigationEntry*) { ReportNavigation(); }
 void TabBinding::DidFailLoad(content::RenderFrameHost* frame, const GURL& url,
@@ -8940,6 +8977,17 @@ Presenter* FindPresenter(content::WebContents* source) {
 
 }
 
+void PrepareLinuxHost() {
+  CHECK(content::BrowserThread::CurrentlyOn(content::BrowserThread::UI));
+  ardiacore::InitializeLinuxLaunchConfig();
+  ardiacore::PrepareLinuxAppHost();
+}
+
+void StopLinuxHost() {
+  CHECK(content::BrowserThread::CurrentlyOn(content::BrowserThread::UI));
+  ardiacore::StopLinuxAppHost();
+}
+
 void StartLinuxHost() {
   CHECK(content::BrowserThread::CurrentlyOn(content::BrowserThread::UI));
   static bool started = false;
@@ -8977,9 +9025,45 @@ void StartLinuxHost() {
       }));
   ardiacore::InstallLinuxBackgroundFileDialogs();
   g_ardia_auto_picture_in_picture_off = true;
+  g_ardia_linux_unhandled_key = [](content::WebContents* contents, const input::NativeWebKeyboardEvent& event) {
+    if (ardiacore::LinuxAppHostActive()) {
+      return ardiacore::HandleLinuxAppUnhandledKey(contents, event);
+    }
+    const int modifiers = event.GetModifiers();
+    if (!ardia::desktop_keys::IsUnhandledEscape({
+            .raw_key_down = event.GetType() == blink::WebInputEvent::Type::kRawKeyDown,
+            .key_code = event.windows_key_code,
+            .control = (modifiers & blink::WebInputEvent::kControlKey) != 0,
+            .alt = (modifiers & blink::WebInputEvent::kAltKey) != 0,
+            .meta = (modifiers & blink::WebInputEvent::kMetaKey) != 0})) {
+      return false;
+    }
+    for (const auto& [id, host] : Hosts()) {
+      if (host->ReportUnhandledEscape(contents)) break;
+    }
+    return false;
+  };
+  ardia::LinuxOpenUrlsSink open_urls;
+  open_urls.has_window = base::BindRepeating([] {
+    return ardiacore::LinuxAppHostActive() ? ardiacore::LinuxAppHostTakesOpenUrls() : AnyWindowTakesOpenUrls();
+  });
+  open_urls.arrived = base::BindRepeating([] {
+    base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
+        FROM_HERE,
+        ardiacore::LinuxAppHostActive() ? base::BindOnce(&ardiacore::DeliverLinuxAppOpenUrls)
+                                        : base::BindOnce(&DeliverOpenUrls));
+  });
+  ardia::SetLinuxOpenUrlsSink(std::move(open_urls));
+  ardia::desktop::Platform().InstallReauth();
+  ardia::InstallCliTabInterceptors();
+  ardiacore::InstallLinuxAgentPermissionPrompts();
+  g_ardia_will_create_subresource_url_loader_factory =
+      &ardia::MaybeProxyLeanURLLoaderFactory;
+  g_ardia_linux_page_host_binder = &ardiacore::RegisterLinuxPageHostBinder;
+  ardia::InstallCliNetworkRing();
+  if (ardiacore::StartLinuxAppHost()) return;
   ardia::InstallCliVisibleTabs();
   ardia::InstallCliConsoleRing();
-  ardia::desktop::Platform().InstallReauth();
   ardia::desktop::Platform().InstallLocationProvider();
   g_ardia_linux_tab_shown = [](content::WebContents* contents) {
     for (const auto& [id, host] : Hosts()) {
@@ -8988,7 +9072,6 @@ void StartLinuxHost() {
     }
     return -1;
   };
-  g_ardia_linux_page_host_binder = &ardiacore::RegisterLinuxPageHostBinder;
   g_ardia_linux_auto_pip_requested = [](content::WebContents* contents) {
     for (const auto& [id, host] : Hosts()) host->NoteAutoPictureInPictureRequested(contents);
     ardia::linux_pip::NoteIntent(contents, ardia::linux_pip::Intent::kAutomatic);
@@ -9041,20 +9124,6 @@ void StartLinuxHost() {
     if (requested == RequestedWindows().end() || requested->second.browser.get() != browser || !requested->second.pinned) return false;
     requested->second.pin_read = true;
     return true;
-  };
-  g_ardia_linux_unhandled_key = [](content::WebContents* contents, const input::NativeWebKeyboardEvent& event) {
-    const int modifiers = event.GetModifiers();
-    if (!ardia::desktop_keys::IsUnhandledEscape({
-            .raw_key_down = event.GetType() == blink::WebInputEvent::Type::kRawKeyDown,
-            .key_code = event.windows_key_code,
-            .control = (modifiers & blink::WebInputEvent::kControlKey) != 0,
-            .alt = (modifiers & blink::WebInputEvent::kAltKey) != 0,
-            .meta = (modifiers & blink::WebInputEvent::kMetaKey) != 0})) {
-      return;
-    }
-    for (const auto& [id, host] : Hosts()) {
-      if (host->ReportUnhandledEscape(contents)) return;
-    }
   };
   g_ardia_linux_renderer_unresponsive = [](content::WebContents* contents,
                                            content::RenderWidgetHost* widget,
@@ -9295,12 +9364,6 @@ void StartLinuxHost() {
     }
   }));
   ardiacore::InitLinuxNotifications(base::BindRepeating(&ReportNotificationResponse));
-  ardia::LinuxOpenUrlsSink open_urls;
-  open_urls.has_window = base::BindRepeating(&AnyWindowTakesOpenUrls);
-  open_urls.arrived = base::BindRepeating([] {
-    base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(FROM_HERE, base::BindOnce(&DeliverOpenUrls));
-  });
-  ardia::SetLinuxOpenUrlsSink(std::move(open_urls));
   static base::NoDestructor<HostRegistry> registry;
   registry->Start();
 }

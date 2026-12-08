@@ -32,7 +32,7 @@ const { bangDocument, bangTable, findBang, joinBangTables, readBangDocument, sli
 const { cleanUrl } = __require("packages/core/src/cleanUrl.ts");
 const { allEngines, engineById, parseSuggestions, suggestRequestUrl, validSearchTemplate } = __require("packages/core/src/engines.ts");
 const { breadcrumb, fixupUrl, searchUrlFor, urlForDisplay } = __require("packages/core/src/omnibox.ts");
-const { findScope } = __require("packages/core/src/siteSearch.ts");
+const { customSiteSearchesFrom, findScope, withoutEngineShortcuts } = __require("packages/core/src/siteSearch.ts");
 const { buildSuggestions, prepareSuggestions } = __require("packages/core/src/suggest.ts");
 
 
@@ -53,7 +53,12 @@ class HostURL {
 const scope = globalThis                     ;
 if (typeof scope.URL === "undefined") scope.URL = HostURL;
 
-                                                                                                                         
+                     
+                           
+                            
+                                              
+                                          
+  
                              
                              
                                
@@ -68,6 +73,7 @@ if (typeof scope.URL === "undefined") scope.URL = HostURL;
 
 let source                   = { tabs: [], history: [], bookmarks: [] };
 let engines                 = allEngines();
+let customSites                     = [];
 let engine               = engines[0] ;
 let bangs                   = null;
 
@@ -96,6 +102,10 @@ function mobileSetSearch(search              )                                  
   const list = allEngines(search.customEngines ?? []);
   if (validSearchTemplate(search.customUrl)) list.push({ id: "custom", name: "Custom", keyword: "custom", url: search.customUrl, custom: true });
   engines = list;
+  customSites = withoutEngineShortcuts(
+    customSiteSearchesFrom(search.customSites ?? []),
+    list.filter((e) => e.custom),
+  );
   engine = engineById(engines, search.engineId ?? undefined);
   return { id: engine.id, name: engine.name, url: engine.url, suggests: Boolean(engine.suggestUrl) };
 }
@@ -157,7 +167,7 @@ function mobileParseRemote(body        )           {
 }
 
 function mobileFindScope(text        )                     {
-  return findScope(text, { engines, hosts: [] });
+  return findScope(text, { engines, customSites, hosts: [] });
 }
 
 function mobileClean(url        )         {
@@ -1083,7 +1093,10 @@ function linkLines(lines                     , markdown         )           {
 });
 __define("packages/core/src/engines.ts", function (exports, __require) {
   __export(exports, "BUILT_IN_ENGINES", () => BUILT_IN_ENGINES);
+  __export(exports, "searchTemplateError", () => searchTemplateError);
   __export(exports, "validSearchTemplate", () => validSearchTemplate);
+  __export(exports, "normalizeBrandColor", () => normalizeBrandColor);
+  __export(exports, "validateBrandColor", () => validateBrandColor);
   __export(exports, "customEngineFrom", () => customEngineFrom);
   __export(exports, "customEnginesFrom", () => customEnginesFrom);
   __export(exports, "allEngines", () => allEngines);
@@ -1093,6 +1106,7 @@ __define("packages/core/src/engines.ts", function (exports, __require) {
   __export(exports, "searchUrl", () => searchUrl);
   __export(exports, "MAX_SUGGEST_QUERY", () => MAX_SUGGEST_QUERY);
   __export(exports, "suggestRequestUrl", () => suggestRequestUrl);
+  __export(exports, "templateHost", () => templateHost);
   __export(exports, "engineHost", () => engineHost);
   __export(exports, "suggestReplyJson", () => suggestReplyJson);
   __export(exports, "isSuggestReplyShape", () => isSuggestReplyShape);
@@ -1110,9 +1124,10 @@ const { hostOf, searchUrlFor } = __require("packages/core/src/omnibox.ts");
                       
                    
                                            
+                      
   
 
-                                                                                            
+                                                                                                                 
 
                                      
                   
@@ -1189,13 +1204,96 @@ const BUILT_IN_ENGINES                          = [
   },
 ];
 
-const validSearchTemplate = (url         )                => typeof url === "string" && /^https?:\/\/[^/?#\s]+/i.test(url) && url.includes("%s");
+const TEMPLATE_QUERY_PROBES = ["ardiaprobeone", "ardiaprobetwo"]         ;
+const QUERY_IN_ADDRESS = "Put %s after the site's address, in its path or query.";
+const FORBIDDEN_HOST_CHARACTER = /[\u0000-\u0020#%/:<>?@[\\\]^|\u007f]/;
+
+                                                                                     
+
+function validIpv6(text        )          {
+  let address = text.toLowerCase();
+  const embedded = /^(.*:)(\d{1,3}(?:\.\d{1,3}){3})$/.exec(address);
+  if (embedded) {
+    if (embedded[2] .split(".").some((part) => Number(part) > 255 || (part.length > 1 && part.startsWith("0")))) return false;
+    address = `${embedded[1]}0:0`;
+  }
+  const halves = address.split("::");
+  if (halves.length > 2) return false;
+  const groupsOf = (half        ) => (half === "" ? [] : half.split(":"));
+  const groups = halves.flatMap(groupsOf);
+  if (!groups.every((group) => /^[0-9a-f]{1,4}$/.test(group))) return false;
+  return halves.length === 2 ? groups.length <= 7 : groups.length === 8;
+}
+
+function canonicalHost(raw        )                {
+  if (raw.startsWith("[")) return raw.endsWith("]") && validIpv6(raw.slice(1, -1)) ? raw.toLowerCase() : null;
+  let decoded        ;
+  try {
+    decoded = decodeURIComponent(raw);
+  } catch {
+    return null;
+  }
+  return decoded && !FORBIDDEN_HOST_CHARACTER.test(decoded) ? decoded.toLowerCase() : null;
+}
+
+function templateSite(url        )                      {
+  const flat = url.replace(/[\t\n\r]/g, "");
+  const scheme = /^(https?):/i.exec(flat);
+  if (!scheme) return null;
+  const rest = flat.slice(scheme[0].length).replace(/^[/\\]+/, "");
+  const authorityEnd = rest.search(/[/\\?#]/);
+  const authority = authorityEnd < 0 ? rest : rest.slice(0, authorityEnd);
+  const at = authority.lastIndexOf("@");
+  const address = /^(\[[^\]]*\]|[^:]*)(?::(\d*))?$/.exec(authority.slice(at + 1));
+  if (!address) return null;
+  const host = canonicalHost(address[1] );
+  if (!host) return null;
+  const name = scheme[1] .toLowerCase();
+  const port = address[2] ? Number(address[2]) : name === "https" ? 443 : 80;
+  if (port > 65535) return null;
+  return { scheme: name, host, port, userinfo: at < 0 ? "" : authority.slice(0, at) };
+}
+
+const sameSite = (a              , b              ) => a.scheme === b.scheme && a.host === b.host && a.port === b.port && a.userinfo === b.userinfo;
+
+function searchTemplateError(url         )                {
+  if (typeof url !== "string" || !/^https?:\/\/[^/?#\s]/i.test(url)) return "Enter a URL that starts with http:// or https://.";
+  if (!url.includes("%s")) return "The URL must contain %s where the search terms go.";
+  const afterScheme = url.slice(url.indexOf("://") + 3);
+  const authorityEnd = afterScheme.search(/[/\\?#]/);
+  const authority = authorityEnd < 0 ? afterScheme : afterScheme.slice(0, authorityEnd);
+  if (authority.includes("%s")) return QUERY_IN_ADDRESS;
+  const [one, two] = TEMPLATE_QUERY_PROBES.map((probe) => templateSite(url.split("%s").join(probe)));
+  if (!one || !two) return "Enter a URL with a valid site address.";
+  return sameSite(one, two) ? null : QUERY_IN_ADDRESS;
+}
+
+const validSearchTemplate = (url         )                => searchTemplateError(url) === null;
+
+function normalizeBrandColor(raw         )                     {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const digits = trimmed.startsWith("#") ? trimmed.slice(1) : trimmed;
+  if (!/^[0-9a-f]+$/i.test(digits)) return undefined;
+  if (digits.length === 3) {
+    return `#${digits[0]}${digits[0]}${digits[1]}${digits[1]}${digits[2]}${digits[2]}`.toUpperCase();
+  }
+  if (digits.length === 6) return `#${digits.toUpperCase()}`;
+  return undefined;
+}
+
+function validateBrandColor(raw                    )                {
+  if (raw === undefined || !raw.trim()) return null;
+  return normalizeBrandColor(raw) ? null : "Enter a hex colour like #D97757.";
+}
 
 function customEngineFrom(raw         )                            {
   if (!raw || typeof raw !== "object") return null;
-  const { id, name, keyword, url } = raw                           ;
+  const { id, name, keyword, url, brandColor } = raw                           ;
   if (typeof id !== "string" || typeof name !== "string" || typeof keyword !== "string" || !validSearchTemplate(url)) return null;
-  return { id, name, keyword, url };
+  const normalized = normalizeBrandColor(brandColor);
+  return normalized ? { id, name, keyword, url, brandColor: normalized } : { id, name, keyword, url };
 }
 
 const customEnginesFrom = (raw         )                       =>
@@ -1241,7 +1339,13 @@ const suggestRequestUrl = (engine              , query        ) => {
   return url.length <= MAX_SUGGEST_URL ? url : null;
 };
 
-const engineHost = (engine                           ) => hostOf(engine.url.replace(/%s/g, "q"));
+function templateHost(template        )         {
+  const probe = template.split("%s").join("q");
+  const site = templateSite(probe);
+  return site ? site.host.replace(/^www\./, "") : hostOf(probe);
+}
+
+const engineHost = (engine                           ) => templateHost(engine.url);
 
 const NOT_QUERIES = new Set(["NAVIGATION", "PERSONALIZED_NAVIGATION", "CALCULATOR"]);
 const SITES = new Set(["NAVIGATION", "PERSONALIZED_NAVIGATION"]);
@@ -1273,7 +1377,7 @@ function parseRemoteSuggestions(body         )                    {
 
 const parseSuggestions = (body         )           => parseRemoteSuggestions(body).queries;
 
-                                                                         
+                                                                                              
 
 function validateEngine(input             , engines                         , ignoreId         )                {
   const name = input.name.trim();
@@ -1282,14 +1386,18 @@ function validateEngine(input             , engines                         , ig
   if (!name) return "Enter a name.";
   if (!keyword) return "Enter a shortcut.";
   if (/\s/.test(keyword)) return "The shortcut can't contain spaces.";
-  if (!/^https?:\/\/[^/?#\s]+/i.test(url)) return "Enter a URL that starts with http:// or https://.";
-  if (!url.includes("%s")) return "The URL must contain %s where the search terms go.";
+  const templateError = searchTemplateError(url);
+  if (templateError) return templateError;
+  const colorError = validateBrandColor(input.brandColor);
+  if (colorError) return colorError;
   if (engines.some((e) => e.id !== ignoreId && e.keyword.toLowerCase() === keyword)) return `“${keyword}” is already used by another search engine.`;
   return null;
 }
 
 function makeCustomEngine(input             , id        )                     {
-  return { id, name: input.name.trim(), keyword: input.keyword.trim().toLowerCase(), url: input.url.trim() };
+  const brandColor = normalizeBrandColor(input.brandColor);
+  const base                     = { id, name: input.name.trim(), keyword: input.keyword.trim().toLowerCase(), url: input.url.trim() };
+  return brandColor ? { ...base, brandColor } : base;
 }
 
 });
@@ -1297,6 +1405,8 @@ __define("packages/core/src/omnibox.ts", function (exports, __require) {
   __export(exports, "hostOf", () => hostOf);
   __export(exports, "hasKnownScheme", () => hasKnownScheme);
   __export(exports, "isJavaScriptUrl", () => isJavaScriptUrl);
+  __export(exports, "isBookmarkletUrl", () => isBookmarkletUrl);
+  __export(exports, "pageSuggestionAction", () => pageSuggestionAction);
   __export(exports, "withoutJavaScriptScheme", () => withoutJavaScriptScheme);
   __export(exports, "fixupUrl", () => fixupUrl);
   __export(exports, "sameAddress", () => sameAddress);
@@ -1381,10 +1491,22 @@ function matchHost(input        )                   {
   return isHostName(name) ? { authority, name, port } : null;
 }
 
-const JAVASCRIPT_URL = /^(?:view-source:)?javascript:/i;
+const JAVASCRIPT_URL = /^(?:view-source:[\u0000-\u0020]*)*javascript:/i;
+const DIRECT_JAVASCRIPT_URL = /^javascript:/i;
 const JAVASCRIPT_PREFIX = /^[\u0000-\u0020\u007f]*javascript:/i;
 
-const isJavaScriptUrl = (url        ) => JAVASCRIPT_URL.test(url.replace(/^[\u0000-\u0020]+/, "").replace(/[\t\n\r]/g, ""));
+const cleanSchemePrefix = (url        ) => url.replace(/^[\u0000-\u0020]+/, "").replace(/[\t\n\r]/g, "");
+
+const isJavaScriptUrl = (url        ) => JAVASCRIPT_URL.test(cleanSchemePrefix(url));
+
+const isBookmarkletUrl = (url        ) => DIRECT_JAVASCRIPT_URL.test(cleanSchemePrefix(url));
+
+function pageSuggestionAction(url        , tabId                    , openInsteadOfSwitch         )                                              {
+  if (isJavaScriptUrl(url) && !isBookmarkletUrl(url)) return "block";
+  if (tabId && !openInsteadOfSwitch) return "switch";
+  if (isBookmarkletUrl(url)) return "bookmarklet";
+  return "open";
+}
 
 function withoutJavaScriptScheme(text        )         {
   let out = text;
@@ -1792,7 +1914,7 @@ function labelSpoofReason(label        , tld        )                     {
     for (const { script, lookalikes, tlds } of WHOLE_SCRIPT_CONFUSABLES) {
       const letters = chars.filter((c) => script.test(c));
       if (!letters.length || !letters.every((c) => lookalikes.test(c))) continue;
-      const tldUsesScript = Array.from(unicodeTld).every((c) => script.test(c));
+      const tldUsesScript = unicodeTld.length > 0 && Array.from(unicodeTld).every((c) => script.test(c));
       if (!tlds.includes(tld) && !tldUsesScript) return "wholeScriptConfusable";
     }
     return null;
@@ -1863,12 +1985,18 @@ function similarTopDomain(host        )                {
 
 const cache = new Map                ();
 
+const tldOf = (labels          ) =>
+  [labels.length - 1, labels.length - 2]
+    .filter((at) => at > 0)
+    .map((at) => labels[at])
+    .find((label) => !!label) ?? "";
+
 function displayHost(host        )         {
   if (!/(^|\.)xn--/i.test(host)) return host;
   const cached = cache.get(host);
   if (cached !== undefined) return cached;
   const labels = host.toLowerCase().split(".");
-  const tld = labels[labels.length - 1] || labels[labels.length - 2] || "";
+  const tld = tldOf(labels);
   let changed = false;
   const shown = labels.map((label) => {
     const unicode = decodeLabel(label);
@@ -1885,7 +2013,7 @@ function displayHost(host        )         {
 
 function hostSpoofReason(host        )                     {
   const labels = host.toLowerCase().split(".");
-  const tld = labels[labels.length - 1] || "";
+  const tld = tldOf(labels);
   for (const label of labels) {
     if (!/^xn--/.test(label)) continue;
     const unicode = decodeLabel(label);
@@ -2039,42 +2167,96 @@ __define("packages/core/src/fuzzy.ts", function (exports, __require) {
 
 const words = (text        ) => text.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
 
-function isSubsequence(needle        , haystack        )          {
-  let from = 0;
-  for (let i = 0; i < needle.length; i++) {
-    const at = haystack.indexOf(needle[i] , from);
-    if (at < 0) return false;
-    from = at + 1;
+const isAlnum = (c        ) => (c >= 97 && c <= 122) || (c >= 48 && c <= 57);
+
+function wordStarts(t        , out          )         {
+  let n = 0;
+  let prev = false;
+  for (let p = 0; p < t.length; p++) {
+    const on = isAlnum(t.charCodeAt(p));
+    if (on && !prev) out[n++] = p;
+    prev = on;
   }
-  return true;
+  return n;
+}
+
+function isSubsequenceOfAlnum(token        , t        )          {
+  let k = 0;
+  for (let p = 0; p < t.length && k < token.length; p++) {
+    const c = t.charCodeAt(p);
+    if (c === token.charCodeAt(k) && isAlnum(c)) k++;
+  }
+  return k === token.length;
+}
+
+                                                     
+
+function makePlan(q        )       {
+  return { q, tokens: words(q) };
+}
+
+let memoRaw                    ;
+let memoPlan                  ;
+
+function planFor(query        )       {
+  if (query !== memoRaw || !memoPlan) {
+    memoRaw = query;
+    memoPlan = makePlan(query.trim().toLowerCase());
+  }
+  return memoPlan;
+}
+
+let scratch           = [];
+
+function scoreLowered(plan      , t        , starts                   , wc        )         {
+  if (t === plan.q) return 1000;
+  let score = t.startsWith(plan.q) ? 200 : 0;
+  const tokens = plan.tokens;
+  for (let k = 0; k < tokens.length; k++) {
+    const token = tokens[k] ;
+    let i = 0;
+    while (i < wc && !t.startsWith(token, starts[i] )) i++;
+    if (i < wc) {
+      score += 60 + token.length * 4 - i * 2;
+    } else if (token.length >= 3 && t.includes(token)) {
+      score += 25 + token.length;
+    } else if (token.length >= 2 && isSubsequenceOfAlnum(token, t)) {
+      score += 8;
+    } else {
+      return 0;
+    }
+  }
+  return score - wc;
 }
 
 function fuzzyScore(query        , text        )         {
-  const q = query.trim().toLowerCase();
+  const plan = planFor(query);
+  if (!plan.q) return 0;
   const t = text.toLowerCase();
-  if (!q) return 0;
-  if (t === q) return 1000;
-  const tw = words(t);
-  let score = t.startsWith(q) ? 200 : 0;
-  for (const token of words(q)) {
-    const i = tw.findIndex((w) => w.startsWith(token));
-    if (i >= 0) score += 60 + token.length * 4 - i * 2;
-    else if (token.length >= 3 && t.includes(token)) score += 25 + token.length;
-    else if (token.length >= 2 && isSubsequence(token, t.replace(/[^a-z0-9]/g, ""))) score += 8;
-    else return 0;
-  }
-  return score - tw.length;
+  if (t === plan.q) return 1000;
+  const wc = wordStarts(t, scratch);
+  return scoreLowered(plan, t, scratch, wc);
 }
 
-                                                               
+                                                            
 
 function nameOf(text        )       {
   const lower = text.toLowerCase();
-  return { lower, words: words(lower) };
+  const starts           = [];
+  const wc = wordStarts(lower, starts);
+  return { lower, starts, wc };
 }
 
-                                                                                                                   
+                                                                                                                                          
 const prepared = new WeakMap                                        ();
+
+function sameKeywords(p          , keywords                               )          {
+  if (p.keywords !== keywords) return false;
+  if (!keywords) return true;
+  if (keywords.length !== p.kw.length) return false;
+  for (let k = 0; k < keywords.length; k++) if (keywords[k] !== p.kw[k]) return false;
+  return true;
+}
 
 function preparedNames(actions                            )             {
   let list = prepared.get(actions);
@@ -2082,36 +2264,29 @@ function preparedNames(actions                            )             {
   for (let a = 0; a < actions.length; a++) {
     const action = actions[a] ;
     let p = list[a];
-    if (!p || p.action !== action || p.title !== action.title || p.keywords !== action.keywords) {
-      p = list[a] = { action, title: action.title, keywords: action.keywords, names: [action.title, ...(action.keywords ?? [])].map(nameOf) };
+    if (!p || p.action !== action || p.title !== action.title || !sameKeywords(p, action.keywords)) {
+      const kw = action.keywords ?? [];
+      p = list[a] = {
+        action,
+        title: action.title,
+        keywords: action.keywords,
+        kw: [...kw],
+        names: [action.title, ...kw].map(nameOf),
+      };
     }
   }
   list.length = actions.length;
   return list;
 }
 
-function scoreName(q        , tokens                   , n      )         {
-  const t = n.lower;
-  if (t === q) return 1000;
-  const tw = n.words;
-  let score = t.startsWith(q) ? 200 : 0;
-  for (const token of tokens) {
-    let i = 0;
-    while (i < tw.length && !tw[i] .startsWith(token)) i++;
-    if (i < tw.length) score += 60 + token.length * 4 - i * 2;
-    else if (token.length >= 3 && t.includes(token)) score += 25 + token.length;
-    else if (token.length >= 2 && isSubsequence(token, (n.plain ??= t.replace(/[^a-z0-9]/g, "")))) score += 8;
-    else return 0;
-  }
-  return score - tw.length;
-}
-
 function matchActions                           (query        , actions              , limit = 3)                   {
   const q = query.trim().toLowerCase().replace(/\s+/g, " ");
   if (q.length < 2) return [];
-  const tokens = words(q);
+  const plan = makePlan(q);
   const names = preparedNames(actions);
-  const hits                   = [];
+  const cap = Math.trunc(limit);
+  const top                   = [];
+  const all                   = [];
   for (let a = 0; a < actions.length; a++) {
     const list = names[a] .names;
     let score = -Infinity;
@@ -2119,12 +2294,23 @@ function matchActions                           (query        , actions         
     for (let i = 0; i < list.length; i++) {
       const n = list[i] ;
       if (n.lower === q) exact = true;
-      const s = scoreName(q, tokens, n) - (i > 0 ? 5 : 0);
+      const s = scoreLowered(plan, n.lower, n.starts, n.wc) - (i > 0 ? 5 : 0);
       if (s > score) score = s;
     }
-    if (score > 0) hits.push({ action: actions[a] , score, exact });
+    if (score <= 0) continue;
+    const hit                 = { action: actions[a] , score, exact };
+    if (!(cap >= 1)) {
+      all.push(hit);
+      continue;
+    }
+    let at = top.length;
+    while (at > 0 && top[at - 1] .score < score) at--;
+    if (at >= cap) continue;
+    top.splice(at, 0, hit);
+    if (top.length > cap) top.length = cap;
   }
-  return hits.sort((a, b) => b.score - a.score).slice(0, limit);
+  if (!(cap >= 1)) return all.sort((x, y) => y.score - x.score).slice(0, limit);
+  return top;
 }
 
 });
@@ -2771,7 +2957,9 @@ class SecretEscapeError extends Error {
 class Secret                                    {
                    secretKind    ;
 
-          constructor() {}
+          constructor() {
+    void this.secretKind;
+  }
 
   get kind()    {
     return kinds.get(this)     ;
@@ -2840,32 +3028,89 @@ function onSecretEscape(listener                                                
 
 const secretsDropped = () => dropped;
 
-function withoutSecrets   (value   , where              , seen = new WeakSet        ())    {
+const isPlain = (value        ) => {
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+};
+
+const scrubbable = (value        ) => Array.isArray(value) || isPlain(value) || value instanceof Map || value instanceof Set || value instanceof Error;
+
+function holdsSecret(value         , seen                 )          {
+  if (isSecret(value)) return true;
+  if (!value || typeof value !== "object" || seen.has(value) || !scrubbable(value)) return false;
+  seen.add(value);
+  if (value instanceof Map) {
+    for (const [key, item] of value) if (holdsSecret(key, seen) || holdsSecret(item, seen)) return true;
+    return false;
+  }
+  if (value instanceof Set || Array.isArray(value)) {
+    for (const item of value) if (holdsSecret(item, seen)) return true;
+    return false;
+  }
+  for (const key of Reflect.ownKeys(value)) {
+    const field = Object.getOwnPropertyDescriptor(value, key);
+    if (!field || !("value" in field || field.enumerable)) continue;
+    if (holdsSecret("value" in field ? field.value : Reflect.get(value, key), seen)) return true;
+  }
+  return false;
+}
+
+function scrub(value         , where              , copies                          )          {
   if (isSecret(value)) {
     noteSecretEscape(where, value);
-    return undefined     ;
+    return undefined;
   }
-  if (!value || typeof value !== "object" || seen.has(value)) return value;
-  seen.add(value);
+  if (!value || typeof value !== "object" || !scrubbable(value)) return value;
+  if (copies.has(value)) return copies.get(value);
+  if (value instanceof Map) {
+    const out = new Map();
+    copies.set(value, out);
+    for (const [key, item] of value) {
+      const keptKey = scrub(key, where, copies);
+      const kept = scrub(item, where, copies);
+      if (!isSecret(key) && !isSecret(item)) out.set(keptKey, kept);
+    }
+    return out;
+  }
+  if (value instanceof Set) {
+    const out = new Set();
+    copies.set(value, out);
+    for (const item of value) {
+      const kept = scrub(item, where, copies);
+      if (!isSecret(item)) out.add(kept);
+    }
+    return out;
+  }
   if (Array.isArray(value)) {
-    let changed = false;
-    const out = value.map((item) => {
-      const kept = withoutSecrets(item, where, seen);
-      if (kept !== item) changed = true;
-      return kept;
-    });
-    return (changed ? out : value)     ;
+    const out            = [];
+    copies.set(value, out);
+    for (const item of value) out.push(scrub(item, where, copies));
+    return out;
   }
-  if (Object.getPrototypeOf(value) !== Object.prototype && Object.getPrototypeOf(value) !== null) return value;
-  let out                                 = null;
-  for (const [key, item] of Object.entries(value)) {
-    const kept = withoutSecrets(item, where, seen);
-    if (kept === item) continue;
-    out ??= { ...(value                           ) };
-    if (kept === undefined) delete out[key];
-    else out[key] = kept;
+  const out = Object.create(Object.getPrototypeOf(value))                                ;
+  copies.set(value, out);
+  for (const key of Reflect.ownKeys(value)) {
+    const field = Object.getOwnPropertyDescriptor(value, key);
+    if (!field) continue;
+    const data = "value" in field;
+    if (!data && !field.enumerable) {
+      Object.defineProperty(out, key, field);
+      continue;
+    }
+    const item = data ? field.value : Reflect.get(value, key);
+    if (isSecret(item)) {
+      noteSecretEscape(where, item);
+      continue;
+    }
+    const kept = scrub(item, where, copies);
+    Object.defineProperty(out, key, data ? { ...field, value: kept } : { value: kept, writable: true, enumerable: true, configurable: true });
   }
-  return (out ?? value)     ;
+  return out;
+}
+
+function withoutSecrets   (value   , where              )    {
+  if (!holdsSecret(value, new WeakSet())) return value;
+  return scrub(value, where, new WeakMap())     ;
 }
 
                                                
@@ -2892,6 +3137,17 @@ function withoutSecrets   (value   , where              , seen = new WeakSet    
 
 });
 __define("packages/core/src/siteSearch.ts", function (exports, __require) {
+  __export(exports, "MAX_CUSTOM_SITE_SEARCHES", () => MAX_CUSTOM_SITE_SEARCHES);
+  __export(exports, "MAX_SITE_SEARCH_ID", () => MAX_SITE_SEARCH_ID);
+  __export(exports, "MAX_SITE_SEARCH_NAME", () => MAX_SITE_SEARCH_NAME);
+  __export(exports, "MAX_SITE_SEARCH_KEYWORD", () => MAX_SITE_SEARCH_KEYWORD);
+  __export(exports, "MAX_SITE_SEARCH_URL", () => MAX_SITE_SEARCH_URL);
+  __export(exports, "MAX_BRAND_COLOR_INPUT", () => MAX_BRAND_COLOR_INPUT);
+  __export(exports, "customSiteSearchFrom", () => customSiteSearchFrom);
+  __export(exports, "customSiteSearchesFrom", () => customSiteSearchesFrom);
+  __export(exports, "withoutEngineShortcuts", () => withoutEngineShortcuts);
+  __export(exports, "validateSiteSearch", () => validateSiteSearch);
+  __export(exports, "makeCustomSiteSearch", () => makeCustomSiteSearch);
   __export(exports, "providerScope", () => providerScope);
   __export(exports, "findScope", () => findScope);
   __export(exports, "scopedSearchUrl", () => scopedSearchUrl);
@@ -2899,10 +3155,127 @@ __define("packages/core/src/siteSearch.ts", function (exports, __require) {
   __export(exports, "keywordBySpace", () => keywordBySpace);
   __export(exports, "asksForBackspace", () => asksForBackspace);
   __export(exports, "siteSearchKey", () => siteSearchKey);
-const { engineHost, searchUrl } = __require("packages/core/src/engines.ts");
+const { BUILT_IN_ENGINES, engineHost, normalizeBrandColor, searchTemplateError, searchUrl, validSearchTemplate, validateBrandColor } = __require("packages/core/src/engines.ts");
 const { hostOf, searchUrlFor } = __require("packages/core/src/omnibox.ts");
 
                                                                                        
+
+                                
+             
+               
+                  
+              
+                      
+  
+
+const MAX_CUSTOM_SITE_SEARCHES = 100;
+const MAX_SITE_SEARCH_ID = 64;
+const MAX_SITE_SEARCH_NAME = 64;
+const MAX_SITE_SEARCH_KEYWORD = 64;
+const MAX_SITE_SEARCH_URL = 2048;
+const MAX_BRAND_COLOR_INPUT = 16;
+
+const tooLong = (text        , max        ) => [...text].length > max;
+
+function keywordKey(keyword        )         {
+  return normalize(keyword) || keyword.trim().toLowerCase();
+}
+
+function builtInShortcut(keyword        )          {
+  const key = keywordKey(keyword);
+  return (
+    BUILT_IN_ENGINES.some((e) => keywordKey(e.keyword) === key || keywordKey(engineHost(e)) === key) ||
+    POPULAR_SITE_SEARCHES.some((s) => s.host === key || (s.keyword !== undefined && keywordKey(s.keyword) === key))
+  );
+}
+
+function shortcutError(keyword        )                {
+  if (!keyword) return "Enter a shortcut.";
+  if (/\s/.test(keyword)) return "The shortcut can't contain spaces.";
+  if (keyword.startsWith("!")) return "The shortcut can't start with !, which runs a bang.";
+  if (tooLong(keyword, MAX_SITE_SEARCH_KEYWORD)) return `Keep the shortcut under ${MAX_SITE_SEARCH_KEYWORD} characters.`;
+  if (builtInShortcut(keyword)) return `“${keyword}” is already a built-in search shortcut.`;
+  return null;
+}
+
+function customSiteSearchFrom(raw         )                          {
+  if (!raw || typeof raw !== "object") return null;
+  const { id, name, keyword, url, brandColor } = raw                           ;
+  if (typeof id !== "string" || typeof name !== "string" || typeof keyword !== "string" || typeof url !== "string") return null;
+  const site = { id: id.trim(), name: name.trim(), keyword: keyword.trim().toLowerCase(), url: url.trim() };
+  if (
+    !site.id ||
+    tooLong(site.id, MAX_SITE_SEARCH_ID) ||
+    !site.name ||
+    tooLong(site.name, MAX_SITE_SEARCH_NAME) ||
+    shortcutError(site.keyword) ||
+    tooLong(site.url, MAX_SITE_SEARCH_URL) ||
+    !validSearchTemplate(site.url)
+  ) {
+    return null;
+  }
+  const normalized = typeof brandColor === "string" && !tooLong(brandColor, MAX_BRAND_COLOR_INPUT) ? normalizeBrandColor(brandColor) : undefined;
+  return normalized ? { ...site, brandColor: normalized } : site;
+}
+
+function customSiteSearchesFrom(raw         )                     {
+  if (!Array.isArray(raw)) return [];
+  const ids = new Set        ();
+  const keywords = new Set        ();
+  const out                     = [];
+  for (const entry of raw) {
+    if (out.length >= MAX_CUSTOM_SITE_SEARCHES) break;
+    const site = customSiteSearchFrom(entry);
+    if (!site) continue;
+    const key = keywordKey(site.keyword);
+    if (ids.has(site.id) || keywords.has(key)) continue;
+    ids.add(site.id);
+    keywords.add(key);
+    out.push(site);
+  }
+  return out;
+}
+
+function withoutEngineShortcuts(sites                             , engines                                          )                     {
+  const taken = new Set(engines.map((e) => keywordKey(e.keyword)));
+  return sites.filter((s) => !taken.has(keywordKey(s.keyword)));
+}
+
+function validateSiteSearch(
+  input             ,
+  sites                             ,
+  engines                         ,
+  ignoreId         ,
+)                {
+  const name = input.name.trim();
+  const keyword = input.keyword.trim().toLowerCase();
+  const url = input.url.trim();
+  if (ignoreId === undefined && sites.length >= MAX_CUSTOM_SITE_SEARCHES) return `You can add up to ${MAX_CUSTOM_SITE_SEARCHES} site searches.`;
+  if (!name) return "Enter a name.";
+  if (tooLong(name, MAX_SITE_SEARCH_NAME)) return `Keep the name under ${MAX_SITE_SEARCH_NAME} characters.`;
+  const keywordError = shortcutError(keyword);
+  if (keywordError) return keywordError;
+  if (tooLong(url, MAX_SITE_SEARCH_URL)) return `Keep the URL under ${MAX_SITE_SEARCH_URL} characters.`;
+  const templateError = searchTemplateError(url);
+  if (templateError) return templateError;
+  if (input.brandColor !== undefined && tooLong(input.brandColor.trim(), MAX_BRAND_COLOR_INPUT)) return "Enter a hex colour like #D97757.";
+  const colorError = validateBrandColor(input.brandColor);
+  if (colorError) return colorError;
+  const key = keywordKey(keyword);
+  if (sites.some((s) => s.id !== ignoreId && keywordKey(s.keyword) === key)) {
+    return `“${keyword}” is already used by another site search.`;
+  }
+  if (engines.some((e) => keywordKey(e.keyword) === key)) {
+    return `“${keyword}” is already used by another search engine.`;
+  }
+  return null;
+}
+
+function makeCustomSiteSearch(input             , id        )                   {
+  const brandColor = normalizeBrandColor(input.brandColor);
+  const base                   = { id, name: input.name.trim(), keyword: input.keyword.trim().toLowerCase(), url: input.url.trim() };
+  return brandColor ? { ...base, brandColor } : base;
+}
 
 const POPULAR_SITE_SEARCHES                        = [
   { host: "youtube.com", name: "YouTube", url: "https://www.youtube.com/results?search_query=%s" },
@@ -2937,12 +3310,14 @@ const POPULAR_SITE_SEARCHES                        = [
               
                     
                       
+                      
   
 
                                                                                                           
 
                      
                                    
+                                            
                                 
                             
                                          
@@ -2965,16 +3340,88 @@ function siteLabel(host        )         {
   return parts.length >= 2 ? parts[parts.length - 2]  : host;
 }
 
-function findScope(text        , { engines, sites = POPULAR_SITE_SEARCHES, hosts = [], providers }              )                     {
+function customSiteScope(s                  )              {
+  const brandColor = normalizeBrandColor(s.brandColor);
+  const scope              = { kind: "site", name: s.name, host: engineHost(s), url: s.url };
+  return brandColor ? { ...scope, brandColor } : scope;
+}
+
+function findExactCustomScope(text        , engines                         , customSites                             )                     {
+  const exact = text.trim().toLowerCase();
+  if (!exact) return null;
+  const exactSite = customSites.find((s) => s.keyword.trim().toLowerCase() === exact);
+  if (exactSite) return customSiteScope(exactSite);
+  const exactEngine = engines.find((e) => e.custom && e.keyword.trim().toLowerCase() === exact);
+  return exactEngine ? engineScope(exactEngine) : null;
+}
+
+function findCustomKeywordScope(
+  text        ,
+  normalized        ,
+  engines                         ,
+  customSites                             ,
+)                     {
+  const exactScope = findExactCustomScope(text, engines, customSites);
+  if (exactScope) return exactScope;
+  if (!normalized) return null;
+  const normSite = customSites.find((s) => normalize(s.keyword) === normalized);
+  if (normSite) return customSiteScope(normSite);
+  const normEngine = engines.find((e) => e.custom && normalize(e.keyword) === normalized);
+  return normEngine ? engineScope(normEngine) : null;
+}
+
+function findCustomHostScope(
+  host        ,
+  engines                         ,
+  customSites                             ,
+)                     {
+  const site = customSites.find((s) => {
+    const sHost = engineHost(s);
+    return Boolean(sHost) && sHost === host;
+  });
+  if (site) return customSiteScope(site);
+  const engine = engines.find((e) => {
+    if (!e.custom) return false;
+    const eHost = engineHost(e);
+    return Boolean(eHost) && eHost === host;
+  });
+  return engine ? engineScope(engine) : null;
+}
+
+function findCustomLabelScope(
+  t        ,
+  host        ,
+  engines                         ,
+  customSites                             ,
+)                     {
+  if (t !== host || t.length < 3) return null;
+  const site = customSites.find((s) => {
+    const sHost = engineHost(s);
+    return sHost.split(".").length === 2 && siteLabel(sHost) === t;
+  });
+  if (site) return customSiteScope(site);
+  const engine = engines.find((e) => {
+    if (!e.custom) return false;
+    const eHost = engineHost(e);
+    return eHost.split(".").length === 2 && siteLabel(eHost) === t;
+  });
+  return engine ? engineScope(engine) : null;
+}
+
+function findScope(text        , { engines, customSites = [], sites = POPULAR_SITE_SEARCHES, hosts = [], providers }              )                     {
   const provider = providerScope(text, providers);
   if (provider) return provider;
+  if (/\s/.test(text.trim())) return null;
+  const exactScope = findExactCustomScope(text, engines, customSites);
+  if (exactScope) return exactScope;
   const t = normalize(text);
-  if (!t || /\s/.test(t)) return null;
+  if (!t) return null;
   const host = hostOf(`https://${t}`) || t;
 
-  for (const e of engines) {
-    if (e.custom && e.keyword.toLowerCase() === t) return engineScope(e);
-  }
+  const customKeyword = findCustomKeywordScope(text, t, engines, customSites);
+  if (customKeyword) return customKeyword;
+  const customHost = findCustomHostScope(host, engines, customSites);
+  if (customHost) return customHost;
   for (const e of engines) {
     if (e.custom) continue;
     const eHost = engineHost(e);
@@ -2985,12 +3432,16 @@ function findScope(text        , { engines, sites = POPULAR_SITE_SEARCHES, hosts
       return { kind: "site", name: s.name, host: s.host, url: s.url };
     }
   }
+  const customLabel = findCustomLabelScope(t, host, engines, customSites);
+  if (customLabel) return customLabel;
   if (host.includes(".") && hosts.includes(host)) return { kind: "history", name: host, host, url: "" };
   return null;
 }
 
 function engineScope(e              )              {
-  return { kind: "engine", name: e.name, host: engineHost(e), url: e.url, engineId: e.id };
+  const brandColor = normalizeBrandColor(e.brandColor);
+  const scope              = { kind: "engine", name: e.name, host: engineHost(e), url: e.url, engineId: e.id };
+  return brandColor ? { ...scope, brandColor } : scope;
 }
 
 function scopedSearchUrl(scope             , query        , defaultEngine                           )         {
@@ -3002,7 +3453,14 @@ function scopedSearchUrl(scope             , query        , defaultEngine       
 function offeredSiteSearch(typed        , completion        , sources              )                     {
   const t = typed.trim();
   if (!t || /\s/.test(t)) return null;
-  return providerScope(typed, sources.providers) ?? findScope(typed + completion, sources);
+  const provider = providerScope(typed, sources.providers);
+  if (provider) return provider;
+  const customKeyword = findCustomKeywordScope(typed, normalize(typed), sources.engines, sources.customSites ?? []);
+  if (customKeyword) return customKeyword;
+  const completed = findScope(typed + completion, sources);
+  const direct = findScope(typed, sources);
+  if (direct && direct.kind !== "history" && (!completed || completed.kind === "history")) return direct;
+  return completed;
 }
 
                                   
@@ -3244,14 +3702,28 @@ function buildSuggestions(raw        , source                  , options        
   const target = inline && inlineTarget(q, inline.c);
   const completion = target ? target.text.slice(bare.length) : "";
 
+  const tabsLead = options.switchToOpenTab && websiteFirst && !guessedUrl;
+  const bestTab = tabsLead ? tabTop.items[0] : undefined;
+  const tabLeads = bestTab !== undefined && bestTab.m >= 40 && (!noInline || typedIsPage(bestTab.c.text, q)) ? bestTab : undefined;
+  const siteRoot = tabsLead && target && completion ? target.url.toLowerCase() : null;
+  const rootOf = (url        ) => `${/^https?:\/\/[^/?#]+/i.exec(url)?.[0] ?? ""}/`.toLowerCase();
+  let siteTab                                          ;
+  for (const t of siteRoot ? source.tabs : []) {
+    if (siteTab || !t.url || t.id === options.currentTabId || rootOf(t.url) !== siteRoot) continue;
+    const c = extra.find((x) => x.tabId === t.id) ?? pool.byKey.get(pageKey(t.url));
+    if (c) siteTab = { id: c.tabId ?? t.id, c };
+  }
+  const tabOnSite = siteRoot ? (tabTop.items.find((x) => x.m >= 40 && rootOf(x.c.url) === siteRoot) ?? (siteTab ? { c: siteTab.c, tabId: siteTab.id, m: 0, s: 0 } : undefined)) : undefined;
+  const leadingTab = (x        ) => tag(pageSuggestion(x.c, x.tabId), "matching_tab");
+
   let first            ;
   if (creates.length && /^\S+\s+\S/.test(query)) first = createRow(creates[0] );
   else if (actionMatches[0]?.exact) first = actionRow(actionMatches[0].action);
-  else if (target && completion) first = openTabAt(target.url) ?? tag(known(target.url) ?? { kind: "page", url: target.url, title: "", favicon: target.favicon }, !websiteFirst && "search_first_inline");
+  else if (target && completion) first = openTabAt(target.url) ?? (tabOnSite ? leadingTab(tabOnSite) : tag(known(target.url) ?? { kind: "page", url: target.url, title: "", favicon: target.favicon }, !websiteFirst && "search_first_inline"));
   else if (typedUrl) first = openTabAt(typedUrl) ?? known(typedUrl) ?? { kind: "page", url: typedUrl, title: "", favicon: null };
   else if (extensionMatches.exact) first = extensionMatches.rows[0] ;
-  else if (!guessedUrl && websiteFirst && best && best.m >= 40 && (!noInline || typedIsPage(best.c.text, q))) first = tag(pageSuggestion(best.c, best.tabId), best.c.renamed && "renamed_tab");
-  else first = search;
+  else if (!guessedUrl && websiteFirst && best && best.m >= 40 && (!noInline || typedIsPage(best.c.text, q))) first = tabLeads && !best.tabId && tabLeads.m >= best.m ? leadingTab(tabLeads) : tag(pageSuggestion(best.c, best.tabId), best.c.renamed && "renamed_tab");
+  else first = tabLeads ? leadingTab(tabLeads) : search;
 
   const savedGuess = guessedUrl ? ranked.find((x) => !x.tabId && sameAddress(x.c.url, guessedUrl)) : undefined;
   const guessTab = guessedUrl ? source.tabs.find((t) => t.id !== options.currentTabId && sameAddress(t.url, guessedUrl)) : undefined;
@@ -4057,11 +4529,10 @@ const MAX_CONTEXT_WORDS = 5;
 const normalize = (s        ) => s.replace(/\s+/g, " ").trim();
 const wordsOf = (s        ) => normalize(s).split(" ").filter(Boolean);
 
-function occurrences(haystack        , needle        )         {
-  if (!needle) return 0;
-  let count = 0;
-  for (let i = haystack.indexOf(needle); i !== -1; i = haystack.indexOf(needle, i + 1)) count++;
-  return count;
+function hasMultipleMatches(haystack        , needle        )          {
+  if (!needle) return false;
+  const firstMatch = haystack.indexOf(needle);
+  return firstMatch !== -1 && haystack.includes(needle, firstMatch + 1);
 }
 
 const WORD_END = /[\p{L}\p{N}_]+$/u;
@@ -4083,19 +4554,19 @@ function chooseTextFragment(context                  )                      {
   const blocks = selected.split(/\s*\n\s*/).map(normalize).filter(Boolean);
   if (!blocks.length) return null;
   const page = normalize(pageText).toLowerCase();
-  const count = (text        ) => occurrences(page, text.toLowerCase());
+  const isRepeated = (text        ) => hasMultipleMatches(page, text.toLowerCase());
   const all = blocks.flatMap(wordsOf);
   const beforeWords = wordsOf(before);
   const afterWords = wordsOf(after);
 
   if (blocks.length === 1 && all.length <= MAX_EXACT_WORDS) {
     const start = all.join(" ");
-    if (count(start) <= 1) return { start };
+    if (!isRepeated(start)) return { start };
     for (let n = 1; ; n++) {
       const prefix = beforeWords.slice(-n).join(" ");
       const suffix = afterWords.slice(0, n).join(" ");
       const exhausted = n >= MAX_CONTEXT_WORDS || n >= Math.max(beforeWords.length, afterWords.length);
-      if (exhausted || count([prefix, start, suffix].filter(Boolean).join(" ")) <= 1)
+      if (exhausted || !isRepeated([prefix, start, suffix].filter(Boolean).join(" ")))
         return { ...(prefix && { prefix }), start, ...(suffix && { suffix }) };
     }
   }
@@ -4103,10 +4574,10 @@ function chooseTextFragment(context                  )                      {
   const last = wordsOf(blocks[blocks.length - 1] );
   const most = blocks.length === 1 ? Math.floor(all.length / 2) : Math.min(first.length, last.length);
   let n = Math.min(RANGE_WORDS, most);
-  while (n < most && count(first.slice(0, n).join(" ")) > 1) n++;
+  while (n < most && isRepeated(first.slice(0, n).join(" "))) n++;
   const start = first.slice(0, n).join(" ");
   const end = last.slice(-n).join(" ");
-  if (count(start) <= 1 || !beforeWords.length) return { start, end };
+  if (!isRepeated(start) || !beforeWords.length) return { start, end };
   return { prefix: beforeWords.slice(-RANGE_WORDS).join(" "), start, end };
 }
 

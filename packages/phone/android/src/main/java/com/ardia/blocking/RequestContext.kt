@@ -117,7 +117,7 @@ internal class RequestContext {
         return party
     }
 
-    fun inferType(isMainFrame: Boolean): RequestType {
+    fun inferType(isMainFrame: Boolean, accept: String? = null): RequestType {
         if (isMainFrame) return RequestType.DOCUMENT
         val chars = lower
         if (chars[0] == 'w') return RequestType.WEBSOCKET
@@ -134,10 +134,18 @@ internal class RequestContext {
             if (char == '/' || pathEnd - index > 6) break
             index--
         }
-        if (dot < 0) return RequestType.UNKNOWN
+        if (dot < 0) return acceptedType(accept)
         val hash = HostHash.of(chars, dot + 1, pathEnd)
         for (entry in extensionTypes.indices) if (extensionHashes[entry] == hash) return extensionTypes[entry]
-        return RequestType.UNKNOWN
+        return acceptedType(accept)
+    }
+
+    private fun acceptedType(accept: String?): RequestType = when {
+        accept == null -> RequestType.UNKNOWN
+        accept.startsWith("text/html,application/xhtml+xml") -> RequestType.SUBDOCUMENT
+        accept.startsWith("image/") -> RequestType.IMAGE
+        accept.startsWith("text/css") -> RequestType.STYLESHEET
+        else -> RequestType.UNKNOWN
     }
 
     private fun tokenize() {

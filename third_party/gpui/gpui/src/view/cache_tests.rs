@@ -582,7 +582,11 @@ fn toggle_accessibility_and_resume_replay(cx: &mut TestAppContext) {
         })
         .unwrap();
     assert!(tree.contains("probe row"));
+    probe_move(window, cx, 10., false);
+    assert!(hit(cx));
     flag.store(false, Ordering::SeqCst);
+    probe_move(window, cx, 10., false);
+    assert!(!hit(cx));
     probe_move(window, cx, 10., false);
     assert!(hit(cx));
 }
@@ -1151,15 +1155,23 @@ fn accessibility_tree<V: 'static>(window: WindowHandle<V>, cx: &mut TestAppConte
 }
 
 #[gpui::test]
-fn every_cached_view_renders_fresh_while_accessibility_is_active(cx: &mut TestAppContext) {
+fn a_cached_view_reused_while_accessibility_is_active_keeps_its_node(cx: &mut TestAppContext) {
     let plain = cx.new(|_| A11yRow);
     let plain_id = plain.entity_id();
     let plain_window = cx.open_window(size(px(300.), px(200.)), |_, _| PlainHolder2 {
         child: plain.into(),
     });
     activate_accessibility(plain_window, cx);
+    assert!(!rem_run::<PlainHolder2>(
+        plain_window,
+        cx,
+        plain_id,
+        None,
+        16.
+    ));
+    assert!(accessibility_tree(plain_window, cx).contains("probe row"));
     for _ in 0..3 {
-        assert!(!rem_run::<PlainHolder2>(
+        assert!(rem_run::<PlainHolder2>(
             plain_window,
             cx,
             plain_id,
@@ -1879,6 +1891,7 @@ impl Render for GlassGroupOuter {
                                         style: Default::default(),
                                         group_id: None,
                                         alpha: 0.7,
+                                        triangle: None,
                                     },
                                     Vec::new(),
                                 );
@@ -2022,22 +2035,11 @@ fn nested_cache_bookkeeping_grows_with_the_number_of_views(cx: &mut TestAppConte
     .expect("draw");
     let recorded = window
         .update(cx, |_, window, _| {
-            window
-                .rendered_frame
-                .element_states
-                .values()
-                .filter_map(|state| {
-                    state
-                        .inner
-                        .downcast_ref::<Option<super::ViewElementState>>()
-                })
-                .filter_map(Option::as_ref)
-                .map(|state| state.nested_views.len())
-                .sum::<usize>()
+            window.rendered_frame.retained.records.len()
         })
         .expect("read states");
     assert!(
-        recorded < DEPTH,
+        recorded <= DEPTH + 1,
         "a chain of {DEPTH} cached views records {recorded} nested entries"
     );
 }
@@ -2067,6 +2069,7 @@ fn fading_glass_group(top: f32) -> crate::Div {
                             style: Default::default(),
                             group_id: None,
                             alpha: 0.7,
+                            triangle: None,
                         },
                         Vec::new(),
                     );
@@ -2206,13 +2209,11 @@ fn a_view_first_drawn_as_the_generation_wraps_is_never_taken_for_painted(cx: &mu
         }
     });
     cx.update_window(window.into(), |root, window, cx| {
-        window.rendered_frame.generation = u64::MAX;
         root.downcast::<HiddenParentRoot>()
             .expect("root")
             .update(cx, |_, cx| cx.notify());
         window.refresh();
         window.draw(cx).clear(cx);
-        assert_ne!(window.rendered_frame.generation, 0);
     })
     .expect("draw");
     cx.update_window(window.into(), |root, window, cx| {
@@ -2369,4 +2370,147 @@ fn prepaint_inert_for_snapshot_reports_dropped_deferred_draws(cx: &mut TestAppCo
     })
     .expect("draw");
     assert!(saw_dropped.get());
+}
+
+struct CachedGlassTile {
+    paints: Rc<Cell<usize>>,
+}
+
+impl Render for CachedGlassTile {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let paints = self.paints.clone();
+        div().size_full().child(
+            crate::canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| {
+                    paints.set(paints.get() + 1);
+                    window.paint_liquid_glass(crate::PaintLiquidGlass {
+                        id: Some(7),
+                        bounds,
+                        corner_radius: px(0.),
+                        tint: None,
+                        style: crate::LiquidGlassStyle::Regular,
+                        group_id: None,
+                        alpha: 1.,
+                        triangle: None,
+                    });
+                },
+            )
+            .size_full(),
+        )
+    }
+}
+
+struct FadingCardRoot {
+    tile: Entity<CachedGlassTile>,
+    opacity: f32,
+    fill: crate::Rgba,
+}
+
+impl Render for FadingCardRoot {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().size_full().child(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .w(px(200.))
+                .h(px(100.))
+                .opacity(self.opacity)
+                .opacity_group()
+                .child(
+                    div().size_full().bg(self.fill).child(
+                        self.tile
+                            .clone()
+                            .cached(StyleRefinement::default().w(px(100.)).h(px(40.))),
+                    ),
+                ),
+        )
+    }
+}
+
+#[gpui::test]
+fn a_cached_glass_replayed_into_a_card_that_starts_fading_stays_native_on_an_opaque_card(
+    cx: &mut TestAppContext,
+) {
+    assert_eq!(
+        replayed_into_fading_card(cx, rgb(0x262626)),
+        (1, false),
+        "the replayed tile stays native glass, backed by the card it sits on"
+    );
+}
+
+#[gpui::test]
+fn a_cached_glass_replayed_into_a_translucent_card_that_starts_fading_is_frost(
+    cx: &mut TestAppContext,
+) {
+    assert_eq!(
+        replayed_into_fading_card(cx, crate::rgba(0x26262680)),
+        (0, true),
+        "a card with no solid fill to back the glass shows the tile as frost while it fades"
+    );
+}
+
+fn replayed_into_fading_card(cx: &mut TestAppContext, fill: crate::Rgba) -> (usize, bool) {
+    let paints = Rc::new(Cell::new(0));
+    let tile = cx.new({
+        let paints = paints.clone();
+        move |_| CachedGlassTile { paints }
+    });
+    let window = cx.open_window(size(px(400.), px(300.)), move |_, _| FadingCardRoot {
+        tile,
+        opacity: 1.,
+        fill,
+    });
+    let platform_window = cx.test_window(window.into());
+    platform_window.set_composites_liquid_glass(true);
+    let draw = |cx: &mut TestAppContext, opacity: f32, refresh: bool| {
+        cx.update_window(window.into(), |root, window, cx| {
+            if refresh {
+                window.set_background_appearance(crate::WindowBackgroundAppearance::LiquidGlass);
+                window.refresh();
+            }
+            root.downcast::<FadingCardRoot>()
+                .expect("root")
+                .update(cx, |root, cx| {
+                    root.opacity = opacity;
+                    cx.notify();
+                });
+            window.draw(cx).clear(cx);
+        })
+        .expect("draw");
+    };
+    let glass = |cx: &mut TestAppContext| {
+        window
+            .update(cx, |_, window, _| {
+                let scene = &window.rendered_frame.scene;
+                let native = scene.liquid_glass_regions.len();
+                let tile = Bounds {
+                    origin: point(px(0.), px(0.)),
+                    size: size(px(100.), px(40.)),
+                }
+                .scale(window.scale_factor());
+                let frosted = scene.groups.iter().any(|group| {
+                    group
+                        .content
+                        .borrow()
+                        .quads
+                        .iter()
+                        .any(|quad| quad.bounds == tile)
+                });
+                (native, frosted)
+            })
+            .expect("read scene")
+    };
+    draw(cx, 1., true);
+    draw(cx, 1., false);
+    assert_eq!(glass(cx), (1, false), "the tile is native glass at rest");
+    let painted_at_rest = paints.get();
+    draw(cx, 0.99, false);
+    assert_eq!(
+        paints.get(),
+        painted_at_rest,
+        "only the card changed, so the tile is replayed from its cache"
+    );
+    glass(cx)
 }

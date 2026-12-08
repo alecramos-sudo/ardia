@@ -1,9 +1,11 @@
 pub mod bar_actions;
 pub mod consent;
 pub mod dialog;
+pub mod disclosure;
 pub mod file_view;
 pub mod form;
 pub mod input_box;
+pub mod inspector;
 pub mod markdown;
 pub mod model;
 pub mod nodes;

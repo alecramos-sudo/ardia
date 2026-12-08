@@ -1,9 +1,8 @@
 use serde::{Deserialize, Serialize};
 
 pub const CARD_INSET: f32 = 9.0;
-pub const CARD_RADIUS: f32 = 10.0;
 pub const DIA_CARD_INSET: f32 = 6.0;
-pub const DEFAULT_WINDOW_CORNER_RADIUS: f32 = CARD_INSET + CARD_RADIUS;
+pub const DEFAULT_WINDOW_CORNER_RADIUS: f32 = 16.0;
 pub const PAGE_FRAME_MIN: u8 = 0;
 pub const PAGE_FRAME_MAX: u8 = 12;
 pub const PAGE_FRAME_DEFAULT: u8 = 9;
@@ -53,15 +52,18 @@ pub struct FrameRules {
     pub borderless_mode: bool,
     pub zero_in_full_screen: bool,
     pub full_screen: bool,
+    pub menu_bar_shown: bool,
     pub zero_when_tabs_hidden: bool,
     pub tabs_hidden: bool,
 }
 
 pub fn page_frame_inset(page_frame: f32, rules: FrameRules) -> f32 {
-    if rules.borderless_mode
-        || (rules.full_screen && rules.zero_in_full_screen)
-        || (rules.full_screen && rules.tabs_hidden && rules.zero_when_tabs_hidden)
-    {
+    let removed_in_full_screen = if rules.full_screen && rules.zero_in_full_screen {
+        !rules.menu_bar_shown
+    } else {
+        rules.full_screen && rules.tabs_hidden && rules.zero_when_tabs_hidden
+    };
+    if rules.borderless_mode || removed_in_full_screen {
         0.0
     } else {
         page_frame.clamp(f32::from(PAGE_FRAME_MIN), f32::from(PAGE_FRAME_MAX))
@@ -86,26 +88,14 @@ pub struct PageFrame {
 }
 
 impl PageFrame {
-    pub fn concentric(inset: f32, window_radius: f32, drawn_window_radius: f32) -> Self {
+    pub fn concentric(inset: f32, window_radius: f32) -> Self {
         let inset = inset.max(0.0);
-        let settled = (inset / CARD_INSET).min(1.0);
-        let corner = (drawn_window_radius + (window_radius - drawn_window_radius) * settled
-            - inset)
-            .max(2.0);
-        Self::with_corner(inset, if inset <= 0.0 { 0.0 } else { corner }, corner)
+        let corner = (window_radius.max(0.0) - inset).max(0.0);
+        Self::with_corner(inset, concentric_radius(window_radius, inset), corner)
     }
 
     pub fn default_window(inset: f32) -> Self {
-        Self::concentric(
-            inset,
-            DEFAULT_WINDOW_CORNER_RADIUS,
-            DEFAULT_WINDOW_CORNER_RADIUS,
-        )
-    }
-
-    pub fn scaled(inset: f32) -> Self {
-        let radius = scaled_card_radius(inset);
-        Self::with_corner(inset.max(0.0), radius, radius)
+        Self::concentric(inset, DEFAULT_WINDOW_CORNER_RADIUS)
     }
 
     fn with_corner(inset: f32, radius: f32, corner: f32) -> Self {
@@ -142,11 +132,12 @@ impl PageFrame {
     }
 }
 
-pub fn scaled_card_radius(frame: f32) -> f32 {
-    if frame <= 0.0 {
-        return 0.0;
+pub fn concentric_radius(outer_radius: f32, gap: f32) -> f32 {
+    if gap <= 0.0 {
+        0.0
+    } else {
+        (outer_radius.max(0.0) - gap).max(0.0)
     }
-    (CARD_RADIUS * (frame / CARD_INSET).min(1.0) * 2.0).round() / 2.0
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -669,29 +660,49 @@ mod tests {
     }
 
     #[test]
-    fn concentric_radius_matches_the_shell_tests() {
-        assert_eq!(PageFrame::concentric(0.0, 19.0, 19.0).radius, 0.0);
-        assert_eq!(PageFrame::concentric(9.0, 19.0, 19.0).radius, 10.0);
-        assert_eq!(PageFrame::concentric(12.0, 19.0, 19.0).radius, 7.0);
-        assert_eq!(PageFrame::concentric(18.0, 19.0, 19.0).radius, 2.0);
-        assert_eq!(PageFrame::concentric(0.0, 19.0, 19.0).peek.radius, 18.0);
-        assert_eq!(PageFrame::concentric(0.0, 19.0, 16.0).peek.radius, 15.0);
-        assert!((PageFrame::concentric(1.0, 19.0, 16.0).radius - 46.0 / 3.0).abs() < 1e-5);
-        for inset in [9.0, 12.0] {
-            assert_eq!(
-                PageFrame::concentric(inset, 19.0, 16.0).radius,
-                PageFrame::concentric(inset, 19.0, 19.0).radius
-            );
-        }
+    fn remove_keeps_the_frame_while_the_menu_bar_is_shown_in_full_screen_4778() {
+        let remove = FrameRules {
+            zero_in_full_screen: true,
+            zero_when_tabs_hidden: true,
+            full_screen: true,
+            tabs_hidden: true,
+            ..FrameRules::default()
+        };
+        assert_eq!(page_frame_inset(4.0, remove), 0.0);
+        let shown = FrameRules {
+            menu_bar_shown: true,
+            ..remove
+        };
+        assert_eq!(page_frame_inset(4.0, shown), 4.0);
+        let tabs_only = FrameRules {
+            zero_in_full_screen: false,
+            ..shown
+        };
+        assert_eq!(page_frame_inset(4.0, tabs_only), 0.0);
     }
 
     #[test]
-    fn scaled_radius_matches_the_dia_spec_measurements() {
-        let radii: Vec<f32> = [0.0, 5.0, 9.0, 12.0]
-            .iter()
-            .map(|&f| PageFrame::scaled(f).radius)
-            .collect();
-        assert_eq!(radii, vec![0.0, 5.5, 10.0, 10.0]);
+    fn the_page_corner_nests_in_the_window_corner_at_every_frame() {
+        let radius = |inset: f32, window: f32| PageFrame::concentric(inset, window).radius;
+        assert_eq!(radius(0.0, 16.0), 0.0);
+        assert_eq!(radius(1.0, 16.0), 15.0);
+        assert_eq!(radius(4.0, 16.0), 12.0);
+        assert_eq!(radius(9.0, 16.0), 7.0);
+        assert_eq!(radius(12.0, 16.0), 4.0);
+        assert_eq!(radius(9.0, 26.0), 17.0);
+        assert_eq!(radius(9.0, 0.0), 0.0);
+        assert_eq!(radius(20.0, 16.0), 0.0);
+        for frame in PAGE_FRAME_MIN..=PAGE_FRAME_MAX {
+            let inset = f32::from(frame);
+            let page = PageFrame::concentric(inset, 16.0);
+            if frame > 0 {
+                assert_eq!(page.radius + page.inset, 16.0, "frame {frame}");
+            }
+            assert_eq!(page.peek.radius + page.peek.left, 16.0, "frame {frame}");
+        }
+        assert_eq!(PageFrame::default_window(9.0).radius, 7.0);
+        assert_eq!(concentric_radius(16.0, 0.0), 0.0);
+        assert_eq!(concentric_radius(16.0, -3.0), 0.0);
     }
 
     #[test]

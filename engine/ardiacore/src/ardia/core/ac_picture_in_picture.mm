@@ -3,7 +3,6 @@
 #include "ardia/core/ac_picture_in_picture.h"
 
 #import <AppKit/AppKit.h>
-#import <objc/runtime.h>
 
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -43,8 +42,10 @@
 #include "content/public/browser/web_contents.h"
 #include "ui/base/base_window.h"
 #include "ui/gfx/native_ui_types.h"
+#include "ui/views/cocoa/native_widget_mac_ns_window_host.h"
 #include "ardia/core/ac_browser.h"
 #include "ardia/core/ac_host_visibility.h"
+#include "ardia/core/ac_invisible_window.h"
 #include "ardia/core/ac_launch_switches.h"
 #import "ardia/core/ardiacore_internal.h"
 
@@ -151,47 +152,26 @@ void RecordClose(content::WebContents* opener, NSString* kind, bool entered_auto
   }
 }
 
-}
-}
-
-@interface ACInvisibleWindowPin : NSObject
-@end
-
-@implementation ACInvisibleWindowPin
-
-- (void)observeValueForKeyPath:(NSString*)keyPath
-                      ofObject:(id)object
-                        change:(NSDictionary*)change
-                       context:(void*)context {
-  NSWindow* window = object;
-  if (window.alphaValue != 0) {
-    window.alphaValue = 0;
+void HideInProcessWindow(gfx::NativeWindow window) {
+  auto* host = views::NativeWidgetMacNSWindowHost::GetFromNativeWindow(window);
+  if (host && host->GetInProcessNSWindowBridge()) {
+    MakeInvisible(window.GetNativeNSWindow());
   }
 }
 
-@end
-
-namespace ardiacore {
-namespace {
-
-const void* const kInvisiblePinKey = &kInvisiblePinKey;
-
-void MakeInvisible(NSWindow* window) {
-  window.alphaValue = 0;
-  window.ignoresMouseEvents = YES;
-  if (!objc_getAssociatedObject(window, kInvisiblePinKey)) {
-    ACInvisibleWindowPin* pin = [[ACInvisibleWindowPin alloc] init];
-    objc_setAssociatedObject(window, kInvisiblePinKey, pin, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    [window addObserver:pin forKeyPath:@"alphaValue" options:0 context:nullptr];
-  }
-}
-
-NSWindow* VideoPictureInPictureWindow(content::WebContents* opener) {
+NSWindow* VideoPictureInPictureWindow(content::WebContents* opener,
+                                      bool hide_in_process) {
   auto* overlay = static_cast<VideoOverlayWindowViews*>(
       content::PictureInPictureWindowController::GetOrCreateVideoPictureInPictureController(
           opener)
           ->GetWindowForTesting());
-  return overlay ? overlay->GetNativeWindow().GetNativeNSWindow() : nil;
+  if (!overlay) {
+    return nil;
+  }
+  if (hide_in_process) {
+    HideInProcessWindow(overlay->GetNativeWindow());
+  }
+  return overlay->GetNativeWindow().GetNativeNSWindow();
 }
 
 class DocumentPipBrowsers : public BrowserCollectionObserver {
@@ -203,7 +183,7 @@ class DocumentPipBrowsers : public BrowserCollectionObserver {
         WindowHost::ForBrowser(browser) || !browser->GetWindow()) {
       return;
     }
-    MakeInvisible(browser->GetWindow()->GetNativeWindow().GetNativeNSWindow());
+    HideInProcessWindow(browser->GetWindow()->GetNativeWindow());
   }
 
  private:
@@ -224,10 +204,9 @@ class PictureInPictureObserver : public PictureInPictureWindowManager::Observer 
       return;
     }
     NSWindow* video_window =
-        manager->GetChildWebContents() ? nil : VideoPictureInPictureWindow(opener);
-    if (Background() && video_window) {
-      MakeInvisible(video_window);
-    }
+        manager->GetChildWebContents()
+            ? nil
+            : VideoPictureInPictureWindow(opener, Background());
     kind_ = manager->GetChildWebContents() ? @"document" : @"video";
     auto* helper = AutoPictureInPictureTabHelper::FromWebContents(opener);
     entered_auto_ = helper && helper->IsInAutoPictureInPicture();

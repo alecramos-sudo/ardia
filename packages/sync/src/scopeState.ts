@@ -31,6 +31,7 @@ export type ScopeState = {
   pendingSince?: Record<string, number>;
   seq: number;
   outbox: Op[];
+  skippedOversized?: Record<string, HLC>;
   journal?: LogFile[];
   seen: Record<string, number>;
   joined: boolean;
@@ -43,6 +44,15 @@ export type ScopeState = {
   snapshotAt: number;
   pending: number;
 };
+
+export const own = <T>(map: Readonly<Record<string, T>> | undefined, key: string): T | undefined => (map !== undefined && Object.hasOwn(map, key) ? map[key] : undefined);
+
+export const has = (map: object | undefined, key: string) => map !== undefined && Object.hasOwn(map, key);
+
+export function putOwn<T>(map: Record<string, T>, key: string, value: T) {
+  if (key === "__proto__" && !Object.hasOwn(map, key)) Object.defineProperty(map, key, { value, writable: true, enumerable: true, configurable: true });
+  else map[key] = value;
+}
 
 export const emptyScope = (): ScopeState => ({
   records: {},
@@ -115,6 +125,9 @@ export interface Adapter {
 }
 
 export type ScopeOptions = {
+  maxPayloadBytes?: number;
+  checkpointOutgoing?: () => void;
+  countOversized?: (count: number) => void;
   expired?: (key: string, value: unknown, now: number) => boolean;
   tombstoneTTL?: number;
   compactAfterFiles?: number;

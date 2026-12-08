@@ -200,28 +200,36 @@ fn control_restore() -> Scenario<RestoreRun> {
     )
 }
 
+fn assert_every_restore_ordering_holds(scenario: Scenario<RestoreRun>) {
+    let report = explore(&scenario);
+    assert!(
+        report.runs > 20,
+        "{} explored only {} orderings",
+        scenario.name,
+        report.runs
+    );
+    expect_only(&report, &[]);
+}
+
 #[test]
-fn class6_control_restore_orderings() {
-    for scenario in [
-        control_restore(),
-        control_restore_with(
-            || restore_start(ON),
-            "program_control.rs restore answered on",
-        ),
-        control_restore_with(
-            || restore_start(REFUSED),
-            "program_control.rs restore refused",
-        ),
-    ] {
-        let report = explore(&scenario);
-        assert!(
-            report.runs > 20,
-            "{} explored only {} orderings",
-            scenario.name,
-            report.runs
-        );
-        expect_only(&report, &[]);
-    }
+fn class6_control_restore_orderings_when_the_restore_answers_starting() {
+    assert_every_restore_ordering_holds(control_restore());
+}
+
+#[test]
+fn class6_control_restore_orderings_when_the_restore_answers_on() {
+    assert_every_restore_ordering_holds(control_restore_with(
+        || restore_start(ON),
+        "program_control.rs restore answered on",
+    ));
+}
+
+#[test]
+fn class6_control_restore_orderings_when_the_restore_is_refused() {
+    assert_every_restore_ordering_holds(control_restore_with(
+        || restore_start(REFUSED),
+        "program_control.rs restore refused",
+    ));
 }
 
 #[test]

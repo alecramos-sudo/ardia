@@ -8,6 +8,61 @@ use crate::mock::MockUiHost;
 use crate::window::browser_window::BrowserWindowView;
 use crate::{OpenWindowTarget, UiHost, bind_global_keybindings, open_browser_window};
 
+pub fn chord(keys: &str) -> String {
+    chord_on(ardia_state::shortcuts::Platform::current(), keys)
+}
+
+pub fn chord_on(platform: ardia_state::shortcuts::Platform, keys: &str) -> String {
+    if platform.is_mac() {
+        return keys.to_owned();
+    }
+    keys.split(' ')
+        .map(|stroke| {
+            if stroke.contains("cmd-") {
+                stroke.replace("ctrl-", "super-").replace("cmd-", "ctrl-")
+            } else {
+                stroke.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[test]
+fn mac_chords_press_the_keys_their_shortcuts_bind_on_windows_and_linux() {
+    use ardia_state::shortcuts::Platform;
+    assert_eq!(chord_on(Platform::Mac, "cmd-t ctrl-tab"), "cmd-t ctrl-tab");
+    for platform in [Platform::Windows, Platform::Linux] {
+        assert_eq!(chord_on(platform, "cmd-t"), "ctrl-t");
+        assert_eq!(
+            chord_on(platform, "ctrl-cmd-m shift-cmd-["),
+            "super-ctrl-m shift-ctrl-["
+        );
+        assert_eq!(
+            chord_on(platform, "ctrl-backspace escape"),
+            "ctrl-backspace escape"
+        );
+        assert_eq!(chord_on(platform, "cmd--"), "ctrl--");
+    }
+}
+
+pub trait MacGlass {
+    fn composite_mac_glass(&mut self, composites: bool);
+}
+
+impl MacGlass for VisualTestContext {
+    fn composite_mac_glass(&mut self, composites: bool) {
+        self.set_composites_liquid_glass(composites);
+        self.update(|window, _| {
+            window.set_background_appearance(if composites {
+                gpui::WindowBackgroundAppearance::LiquidGlass
+            } else {
+                crate::window::chrome_background()
+            });
+        });
+    }
+}
+
 pub const CLICK_REACH: std::time::Duration = std::time::Duration::from_millis(200);
 
 pub struct Browser {
@@ -36,6 +91,38 @@ impl Browser {
             .open_window(kind, Some("https://example.com/docs/start"))
             .expect("a window");
         prepare(&host);
+        Self::show(cx, host, window)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn reopened(self, cx: &mut TestAppContext) -> Browser {
+        let doc = match self.state().to_session_value() {
+            serde_json::Value::Object(doc) => doc,
+            other => panic!("the saved session is not an object: {other}"),
+        };
+        let (data, dropped) = ardia_state::persistence::session::session_from_doc(
+            doc,
+            ardia_state::persistence::session::LoadOptions::default(),
+        );
+        assert_eq!(dropped, 0, "the saved session dropped rows on reopening");
+        self.handle
+            .update(cx, |_, window, _| window.remove_window())
+            .expect("the window is open");
+        cx.run_until_parked();
+        cx.update(bind_global_keybindings);
+        let restored = BrowserState::from_session(data, ardia_state::store::now_ms());
+        assert!(
+            restored.window(self.window.as_str()).is_some(),
+            "the window comes back"
+        );
+        let host = MockUiHost::new(Arc::new(ardia_state::BrowserStore::in_memory(
+            restored,
+            ardia_state::ids::IdGen::with_launch("reopened"),
+        )));
+        Self::show(cx, host, self.window)
+    }
+
+    fn show(cx: &mut TestAppContext, host: Arc<MockUiHost>, window: WindowId) -> Browser {
         let shared: Arc<dyn UiHost> = host.clone();
         let handle = cx
             .update(|cx| {
@@ -99,7 +186,7 @@ impl Browser {
     }
 
     pub fn keys(&self, cx: &mut TestAppContext, keys: &str) {
-        cx.simulate_keystrokes(self.handle.into(), keys);
+        cx.simulate_keystrokes(self.handle.into(), &chord(keys));
         cx.run_until_parked();
     }
 
@@ -181,13 +268,22 @@ impl Browser {
     }
 
     pub fn click(&self, cx: &mut TestAppContext, selector: &'static str) {
+        self.click_with(cx, selector, gpui::Modifiers::none());
+    }
+
+    pub fn click_with(
+        &self,
+        cx: &mut TestAppContext,
+        selector: &'static str,
+        modifiers: gpui::Modifiers,
+    ) {
         cx.executor().advance_clock(CLICK_REACH);
         self.redraw(cx);
         let bounds = self
             .bounds(cx, selector)
             .unwrap_or_else(|| panic!("{selector} is on screen"));
         let mut visual = VisualTestContext::from_window(self.handle.into(), cx);
-        visual.simulate_click(bounds.center(), gpui::Modifiers::none());
+        visual.simulate_click(bounds.center(), modifiers);
         visual.run_until_parked();
     }
 
@@ -246,4 +342,35 @@ pub fn creep(visual: &mut VisualTestContext, from: gpui::Point<Pixels>, to: gpui
 pub fn release(visual: &mut VisualTestContext, at: gpui::Point<Pixels>) {
     visual.simulate_mouse_up(at, gpui::MouseButton::Left, gpui::Modifiers::none());
     visual.run_until_parked();
+}
+
+struct OtherWindow;
+
+impl gpui::Render for OtherWindow {
+    fn render(
+        &mut self,
+        _: &mut gpui::Window,
+        _: &mut gpui::Context<Self>,
+    ) -> impl gpui::IntoElement {
+        gpui::div()
+    }
+}
+
+pub fn other_window(cx: &mut TestAppContext) -> gpui::AnyWindowHandle {
+    cx.add_window(|_, _| OtherWindow).into()
+}
+
+pub fn activate(cx: &mut TestAppContext, window: gpui::AnyWindowHandle) {
+    cx.update(|cx| {
+        window
+            .update(cx, |_, window, _| window.activate_window())
+            .expect("the window is open")
+    });
+    cx.run_until_parked();
+}
+
+pub fn bring_forward(cx: &mut TestAppContext, window: gpui::AnyWindowHandle) -> bool {
+    let alive = cx.update(|cx| crate::bring_forward_utility(window, true, cx));
+    cx.run_until_parked();
+    alive
 }

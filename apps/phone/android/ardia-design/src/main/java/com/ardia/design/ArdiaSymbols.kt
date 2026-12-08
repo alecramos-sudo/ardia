@@ -361,6 +361,23 @@ object ArdiaSymbols {
         }
     }
     val stopFill by lazy { symbol("stop.fill") { fill { roundRect(5.5f, 5.5f, 13f, 13f, 2.8f) } } }
+    val pauseFill by lazy { symbol("pause.fill") { fill { roundRect(6f, 4.5f, 4.2f, 15f, 1.4f); roundRect(13.8f, 4.5f, 4.2f, 15f, 1.4f) } } }
+    val speakerWave2Fill by lazy {
+        symbol("speaker.wave.2.fill") {
+            fill { svg("M3 9.2h3.6L11.4 5v14l-4.8-4.2H3z") }
+            stroke(1.7f) { svg("M14.6 9.2a4 4 0 0 1 0 5.6"); svg("M17.4 6.4a8 8 0 0 1 0 11.2") }
+        }
+    }
+    val ear by lazy {
+        symbol("ear") {
+            stroke(1.7f) { svg("M7.2 9.4a5.3 5.3 0 0 1 10.6 0c0 3.1-2.4 4.1-3.4 6.1s-1.4 4-3.9 4a2.9 2.9 0 0 1-2.8-2.2"); svg("M10.4 9.8a2.1 2.1 0 0 1 4.2 0c0 1.3-1.3 1.7-1.7 2.8") }
+        }
+    }
+    val earFill by lazy {
+        symbol("ear.fill") {
+            stroke(2.5f) { svg("M7.2 9.4a5.3 5.3 0 0 1 10.6 0c0 3.1-2.4 4.1-3.4 6.1s-1.4 4-3.9 4a2.9 2.9 0 0 1-2.8-2.2"); svg("M10.4 9.8a2.1 2.1 0 0 1 4.2 0c0 1.3-1.3 1.7-1.7 2.8") }
+        }
+    }
     val keyboardFill by lazy {
         symbol("keyboard.fill") {
             fill(evenOdd = true) {
@@ -617,6 +634,10 @@ object ArdiaSymbols {
         "mic" to { mic },
         "mic.fill" to { micFill },
         "stop.fill" to { stopFill },
+        "pause.fill" to { pauseFill },
+        "speaker.wave.2.fill" to { speakerWave2Fill },
+        "ear" to { ear },
+        "ear.fill" to { earFill },
         "keyboard.fill" to { keyboardFill },
         "info" to { info },
         "equal.circle.fill" to { equalCircleFill },

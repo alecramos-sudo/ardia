@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { ALL_COVERS, coversToClose, heldAfterOnboarding, keptLinks, linkAction, opensLaunchTray, replayed, restoredLinks, type LinkState } from "./linkRules.ts";
+import { ALL_COVERS, coversToClose, heldAfterOnboarding, keptLinks, linkAction, opensLaunchTray, replayed, restoredLinks, type IncomingLink, type LinkState } from "./linkRules.ts";
 
 const kinds: Record<string, "open" | "private" | "archived"> = { t1: "open", p1: "private", a1: "archived" };
 const browsing: LinkState = { onboarding: false, syncEnabled: true, canSearchByVoice: false, sharesAsShare: false, tabKind: (id) => kinds[id] ?? null };
@@ -27,6 +27,21 @@ test("a link held through onboarding or kept across a failed start is no longer 
   assert.deepEqual(restoredLinks(keptLinks([held])), [{ kind: "open", url: "https://x.com/jack/status/20", source: "web" }]);
 });
 
+test("every kind of link survives being kept across a failed start", () => {
+  const everyKind: { [Kind in IncomingLink["kind"]]: Extract<IncomingLink, { kind: Kind }> } = {
+    open: { kind: "open", url: "https://example.com/", source: "web" },
+    search: { kind: "search", query: "otters" },
+    voiceSearch: { kind: "voiceSearch" },
+    incognito: { kind: "incognito" },
+    tab: { kind: "tab", id: "t1" },
+    macTabs: { kind: "macTabs" },
+    inbox: { kind: "inbox" },
+    downloadFile: { kind: "downloadFile", id: "d1" },
+  };
+  const links = Object.values(everyKind);
+  assert.deepEqual(restoredLinks(keptLinks(links)), links);
+});
+
 test("search, voice search and incognito open the tray, with the query filled when given", () => {
   assert.deepEqual(linkAction({ kind: "search", query: "otters " }, browsing), { kind: "searchNow", query: "otters" });
   assert.deepEqual(linkAction({ kind: "search", query: null }, browsing), { kind: "tray", query: "", incognito: false });
@@ -48,6 +63,7 @@ test("Mac tabs opens Spaces while syncing and Sync With Mac otherwise; the inbox
   assert.deepEqual(linkAction({ kind: "macTabs" }, browsing), { kind: "spaces" });
   assert.deepEqual(linkAction({ kind: "macTabs" }, { ...browsing, syncEnabled: false }), { kind: "syncSettings" });
   assert.deepEqual(linkAction({ kind: "inbox" }, browsing), { kind: "inbox" });
+  assert.deepEqual(linkAction({ kind: "downloadFile", id: "d1" }, browsing), { kind: "previewFile", id: "d1" });
 });
 
 test("while onboarding is up a link waits, except the inbox, and only the last one runs after it ends", () => {
@@ -79,6 +95,18 @@ test("a link leaves one surface: Spaces, Sync With Mac, a page or a tab close th
     assert.deepEqual(coversToClose(linkAction(link, { ...browsing, syncEnabled: false })), ALL_COVERS, link.kind);
   }
   assert.ok(coversToClose(linkAction({ kind: "macTabs" }, browsing)).includes("tray"));
+});
+
+test("a link never lands behind History, Bookmarks or Downloads: a page, a tab, a search and voice search all close the library", () => {
+  const closing = [
+    linkAction({ kind: "open", url: "https://example.com" }, browsing),
+    linkAction({ kind: "tab", id: "t1" }, browsing),
+    linkAction({ kind: "search", query: null }, browsing),
+    linkAction({ kind: "search", query: "otters" }, browsing),
+    linkAction({ kind: "voiceSearch" }, { ...browsing, canSearchByVoice: true }),
+  ];
+  for (const action of closing) assert.ok(coversToClose(action).includes("library"), action.kind);
+  assert.ok(!coversToClose(linkAction({ kind: "open", url: "https://example.com" }, { ...browsing, onboarding: true })).includes("library"));
 });
 
 test("an empty search link keeps the tray it reopens, voice keeps its screen, and links that do nothing close nothing", () => {

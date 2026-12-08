@@ -146,6 +146,12 @@ impl Tx<'_> {
             .cloned()
             .collect();
         for w in showing {
+            if !w.kind.has_tabs() {
+                if let Some(w) = self.window_mut(&w.id) {
+                    w.profile_id = fallback.clone();
+                }
+                continue;
+            }
             let other = w
                 .tab_ids
                 .iter()
@@ -220,6 +226,8 @@ impl Tx<'_> {
         if engine_left {
             Arc::make_mut(&mut self.s.history).shift_remove(&engine);
             Arc::make_mut(&mut self.s.bookmarks).shift_remove(&engine);
+            let looks = self.s.orphaned_folder_looks(&engine);
+            self.forget_folder_looks(&engine, &looks);
             if self.s.typed_redirects.profiles().any(|(e, _)| e == engine) {
                 Arc::make_mut(&mut self.s.typed_redirects).forget(&engine);
                 self.out.changes.note(Topics::TYPED_REDIRECTS, false);
@@ -318,13 +326,29 @@ impl Tx<'_> {
         from_sync: bool,
         inferring: bool,
     ) {
+        let patch_len = patch.0.len();
+        let known = |value: &serde_json::Value| {
+            value.as_str().is_some_and(|id| {
+                self.s.profiles.contains_key(id) && !ProfileId::new(id).is_incognito()
+            })
+        };
+        let patch = &SettingsPatch(
+            patch
+                .0
+                .iter()
+                .filter(|(key, value)| key != "defaultProfileId" || known(value))
+                .cloned()
+                .collect(),
+        );
+        let unknown_profile = patch.0.len() < patch_len;
         let mut settings = (*self.s.settings).clone();
         let mut meta = (*self.s.settings_meta).clone();
         let applied = settings.apply(&mut meta, patch, from_sync, inferring);
-        if !applied.rejected.is_empty() {
+        let rejected = applied.rejected.len() + usize::from(unknown_profile);
+        if rejected > 0 {
             self.out
                 .counts
-                .push(("settings_writes_rejected", applied.rejected.len() as u64));
+                .push(("settings_writes_rejected", rejected as u64));
         }
         if !from_sync && !inferring {
             let before = &self.s.settings;
@@ -335,30 +359,103 @@ impl Tx<'_> {
                 .filter(|key| !was.chosen_here(key) || before.get(key) != settings.get(key));
             meta.stamp_chosen(newly, self.now as f64);
         }
-        if settings == *self.s.settings && meta == *self.s.settings_meta {
-            return;
+        let clear_tab_layouts =
+            (!from_sync && !inferring && applied.keys.iter().any(|key| key == "tabLayout"))
+                || applied.tab_layout_changed;
+        if settings != *self.s.settings || meta != *self.s.settings_meta {
+            if !from_sync {
+                self.out.counts.extend(setting_choice_counts(
+                    &self.s.settings,
+                    &settings,
+                    inferring,
+                ));
+            }
+            let (was_zoom, page_zoom) = (self.s.settings.page_zoom(), settings.page_zoom());
+            self.s.settings = Arc::new(settings);
+            self.s.settings_meta = Arc::new(meta);
+            self.out.changes.note(Topics::SETTINGS, false);
+            if was_zoom.to_bits() != page_zoom.to_bits() {
+                self.follow_default_page_zoom(was_zoom, page_zoom);
+            }
         }
-        if !from_sync {
-            self.out.counts.extend(setting_choice_counts(
-                &self.s.settings,
-                &settings,
-                inferring,
-            ));
+        self.drop_window_overrides(applied.auto_hide_changed, clear_tab_layouts);
+    }
+
+    fn follow_default_page_zoom(&mut self, was: f64, now: f64) {
+        let following: Vec<TabId> = self
+            .s
+            .tabs
+            .values()
+            .filter(|t| (t.zoom - was).abs() < 1e-3)
+            .map(|t| t.id.clone())
+            .collect();
+        for tab in following {
+            let _ = self.edit_tab(&tab, Topics::TABS, false, |t| t.zoom = now);
         }
-        self.s.settings = Arc::new(settings);
-        self.s.settings_meta = Arc::new(meta);
-        self.out.changes.note(Topics::SETTINGS, false);
-        if applied.auto_hide_changed {
-            let overridden: Vec<WindowId> = self
-                .s
-                .windows
-                .values()
-                .filter(|w| w.auto_hide_tabs.is_some())
-                .map(|w| w.id.clone())
-                .collect();
-            for id in overridden {
-                if let Some(w) = self.window_mut(&id) {
+        let follows = |zoom: f64| (zoom - was).abs() < 1e-3;
+        let parked_follow = self
+            .s
+            .persisted
+            .parked_pins
+            .values()
+            .flat_map(|park| &park.tabs)
+            .any(|parked| follows(parked.snapshot.zoom));
+        if parked_follow {
+            let persisted = Arc::make_mut(&mut self.s.persisted);
+            for parked in persisted
+                .parked_pins
+                .values_mut()
+                .flat_map(|park| &mut park.tabs)
+            {
+                if follows(parked.snapshot.zoom) {
+                    parked.snapshot.zoom = now;
+                }
+            }
+            self.out.changes.note(Topics::PINS, false);
+        }
+        if self.s.closed.snapshots().any(|t| follows(t.zoom)) {
+            for snapshot in self.closed_mut().snapshots_mut() {
+                if follows(snapshot.zoom) {
+                    snapshot.zoom = now;
+                }
+            }
+        }
+    }
+
+    fn drop_window_overrides(&mut self, auto_hide: bool, tab_layout: bool) {
+        let overrides = |hides: &Option<bool>, layout: &Option<TabLayout>| {
+            (auto_hide && hides.is_some()) || (tab_layout && layout.is_some())
+        };
+        let overridden: Vec<WindowId> = self
+            .s
+            .windows
+            .values()
+            .filter(|w| overrides(&w.auto_hide_tabs, &w.tab_layout))
+            .map(|w| w.id.clone())
+            .collect();
+        for id in overridden {
+            if let Some(w) = self.window_mut(&id) {
+                if auto_hide {
                     w.auto_hide_tabs = None;
+                }
+                if tab_layout {
+                    w.tab_layout = None;
+                }
+            }
+        }
+        let saved = self
+            .s
+            .closed
+            .windows
+            .iter()
+            .any(|c| overrides(&c.window.auto_hide_tabs, &c.window.tab_layout));
+        if saved {
+            for entry in &mut self.closed_mut().windows {
+                if auto_hide {
+                    entry.window.auto_hide_tabs = None;
+                }
+                if tab_layout {
+                    entry.window.tab_layout = None;
                 }
             }
         }

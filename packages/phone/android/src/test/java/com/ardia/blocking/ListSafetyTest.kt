@@ -3,6 +3,7 @@ package com.ardia.blocking
 import java.io.File
 import java.util.zip.CRC32
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -28,6 +29,94 @@ class ListSafetyTest {
         "/(.*a){12}/",
         "/.*a.*a.*a.*a.*a.*a.*b/",
     )
+
+    private fun <T> onThread(stackBytes: Long, work: () -> T): T {
+        var result: Result<T>? = null
+        val thread = Thread(null, { result = runCatching(work) }, "sized-stack", stackBytes)
+        thread.start()
+        thread.join(60_000)
+        assertFalse("the thread finished within a minute", thread.isAlive)
+        return result!!.getOrThrow()
+    }
+
+    private val wideRange = "^https?:\\/\\/[a-z]{7,}\\.example\\/[+\\/0-9a-zA-Z]{400,1000}\$"
+    private val nestedOptionals = "(?:".repeat(760) + "a" + ")?".repeat(760)
+
+    @Test
+    fun rulesOverEitherBudgetAreRefusedBeforeRe2jSimplifiesOrCompilesThem() {
+        val overBudget = listOf(
+            "\\p{L}{0,1000}",
+            "\\x{61}{0,1000}",
+            "x{(?:(?:a{1000}){1000}){1000}}",
+            "a(?:b|".repeat(900) + "z" + ")".repeat(900),
+            "[a-z]{0,1000}",
+        )
+        for (rule in overBudget) {
+            val started = System.nanoTime()
+            assertEquals(rule.take(40), ListRegex.Checked.OverBudget, ListRegex.check(rule, false))
+            assertTrue("refusing ${rule.take(40)} took too long", System.nanoTime() - started < 500_000_000L)
+        }
+        assertTrue("a brace RE2J reads as a literal stays cheap", ListRegex.check("a{ 0,1000}", false) is ListRegex.Checked.Ready)
+        assertTrue("a {400,1000} rule like today's lists' still compiles", ListRegex.check(wideRange, false) is ListRegex.Checked.Ready)
+    }
+
+    @Test
+    fun theBlockingWorkerHasTheStackTheDeepestRuleInBudgetNeeds() {
+        val onWorker = runBlocking { withContext(BlockingWorker.dispatcher) { ListRegex.check(nestedOptionals, false) } }
+        assertTrue("a rule at the depth budget compiles on the blocking worker", onWorker is ListRegex.Checked.Ready)
+        assertEquals("on a 128 KB thread the same rule overflows and is caught", ListRegex.Checked.OverBudget, onThread(128L shl 10) { ListRegex.check(nestedOptionals, false) })
+    }
+
+    @Test
+    fun aRuleOverBudgetIsLeftOutCountedOnceAndTheRestStillBlock() {
+        val deep = "x[a-z]{0,1000}y"
+        val engine = engineOf("/$deep/\n||ads.example^")
+        assertTrue(engine.blocks("https://ads.example/x.js", "https://site.test/"))
+        assertFalse("the rule would match this address if it had been built", engine.blocks("https://site.test/xabcy", "https://site.test/"))
+        assertEquals(1, engine.stats.regexRulesOverBudget)
+        assertTrue(Regex(deep).containsMatchIn("https://site.test/xabcy"))
+    }
+
+    @Test
+    fun aCacheWrittenUnderAnotherRegexPolicyIsParsedAgain() {
+        val parsed = FilterParser.parse("/^https?:\\/\\/ad\\.example\\/[a-z]{2,40}\$/", "easylist")
+        val cache = java.nio.file.Files.createTempFile("policy", ".bin").toFile()
+        try {
+            CompiledListFile.write(cache, parsed, 10, 20, regexPolicy = ListRegex.POLICY + 1)
+            assertNull("a cache from an older regex policy isn't reused", CompiledListFile.read(cache, "easylist", 10, 20))
+            CompiledListFile.write(cache, parsed, 10, 20)
+            assertEquals(1, CompiledListFile.read(cache, "easylist", 10, 20)!!.network.size)
+        } finally {
+            cache.delete()
+        }
+    }
+
+    @Test
+    fun theSameRuleOverBudgetIsCountedOnceAcrossLinesListsAndTheCache() {
+        val deep = "/x[a-z]{0,1000}y/"
+        val first = FilterParser.parse("$deep\n$deep\n||ads.example^", "easylist")
+        val second = FilterParser.parse(deep, "easyprivacy")
+        assertEquals("each line is still a skipped line", 2, first.skipped[SkipReason.REGEX_OVER_BUDGET])
+        val cache = java.nio.file.Files.createTempFile("distinct", ".bin").toFile()
+        try {
+            CompiledListFile.write(cache, first, 1, 2)
+            val restored = CompiledListFile.read(cache, "easylist", 1, 2)!!
+            val engine = FilterEngine.build(listOf(EngineSource(restored, BlockingCategory.ADS), EngineSource(second, BlockingCategory.TRACKERS)))
+            assertEquals(1, engine.stats.regexRulesOverBudget)
+        } finally {
+            cache.delete()
+        }
+    }
+
+    @Test
+    fun anInterruptedCallerStillGetsEveryRule() {
+        val rules = (1..50).joinToString("\n") { "/^https?:\\/\\/ad$it\\.example\\/[a-z]{2,40}\$/" }
+        val counts = onThread(1L shl 20) {
+            Thread.currentThread().interrupt()
+            FilterParser.parse(rules, "interrupted").network.size
+        }
+        assertEquals(50, counts)
+    }
 
     private fun millis(block: () -> Unit): Double {
         val start = System.nanoTime()
@@ -73,13 +162,14 @@ class ListSafetyTest {
             "/x(?=a+)y/",
             "/(?<!a)b/",
             "/a{1,99999}/",
-            "/((a{100}){100}){100}/",
             "/(" + "a".repeat(9_000) + ")/",
         )
-        val parsed = FilterParser.parse(unsupported.joinToString("\n"), "unsupported")
+        val overBudget = listOf("/((a{100}){100}){100}/", "/(a{1000}){20}/")
+        val parsed = FilterParser.parse((unsupported + overBudget).joinToString("\n"), "unsupported")
         assertEquals(0, parsed.network.size)
         assertEquals(unsupported.size, parsed.skipped[SkipReason.UNSUPPORTED_REGEX])
-        assertNull(ListRegex.compile("(a{1000}){2}", matchCase = false))
+        assertEquals(overBudget.size, parsed.skipped[SkipReason.REGEX_OVER_BUDGET])
+        assertNotNull("2,003 compiler visits is in budget", ListRegex.compile("(a{1000}){2}", matchCase = false))
         assertNotNull(ListRegex.compile("(\\d){1,3}\\.(\\d){1,3}", matchCase = false))
         assertEquals("(?:a(?:b))[(]\\((?:x)(?:z)", ListRegex.withoutCaptures("(a(b))[(]\\((?:x)(?<name>z)"))
     }
@@ -368,7 +458,7 @@ class ListSafetyTest {
             val good = cache.readBytes()
             val source = File(File(fixture.directory.file, "Lists"), "easylist.txt")
             fun readCache() = CompiledListFile.read(cache, "easylist", source.length(), source.lastModified())
-            assertNotNull(readCache())
+            val goodList = readCache()!!
 
             cache.writeBytes(good.copyOf(good.size / 2))
             assertNull(readCache())
@@ -381,9 +471,11 @@ class ListSafetyTest {
 
             val idLength = "easylist".toByteArray().size
             val forgedCount = good.copyOf()
-            val countOffset = 4 + 4 + 8 + 8 + 4 + idLength + 4 + 4 + 4
+            val countOffset = 4 + 4 + 4 + 8 + 8 + 4 + idLength + 4 + 4 + 4
             val skippedReasons = java.nio.ByteBuffer.wrap(forgedCount, countOffset - 4, 4).int
+            assertEquals("the offset lands on the skip-reason count", goodList.skipped.size, skippedReasons)
             val networkOffset = countOffset + skippedReasons * 8
+            assertEquals("the offset lands on the network count", goodList.network.size, java.nio.ByteBuffer.wrap(forgedCount, networkOffset, 4).int)
             java.nio.ByteBuffer.wrap(forgedCount, networkOffset, 4).putInt(Int.MAX_VALUE)
             cache.writeBytes(resealed(forgedCount))
             assertNull(readCache())

@@ -297,9 +297,9 @@ pub fn prompt_popover(
     width: f32,
     body: AnyElement,
     close: Option<Click>,
-) -> gpui::Stateful<gpui::Div> {
+) -> crate::primitives::controls::PagePanel {
     let p = c.p;
-    glass_panel(id, false, panel::RADIUS, p)
+    glass_panel(id, p.glass, panel::RADIUS, p)
         .w(px(width))
         .relative()
         .text_color(p.text)
@@ -346,6 +346,7 @@ pub fn check_row(
 ) -> AnyElement {
     let p = c.p;
     let id: SharedString = id.into();
+    let label_selector = format!("{id}-label");
     let toggle = on_change.clone();
     let label: SharedString = label.into();
     div()
@@ -368,7 +369,10 @@ pub fn check_row(
         )
         .child(
             div()
+                .debug_selector(move || label_selector)
                 .flex_1()
+                .min_w_0()
+                .whitespace_normal()
                 .text_size(px(type_size::small()))
                 .line_height(px(line_height::body()))
                 .text_color(p.text)

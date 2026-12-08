@@ -56,6 +56,15 @@ thread_local! {
     static GRABS: RefCell<HashMap<String, Grab>> = RefCell::new(HashMap::new());
 }
 
+pub fn cancel(window: &str, gpui_window: &mut gpui::Window, cx: &mut gpui::App) -> bool {
+    if cx.active_drag_value::<SidebarResizeDrag>().is_none() {
+        return false;
+    }
+    cx.stop_active_drag(gpui_window);
+    GRABS.with(|grabs| grabs.borrow_mut().remove(window));
+    true
+}
+
 pub(crate) fn forget_window(window: &str) {
     GRABS.with(|grabs| crate::window::forget::drop_window_keys(&mut grabs.borrow_mut(), window));
 }
@@ -131,7 +140,7 @@ pub fn resize_handle(emit: &Emit, spec: HandleSpec) -> AnyElement {
                 let x = crate::scale::points(event.event.position.x);
                 let grab = GRABS.with(|g| g.borrow().get(&move_key).copied().unwrap_or_default());
                 let width = if trailing {
-                    crate::scale::points(window.viewport_size().width) - x - grab.from_edge
+                    sidebar_x + sidebar_width - x - grab.from_edge
                 } else {
                     x - sidebar_x - grab.from_edge
                 };

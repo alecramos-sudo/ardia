@@ -355,42 +355,71 @@ pub fn applied_tree(
         }
     }
     let mut replaced_folders: Vec<String> = Vec::new();
+    let mut key_changed_folders = Vec::new();
+    let content_changed = |old: &BookmarkNode, new: &BookmarkValue| {
+        old.title() != new.t
+            || matches!(old, BookmarkNode::Url { url, .. } if Some(url.as_str()) != new.u.as_deref())
+    };
+    let mut pending_keys = tree.pending_engine_keys().clone();
     for (id, v) in &values {
         let new_sync_key = (!is_bookmark_uuid(&keys[id])).then(|| keys[id].as_str());
         let new_is_folder = v.k != "u";
-        let same_identity = match tree.get(id.as_str()) {
-            Some(old) => {
-                matches!(old, BookmarkNode::Folder { .. }) == new_is_folder
-                    && sync_key(old).map(String::as_str) == new_sync_key
+        if let Some(old) = tree
+            .get(id.as_str())
+            .filter(|old| matches!(old, BookmarkNode::Folder { .. }) == new_is_folder)
+        {
+            if sync_key(old)
+                .map(String::as_str)
+                .filter(|key| !key.is_empty())
+                != new_sync_key
+            {
+                pending_keys.insert(BookmarkId::new(id.as_str()));
+                if content_changed(old, v) {
+                    pending_engine.insert(BookmarkId::new(id.as_str()));
+                    if new_is_folder {
+                        replaced_folders.push(id.clone());
+                    }
+                } else if new_is_folder {
+                    key_changed_folders.push(id.clone());
+                }
             }
-            None => false,
-        };
-        if !same_identity {
-            pending_engine.insert(BookmarkId::new(id.as_str()));
+        } else {
+            let bookmark_id = BookmarkId::new(id.as_str());
+            if new_sync_key.is_some_and(|key| !key.is_empty()) {
+                pending_keys.insert(bookmark_id.clone());
+            } else {
+                pending_keys.remove(&bookmark_id);
+            }
+            pending_engine.insert(bookmark_id);
             if new_is_folder {
                 replaced_folders.push(id.clone());
             }
         }
     }
-    let mut visited_replaced: HashSet<String> = replaced_folders.iter().cloned().collect();
-    while let Some(folder_id) = replaced_folders.pop() {
-        if let Some(kids) = children.get(&folder_id) {
-            for kid in kids {
-                pending_engine.insert(BookmarkId::new(kid.as_str()));
-                if visited_replaced.insert(kid.clone())
-                    && values.get(kid).is_some_and(|v| v.k != "u")
-                {
-                    replaced_folders.push(kid.clone());
+    for (mut folders, all_children) in [(replaced_folders, true), (key_changed_folders, false)] {
+        let mut visited: HashSet<String> = folders.iter().cloned().collect();
+        while let Some(folder_id) = folders.pop() {
+            if let Some(kids) = children.get(&folder_id) {
+                for kid in kids {
+                    if all_children
+                        || tree
+                            .get(kid)
+                            .zip(values.get(kid))
+                            .is_some_and(|(old, new)| content_changed(old, new))
+                    {
+                        pending_engine.insert(BookmarkId::new(kid.as_str()));
+                    }
+                    if values.get(kid).is_some_and(|v| v.k != "u") && visited.insert(kid.clone()) {
+                        folders.push(kid.clone());
+                    }
                 }
             }
         }
     }
-    Some(BookmarkTree::from_nodes_with_pending(
-        &tree.engine_profile,
-        nodes,
-        pending_engine,
-        now,
-    ))
+    Some(
+        BookmarkTree::from_nodes_with_pending(&tree.engine_profile, nodes, pending_engine, now)
+            .with_pending_engine_keys(pending_keys),
+    )
 }
 
 pub struct BookmarksAdapter {
@@ -711,6 +740,7 @@ mod tests {
         .collect();
         let next = applied_tree(&t, &visible, 0).unwrap();
         assert_eq!(next.children(next.bar().as_str()).len(), 2);
+        assert!(!next.pending_engine_keys().contains(hashed.as_str()));
         assert!(matches!(
             next.get(&hashed),
             Some(BookmarkNode::Url { title, sync_key: None, .. }) if title == "Native UUID"
@@ -721,6 +751,7 @@ mod tests {
             .expect("legacy node preserved");
         assert!(is_bookmark_uuid(salted.id().as_str()));
         assert_ne!(salted.id().as_str(), hashed);
+        assert!(next.pending_engine_keys().contains(salted.id()));
         assert!(matches!(
             salted,
             BookmarkNode::Url { sync_key: Some(k), .. } if k == legacy
@@ -945,6 +976,13 @@ mod tests {
         .collect();
         let replaced_tree = applied_tree(&initial, &native_takeover, 6).unwrap();
         assert!(replaced_tree.is_pending_engine(&uuid));
+        let key_only: IndexMap<String, Value> = [(
+            format!("bm:{uuid}"),
+            json!({ "k": "u", "p": "bar", "t": "Old Legacy", "u": "https://old-legacy.example/", "a": 2, "pos": "V" }),
+        )].into_iter().collect();
+        let replaced_key = applied_tree(&initial, &key_only, 7).unwrap();
+        assert!(!replaced_key.is_pending_engine(&uuid));
+        assert!(replaced_key.pending_engine_keys().contains(uuid.as_str()));
     }
 
     #[test]

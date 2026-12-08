@@ -1,6 +1,6 @@
 import { Easing, Platform } from "react-native";
 import { CARD_MOVE_RESPONSE, GLASS_FADE_MS, SETTLE_RESPONSE } from "../../lib/sharedMotion";
-import { TRAY_LIFT } from "../../lib/trayMotion";
+import { TRAY_ARRIVAL, TRAY_LIFT } from "../../lib/trayMotion";
 import { Easing as WorkletEasing, withSpring, withTiming, type AnimationCallback, type WithTimingConfig } from "react-native-reanimated";
 
 const onIPhone = Platform.OS === "ios";
@@ -33,6 +33,13 @@ export function moveTo(target: number, motion: Motion, done?: AnimationCallback)
 
 const rise = WorkletEasing.bezier(0.2, 0, 0, 1);
 
+const pressEase = WorkletEasing.bezier(0.23, 1, 0.32, 1);
+
+export const pressMotion = {
+  down: { duration: 90, easing: pressEase },
+  up: { duration: 140, easing: pressEase },
+} as const;
+
 export const glassFadeMs = GLASS_FADE_MS;
 
 const settleSpring = spring(SETTLE_RESPONSE, 1);
@@ -46,6 +53,7 @@ const trayRise: Motion = { timing: { duration: 360, easing: rise } };
 export const tabsMotion = {
   openScale: cardOpening,
   openPosition: cardOpening,
+  deckEnter: spring(0.32, 0.88),
   expand: cardMove,
   release: settleSpring,
   settle: settleSpring,
@@ -92,8 +100,8 @@ export const trayMotion = {
   dimEasing: WorkletEasing.bezier(0, 0, 0.58, 1),
   reduced: 200,
   resultsIn: 100,
-  modeToggle: spring(0.2, 1),
   rise: trayRise,
+  arrive: spring(TRAY_ARRIVAL.response, TRAY_ARRIVAL.dampingFraction),
 } as const;
 
 export const barReturnMotion = { leaveMs: 100, fadeMs: glassFadeMs, shift: 12 } as const;
@@ -115,6 +123,15 @@ export const toastMotion = { snappy: spring(0.3, 1) } as const;
 export const snapSpring = { stiffness: 1500, damping: 2 * Math.sqrt(1500), mass: 1 } as const;
 
 export const settingsMotion = { swatchPick: { duration: 150, easing: WorkletEasing.out(WorkletEasing.cubic) }, titleFade: snapSpring } as const;
+
+export const incognitoEyeMotion = {
+  closeMs: 260,
+  openMs: 280,
+  dropMs: 75,
+  dropped: 0.62,
+  lidDropBezier: [0.24, 0.15, 0.35, 1] as const,
+  lidSettleBezier: [0.25, 0, 0.32, 1] as const,
+} as const;
 
 export const departBezier = [0.2, 0, 0, 1] as const;
 

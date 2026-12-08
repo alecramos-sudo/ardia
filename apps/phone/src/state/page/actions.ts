@@ -2,6 +2,7 @@ import { blocking } from "../../platform/blocking";
 import { returnToMediaTab, startMediaSettings, takeMediaEvent, webVideoCount } from "../media/store";
 import { downloads, type DownloadEvent } from "../../platform/downloads";
 import { pages, type PageEngineEvent, type PageRequestAnswer } from "../../platform/pages";
+import { whileAwayForPage } from "../privacy/pageTrips";
 
 export type { ReadableContent } from "../../platform/pages";
 import { cleanLinkTitle, cleanUrl } from "@ardia/core/src/cleanUrl.ts";
@@ -44,6 +45,7 @@ import { syncOffered } from "../../platform/system";
 
 const TITLE_FEEDBACK_MS = 1000;
 const NO_APP_FOR_LINK = "No App Can Open This Link";
+const HOME_SCREEN_REFUSED = "Your Home screen can’t add this page";
 
 const quietly = (call: () => Promise<unknown>) => void settled(call, undefined);
 
@@ -219,7 +221,7 @@ export function pageMenuHidden(token: number | null = null) {
 
 export const pageMenuHostGone = (token: number | null) => pageMenuHidden(token ?? opening?.id ?? null);
 
-function afterPageMenu(run: () => void, { sameDocument = true }: { sameDocument?: boolean } = {}) {
+export function afterPageMenu(run: () => void, { sameDocument = true }: { sameDocument?: boolean } = {}) {
   const document = currentDocument();
   if (!pageUi().menuOpen || !document) {
     afterMenu = null;
@@ -302,6 +304,7 @@ async function shareFrom(tab: BrowserTab) {
   }
   const activity = await sharePageWithPrint(tab.id, cleanUrl(tab.url), cleanLinkTitle(tab.title, tab.url));
   if (activity === PRINT_ACTIVITY && !tab.isPrivate) countUsage("pages_printed");
+  if (activity === HOME_SCREEN_ACTIVITY && !tab.isPrivate) countUsage("pages_added_to_home_screen");
 }
 
 export function canPrintPages(): boolean {
@@ -321,6 +324,26 @@ export function printCurrentPage() {
       if ((await pages.print(tab.id)) && !tab.isPrivate) countUsage("pages_printed");
     }),
   );
+}
+
+export function canAddPagesToHomeScreen(): boolean {
+  try {
+    return pages.canAddToHomeScreen();
+  } catch {
+    return false;
+  }
+}
+
+export function addCurrentToHomeScreen() {
+  const tab = selectedTab();
+  const url = tab ? tabUrl(tab) : null;
+  if (!tab || tab.isPrivate || !url || !isSyncableUrl(url)) return;
+  closePageMenu();
+  quietly(async () => {
+    const asked = await pages.addToHomeScreen(tab.id, cleanUrl(url)).catch(() => false);
+    if (asked) countUsage("pages_added_to_home_screen");
+    else showToast(HOME_SCREEN_REFUSED, "warning");
+  });
 }
 
 export function canSummarizePages(): boolean {
@@ -474,6 +497,7 @@ export function showTitleFeedback(text: string) {
 }
 
 const PRINT_ACTIVITY = "com.apple.UIKit.activity.Print";
+const HOME_SCREEN_ACTIVITY = "com.apple.UIKit.activity.AddToHomeScreen";
 
 export function shareOffersPrint(): boolean {
   try {
@@ -677,7 +701,7 @@ export function setBlockersOn(on: boolean) {
 
 export function answerRequest(pageId: string, request: Request, answer: PageRequestAnswer) {
   storeRequest(pageId, null);
-  quietly(() => pages.answerRequest(pageId, request.id, answer));
+  quietly(() => whileAwayForPage(request, answer, () => pages.answerRequest(pageId, request.id, answer)));
 }
 
 export const dismissPress = () => usePageUi.setState({ press: null });
@@ -728,7 +752,7 @@ function downloadEvent(event: DownloadEvent) {
     return;
   }
   if (event.name === "downloads.retryRequested") {
-    downloadRetryRequested(event.id);
+    void downloadRetryRequested(event.id);
     return;
   }
   if (event.failure === "privateSessionEnded") {

@@ -37,6 +37,10 @@ class FilePath {
  private:
   std::string path_;
 };
+inline bool PathExists(const FilePath& path) {
+  std::error_code error;
+  return std::filesystem::exists(path.value(), error);
+}
 inline bool ReadFileToStringWithMaxSize(const FilePath& path, std::string* contents, size_t limit) {
   FILE* file = std::fopen(path.value().c_str(), "rb");
   if (!file) return false;
@@ -49,6 +53,12 @@ inline bool ReadFileToStringWithMaxSize(const FilePath& path, std::string* conte
     contents->resize(limit);
     return false;
   }
+  return true;
+}
+inline std::string proc_cmdline;
+inline bool ReadFileToString(const FilePath& path, std::string* contents) {
+  if (path.value() != "/proc/self/cmdline" || proc_cmdline.empty()) return false;
+  *contents = proc_cmdline;
   return true;
 }
 enum BasePathKey { DIR_EXE };
@@ -74,8 +84,8 @@ inline FilePath MakeAbsoluteFilePath(const FilePath& path) {
   auto resolved = std::filesystem::canonical(path.value(), error);
   return error ? FilePath() : FilePath(resolved.string());
 }
-enum WhitespaceHandling { TRIM_WHITESPACE };
-enum SplitResult { SPLIT_WANT_NONEMPTY };
+enum WhitespaceHandling { KEEP_WHITESPACE, TRIM_WHITESPACE };
+enum SplitResult { SPLIT_WANT_ALL, SPLIT_WANT_NONEMPTY };
 enum TrimPositions { TRIM_ALL };
 inline std::string_view TrimWhitespaceASCII(std::string_view text, TrimPositions) {
   const auto first = text.find_first_not_of(" \t\r\n");
@@ -87,12 +97,14 @@ inline bool IsStringASCII(std::string_view text) {
   return true;
 }
 inline std::vector<std::string> SplitString(std::string_view text, std::string_view separator,
-                                          WhitespaceHandling, SplitResult) {
+                                          WhitespaceHandling whitespace, SplitResult split) {
   std::vector<std::string> parts;
-  while (!text.empty()) {
-    const auto comma = text.find(separator);
-    const auto part = TrimWhitespaceASCII(text.substr(0, comma), TRIM_ALL);
-    if (!part.empty()) parts.emplace_back(part);
+  if (text.empty()) return parts;
+  for (;;) {
+    const auto comma = text.find_first_of(separator);
+    auto part = text.substr(0, comma);
+    if (whitespace == TRIM_WHITESPACE) part = TrimWhitespaceASCII(part, TRIM_ALL);
+    if (split == SPLIT_WANT_ALL || !part.empty()) parts.emplace_back(part);
     if (comma == std::string_view::npos) break;
     text.remove_prefix(comma + separator.size());
   }
@@ -110,9 +122,19 @@ class CommandLine {
   FilePath GetSwitchValuePath(std::string_view name) const { return FilePath(GetSwitchValueASCII(name)); }
   void AppendSwitch(std::string_view name) { AppendSwitchNative(name, ""); }
   void AppendSwitchASCII(std::string_view name, const std::string& value) { AppendSwitchNative(name, value); }
-  void AppendSwitchNative(std::string_view name, const std::string& value) { switches_[std::string(name)] = value; }
+  void AppendSwitchNative(std::string_view name, const std::string& value) {
+    switches_[std::string(name)] = value;
+    std::string argument = "--" + std::string(name);
+    if (!value.empty()) argument += "=" + value;
+    argv_.insert(argv_.begin() + begin_args_, std::move(argument));
+    ++begin_args_;
+  }
+  void AppendArgNative(const std::string& argument) { argv_.push_back(argument); }
+  const std::vector<std::string>& argv() const { return argv_; }
  private:
   std::map<std::string, std::string, std::less<>> switches_;
+  std::vector<std::string> argv_ = {"ardia"};
+  size_t begin_args_ = 1;
 };
 class Environment {
  public:
@@ -148,29 +170,73 @@ inline Value::Value(DictValue&& value) : dict(std::make_shared<DictValue>(std::m
 }
 namespace switches {
 inline constexpr char kUserDataDir[] = "user-data-dir";
+inline constexpr char kNoStartupWindow[] = "no-startup-window";
+inline constexpr char kNoFirstRun[] = "no-first-run";
+inline constexpr char kNoDefaultBrowserCheck[] = "no-default-browser-check";
+inline constexpr char kHideCrashRestoreBubble[] = "hide-crash-restore-bubble";
 inline constexpr char kProcessType[] = "type";
 inline constexpr char kGpuProcess[] = "gpu-process";
 }
 '''
 
 HARNESS = r'''
+#include <algorithm>
 #include <cassert>
 #include "ardia/core/ac_launch_switches.h"
+#include "ardia/linux/ac_linux_hand_off_launch.h"
 #include "ardia/linux/ac_linux_launch_config.h"
 #include "base/command_line.h"
+namespace ardiacore {
+int hand_off_launches = 0;
+std::string hand_off_data_dir;
+std::vector<std::string> hand_off_argv;
+void SetLinuxHandOffLaunch(std::string data_dir, std::vector<std::string> launch_argv) {
+  ++hand_off_launches;
+  hand_off_data_dir = std::move(data_dir);
+  hand_off_argv = std::move(launch_argv);
+}
+}
 int main(int argc, char** argv) {
   assert(argc >= 4);
   const std::string scenario = argv[1];
   const std::string_view example_experiment = "example";
   auto* command = base::CommandLine::ForCurrentProcess();
+  const bool raw_mode = scenario == "app-library-data-dir" || scenario.starts_with("launch-args");
+  if (raw_mode) {
+    if (scenario == "launch-args-emulated") base::proc_cmdline.append("/media/rosetta/rosetta", 23);
+    if (scenario == "launch-args-foreign") base::proc_cmdline.append("other", 6);
+    else base::proc_cmdline.append("ardia", 6);
+    for (int i = 4; i < argc; ++i) {
+      base::proc_cmdline.append(argv[i]);
+      base::proc_cmdline.push_back('\0');
+    }
+  }
+  ardiacore::CaptureLinuxLaunchArgs();
+  bool parse_switches = true;
   for (int i = 4; i < argc; ++i) {
     const std::string argument = argv[i];
+    if (raw_mode) {
+      parse_switches &= argument != "--";
+      if (parse_switches && argument.starts_with("--") && argument.size() > 2) {
+        const std::string body = argument.substr(2);
+        const auto equals = body.find('=');
+        if (equals == std::string::npos) command->AppendSwitch(body);
+        else command->AppendSwitchNative(body.substr(0, equals), body.substr(equals + 1));
+      } else {
+        command->AppendArgNative(argument);
+      }
+      continue;
+    }
     const auto equals = argument.find('=');
     if (equals == std::string::npos) command->AppendSwitch(argument);
     else command->AppendSwitchNative(argument.substr(0, equals), argument.substr(equals + 1));
   }
   ardiacore::InitializeLinuxLaunchConfig();
   ardiacore::InitializeLinuxLaunchConfig();
+  assert(ardiacore::hand_off_launches == (ardiacore::LinuxAppLibraryMode() ? 1 : 0));
+  assert(std::ranges::none_of(ardiacore::hand_off_argv, [](const std::string& arg) {
+    return arg == "--no-startup-window" || arg == "--background" || arg.starts_with("--user-data-dir");
+  }));
   ardiacore::DecideTestGateAtStartup();
   assert(ardiacore::SignedForDistribution());
   assert(!ardiacore::TestInstance());
@@ -273,6 +339,8 @@ int main(int argc, char** argv) {
     assert(joined(desktop.application_directories) == (applications ? applications : ""));
     const char* search = std::getenv("FIXTURE_SEARCH_PATH");
     assert(joined(desktop.search_path) == (search ? search : ""));
+    const char* current = std::getenv("FIXTURE_CURRENT_DESKTOP");
+    assert(desktop.current_desktop == (current ? current : ""));
   } else if (scenario == "versions") {
     assert(ardiacore::WellFormedLinuxVersion("0.2.44\n") == std::string("0.2.44"));
     assert(ardiacore::WellFormedLinuxVersion(" 0.2.44-nightly.3 \n\n") == std::string("0.2.44-nightly.3"));
@@ -286,6 +354,26 @@ int main(int argc, char** argv) {
   } else if (scenario == "null-directory") {
     assert(config.At("dataDirectory").none);
     assert(!config.At("isolated").boolean);
+  } else if (scenario == "app-library-data-dir") {
+    assert(ardiacore::LinuxAppLibraryMode());
+    const char* expected = std::getenv("FIXTURE_EXPECTED_DATA_DIR");
+    assert(expected != nullptr);
+    assert(command->GetSwitchValueNative("ardia-data-dir") == std::string(expected));
+    assert(command->GetSwitchValueNative("user-data-dir") == std::string(expected) + "/Chromium");
+    assert(ardiacore::hand_off_data_dir == std::string(expected));
+    assert(!ardiacore::hand_off_argv.empty());
+    assert(ardiacore::hand_off_argv.front() == "ardia");
+    if (const char* passed = std::getenv("FIXTURE_LAUNCH_ARG")) {
+      assert(std::ranges::find(ardiacore::hand_off_argv, std::string(passed)) != ardiacore::hand_off_argv.end());
+    }
+  } else if (scenario.starts_with("launch-args")) {
+    std::string joined;
+    for (const std::string& argument : ardiacore::LinuxLaunchArgs()) joined += argument + "|";
+    const char* expected = std::getenv("FIXTURE_LAUNCH_ARGS");
+    assert(expected != nullptr);
+    assert(joined == expected);
+  } else if (scenario == "app-library-inactive") {
+    assert(!ardiacore::LinuxAppLibraryMode());
   } else {
     assert(false);
   }
@@ -418,22 +506,104 @@ class LaunchSwitchTests(unittest.TestCase):
     def test_desktop_folders_follow_the_xdg_variables_then_home(self):
         self.run_case('desktop', environment={
             'HOME': '/home/someone/', 'XDG_CONFIG_HOME': '/cfg//', 'XDG_DATA_HOME': '/data', 'XDG_DATA_DIRS': '/opt/share/:relative::/usr/share',
-            'PATH': '/usr/local/bin:bin::/usr/bin/:/',
-            'FIXTURE_AUTOSTART': '/cfg/autostart', 'FIXTURE_APPLICATIONS': '/data/applications|/opt/share/applications|/usr/share/applications|',
+            'PATH': '/usr/local/bin:bin::/usr/bin/:/', 'XDG_CURRENT_DESKTOP': 'ubuntu:GNOME',
+            'FIXTURE_CURRENT_DESKTOP': 'ubuntu:GNOME', 'FIXTURE_AUTOSTART': '/cfg/autostart', 'FIXTURE_APPLICATIONS': '/data/applications|/opt/share/applications|/usr/share/applications|',
             'FIXTURE_SEARCH_PATH': '/usr/local/bin|/usr/bin|/|'})
         self.run_case('desktop', environment={
-            'HOME': '/home/someone', 'XDG_CONFIG_HOME': 'relative', 'XDG_DATA_HOME': '', 'XDG_DATA_DIRS': '', 'PATH': '',
+            'HOME': '/home/someone', 'XDG_CONFIG_HOME': 'relative', 'XDG_DATA_HOME': '', 'XDG_DATA_DIRS': '', 'PATH': '', 'XDG_CURRENT_DESKTOP': '',
             'FIXTURE_AUTOSTART': '/home/someone/.config/autostart',
             'FIXTURE_APPLICATIONS': '/home/someone/.local/share/applications|/usr/local/share/applications|/usr/share/applications|'})
         self.run_case('desktop', environment={
-            'HOME': '', 'XDG_CONFIG_HOME': '', 'XDG_DATA_HOME': '', 'XDG_DATA_DIRS': '/', 'PATH': '/bin',
+            'HOME': '', 'XDG_CONFIG_HOME': '', 'XDG_DATA_HOME': '', 'XDG_DATA_DIRS': '/', 'PATH': '/bin', 'XDG_CURRENT_DESKTOP': '',
             'FIXTURE_APPLICATIONS': '/applications|', 'FIXTURE_SEARCH_PATH': '/bin|'})
 
     def test_children_read_no_package_or_cli_environment(self):
-        self.run_case('desktop', 'type=renderer', environment={'HOME': '/home/someone', 'XDG_DATA_DIRS': '/usr/share', 'PATH': '/usr/bin'})
+        self.run_case('desktop', 'type=renderer', environment={'HOME': '/home/someone', 'XDG_DATA_DIRS': '/usr/share', 'PATH': '/usr/bin', 'XDG_CURRENT_DESKTOP': 'Hyprland'})
         package = self.package_root('child-package', '1.0.0\n')
         self.run_case('package', 'type=renderer', environment={'FIXTURE_EXE_DIR': str(package)})
         self.run_case('cli', 'type=renderer', environment={'HOME': '/home/someone', 'ARDIA_CLI_HOME': '/tmp/cli-home'})
 
     def test_missing_document_root_is_null(self):
         self.run_case('null-directory', directory='')
+
+    def test_app_library_mode_supports_equals_and_space_separated_data_dir(self):
+        bundle = self.root / 'app-library-bundle'
+        bundle.mkdir(exist_ok=True)
+        (bundle / 'libardia_app.so').write_text('stub')
+        self.run_case(
+            'app-library-data-dir',
+            '--data-dir=/tmp/ardia-eq',
+            environment={
+                'FIXTURE_EXE_DIR': str(bundle),
+                'ARDIA_DATA_DIR': '/tmp/ardia-env',
+                'FIXTURE_EXPECTED_DATA_DIR': '/tmp/ardia-eq',
+            },
+        )
+        self.run_case(
+            'app-library-data-dir',
+            '--data-dir',
+            '/custom/path',
+            '--lang=en',
+            environment={
+                'FIXTURE_EXE_DIR': str(bundle),
+                'ARDIA_BACKGROUND': '1',
+                'ARDIA_DATA_DIR': '/tmp/ardia-env',
+                'FIXTURE_EXPECTED_DATA_DIR': '/custom/path',
+                'FIXTURE_LAUNCH_ARG': '/custom/path',
+            },
+        )
+        self.run_case(
+            'app-library-data-dir',
+            '--',
+            '--data-dir',
+            '/tmp/ardia-ignored',
+            environment={
+                'FIXTURE_EXE_DIR': str(bundle),
+                'ARDIA_DATA_DIR': '/tmp/ardia-env',
+                'FIXTURE_EXPECTED_DATA_DIR': '/tmp/ardia-env',
+            },
+        )
+        self.run_case(
+            'app-library-data-dir',
+            environment={
+                'FIXTURE_EXE_DIR': str(bundle),
+                'XDG_DATA_HOME': 'cache',
+                'HOME': '/home/lee',
+                'FIXTURE_EXPECTED_DATA_DIR': 'cache/ardia-gpui',
+            },
+        )
+
+    def test_the_app_reads_the_launch_arguments_as_typed_before_chromium_retitles_the_process(self):
+        typed = ('--ozone-platform=x11', '--user-data-dir=/home/lee/.config/ardia', '--enable-logging', 'https://example.com/a b')
+        expected = 'ardia|' + ''.join(argument + '|' for argument in typed)
+        self.run_case('launch-args', *typed, environment={'FIXTURE_LAUNCH_ARGS': expected})
+        self.run_case('launch-args-emulated', *typed, environment={'FIXTURE_LAUNCH_ARGS': expected})
+        self.run_case('launch-args', environment={'FIXTURE_LAUNCH_ARGS': 'ardia|'})
+        self.run_case('launch-args-foreign', *typed, environment={'FIXTURE_LAUNCH_ARGS': ''})
+
+    def test_app_library_mode_requires_a_regular_file_or_symlink_to_one(self):
+        dir_bundle = self.root / 'app-library-dir-entry'
+        dir_bundle.mkdir(exist_ok=True)
+        (dir_bundle / 'libardia_app.so').mkdir(exist_ok=True)
+        self.run_case('app-library-inactive', environment={'FIXTURE_EXE_DIR': str(dir_bundle)})
+
+        symlink_dir_bundle = self.root / 'app-library-symlink-dir'
+        symlink_dir_bundle.mkdir(exist_ok=True)
+        target_dir = self.root / 'app-library-target-dir'
+        target_dir.mkdir(exist_ok=True)
+        (symlink_dir_bundle / 'libardia_app.so').symlink_to(target_dir, target_is_directory=True)
+        self.run_case('app-library-inactive', environment={'FIXTURE_EXE_DIR': str(symlink_dir_bundle)})
+
+        symlink_file_bundle = self.root / 'app-library-symlink-file'
+        symlink_file_bundle.mkdir(exist_ok=True)
+        target_file = self.root / 'app-library-real.so'
+        target_file.write_text('stub')
+        (symlink_file_bundle / 'libardia_app.so').symlink_to(target_file)
+        self.run_case(
+            'app-library-data-dir',
+            environment={
+                'FIXTURE_EXE_DIR': str(symlink_file_bundle),
+                'ARDIA_DATA_DIR': '/tmp/ardia-symlink',
+                'FIXTURE_EXPECTED_DATA_DIR': '/tmp/ardia-symlink',
+            },
+        )

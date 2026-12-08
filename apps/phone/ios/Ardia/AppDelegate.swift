@@ -22,6 +22,7 @@ class AppDelegate: ExpoAppDelegate, ExpoReactNativeFactoryProvider {
     reactNativeDelegate = delegate
     reactNativeFactory = factory
     PhoneSyncHost.shared.launch()
+    DownloadNotifications.shared.adopt()
     sceneAdoption = NotificationCenter.default.addObserver(forName: UIScene.willConnectNotification, object: nil, queue: nil) { note in
       guard let scene = note.object as? UIScene else { return }
       MainActor.assumeIsolated { SceneDelegate.adopt(scene) }

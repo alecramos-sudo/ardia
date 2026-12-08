@@ -99,7 +99,7 @@ fn build_bridge(manifest: &Path, repo: &Path) {
         );
     }
     let bridge_dir = manifest.join("src/macos");
-    for file in ["bridge.h", "bridge.mm"] {
+    for file in ["answers.h", "bridge.h", "bridge.mm"] {
         println!("cargo:rerun-if-changed={}", bridge_dir.join(file).display());
     }
     let pip_dir = bridge_dir.join("pip");
@@ -114,11 +114,15 @@ fn build_bridge(manifest: &Path, repo: &Path) {
         })
         .unwrap_or_default();
     pip_sources.sort();
+    let capture_dir = bridge_dir.join("capture");
+    println!("cargo:rerun-if-changed={}", capture_dir.display());
+    let capture_sources = [capture_dir.join("ACCapture.mm")];
     println!("cargo:rerun-if-changed={}", header.display());
     cc::Build::new()
         .cpp(true)
         .file(bridge_dir.join("bridge.mm"))
         .files(&pip_sources)
+        .files(&capture_sources)
         .include(&bridge_dir)
         .include(&pip_dir)
         .link_lib_modifier("+whole-archive")
@@ -144,6 +148,7 @@ fn build_bridge(manifest: &Path, repo: &Path) {
         "UniformTypeIdentifiers",
         "QuartzCore",
         "ApplicationServices",
+        "ImageIO",
     ] {
         println!("cargo:rustc-link-lib=framework={framework}");
     }

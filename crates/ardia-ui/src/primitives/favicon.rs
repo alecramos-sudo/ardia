@@ -13,16 +13,137 @@ use gpui::{
 
 use crate::host::UiHost;
 use crate::look::Palette;
-use crate::pages::InternalPage;
 use crate::primitives::icons::{Icon, icon};
 use crate::primitives::site_icons::{SiteIcon, site_icon};
 
-const MAX_CACHED: usize = 384;
+pub const MAX_CACHED: usize = 1024;
+pub const MAX_DECODED_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_TAB_FAVICONS_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_WHITE_GLYPHS_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_DATA_URI: usize = 256 * 1024;
 pub const DATA_URI_SIDE: u32 = 256;
 
+struct LruEntry<V> {
+    value: V,
+    bytes: usize,
+    last_used: u64,
+}
+
+pub(crate) struct BoundedLru<K, V> {
+    cap: usize,
+    max_bytes: usize,
+    total_bytes: usize,
+    clock: u64,
+    entries: HashMap<K, LruEntry<V>>,
+}
+
+impl<K: Eq + Hash + Clone, V> BoundedLru<K, V> {
+    pub(crate) fn new(cap: usize) -> Self {
+        Self::with_max_bytes(cap, usize::MAX)
+    }
+
+    pub(crate) fn with_max_bytes(cap: usize, max_bytes: usize) -> Self {
+        Self {
+            cap: cap.max(1),
+            max_bytes,
+            total_bytes: 0,
+            clock: 0,
+            entries: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn get(&mut self, key: &K) -> Option<&V> {
+        let entry = self.entries.get_mut(key)?;
+        self.clock = self.clock.wrapping_add(1);
+        entry.last_used = self.clock;
+        Some(&entry.value)
+    }
+
+    pub(crate) fn insert(&mut self, key: K, value: V) {
+        self.insert_sized(key, value, 0);
+    }
+
+    pub(crate) fn insert_sized(&mut self, key: K, value: V, bytes: usize) {
+        if let Some(previous) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(previous.bytes);
+        }
+        if bytes > self.max_bytes {
+            return;
+        }
+        if self.entries.len() >= self.cap {
+            self.evict_oldest_batch();
+        }
+        if self.total_bytes > self.max_bytes - bytes {
+            self.evict_for_bytes(bytes);
+        }
+        self.clock = self.clock.wrapping_add(1);
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.entries.insert(
+            key,
+            LruEntry {
+                value,
+                bytes,
+                last_used: self.clock,
+            },
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+        self.clock = 0;
+    }
+
+    fn evict_oldest_batch(&mut self) {
+        let target_evict = (self.cap / 4).max(1).min(self.entries.len());
+        let mut stamps: Vec<(u64, K)> = self
+            .entries
+            .iter()
+            .map(|(k, entry)| (entry.last_used, k.clone()))
+            .collect();
+        let pivot = target_evict - 1;
+        stamps.select_nth_unstable_by_key(pivot, |&(stamp, _)| stamp);
+        for (_, key) in stamps.into_iter().take(target_evict) {
+            if let Some(removed) = self.entries.remove(&key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+            }
+        }
+    }
+
+    fn evict_for_bytes(&mut self, incoming: usize) {
+        let max_kept = self.max_bytes - incoming;
+        let target = (self.max_bytes - self.max_bytes / 4).min(max_kept);
+        let mut stamps: Vec<(u64, K)> = self
+            .entries
+            .iter()
+            .map(|(k, entry)| (entry.last_used, k.clone()))
+            .collect();
+        stamps.sort_unstable_by_key(|&(stamp, _)| stamp);
+        for (_, key) in stamps {
+            if self.total_bytes <= target {
+                break;
+            }
+            if let Some(removed) = self.entries.remove(&key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+            }
+        }
+    }
+}
+
 thread_local! {
-    static DECODED: RefCell<HashMap<u64, Option<Arc<Image>>>> = RefCell::new(HashMap::new());
+    static DECODED: RefCell<BoundedLru<u64, Option<Arc<Image>>>> =
+        RefCell::new(BoundedLru::with_max_bytes(MAX_CACHED, MAX_DECODED_BYTES));
 }
 
 pub type InkFn = dyn Fn([u8; 4]) -> Option<Arc<Image>> + Send + Sync;
@@ -106,35 +227,201 @@ fn format_of(mime: &str) -> Option<ImageFormat> {
     })
 }
 
-pub fn decode_data_uri(uri: &str) -> Option<Arc<Image>> {
+const LENIENT_BASE64: base64::engine::GeneralPurpose = base64::engine::GeneralPurpose::new(
+    &base64::alphabet::STANDARD,
+    base64::engine::GeneralPurposeConfig::new()
+        .with_decode_padding_mode(base64::engine::DecodePaddingMode::Indifferent),
+);
+
+const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
+pub const MAX_SVG_NODES: u32 = 4096;
+pub const MAX_SVG_STOPS: u32 = 64;
+pub const MAX_SVG_STOP_COPIES: u32 = 8192;
+const REFUSED_SVG_ELEMENTS: [&str; 10] = [
+    "clipPath",
+    "filter",
+    "foreignObject",
+    "marker",
+    "mask",
+    "pattern",
+    "text",
+    "textPath",
+    "tspan",
+    "use",
+];
+
+pub fn data_uri_payload(meta: &str, payload: &str) -> Option<Vec<u8>> {
+    let mut parts = meta.split(';');
+    let svg = parts
+        .next()
+        .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("image/svg+xml"));
+    let base64 = parts.any(|part| part.trim().eq_ignore_ascii_case("base64"));
+    let unescaped = percent_decode(payload);
+    let bytes = if base64 {
+        let compact: Vec<u8> = unescaped
+            .into_iter()
+            .filter(|byte| !byte.is_ascii_whitespace())
+            .collect();
+        LENIENT_BASE64.decode(&compact).ok()?
+    } else {
+        unescaped
+    };
+    if bytes.is_empty() || (svg && bytes.starts_with(&GZIP_MAGIC)) {
+        return None;
+    }
+    Some(bytes)
+}
+
+fn data_uri_image(uri: &str) -> Option<(ImageFormat, Vec<u8>)> {
     if uri.len() > MAX_DATA_URI {
         return None;
     }
     let rest = uri.strip_prefix("data:")?;
     let (meta, payload) = rest.split_once(',')?;
-    let mut parts = meta.split(';');
-    let format = format_of(parts.next()?)?;
-    let base64 = parts.any(|part| part.eq_ignore_ascii_case("base64"));
-    let bytes = if base64 {
-        base64::engine::general_purpose::STANDARD
-            .decode(payload.trim().as_bytes())
-            .ok()?
+    let format = format_of(meta.split(';').next()?)?;
+    Some((format, data_uri_payload(meta, payload)?))
+}
+
+pub fn decode_data_uri(uri: &str) -> Option<Arc<Image>> {
+    let (format, bytes) = data_uri_image(uri)?;
+    let raster = if format == ImageFormat::Svg {
+        svg_raster(&bytes, DATA_URI_SIDE)?
     } else {
-        payload.as_bytes().to_vec()
+        super::web_image::thumbnail(&bytes, DATA_URI_SIDE)?
     };
-    if bytes.is_empty() {
-        return None;
-    }
-    if format == ImageFormat::Svg {
-        return Some(Arc::new(Image::from_bytes(format, bytes)));
-    }
-    let raster = super::web_image::thumbnail(&bytes, DATA_URI_SIDE)?;
     let mut png = std::io::Cursor::new(Vec::new());
     raster.write_to(&mut png, image::ImageFormat::Png).ok()?;
     Some(Arc::new(Image::from_bytes(
         ImageFormat::Png,
         png.into_inner(),
     )))
+}
+
+pub fn percent_decode(payload: &str) -> Vec<u8> {
+    let raw = payload.as_bytes();
+    let mut out = Vec::with_capacity(raw.len());
+    let mut at = 0;
+    while at < raw.len() {
+        let escaped = (raw[at] == b'%')
+            .then(|| raw.get(at + 1..at + 3))
+            .flatten()
+            .filter(|hex| hex.iter().all(u8::is_ascii_hexdigit))
+            .and_then(|hex| std::str::from_utf8(hex).ok())
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        match escaped {
+            Some(byte) => {
+                out.push(byte);
+                at += 3;
+            }
+            None => {
+                out.push(raw[at]);
+                at += 1;
+            }
+        }
+    }
+    out
+}
+
+fn flat_svg_tree(bytes: &[u8]) -> Option<usvg::Tree> {
+    if bytes.starts_with(&GZIP_MAGIC) {
+        return None;
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let document = usvg::roxmltree::Document::parse_with_options(
+        text,
+        usvg::roxmltree::ParsingOptions {
+            allow_dtd: false,
+            nodes_limit: MAX_SVG_NODES,
+            ..usvg::roxmltree::ParsingOptions::default()
+        },
+    )
+    .ok()?;
+    let mut elements: u32 = 0;
+    let mut stops: u32 = 0;
+    for node in document.descendants().filter(|node| node.is_element()) {
+        let name = node.tag_name().name();
+        if REFUSED_SVG_ELEMENTS.contains(&name) {
+            return None;
+        }
+        elements += 1;
+        stops += u32::from(name == "stop");
+    }
+    if stops > MAX_SVG_STOPS || stops.saturating_mul(elements) > MAX_SVG_STOP_COPIES {
+        return None;
+    }
+    let options = usvg::Options {
+        image_href_resolver: usvg::ImageHrefResolver {
+            resolve_data: Box::new(|_, _, _| None),
+            resolve_string: Box::new(|_, _| None),
+        },
+        ..usvg::Options::default()
+    };
+    let tree = usvg::Tree::from_xmltree(&document, &options).ok()?;
+    draws_straight_onto_the_canvas(tree.root()).then_some(tree)
+}
+
+fn draws_straight_onto_the_canvas(group: &usvg::Group) -> bool {
+    if group.should_isolate() {
+        return false;
+    }
+    group.children().iter().all(|node| {
+        let mut offscreen = false;
+        node.subroots(|_| offscreen = true);
+        !offscreen
+            && match node {
+                usvg::Node::Group(inner) => draws_straight_onto_the_canvas(inner),
+                usvg::Node::Path(path) => {
+                    path.fill().is_none_or(|fill| plain_paint(fill.paint()))
+                        && path.stroke().is_none_or(|stroke| {
+                            plain_paint(stroke.paint()) && stroke.dasharray().is_none()
+                        })
+                }
+                usvg::Node::Image(_) | usvg::Node::Text(_) => false,
+            }
+    })
+}
+
+fn plain_paint(paint: &usvg::Paint) -> bool {
+    matches!(
+        paint,
+        usvg::Paint::Color(_) | usvg::Paint::LinearGradient(_) | usvg::Paint::RadialGradient(_)
+    )
+}
+
+pub fn svg_raster(bytes: &[u8], side: u32) -> Option<image::RgbaImage> {
+    if side == 0 {
+        return None;
+    }
+    let tree = flat_svg_tree(bytes)?;
+    let size = tree.size();
+    let (width, height) = (size.width(), size.height());
+    if !(width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0) {
+        return None;
+    }
+    let scale = (side as f32 / width).min(side as f32 / height);
+    let fit = |extent: f32| ((extent * scale).ceil() as u32).clamp(1, side);
+    let (out_width, out_height) = (fit(width), fit(height));
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(out_width, out_height)?;
+    resvg::render(
+        &tree,
+        resvg::tiny_skia::Transform::from_scale(
+            out_width as f32 / width,
+            out_height as f32 / height,
+        ),
+        &mut pixmap.as_mut(),
+    );
+    let rgba = pixmap.take_demultiplied();
+    if rgba.iter().skip(3).step_by(4).all(|alpha| *alpha == 0) {
+        return None;
+    }
+    image::RgbaImage::from_raw(out_width, out_height, rgba)
+}
+
+fn decoded_entry_bytes(decoded: &Option<Arc<Image>>) -> usize {
+    std::mem::size_of::<u64>()
+        + std::mem::size_of::<Option<Arc<Image>>>()
+        + decoded.as_ref().map_or(0, |image| image.bytes().len())
 }
 
 pub fn cached_data_uri(uri: &str) -> Option<Arc<Image>> {
@@ -146,11 +433,9 @@ pub fn cached_data_uri(uri: &str) -> Option<Arc<Image>> {
         if let Some(found) = cache.get(&key) {
             return found.clone();
         }
-        if cache.len() >= MAX_CACHED {
-            cache.clear();
-        }
         let decoded = decode_data_uri(uri);
-        cache.insert(key, decoded.clone());
+        let bytes = decoded_entry_bytes(&decoded);
+        cache.insert_sized(key, decoded.clone(), bytes);
         decoded
     })
 }
@@ -195,7 +480,7 @@ pub fn favicon_of(
         }
     }
     let _ = label;
-    if url.is_empty() || matches!(InternalPage::of(url), Some(InternalPage::NewTab)) {
+    if ardia_state::tabs::is_new_tab_url(url) {
         return Favicon::NewTab;
     }
     let letter = host_initial(url);
@@ -219,18 +504,40 @@ struct TabFaviconMemo {
     shown: Favicon,
 }
 
+fn favicon_bytes(favicon: &Favicon) -> usize {
+    match favicon {
+        Favicon::Image(image) | Favicon::Template { image, .. } => image.bytes().len(),
+        Favicon::Remote { url, .. } => url.len(),
+        Favicon::Emoji(text) | Favicon::Symbol(text) => text.len(),
+        Favicon::Letter(_) | Favicon::Glyph(_) | Favicon::Site(_) | Favicon::NewTab => 0,
+    }
+}
+
+fn tab_favicon_entry_bytes(id: &ardia_state::TabId, memo: &TabFaviconMemo) -> usize {
+    std::mem::size_of::<ardia_state::TabId>()
+        + std::mem::size_of::<TabFaviconMemo>()
+        + id.as_str().len()
+        + memo.url.len()
+        + memo.favicon.as_ref().map_or(0, String::len)
+        + memo.custom_icon.as_ref().map_or(0, String::len)
+        + favicon_bytes(&memo.shown)
+}
+
 const MAX_TAB_FAVICONS: usize = 4096;
 
 thread_local! {
-    static TAB_FAVICONS: RefCell<HashMap<ardia_state::TabId, TabFaviconMemo>> =
-        RefCell::new(HashMap::new());
+    static TAB_FAVICONS: RefCell<BoundedLru<ardia_state::TabId, TabFaviconMemo>> =
+        RefCell::new(BoundedLru::with_max_bytes(
+            MAX_TAB_FAVICONS,
+            MAX_TAB_FAVICONS_BYTES,
+        ));
 }
 
 pub fn tab_favicon_of(tab: &ardia_state::tabs::Tab) -> Favicon {
     let favicon = tab.favicon.as_deref();
     let custom_icon = tab.custom_icon.as_deref();
     let hit = TAB_FAVICONS.with(|memo| {
-        memo.borrow()
+        memo.borrow_mut()
             .get(&tab.id)
             .filter(|memo| {
                 memo.url == tab.url
@@ -243,20 +550,15 @@ pub fn tab_favicon_of(tab: &ardia_state::tabs::Tab) -> Favicon {
         return shown;
     }
     let shown = favicon_of(&tab.url, favicon, custom_icon, "");
+    let entry = TabFaviconMemo {
+        url: tab.url.clone(),
+        favicon: tab.favicon.clone(),
+        custom_icon: tab.custom_icon.clone(),
+        shown: shown.clone(),
+    };
+    let bytes = tab_favicon_entry_bytes(&tab.id, &entry);
     TAB_FAVICONS.with(|memo| {
-        let mut memo = memo.borrow_mut();
-        if memo.len() >= MAX_TAB_FAVICONS {
-            memo.clear();
-        }
-        memo.insert(
-            tab.id.clone(),
-            TabFaviconMemo {
-                url: tab.url.clone(),
-                favicon: tab.favicon.clone(),
-                custom_icon: tab.custom_icon.clone(),
-                shown: shown.clone(),
-            },
-        );
+        memo.borrow_mut().insert_sized(tab.id.clone(), entry, bytes);
     });
     shown
 }
@@ -287,15 +589,28 @@ pub fn white_glyph_pixels(source: &image::RgbaImage) -> image::RgbaImage {
     })
 }
 
-fn white_glyphs()
--> &'static parking_lot::Mutex<std::collections::HashMap<u64, Option<Arc<gpui::RenderImage>>>> {
+fn white_glyphs() -> &'static parking_lot::Mutex<BoundedLru<u64, Option<Arc<gpui::RenderImage>>>> {
     static GLYPHS: std::sync::OnceLock<
-        parking_lot::Mutex<std::collections::HashMap<u64, Option<Arc<gpui::RenderImage>>>>,
+        parking_lot::Mutex<BoundedLru<u64, Option<Arc<gpui::RenderImage>>>>,
     > = std::sync::OnceLock::new();
-    GLYPHS.get_or_init(Default::default)
+    GLYPHS.get_or_init(|| {
+        parking_lot::Mutex::new(BoundedLru::with_max_bytes(
+            WHITE_GLYPHS_KEPT,
+            MAX_WHITE_GLYPHS_BYTES,
+        ))
+    })
 }
 
-pub const WHITE_GLYPHS_KEPT: usize = 64;
+pub const WHITE_GLYPHS_KEPT: usize = 256;
+
+fn white_glyph_entry_bytes(glyph: &Option<Arc<gpui::RenderImage>>) -> usize {
+    std::mem::size_of::<u64>()
+        + std::mem::size_of::<Option<Arc<gpui::RenderImage>>>()
+        + glyph
+            .as_ref()
+            .and_then(|image| image.as_bytes(0))
+            .map_or(0, <[u8]>::len)
+}
 
 pub fn white_glyph_image(source: &Image) -> Option<Arc<gpui::RenderImage>> {
     if let Some(found) = white_glyphs().lock().get(&source.id) {
@@ -313,11 +628,10 @@ pub fn white_glyph_image(source: &Image) -> Option<Arc<gpui::RenderImage>> {
     if made.is_some() {
         ardia_telemetry::counts::count("tile_white_glyphs");
     }
-    let mut kept = white_glyphs().lock();
-    if kept.len() >= WHITE_GLYPHS_KEPT {
-        kept.clear();
-    }
-    kept.insert(source.id, made.clone());
+    let bytes = white_glyph_entry_bytes(&made);
+    white_glyphs()
+        .lock()
+        .insert_sized(source.id, made.clone(), bytes);
     made
 }
 
@@ -592,6 +906,285 @@ mod tests {
         ));
     }
 
+    const SVG: &str = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><circle cx='8' cy='8' r='7' fill='#e33'/></svg>";
+
+    fn svg_bytes(uri: &str) -> Vec<u8> {
+        let (format, bytes) = data_uri_image(uri).expect("an svg");
+        assert_eq!(format, ImageFormat::Svg);
+        let image = decode_data_uri(uri).expect("a rendered svg");
+        let shown = image::load_from_memory(&image.bytes)
+            .expect("a png")
+            .to_rgba8();
+        assert_eq!(shown.dimensions(), (DATA_URI_SIDE, DATA_URI_SIDE));
+        let center = shown.get_pixel(DATA_URI_SIDE / 2, DATA_URI_SIDE / 2).0;
+        assert!(
+            center[0] > 200 && center[1] < 90 && center[2] < 90 && center[3] == 255,
+            "{center:?}"
+        );
+        assert_eq!(shown.get_pixel(0, 0).0[3], 0);
+        bytes
+    }
+
+    #[test]
+    fn percent_encoded_svg_data_uris_decode_to_real_svg() {
+        let encoded = format!(
+            "data:image/svg+xml,{}",
+            SVG.replace('<', "%3C")
+                .replace('>', "%3E")
+                .replace('#', "%23")
+                .replace(' ', "%20")
+                .replace('\'', "%27")
+        );
+        assert!(encoded.starts_with("data:image/svg+xml,%3Csvg"));
+        assert_eq!(svg_bytes(&encoded), SVG.as_bytes());
+        let lower = encoded.replace("%3C", "%3c").replace("%3E", "%3e");
+        assert_eq!(svg_bytes(&lower), SVG.as_bytes());
+        let with_charset = format!(
+            "data:image/svg+xml;charset=utf-8,{}",
+            encoded.trim_start_matches("data:image/svg+xml,")
+        );
+        assert_eq!(svg_bytes(&with_charset), SVG.as_bytes());
+    }
+
+    #[test]
+    fn plain_utf8_svg_data_uris_decode_as_is() {
+        let plain = format!("data:image/svg+xml;utf8,{SVG}").replace('#', "%23");
+        assert_eq!(svg_bytes(&plain), SVG.as_bytes());
+        assert!(percent_decode("100%").ends_with(b"100%"));
+        assert_eq!(percent_decode("a%zzb%4"), b"a%zzb%4");
+    }
+
+    #[test]
+    fn base64_svg_data_uris_decode() {
+        let encoded = base64::engine::general_purpose::STANDARD.encode(SVG);
+        assert_eq!(
+            svg_bytes(&format!("data:image/svg+xml;base64,{encoded}")),
+            SVG.as_bytes()
+        );
+        let escaped_padding = encoded.replace('=', "%3D");
+        let wrapped = format!(
+            "data:image/svg+xml; base64 ,{}\n{}",
+            &escaped_padding[..10],
+            &escaped_padding[10..]
+        );
+        assert_eq!(svg_bytes(&wrapped), SVG.as_bytes());
+    }
+
+    const SVGZ_BASE64: &str = "H4sIAAAAAAAC/x2M0QqDMBAEf+WgD/vmXQ1YKUke/JUQbSDWEsWzf28UFgaGYe26T3TM+bs6fLbt92ZW1UZNs5SJWxHhWoD2FHVYDgchoWdXB29DKiFHClX3oPC/URxeoDHl7PCIxoC9vT78CQspAgFrAAAA";
+
+    fn shown_side(image: &Image) -> (u32, u32) {
+        assert_eq!(image.format, ImageFormat::Png);
+        let shown = image::load_from_memory(&image.bytes).expect("a png");
+        (shown.width(), shown.height())
+    }
+
+    fn svg_uri(svg: &str) -> String {
+        format!(
+            "data:image/svg+xml,{}",
+            svg.replace('<', "%3C")
+                .replace('>', "%3E")
+                .replace('#', "%23")
+        )
+    }
+
+    fn refused_before_rendering(svg: &str) {
+        assert!(flat_svg_tree(svg.as_bytes()).is_none(), "{svg}");
+        assert!(svg_raster(svg.as_bytes(), DATA_URI_SIDE).is_none(), "{svg}");
+        let uri = svg_uri(svg);
+        assert!(decode_data_uri(&uri).is_none(), "{svg}");
+        assert_eq!(
+            favicon_of("https://example.com", Some(&uri), None, "example.com"),
+            Favicon::Letter('E'),
+            "{svg}"
+        );
+    }
+
+    fn nested(depth: usize, open: &str, close: &str, inner: &str) -> String {
+        format!("{}{inner}{}", open.repeat(depth), close.repeat(depth))
+    }
+
+    #[test]
+    fn svgs_whose_paint_needs_an_offscreen_surface_are_refused_before_rendering() {
+        let head = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'>";
+        let deep_masks = (1..=6)
+            .map(|level| {
+                let next = if level < 6 {
+                    format!(" mask='url(#m{})'", level + 1)
+                } else {
+                    String::new()
+                };
+                let paint = if level == 6 { "url(#p)" } else { "#fff" };
+                format!(
+                    "<mask id='m{level}'{next}><rect width='16' height='16' fill='{paint}'/></mask>"
+                )
+            })
+            .collect::<String>();
+        for svg in [
+            format!(
+                "{head}<defs><pattern id='p' width='100000' height='100000' patternUnits='userSpaceOnUse' patternTransform='scale(1000)'><rect width='100000' height='100000' fill='#e33'/></pattern></defs><rect width='16' height='16' fill='url(#p)'/></svg>"
+            ),
+            format!(
+                "{head}<defs><pattern id='p' width='4' height='4' patternUnits='userSpaceOnUse'><rect width='2' height='2' fill='#e33'/></pattern>{deep_masks}</defs><rect width='16' height='16' fill='#e33' mask='url(#m1)'/></svg>"
+            ),
+            format!(
+                "{head}<defs><clipPath id='c1' clip-path='url(#c2)'><rect width='16' height='16'/></clipPath><clipPath id='c2'><circle cx='8' cy='8' r='7'/></clipPath></defs><rect width='16' height='16' fill='#e33' clip-path='url(#c1)'/></svg>"
+            ),
+            format!(
+                "{head}<defs><filter id='f' x='-100000' y='-100000' width='200000' height='200000' filterUnits='userSpaceOnUse'><feGaussianBlur stdDeviation='1'/></filter></defs><rect width='16' height='16' fill='#e33' filter='url(#f)'/></svg>"
+            ),
+            format!(
+                "{head}{}</svg>",
+                nested(
+                    12,
+                    "<g opacity='0.9'>",
+                    "</g>",
+                    "<rect width='16' height='16' fill='#e33'/>"
+                )
+            ),
+            format!(
+                "{head}<g style='mix-blend-mode:multiply'><rect width='16' height='16' fill='#e33'/></g></svg>"
+            ),
+            format!("{head}<text x='2' y='14' font-size='14'>A</text></svg>"),
+            format!(
+                "{head}<defs><rect id='r' width='16' height='16' fill='#e33'/></defs><use href='#r'/></svg>"
+            ),
+            format!(
+                "{head}<path d='M0 8H16' stroke='#e33' stroke-width='2' stroke-dasharray='0.001'/></svg>"
+            ),
+            format!(
+                "<!DOCTYPE svg [<!ENTITY e 'x'>]>{head}<rect width='16' height='16' fill='#e33'/></svg>"
+            ),
+        ] {
+            refused_before_rendering(&svg);
+        }
+    }
+
+    fn gradient_svg(stops: usize, shapes: usize) -> String {
+        let stops = (0..stops)
+            .map(|i| {
+                format!(
+                    "<stop offset='{}' stop-color='#e33'/>",
+                    i as f32 / stops as f32
+                )
+            })
+            .collect::<String>();
+        let shapes = "<rect width='16' height='16' fill='url(#g)'/>".repeat(shapes);
+        format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><defs><linearGradient id='g'>{stops}</linearGradient></defs>{shapes}</svg>"
+        )
+    }
+
+    #[test]
+    fn gradient_stops_copied_into_every_shape_are_capped_before_the_tree_is_built() {
+        let copied = gradient_svg(2000, 2000);
+        assert!(copied.matches('<').count() < MAX_SVG_NODES as usize);
+        assert!(flat_svg_tree(copied.as_bytes()).is_none());
+        assert!(svg_raster(copied.as_bytes(), DATA_URI_SIDE).is_none());
+        assert!(flat_svg_tree(gradient_svg(MAX_SVG_STOPS as usize + 1, 1).as_bytes()).is_none());
+        let ordinary = gradient_svg(16, 400);
+        assert!(svg_raster(ordinary.as_bytes(), DATA_URI_SIDE).is_some());
+    }
+
+    #[test]
+    fn an_svg_with_too_many_nodes_is_refused_and_plain_shapes_still_render() {
+        let crowded = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'>{}</svg>",
+            "<rect width='1' height='1' fill='#e33'/>".repeat(MAX_SVG_NODES as usize + 1)
+        );
+        assert!(flat_svg_tree(crowded.as_bytes()).is_none());
+        let plain = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><defs><linearGradient id='g'><stop offset='0' stop-color='#e33'/><stop offset='1' stop-color='#a11'/></linearGradient></defs><g transform='translate(1 1)'><rect width='14' height='14' rx='3' fill='url(#g)' fill-opacity='0.9' stroke='#e33' stroke-width='1'/></g></svg>";
+        let image = decode_data_uri(&svg_uri(plain)).expect("a plain svg");
+        assert_eq!(shown_side(&image), (DATA_URI_SIDE, DATA_URI_SIDE));
+    }
+
+    #[test]
+    fn a_gzip_compressed_svg_data_uri_is_refused() {
+        let svgz = format!("data:image/svg+xml;base64,{SVGZ_BASE64}");
+        assert!(decode_data_uri(&svgz).is_none());
+        assert_eq!(
+            favicon_of("https://example.com", Some(&svgz), None, "example.com"),
+            Favicon::Letter('E')
+        );
+    }
+
+    #[test]
+    fn an_svg_with_huge_dimensions_rasterizes_at_favicon_size() {
+        for (width, height) in [
+            (8192, 8192),
+            (100_000, 100_000),
+            (100_000, 10),
+            (10, 100_000),
+        ] {
+            let uri = format!(
+                "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='{width}' height='{height}' viewBox='0 0 16 16' preserveAspectRatio='none'%3E%3Crect width='16' height='16' fill='%23e33'/%3E%3C/svg%3E"
+            );
+            let image = decode_data_uri(&uri).expect("a favicon");
+            let (shown_width, shown_height) = shown_side(&image);
+            assert!(
+                shown_width <= DATA_URI_SIDE && shown_height <= DATA_URI_SIDE,
+                "{width}x{height} became {shown_width}x{shown_height}"
+            );
+            assert_eq!(shown_width.max(shown_height), DATA_URI_SIDE);
+        }
+    }
+
+    #[test]
+    fn an_unpadded_base64_svg_data_uri_decodes() {
+        let unpadded = base64::engine::general_purpose::STANDARD_NO_PAD.encode(SVG);
+        assert!(!unpadded.ends_with('='));
+        assert_ne!(
+            unpadded,
+            base64::engine::general_purpose::STANDARD.encode(SVG)
+        );
+        let image = decode_data_uri(&format!("data:image/svg+xml;base64,{unpadded}"))
+            .expect("an unpadded svg");
+        assert_eq!(shown_side(&image), (DATA_URI_SIDE, DATA_URI_SIDE));
+    }
+
+    #[test]
+    fn a_percent_escape_needs_two_hex_digits() {
+        assert_eq!(percent_decode("%+A"), b"%+A");
+        assert_eq!(percent_decode("%+1"), b"%+1");
+        assert_eq!(percent_decode("%-1"), b"%-1");
+        assert_eq!(percent_decode("%31"), b"1");
+        assert_eq!(percent_decode("%4a%4A"), b"JJ");
+    }
+
+    #[test]
+    fn malformed_svg_data_uris_fall_back_to_the_letter() {
+        for broken in [
+            "data:image/svg+xml,%3Csvg",
+            "data:image/svg+xml,not an svg",
+            "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='0' height='0'/%3E",
+            "data:image/svg+xml;base64,PHN2Zw",
+            "data:image/svg+xml,",
+        ] {
+            assert!(decode_data_uri(broken).is_none(), "{broken}");
+            assert_eq!(
+                favicon_of("https://example.com", Some(broken), None, "example.com"),
+                Favicon::Letter('E'),
+                "{broken}"
+            );
+            assert_eq!(
+                favicon_of("https://example.com", None, Some(broken), "example.com"),
+                Favicon::Letter('E'),
+                "{broken}"
+            );
+        }
+        let encoded = format!(
+            "data:image/svg+xml,{}",
+            SVG.replace('<', "%3C").replace('#', "%23")
+        );
+        assert_eq!(
+            favicon_of("https://example.com", Some(&encoded), None, "example.com"),
+            Favicon::Letter('E')
+        );
+        assert!(matches!(
+            favicon_of("https://example.com", None, Some(&encoded), "example.com"),
+            Favicon::Image(image) if image.format == ImageFormat::Png
+        ));
+    }
+
     #[test]
     fn favicons_pick_the_best_source() {
         assert_eq!(
@@ -641,10 +1234,17 @@ mod tests {
             favicon_of("https://mail.google.com/", Some("data:bad"), None, "gmail"),
             Favicon::Site(SiteIcon::Gmail)
         );
-        assert_eq!(
-            favicon_of("ardia://newtab", None, None, "New Tab"),
-            Favicon::NewTab
-        );
+        for new_tab in [
+            "ardia://newtab",
+            "chrome://newtab/",
+            "chrome-native://newtab/",
+        ] {
+            assert_eq!(
+                favicon_of(new_tab, None, None, "New Tab"),
+                Favicon::NewTab,
+                "{new_tab}"
+            );
+        }
         assert!(
             matches!(
                 favicon_of("https://x.com", Some(DOT), None, "x.com"),
@@ -839,5 +1439,209 @@ mod tests {
         .expect("new tab mark PNG decodes");
         let bytes = image.as_bytes(0).expect("frame bytes");
         assert!(bytes.as_chunks::<4>().0.iter().any(|pixel| pixel[3] > 0));
+    }
+
+    #[test]
+    fn bounded_lru_evicts_coldest_batch_and_keeps_hot_entries() {
+        let mut cache = BoundedLru::new(8);
+        for key in 0..8u64 {
+            cache.insert(key, key * 10);
+        }
+        assert_eq!(cache.len(), 8);
+        for hot in [0u64, 1, 2] {
+            assert_eq!(cache.get(&hot).copied(), Some(hot * 10));
+        }
+        cache.insert(100, 1000);
+        assert_eq!(cache.len(), 7);
+        for hot in [0u64, 1, 2, 5, 6, 7, 100] {
+            assert!(cache.get(&hot).is_some(), "hot key {hot} stayed cached");
+        }
+        for cold in [3u64, 4] {
+            assert!(cache.get(&cold).is_none(), "cold key {cold} was evicted");
+        }
+    }
+
+    #[test]
+    fn five_hundred_data_uri_favicons_never_thrash_the_cache() {
+        let uri_of = |i: usize| {
+            let mut out = std::io::Cursor::new(Vec::new());
+            image::RgbImage::from_pixel(
+                4,
+                4,
+                image::Rgb([
+                    (i % 251) as u8,
+                    ((i / 251) % 251) as u8,
+                    ((i * 13) % 251) as u8,
+                ]),
+            )
+            .write_to(&mut out, image::ImageFormat::Png)
+            .unwrap();
+            format!(
+                "data:image/png;base64,{}",
+                base64::engine::general_purpose::STANDARD.encode(out.into_inner())
+            )
+        };
+        let hot: Vec<String> = (0..500).map(uri_of).collect();
+        let first: Vec<Arc<Image>> = hot
+            .iter()
+            .map(|uri| cached_data_uri(uri).expect("decoded"))
+            .collect();
+        for _ in 0..3 {
+            for (i, uri) in hot.iter().enumerate() {
+                let again = cached_data_uri(uri).expect("cached");
+                assert!(Arc::ptr_eq(&again, &first[i]), "tab {i} stayed hot");
+            }
+        }
+        for cold_id in 500..(500 + MAX_CACHED) {
+            let _ = cached_data_uri(&uri_of(cold_id));
+            if cold_id % 128 == 0 {
+                for (i, uri) in hot.iter().take(64).enumerate() {
+                    let hit = cached_data_uri(uri).expect("hot kept");
+                    assert!(Arc::ptr_eq(&hit, &first[i]), "hot tab {i} survived");
+                }
+            }
+        }
+        DECODED.with(|cache| {
+            let cache = cache.borrow();
+            assert!(cache.len() <= MAX_CACHED);
+            assert!(cache.total_bytes() <= MAX_DECODED_BYTES);
+        });
+    }
+
+    #[test]
+    fn bounded_lru_enforces_byte_budget_and_handles_updates_and_oversized_entries() {
+        let mut cache = BoundedLru::with_max_bytes(MAX_CACHED, MAX_DECODED_BYTES);
+        let entry_bytes = 200 * 1024;
+        for key in 0..MAX_CACHED as u64 {
+            cache.insert_sized(key, key, entry_bytes);
+            assert!(cache.len() <= MAX_CACHED);
+            assert!(cache.total_bytes() <= MAX_DECODED_BYTES);
+        }
+        assert!(cache.len() < MAX_CACHED);
+        assert!(cache.get(&0).is_none());
+        assert_eq!(
+            cache.get(&(MAX_CACHED as u64 - 1)).copied(),
+            Some(MAX_CACHED as u64 - 1)
+        );
+
+        let mut small = BoundedLru::with_max_bytes(8, 1000);
+        small.insert_sized(1u64, "a", 400);
+        small.insert_sized(2u64, "b", 400);
+        assert_eq!(small.total_bytes(), 800);
+        small.insert_sized(1u64, "a-small", 100);
+        assert_eq!(small.total_bytes(), 500);
+        assert_eq!(small.get(&1).copied(), Some("a-small"));
+        small.insert_sized(1u64, "a-huge", 1500);
+        assert!(small.get(&1).is_none());
+        assert_eq!(small.get(&2).copied(), Some("b"));
+        assert_eq!(small.total_bytes(), 400);
+        small.insert_sized(3u64, "c-exact", 1000);
+        assert_eq!(small.len(), 1);
+        assert_eq!(small.total_bytes(), 1000);
+        assert_eq!(small.get(&3).copied(), Some("c-exact"));
+
+        let mut zero = BoundedLru::with_max_bytes(4, 0);
+        zero.insert_sized(1u64, "empty", 0);
+        assert_eq!(zero.len(), 1);
+        zero.insert_sized(2u64, "non-empty", 1);
+        assert_eq!(zero.len(), 1);
+        assert_eq!(zero.total_bytes(), 0);
+        assert!(zero.get(&2).is_none());
+    }
+
+    #[test]
+    fn cycling_large_data_uri_favicons_stays_within_byte_budget() {
+        use image::ImageEncoder as _;
+        use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+
+        DECODED.with(|cache| cache.borrow_mut().clear());
+        TAB_FAVICONS.with(|memo| memo.borrow_mut().clear());
+
+        let side = 224u32;
+        let mut pixels = vec![0u8; (side * side * 3) as usize];
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        for byte in &mut pixels {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            *byte = (seed >> 56) as u8;
+        }
+        let make_large_uri = |index: usize, base: &[u8]| {
+            let mut raw = base.to_vec();
+            raw[0] = (index & 0xff) as u8;
+            raw[1] = ((index >> 8) & 0xff) as u8;
+            raw[2] = ((index.wrapping_mul(37)) & 0xff) as u8;
+            let mut png = Vec::with_capacity(raw.len() + 1024);
+            PngEncoder::new_with_quality(&mut png, CompressionType::Fast, FilterType::NoFilter)
+                .write_image(&raw, side, side, image::ExtendedColorType::Rgb8)
+                .unwrap();
+            format!(
+                "data:image/png;base64,{}",
+                base64::engine::general_purpose::STANDARD.encode(png)
+            )
+        };
+
+        let cycles = 100usize;
+        let mut first_uri = String::new();
+        let mut first_image: Option<Arc<Image>> = None;
+        let mut last_uri = String::new();
+        let mut last_image: Option<Arc<Image>> = None;
+        let mut total_attempted_decoded = 0usize;
+
+        for i in 0..cycles {
+            let uri = make_large_uri(i, &pixels);
+            assert!(uri.len() <= MAX_DATA_URI, "uri {i} was {} bytes", uri.len());
+            let mut tab = ardia_state::tabs::Tab::new(
+                ardia_state::TabId::from(format!("large-tab-{i}")),
+                ardia_state::WindowId::from("win-1"),
+                ProfileId::default_profile(),
+                format!("https://site-{i}.example/"),
+                0,
+            );
+            tab.custom_icon = Some(uri.clone());
+            let Favicon::Image(image) = tab_favicon_of(&tab) else {
+                panic!("large custom data URI {i} should decode to Favicon::Image");
+            };
+            assert!(
+                image.bytes().len() >= 150 * 1024,
+                "expected large noisy PNG, got {} bytes",
+                image.bytes().len()
+            );
+            total_attempted_decoded += image.bytes().len();
+            if i == 0 {
+                first_uri = uri;
+                first_image = Some(image);
+            } else if i + 1 == cycles {
+                last_uri = uri;
+                last_image = Some(image);
+            }
+            DECODED.with(|cache| {
+                assert!(cache.borrow().total_bytes() <= MAX_DECODED_BYTES);
+            });
+            TAB_FAVICONS.with(|memo| {
+                assert!(memo.borrow().total_bytes() <= MAX_TAB_FAVICONS_BYTES);
+            });
+        }
+
+        assert!(total_attempted_decoded > MAX_DECODED_BYTES);
+        DECODED.with(|cache| {
+            let cache = cache.borrow();
+            assert!(cache.total_bytes() <= MAX_DECODED_BYTES);
+            assert!(cache.len() < cycles);
+        });
+        TAB_FAVICONS.with(|memo| {
+            let memo = memo.borrow();
+            assert!(memo.total_bytes() <= MAX_TAB_FAVICONS_BYTES);
+            assert!(memo.len() < cycles);
+        });
+
+        let newest_hit = cached_data_uri(&last_uri).expect("newest cached");
+        assert!(Arc::ptr_eq(&newest_hit, last_image.as_ref().unwrap()));
+
+        let oldest_redecoded = cached_data_uri(&first_uri).expect("oldest redecodes");
+        assert!(!Arc::ptr_eq(
+            &oldest_redecoded,
+            first_image.as_ref().unwrap()
+        ));
     }
 }

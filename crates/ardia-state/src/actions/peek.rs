@@ -79,6 +79,9 @@ impl Tx<'_> {
         if w.kind == WindowKind::LittleArdia {
             return Err(ActionError::Invalid("Little Ardia doesn't peek"));
         }
+        if !w.kind.has_tabs() {
+            return Err(ActionError::Invalid("this window doesn't hold tabs"));
+        }
         let source = source.or_else(|| w.active_tab().cloned());
         if let Some(source) = &source
             && !w.tab_ids.contains(source)
@@ -98,6 +101,7 @@ impl Tx<'_> {
             .map_or_else(|| w.profile_id.clone(), |t| t.profile_id.clone());
         let id = self.ids.tab();
         let mut tab = Tab::new(id.clone(), window.clone(), profile, url, self.now);
+        tab.zoom = self.s.settings.page_zoom();
         tab.live.peek = true;
         tab.opener_id = source.clone();
         Arc::make_mut(&mut self.s.tabs).insert(id.clone(), Arc::new(tab));
@@ -126,7 +130,11 @@ impl Tx<'_> {
         Ok(())
     }
 
-    pub(super) fn promote_peek(&mut self, window: &WindowId) -> Result<TabId, ActionError> {
+    pub(super) fn promote_peek(
+        &mut self,
+        window: &WindowId,
+        behind: bool,
+    ) -> Result<TabId, ActionError> {
         let w = self.require_window(window)?;
         let peek = w
             .chrome
@@ -140,8 +148,16 @@ impl Tx<'_> {
             .filter(|s| w.tab_ids.contains(*s))
             .map(|s| self.after_panes(&w, s))
             .unwrap_or_else(|| self.insertion_index(&w, &tab, false));
+        let shown_top_app = w
+            .active_tab_ids
+            .get(&tab.profile_id)
+            .filter(|_| !behind)
+            .and_then(|id| self.shown_top_app(id));
         if let Some(t) = self.tab_mut(&peek.tab_id) {
             t.live.peek = false;
+            t.link_opener_id = t.opener_id.clone();
+            t.unseen = behind;
+            t.close_return_to = shown_top_app;
         }
         if let Some(w) = self.window_mut(window) {
             w.chrome.peek = None;
@@ -149,7 +165,9 @@ impl Tx<'_> {
             w.tab_ids.insert(at, peek.tab_id.clone());
         }
         self.reorder_window(window);
-        self.activate(&peek.tab_id);
+        if !behind {
+            self.activate(&peek.tab_id);
+        }
         Ok(peek.tab_id)
     }
 }

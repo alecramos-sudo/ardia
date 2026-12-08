@@ -17,6 +17,7 @@
 #include "base/strings/string_util.h"
 #include "base/strings/sys_string_conversions.h"
 #include "base/task/single_thread_task_runner.h"
+#include "chrome/browser/ardia/ac_cli_page_signals.h"
 #include "content/public/browser/navigation_handle.h"
 #include "content/public/browser/browser_context.h"
 #include "content/public/browser/media_session.h"
@@ -277,6 +278,16 @@ bool PageChannel::AdmitDisplayMedia(content::RenderFrameHost& frame,
                     .first;
   return AdmitOne(budget->second,
                   base::TimeTicks::Now().since_origin().InSecondsF(), bytes);
+}
+
+void PageChannel::NotePageScript(const blink::DocumentToken& document,
+                                 int32_t script_id) {
+  content::RenderFrameHost& frame = receivers_.CurrentTargetFrame();
+  if (frame.GetParentOrOuterDocument() || !frame.IsActive() ||
+      !content::ArdiaIsCurrentDocument(&frame, document.value())) {
+    return;
+  }
+  ardia::SetDocumentPageScriptId(&frame, script_id);
 }
 
 bool PageChannel::Deliver(content::RenderFrameHost& frame,

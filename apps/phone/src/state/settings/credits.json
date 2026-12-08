@@ -1,5 +1,5 @@
 {
-  "inputs": "22f0a1f9a33a1ad6e81b489454ccea026a9e6796292ca7e19813c0be5c1a7134",
+  "inputs": "119b703183c8cff92f0d2ef6a0326a79054b64a71ea61c8b30fe7ded51cd1e62",
   "packages": [
     {
       "name": "@babel/runtime",
@@ -250,6 +250,8 @@
         "androidx.activity:activity",
         "androidx.core:core",
         "androidx.webkit:webkit",
+        "androidx.media3:media3-session",
+        "androidx.media3:media3-common",
         "androidx.work:work-runtime-ktx",
         "androidx.browser:browser",
         "androidx.camera:camera-core",
@@ -263,6 +265,14 @@
       ],
       "license": "Apache-2.0",
       "url": "https://developer.android.com/jetpack/androidx"
+    },
+    {
+      "name": "Google Identity Services",
+      "artifacts": [
+        "com.google.android.gms:play-services-auth"
+      ],
+      "license": "Android SDK License",
+      "url": "https://developer.android.com/studio/terms.html"
     },
     {
       "name": "Google ML Kit GenAI Prompt API",

@@ -250,7 +250,7 @@ pub fn menu_list(
     let p = view.look.p;
     let menu_id = SharedString::from(format!("popup-menu:{id}"));
     let selector = menu_id.clone();
-    popover(menu_id, false, width, &p)
+    popover(menu_id, p.glass, width, &p)
         .debug_selector(move || selector.to_string())
         .children(items.into_iter().enumerate().flat_map(|(index, item)| {
             let emit = view.emit.clone();

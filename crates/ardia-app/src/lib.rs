@@ -8,6 +8,7 @@ pub mod adopt;
 pub mod app_commands;
 pub mod app_icon_choice;
 pub mod app_icons;
+pub mod app_link_tabs;
 pub mod approval_notices;
 pub mod arc_themes;
 pub mod auto_clean_up;
@@ -21,6 +22,7 @@ pub mod boot;
 pub mod bundle_icon;
 pub mod busy_tabs;
 pub mod calendar;
+pub mod capture;
 pub mod cast;
 pub mod child_cpu;
 pub mod cli;
@@ -62,17 +64,18 @@ pub mod file_coordination;
 pub mod find_replace;
 pub mod folder_watch;
 pub(crate) mod fs_modes;
+pub mod full_screen_menu_bar;
 pub mod global_hotkey;
+pub mod gpu_access;
 pub mod guarded_settings;
+pub mod held_keys;
 pub mod hidden_frames;
 pub mod hidden_pages;
 pub mod hidden_windows;
 pub mod history_sync;
-mod host_idn;
 pub mod hosted_desktop;
 #[cfg(target_os = "macos")]
 pub mod hosted_input;
-pub mod hover_wake;
 mod icon_loader;
 pub mod idle_profiles;
 pub mod import;
@@ -87,11 +90,13 @@ pub mod intro_music;
 pub mod ipc;
 pub mod last_window;
 pub mod launch_journey;
+pub mod launch_open;
 pub mod library_actions;
 pub mod link_activation;
 pub mod link_clicks;
 pub mod link_sources;
 pub mod links;
+pub mod linux_page_keys;
 pub mod little_handoff;
 pub mod little_iphone;
 pub mod live;
@@ -106,7 +111,10 @@ pub mod menu_marks;
 pub mod menu_swatch;
 pub mod menu_test;
 pub mod menu_tracking;
+pub mod mouse_gestures;
 pub mod mouse_shortcuts;
+#[cfg(windows)]
+pub mod mouse_watch;
 #[cfg(unix)]
 pub mod native_messaging;
 pub mod native_ui;
@@ -120,11 +128,17 @@ pub mod opened_file;
 pub mod os_secrets;
 pub mod page_actions;
 pub mod page_icons;
+#[cfg(windows)]
+pub mod page_inert;
+#[cfg(windows)]
+pub mod page_keys;
 pub mod page_notifications;
 pub mod page_overlays;
 pub mod page_script;
+pub mod page_scroll_direction;
 pub mod page_swipe;
 mod page_window_drag;
+pub mod page_zoom;
 pub mod password_app_pairing;
 pub mod peek_links;
 pub mod pin_handoff;
@@ -136,6 +150,7 @@ pub mod policy;
 #[cfg(unix)]
 pub(crate) mod posix;
 pub mod power_up;
+pub mod private_folder;
 pub mod private_pasteboard;
 pub mod profile_sync;
 pub mod profiling;
@@ -185,6 +200,7 @@ pub mod system_quit;
 pub mod system_setup;
 pub mod system_state;
 pub mod tab_lifecycle;
+mod tab_offers;
 pub mod tab_pictures;
 pub mod telemetry;
 pub mod telemetry_events;
@@ -196,6 +212,8 @@ pub mod typed_redirects;
 pub mod undo_reopen;
 pub mod webkit;
 pub mod webui_pages;
+#[cfg(test)]
+mod webui_pages_tests;
 
 pub use boot::run;
 pub use coordinator::{
@@ -203,7 +221,13 @@ pub use coordinator::{
 };
 pub mod synthetic_input;
 pub mod update_cadence;
+#[cfg(target_os = "macos")]
+pub mod update_prewarm;
 pub mod updater;
+pub mod user_scripts;
+pub mod webui_import;
+pub mod window_corner;
 pub mod window_frames;
 pub mod window_occlusion;
 pub mod window_roles;
+pub mod windows_updates;

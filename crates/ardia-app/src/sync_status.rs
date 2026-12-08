@@ -12,6 +12,9 @@ pub fn folder_state(folder: Option<&str>) -> SyncFolderState {
     let Some(folder) = folder.filter(|folder| !folder.trim().is_empty()) else {
         return SyncFolderState::Unset;
     };
+    if ardia_ui::sync_api::google_drive_account(folder).is_some() {
+        return SyncFolderState::Reachable;
+    }
     match std::fs::metadata(folder) {
         Ok(found) if found.is_dir() => SyncFolderState::Reachable,
         Ok(_) => SyncFolderState::Unreadable("not a folder".to_owned()),
@@ -23,9 +26,29 @@ pub fn folder_state(folder: Option<&str>) -> SyncFolderState {
 type ProbedFolder = (Option<String>, SyncFolderState, bool);
 
 #[derive(Default)]
+enum ProbeTarget {
+    #[default]
+    Unset,
+    Folder(Option<String>),
+}
+
+impl ProbeTarget {
+    fn differs_from(&self, target: &Option<String>) -> bool {
+        matches!(self, Self::Folder(wanted) if wanted != target)
+    }
+
+    fn folder_or(&self, fallback: Option<String>) -> Option<String> {
+        match self {
+            Self::Folder(wanted) => wanted.clone(),
+            Self::Unset => fallback,
+        }
+    }
+}
+
+#[derive(Default)]
 pub struct FolderProbe {
     known: Option<ProbedFolder>,
-    wanted: Option<Option<String>>,
+    wanted: ProbeTarget,
     stale: bool,
     probing: bool,
 }
@@ -75,14 +98,10 @@ where
                 let next = (target.clone(), state, exists);
                 let changed = probe.known.as_ref() != Some(&next);
                 probe.known = Some(next);
-                let retry = probe.stale
-                    || probe
-                        .wanted
-                        .as_ref()
-                        .is_some_and(|wanted| *wanted != target);
+                let retry = probe.stale || probe.wanted.differs_from(&target);
                 if retry {
                     probe.stale = false;
-                    let next_target = probe.wanted.clone().unwrap_or(target);
+                    let next_target = probe.wanted.folder_or(target);
                     (changed, Some(next_target))
                 } else {
                     probe.probing = false;
@@ -115,7 +134,7 @@ where
     let (result, spawn_target) = {
         let mut bridge = coordinator.bridge.lock();
         let probe = &mut bridge.sync_folder_probe;
-        probe.wanted = Some(folder.map(str::to_owned));
+        probe.wanted = ProbeTarget::Folder(folder.map(str::to_owned));
         let known = probe
             .known
             .as_ref()
@@ -241,11 +260,16 @@ impl AppCoordinator {
         };
         {
             let mut bridge = self.bridge.lock();
-            if bridge.sync_refreshing {
-                bridge.sync_refresh_queued = true;
-                return;
+            match &mut bridge.sync_refresh {
+                crate::coordinator::SyncRefreshState::Running { queued } => {
+                    *queued = true;
+                    return;
+                }
+                crate::coordinator::SyncRefreshState::Idle => {
+                    bridge.sync_refresh =
+                        crate::coordinator::SyncRefreshState::Running { queued: false };
+                }
             }
-            bridge.sync_refreshing = true;
         }
         let me = self.weak();
         let carried = crate::counted::carried();
@@ -258,8 +282,10 @@ impl AppCoordinator {
                     coordinator.post(move |coordinator| {
                         let again = {
                             let mut bridge = coordinator.bridge.lock();
-                            bridge.sync_refreshing = false;
-                            std::mem::take(&mut bridge.sync_refresh_queued)
+                            matches!(
+                                std::mem::take(&mut bridge.sync_refresh),
+                                crate::coordinator::SyncRefreshState::Running { queued: true }
+                            )
                         };
                         coordinator.set_sync_status(status);
                         if again {
@@ -269,9 +295,7 @@ impl AppCoordinator {
                 }
             });
         if let Err(problem) = spawned {
-            let mut bridge = self.bridge.lock();
-            bridge.sync_refreshing = false;
-            bridge.sync_refresh_queued = false;
+            self.bridge.lock().sync_refresh = crate::coordinator::SyncRefreshState::Idle;
             log::warn!("the sync status couldn't be read: {problem}");
         }
     }

@@ -3,6 +3,7 @@ import { FLOATING_BAR_PLACE } from "../../lib/deckGeometry";
 import { withAlpha } from "../../lib/color";
 import { IPHONE_MENU_SIZES } from "../../lib/menuPlace";
 import { neutralFills } from "./paletteTokens";
+import { materialSize } from "./materialTokens";
 import { targetMinimum } from "./targetTokens";
 export const ink = { white: "#FFFFFF", black: "#000000", clear: "#00000000", knobShadow: "rgba(0,0,0,0.25)" } as const;
 
@@ -12,11 +13,20 @@ export const smoothCorners = { borderCurve: "continuous" } as const;
 
 export const concentricRadius = (outer: number, inset: number) => Math.max(0, outer - inset);
 
-export const controlSize = { bar: FLOATING_BAR_PLACE.control, hitTarget: targetMinimum } as const;
+export const controlSize = { bar: FLOATING_BAR_PLACE.control, hitTarget: Platform.OS === "android" ? materialSize.touchTarget : targetMinimum } as const;
 
 export const stroke = { chrome: 0.5, hairline: StyleSheet.hairlineWidth, field: 1 } as const;
 
-export const press = { textOpacity: 0.35, iconOpacity: 0.35, filledOpacity: 0.8, disabledOpacity: 0.4 } as const;
+export const press = {
+  textOpacity: 0.35,
+  iconOpacity: 0.35,
+  filledOpacity: 0.8,
+  disabledOpacity: 0.4,
+  textScale: 0.97,
+  iconScale: 0.93,
+  filledScale: 0.97,
+  glyphScale: 0.94,
+} as const;
 
 
 const IOS_DARK_SURFACE = "#2C2C2E";
@@ -153,7 +163,7 @@ export const pageMenuInk = {
   dark: { sheet: "#000000", group: "#171717", rowPressed: "rgba(120,120,128,0.36)" },
 } as const;
 
-export const toastLayout = { radius: shape.card, minHeight: 52, verticalPadding: 9, leadingPadding: 12, trailingPadding: 10, gap: 10, tile: 26, iconSize: 15, textGap: 1, buttonHeight: 30, buttonPadding: 12, barClearance: 64, shadowRadius: 18, shadowY: 4 } as const;
+export const toastLayout = { radius: shape.card, minHeight: 52, verticalPadding: 9, leadingPadding: 12, trailingPadding: 10, gap: 10, tile: 26, iconSize: 15, textGap: 1, buttonHeight: 30, buttonVerticalPadding: 5, buttonPadding: 12, barClearance: 64, shadowRadius: 18, shadowY: 4 } as const;
 
 export const pageInk = { findError: "#C93333" } as const;
 
@@ -672,7 +682,7 @@ export const appIconLayout = {
   welcomeShadow: "0px 12px 48px rgba(0, 0, 0, 0.18)",
 } as const;
 
-export const appIconPickerLayout = { tile: 60, perRow: 4, roomyPerRow: 2, scaledTileRoomyFontScale: 1.2, ringStroke: 2, ringGap: 3, segmentHeight: 36, materialSegmentHeight: 40 } as const;
+export const appIconPickerLayout = { tile: 60, perRow: 4, roomyPerRow: 2, scaledTileRoomyFontScale: 1.2, ringStroke: 2, ringGap: 3, segmentHeight: 36 } as const;
 
 export const font = {
   hero: { fontSize: 40, lineHeight: 46 },

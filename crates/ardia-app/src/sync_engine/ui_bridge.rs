@@ -294,6 +294,7 @@ fn write_choices_each(
         key_store,
         Arc::new(super::keys::KeyState::default()),
         super::vault::ubiquity(),
+        data_dir,
     );
     let key_for = |_: &str| None;
     let handle = match store::migrate::open(data_dir, fs.clone(), &key_for) {
@@ -652,6 +653,18 @@ pub fn shutdown_by(
     coordinator: &AppCoordinator,
     deadline: std::time::Instant,
 ) -> ardia_state::settled::Settled {
+    shutdown_saving_choices_by(
+        coordinator,
+        leaving_time_to_save_choices(deadline),
+        deadline,
+    )
+}
+
+pub fn shutdown_saving_choices_by(
+    coordinator: &AppCoordinator,
+    choices_by: std::time::Instant,
+    deadline: std::time::Instant,
+) -> ardia_state::settled::Settled {
     use ardia_state::settled::Settled;
     let (cold_start, drain_save) = {
         let mut bridge = coordinator.bridge.lock();
@@ -664,12 +677,8 @@ pub fn shutdown_by(
     if let Some(engine) = running(coordinator) {
         engine.host().stop_waiting_for_main();
     }
-    let built_in_time = cold_start_finished_by(
-        cold_start.as_deref(),
-        leaving_time_to_save_choices(deadline),
-        false,
-    )
-    .finished;
+    let built_in_time =
+        cold_start_finished_by(cold_start.as_deref(), choices_by.min(deadline), false).finished;
     let (mut choices_saved, unretried_error) = {
         let _serial = drain_save.lock();
         let held = take_choices(coordinator);
@@ -807,8 +816,25 @@ pub fn status(coordinator: &AppCoordinator) -> SyncStatus {
     } else {
         (SyncFolderState::Reachable, published.folder.is_some())
     };
-    let (probed_state, folder_exists) =
-        crate::sync_status::probed_folder(coordinator, published.folder.as_deref(), fallback);
+    let (probed_state, folder_exists) = if published
+        .folder
+        .as_deref()
+        .and_then(ardia_ui::sync_api::google_drive_account)
+        .is_some()
+    {
+        if published.status.data_missing {
+            (SyncFolderState::Missing, false)
+        } else if published.status.state == ardia_ui::sync_api::SyncState::Offline {
+            (
+                SyncFolderState::Unreadable(published.status.error.clone().unwrap_or_default()),
+                false,
+            )
+        } else {
+            (SyncFolderState::Reachable, true)
+        }
+    } else {
+        crate::sync_status::probed_folder(coordinator, published.folder.as_deref(), fallback)
+    };
     let folder_state = if published.enabled {
         probed_state
     } else {
@@ -876,12 +902,54 @@ pub fn action(coordinator: &AppCoordinator, action: SyncAction) -> SyncReply {
             ardia_telemetry::counts::count("sync_choices_held_for_cold_init");
         }
     }
+    on_sync_thread(
+        coordinator,
+        SyncAnswer::Failed("Sync isn’t available in this build.".to_owned()),
+        move |engine| super::actions::run(engine, action),
+    )
+}
+
+pub fn add_remote_profile(
+    coordinator: &AppCoordinator,
+    sync_id: String,
+    still_wanted: impl FnOnce() -> bool + Send + 'static,
+) -> futures::channel::oneshot::Receiver<Option<ProfileId>> {
+    on_sync_thread(coordinator, None, move |engine| {
+        engine.add_remote_profile_if(&sync_id, still_wanted)
+    })
+}
+
+pub fn send_tab(
+    coordinator: &AppCoordinator,
+    tab: ardia_state::TabId,
+    device: String,
+    checked_url: String,
+    still_wanted: impl FnOnce() -> bool + Send + 'static,
+) -> futures::channel::oneshot::Receiver<bool> {
+    on_sync_thread(coordinator, false, move |engine| {
+        engine.send_tab_if(&tab, &device, Some(&checked_url), still_wanted)
+    })
+}
+
+pub fn remove_remote_profile(
+    coordinator: &AppCoordinator,
+    sync_id: String,
+    still_wanted: impl FnOnce() -> bool + Send + 'static,
+) -> futures::channel::oneshot::Receiver<Option<bool>> {
+    on_sync_thread(coordinator, None, move |engine| {
+        engine.remove_remote_profile_saved_if(&sync_id, still_wanted)
+    })
+}
+
+fn on_sync_thread<T: Send + 'static>(
+    coordinator: &AppCoordinator,
+    unavailable: T,
+    work: impl FnOnce(&Arc<SyncEngine>) -> T + Send + 'static,
+) -> futures::channel::oneshot::Receiver<T> {
     let (sender, reply) = futures::channel::oneshot::channel();
     when_ready(coordinator, move |engine| {
         let Some(engine) = engine else {
-            let _ = sender.send(SyncAnswer::Failed(
-                "Sync isn’t available in this build.".to_owned(),
-            ));
+            let _ = sender.send(unavailable);
             return;
         };
         let carried = crate::counted::carried();
@@ -889,7 +957,7 @@ pub fn action(coordinator: &AppCoordinator, action: SyncAction) -> SyncReply {
             .name("ardia-sync-action".into())
             .spawn(move || {
                 let _counting = carried.enter();
-                let answer = super::actions::run(&engine, action);
+                let answer = work(&engine);
                 engine.publish(None);
                 let _ = sender.send(answer);
             });

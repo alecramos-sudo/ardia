@@ -74,6 +74,9 @@ public final class WebTab: DiscardablePage, Identifiable {
   public private(set) var isFindingInPage = false
   public private(set) var navigationGeneration = 0
   public private(set) var committedDocuments = 0
+  public private(set) var isSyntheticDocument = false
+  public private(set) var hasSyntheticHistory = false
+  public private(set) var passwordDocumentFailed = false
   public private(set) var sameDocumentNavigations = 0
   public static var labScrollCountsAsTouch = false
   public private(set) var hasCommittedLoad = true
@@ -100,6 +103,10 @@ public final class WebTab: DiscardablePage, Identifiable {
   @ObservationIgnored private var revivingForPerson = false
   @ObservationIgnored private var historyAwaitsRestore = false
   @ObservationIgnored private var snapshotTask: Task<Void, Never>?
+  @ObservationIgnored private var desktopRefreshTask: Task<Void, Never>?
+  @ObservationIgnored private var pendingDesktopRefresh: (committed: Int, remaining: Int)?
+  @ObservationIgnored private var syntheticNavigation: WKNavigation?
+  @ObservationIgnored private var syntheticHistory: [WKBackForwardListItem] = []
   @ObservationIgnored private var pendingURL: URL?
   @ObservationIgnored private var swipeSnapshots: [ObjectIdentifier: UIImage] = [:]
   @ObservationIgnored private var swipeSnapshotOrder: [ObjectIdentifier] = []
@@ -129,6 +136,7 @@ public final class WebTab: DiscardablePage, Identifiable {
   @discardableResult
   public func navigate(_ navigation: (WKWebView) -> Void) -> Bool {
     guard let webView else { return false }
+    navigationGeneration += 1
     if webView.backForwardList.currentItem == nil, let session = engine?.tabs.tab(id)?.interactionState {
       historyAwaitsRestore = false
       PageSession.restore(session, into: webView, then: navigation)
@@ -136,6 +144,14 @@ public final class WebTab: DiscardablePage, Identifiable {
       navigation(webView)
     }
     return true
+  }
+
+  public func loadHTML(_ html: String, baseURL: URL) -> Bool {
+    isSyntheticDocument = true
+    hasSyntheticHistory = true
+    engine?.tabs.saveInteractionState(nil, for: id)
+    navigationGeneration += 1
+    return navigate { syntheticNavigation = $0.loadHTMLString(html, baseURL: baseURL) }
   }
 
   public func snapshotForSwipe(_ direction: SwipeNavigationDirection) -> UIImage? {
@@ -207,6 +223,7 @@ public final class WebTab: DiscardablePage, Identifiable {
       went = (step < 0 ? webView.goBack() : webView.goForward()) != nil
     }
     guard went else { return }
+    navigationGeneration += 1
     processRecovery.reloadStarted()
   }
 
@@ -232,6 +249,7 @@ public final class WebTab: DiscardablePage, Identifiable {
   }
 
   private func restartAfterProcessEnded(in webView: WKWebView) {
+    navigationGeneration += 1
     failure = nil
     guard webView.backForwardList.currentItem != nil else {
       loadContent(into: webView)
@@ -247,8 +265,14 @@ public final class WebTab: DiscardablePage, Identifiable {
   }
 
   public func pageShown() {
+    resumePendingDesktopRefreshIfNeeded()
     guard processRecovery.pageShown() == .reload, isShownToUser, let webView else { return }
     restartAfterProcessEnded(in: webView)
+  }
+
+  public func resumePendingDesktopRefreshIfNeeded() {
+    guard desktopRefreshTask == nil, let pending = pendingDesktopRefresh, pending.committed == committedDocuments, pending.remaining > 0 else { return }
+    scheduleDesktopRefresh(for: pending.committed, passes: pending.remaining)
   }
 
   public func stopLoading() {
@@ -257,18 +281,57 @@ public final class WebTab: DiscardablePage, Identifiable {
   }
 
   public func setDesktopSite(_ desktop: Bool) {
+    desktopRefreshTask?.cancel()
+    desktopRefreshTask = nil
+    pendingDesktopRefresh = nil
     webView?.customUserAgent = desktop ? BrowserUserAgent.desktop : nil
     refreshesVisibleContentAfterLoad = true
     reload()
   }
 
-  private func refreshVisibleContent() {
-    guard let webView else { return }
+  private func scheduleDesktopRefresh(for committed: Int, passes: Int = 2) {
+    desktopRefreshTask?.cancel()
+    pendingDesktopRefresh = (committed: committed, remaining: passes)
+    let delays: [Duration] = passes >= 2 ? [.milliseconds(300), .milliseconds(700)] : [.milliseconds(150)]
+    desktopRefreshTask = Task { [weak self] in
+      defer { if let self, self.committedDocuments == committed { self.desktopRefreshTask = nil } }
+      for delay in delays {
+        try? await Task.sleep(for: delay)
+        guard let self, !Task.isCancelled, self.committedDocuments == committed else { return }
+        var waited = 0
+        while !Task.isCancelled, self.committedDocuments == committed {
+          guard let webView = self.webView else { return }
+          if PageEditingState.isScrollActive(webView) {
+            try? await Task.sleep(for: .milliseconds(100))
+            continue
+          }
+          if webView.window != nil, !PageEditingState.shared.isEditing(webView) { break }
+          guard waited < 50 else { return }
+          waited += 1
+          try? await Task.sleep(for: .milliseconds(100))
+        }
+        guard !Task.isCancelled, self.committedDocuments == committed, let webView = self.webView,
+              webView.window != nil, !Self.isUserInteracting(with: webView) else { return }
+        self.refreshVisibleContent(for: committed)
+        if let pending = self.pendingDesktopRefresh, pending.committed == committed {
+          let left = max(pending.remaining - 1, 0)
+          self.pendingDesktopRefresh = left > 0 ? (committed: committed, remaining: left) : nil
+        }
+      }
+    }
+  }
+
+  private func refreshVisibleContent(for committed: Int) {
+    guard committedDocuments == committed, let webView, webView.window != nil, !Self.isUserInteracting(with: webView) else { return }
     let frame = webView.frame
     webView.frame = CGRect(x: frame.minX, y: frame.minY, width: frame.width, height: frame.height - 0.5)
     webView.layoutIfNeeded()
     webView.frame = frame
     webView.layoutIfNeeded()
+  }
+
+  private static func isUserInteracting(with webView: WKWebView) -> Bool {
+    PageEditingState.isScrollActive(webView) || PageEditingState.shared.isEditing(webView)
   }
 
   public func presentFindInPage() {
@@ -302,16 +365,20 @@ public final class WebTab: DiscardablePage, Identifiable {
 
   public func captureSnapshot() async {
     guard let webView, webView.window != nil, !webView.bounds.isEmpty, let engine, url != nil else { return }
+    let generation = navigationGeneration
+    let ticket = engine.snapshots.beginCapture(for: id)
     let configuration = WKSnapshotConfiguration()
     configuration.snapshotWidth = NSNumber(value: Double(min(webView.bounds.width, TabSnapshotStore.pointWidth)))
     configuration.afterScreenUpdates = false
     guard let image = try? await webView.takeSnapshot(configuration: configuration), let cgImage = image.cgImage else { return }
+    guard !Task.isCancelled, self.webView === webView, navigationGeneration == generation, engine.snapshots.isCurrentCapture(ticket, for: id) else { return }
     let tabID = id
     if isPrivate {
       engine.tabs.update(tabID, snapshotFileName: engine.snapshots.keepInMemory(cgImage, for: tabID))
       return
     }
-    if let name = await engine.snapshots.save(cgImage, scale: image.scale, for: tabID) {
+    if let name = await engine.snapshots.save(cgImage, scale: image.scale, for: tabID, ticket: ticket) {
+      guard !Task.isCancelled, self.webView === webView, navigationGeneration == generation, engine.snapshots.isCurrentCapture(ticket, for: tabID) else { return }
       engine.tabs.update(tabID, snapshotFileName: name)
     }
   }
@@ -321,6 +388,7 @@ public final class WebTab: DiscardablePage, Identifiable {
     let isPopup = popupConfiguration != nil
     let configuration = popupConfiguration ?? Self.makeConfiguration(dataStore: isPrivate ? engine.privateDataStore() : .default())
     popupConfiguration = nil
+    PagePasswordFields.install(on: configuration.userContentController)
     let webView = FindReportingWebView(frame: .zero, configuration: configuration)
     webView.overrideUserInterfaceStyle = engine.pageStyleForNewPage()
     webView.onFindSessionChange = { [weak self] active in self?.isFindingInPage = active }
@@ -369,6 +437,10 @@ public final class WebTab: DiscardablePage, Identifiable {
     isFindingInPage = false
     snapshotTask?.cancel()
     snapshotTask = nil
+    desktopRefreshTask?.cancel()
+    desktopRefreshTask = nil
+    pendingDesktopRefresh = nil
+    engine?.snapshots.invalidateCapture(for: id)
     swipeSnapshots = [:]
     observations.forEach { $0.invalidate() }
     observations = []
@@ -386,6 +458,10 @@ public final class WebTab: DiscardablePage, Identifiable {
   }
 
   func saveState() {
+    if hasSyntheticHistory {
+      engine?.tabs.saveInteractionState(nil, for: id)
+      return
+    }
     guard let engine, let session = PageSession.toSave(from: webView, stored: nil) else { return }
     engine.tabs.saveInteractionState(session, for: id)
   }
@@ -449,7 +525,11 @@ public final class WebTab: DiscardablePage, Identifiable {
     engine?.tabs.update(id, url: newURL.absoluteString)
     if !isPrivate, let language = PageTranslation.chosenLanguage(in: newURL) { engine?.preferences.rememberTranslation(into: language) }
     let sameDocument = PageLoadCommit.sameDocument(loading: webView?.isLoading ?? false, hadURL: previous != nil)
-    if sameDocument { sameDocumentNavigations += 1 }
+    engine?.snapshots.invalidateCapture(for: id)
+    if sameDocument {
+      sameDocumentNavigations += 1
+      scheduleSnapshot()
+    }
     if sameDocument, let previous, Self.withoutFragment(previous) != Self.withoutFragment(newURL) {
       lastVisit = engine?.tabs.recordVisit(url: newURL.absoluteString, title: title, transition: .link, fromTab: id)
       engine?.onVisit?(id, PageVisit(url: newURL.absoluteString, title: title, kind: .sameDocument))
@@ -524,7 +604,13 @@ public final class WebTab: DiscardablePage, Identifiable {
   }
 
   fileprivate func didStartNavigation() {
+    passwordDocumentFailed = false
+    navigationGeneration += 1
     failure = nil
+    snapshotTask?.cancel()
+    snapshotTask = nil
+    engine?.snapshots.invalidateCapture(for: id)
+    engine?.onDocumentEvent?(id, .started)
   }
 
   func noteCapture(_ permissions: Set<SitePermission>, origin: String) {
@@ -539,10 +625,23 @@ public final class WebTab: DiscardablePage, Identifiable {
     if active.contains(.location) { webView?.reload() }
   }
 
-  fileprivate func didCommit() {
+  fileprivate func didCommit(_ navigation: WKNavigation?) {
+    let synthetic = navigation != nil && navigation === syntheticNavigation
+    if synthetic, let item = webView?.backForwardList.currentItem { syntheticHistory.append(item) }
+    let current = webView?.backForwardList.currentItem
+    isSyntheticDocument = synthetic || current.map { item in syntheticHistory.contains { $0 === item } } == true
+    if let list = webView?.backForwardList {
+      let items = list.backList + (list.currentItem.map { [$0] } ?? []) + list.forwardList
+      syntheticHistory.removeAll { saved in !items.contains { $0 === saved } }
+    }
+    syntheticNavigation = nil
     processRecovery.pageCommitted(host: PageHost.key(webView?.url))
     hasCommittedLoad = true
     committedDocuments += 1
+    desktopRefreshTask?.cancel()
+    desktopRefreshTask = nil
+    pendingDesktopRefresh = nil
+    engine?.onDocumentEvent?(id, .committed)
     engine?.blocker.countScriptletPage(toHost: webView?.url.flatMap { BrowserURL.host(of: $0.absoluteString) }, isPrivate: isPrivate)
     capturingOrigins = [:]
     blockedResources.reset()
@@ -576,15 +675,11 @@ public final class WebTab: DiscardablePage, Identifiable {
   }
 
   fileprivate func didFinish() {
+    engine?.onDocumentEvent?(id, .finished)
     if let outcome = processRecovery.loadFinished(at: ProcessInfo.processInfo.systemUptime) { engine?.onPageProcess?(id, outcome, isPrivate) }
     if refreshesVisibleContentAfterLoad {
       refreshesVisibleContentAfterLoad = false
-      Task { [weak self] in
-        try? await Task.sleep(for: .milliseconds(300))
-        self?.refreshVisibleContent()
-        try? await Task.sleep(for: .milliseconds(700))
-        self?.refreshVisibleContent()
-      }
+      scheduleDesktopRefresh(for: committedDocuments)
     }
     fetchFavicon()
     scheduleSnapshot()
@@ -595,6 +690,7 @@ public final class WebTab: DiscardablePage, Identifiable {
     if error.domain == NSURLErrorDomain && error.code == NSURLErrorCancelled { return }
     if error.domain == WKError.errorDomain && error.code == 102 { return }
     if error.domain == "WebKitErrorDomain" && (error.code == 102 || error.code == 204) { return }
+    passwordDocumentFailed = true
     guard provisional else { return }
     processRecovery.loadFailed()
     failure = .network(title: String(localized: "This Webpage Couldn’t Load"), message: Self.message(for: error))
@@ -602,11 +698,16 @@ public final class WebTab: DiscardablePage, Identifiable {
   }
 
   fileprivate func processTerminated() {
+    passwordDocumentFailed = true
     engine?.onPageProcess?(id, .gone, isPrivate)
     request?.dismiss()
     request = nil
     snapshotTask?.cancel()
     snapshotTask = nil
+    desktopRefreshTask?.cancel()
+    desktopRefreshTask = nil
+    pendingDesktopRefresh = nil
+    engine?.snapshots.invalidateCapture(for: id)
     switch processRecovery.processEnded(shown: isShownToUser, at: ProcessInfo.processInfo.systemUptime) {
     case .reload:
       if let webView { restartAfterProcessEnded(in: webView) }
@@ -648,10 +749,17 @@ public final class WebTab: DiscardablePage, Identifiable {
   private func scheduleSnapshot() {
     snapshotTask?.cancel()
     guard engine?.tabs.selectedTabID == id else { return }
+    let generation = navigationGeneration
     snapshotTask = Task { [weak self] in
       try? await Task.sleep(for: .seconds(1))
-      guard !Task.isCancelled else { return }
-      await self?.captureSnapshot()
+      while let self, !Task.isCancelled {
+        guard self.navigationGeneration == generation, self.engine?.tabs.selectedTabID == self.id else { return }
+        guard let webView = self.webView else { return }
+        if !Self.isUserInteracting(with: webView) { break }
+        try? await Task.sleep(for: .milliseconds(250))
+      }
+      guard let self, !Task.isCancelled, self.navigationGeneration == generation else { return }
+      await self.captureSnapshot()
     }
   }
 
@@ -735,7 +843,7 @@ final class WebTabCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, UIS
   }
 
   func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
-    current(webView)?.didCommit()
+    current(webView)?.didCommit(navigation)
   }
 
   func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {

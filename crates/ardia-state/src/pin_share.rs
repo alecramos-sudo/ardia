@@ -209,6 +209,10 @@ pub fn is_page_unloaded(s: &BrowserState, id: &TabId) -> bool {
     !live || holder_of(s, id).is_none()
 }
 
+pub fn is_unloaded_pin(s: &BrowserState, id: &TabId) -> bool {
+    is_page_unloaded(s, id) && s.in_pinned_container(id.as_str())
+}
+
 type LivePinKeys = Arc<HashSet<String>>;
 
 thread_local! {
@@ -379,21 +383,24 @@ pub fn swap_pin_page(s: &BrowserState, id: &TabId) -> Option<Swapped> {
             if t.id == a || t.id == b {
                 continue;
             }
-            let Some(opener) = t.opener_id.as_ref() else {
+            let swapped = |id: &TabId| {
+                if holder_side(&t.window_id, &t.profile_id) && *id == a {
+                    Some(b.clone())
+                } else if copy_side(&t.window_id, &t.profile_id) && *id == b {
+                    Some(a.clone())
+                } else {
+                    None
+                }
+            };
+            let opener = t.opener_id.as_ref().and_then(swapped);
+            let close_return_to = t.close_return_to.as_ref().and_then(swapped);
+            if opener.is_none() && close_return_to.is_none() {
                 continue;
-            };
-            let swapped = if holder_side(&t.window_id, &t.profile_id) && *opener == a {
-                Some(b.clone())
-            } else if copy_side(&t.window_id, &t.profile_id) && *opener == b {
-                Some(a.clone())
-            } else {
-                None
-            };
-            if let Some(opener) = swapped {
-                let mut edited = (**t).clone();
-                edited.opener_id = Some(opener);
-                tabs.insert(t.id.clone(), Arc::new(edited));
             }
+            let mut edited = (**t).clone();
+            edited.opener_id = opener.or(edited.opener_id);
+            edited.close_return_to = close_return_to.or(edited.close_return_to);
+            tabs.insert(t.id.clone(), Arc::new(edited));
         }
     }
     let mut groups = None;
@@ -430,16 +437,6 @@ pub fn swap_pin_page(s: &BrowserState, id: &TabId) -> Option<Swapped> {
     })
 }
 
-fn changed_ids(now: &TabMap, was: &TabMap) -> Vec<TabId> {
-    let mut out: Vec<TabId> = now
-        .iter()
-        .filter(|(id, t)| was.get(*id).is_none_or(|w| !Arc::ptr_eq(t, w)))
-        .map(|(id, _)| id.clone())
-        .collect();
-    out.extend(was.keys().filter(|id| !now.contains_key(*id)).cloned());
-    out
-}
-
 fn shown_in(s: &BrowserState, t: &Tab) -> bool {
     s.windows.get(&t.window_id).is_some_and(|w| {
         w.profile_id == t.profile_id && w.active_tab_ids.get(&t.profile_id) == Some(&t.id)
@@ -466,7 +463,7 @@ fn one_owner_per_pin(
     let changed = if Arc::ptr_eq(&s.tabs, &prev.tabs) {
         Vec::new()
     } else {
-        changed_ids(&s.tabs, &prev.tabs)
+        crate::state::changed_tab_ids(&s.tabs, &prev.tabs)
     };
     let gained: Vec<TabId> = changed
         .iter()

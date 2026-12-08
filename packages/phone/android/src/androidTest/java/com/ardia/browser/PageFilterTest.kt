@@ -21,7 +21,7 @@ class PageFilterTest {
         val pageUrls = mutableListOf<String?>()
         val scriptLookups = AtomicInteger()
 
-        override fun blocks(requestUrl: String, pageUrl: String?, isMainFrame: Boolean): Boolean {
+        override fun blocks(requestUrl: String, pageUrl: String?, isMainFrame: Boolean, accept: String?): Boolean {
             if (requestUrl.endsWith("/tracker.js")) synchronized(pageUrls) { pageUrls += pageUrl }
             return requestUrl.endsWith("/tracker.js")
         }

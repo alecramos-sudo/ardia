@@ -11,19 +11,24 @@ use gpui::{
     ScrollDelta, ScrollEvent, SharedString, Styled, TouchPhase, Window, div, prelude::*,
 };
 
+use crate::content::load_fill::{LoadFill, LoadFrame};
 use crate::host::UiHost;
+use crate::icon_picker::symbols::SymbolWeight;
 use crate::msg::{Emit, Msg};
 use crate::pages::links::{OpenMode, open_mode_for, open_url};
 use crate::primitives::a11y::{Accessible, Role};
-use crate::primitives::controls::{ButtonKind, MenuRow, PushButton, popover, separator, shadow};
+use crate::primitives::controls::{
+    ButtonKind, MenuRow, PillButton, PushButton, glass_panel, popover, separator, shadow,
+};
 use crate::primitives::favicon::{favicon_of, render_favicon};
 use crate::primitives::glass_states::{
     GLASS_CONTROL_GROUP, GlassBacking, GlassStates, stateful_glass,
 };
 use crate::primitives::icons::{Icon, icon};
+use crate::primitives::tokens::capsule;
 use crate::scale::px;
 use crate::window::chrome::Chrome;
-use crate::window::layout::Rect;
+use crate::window::layout::{ChromeLayout, Rect};
 use crate::window::motion::{Curve, Motion};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -69,19 +74,13 @@ pub const CONTROL_PILL_MOTION: Duration = Duration::from_millis(150);
 pub const CONTROL_PILL_HEIGHT: f32 = 32.0;
 pub const CONTROL_PILL_BOTTOM: f32 = 12.0;
 pub const CONTROL_DOT: f32 = 20.0;
+pub const CONTROL_STOP_HEIGHT: f32 = 24.0;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NavigationStep {
     pub url: String,
     pub title: String,
     pub current: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct NewTabNotice {
-    pub id: u64,
-    pub tab: TabId,
-    pub source: TabId,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,11 +105,45 @@ pub struct HistoryItem {
     pub offset: i32,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct HistoryMenu {
     pub tab: TabId,
     pub direction: HistoryDirection,
     pub items: Vec<HistoryItem>,
+    pub anchor: Option<Rect>,
+    pub placed_in: Option<HistoryPlacement>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HistoryPlacement {
+    pub settled: Option<Rect>,
+    pub live: Option<Rect>,
+    pub width: f32,
+}
+
+impl HistoryPlacement {
+    pub fn of(layout: &ChromeLayout) -> HistoryPlacement {
+        if layout.sidebar_shows_address() {
+            let settled = layout
+                .sidebar
+                .or(layout.peek.map(|_| layout.resting_peek()));
+            return HistoryPlacement {
+                settled,
+                live: layout.shown_sidebar(),
+                width: layout.width,
+            };
+        }
+        let bar = Some(Rect::new(layout.card.x, layout.card.y, 0.0, layout.toolbar));
+        HistoryPlacement {
+            settled: bar,
+            live: bar,
+            width: layout.width,
+        }
+    }
+
+    fn holds(&self, settled: &HistoryPlacement) -> bool {
+        self.settled == settled.settled && self.width == settled.width
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,11 +154,10 @@ pub enum SwipeSurface {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum PaneOverlayMsg {
-    HoldNotice(bool),
-    GoToNotice,
     ToggleHistory {
         tab: TabId,
         direction: HistoryDirection,
+        anchor: Option<Rect>,
     },
     PickHistory {
         index: usize,
@@ -169,28 +201,13 @@ pub fn status_at_top(from_bottom: Option<f64>) -> bool {
 pub const STATUS_SHOW: Duration = Duration::from_millis(100);
 pub const STATUS_HIDE: Duration = Duration::from_millis(250);
 pub const STATUS_HIDE_DELAY: Duration = Duration::from_millis(180);
-pub const LOADING_SHOW_AFTER: Duration = Duration::from_millis(150);
+pub const LOADING_SHOW_AFTER: Duration = crate::content::load_fill::LASTING_AFTER;
 pub const LOADING_LONG_SHOW: Duration = Duration::from_secs(10);
-pub const LOADING_WIDTH: f32 = 140.0;
-pub const LOADING_HEIGHT: f32 = 10.0;
-pub const LOADING_TOP: f32 = 4.0;
-pub const LOADING_LEAVE_SCALE: f32 = 0.55;
-pub const LOADING_TRACK_WIDTH: f32 = 128.0;
-pub const LOADING_TRACK_HEIGHT: f32 = 3.0;
-pub const LOADING_SWEEP: Duration = Duration::from_millis(330);
-pub const LOADING_REST: Duration = Duration::from_millis(330);
-pub const LOADING_SHOW: Duration = Duration::from_millis(150);
-pub const LOADING_HIDE: Duration = Duration::from_millis(250);
+pub const LOADING_GLOW_WIDTH: f32 = 280.0;
+pub const LOADING_GLOW_PAGE_SHARE: f32 = 0.8;
+pub const LOADING_GLOW_HEIGHT: f32 = 48.0;
+pub const LOADING_GLOW_EDGE_SHARE: f32 = 0.4;
 pub const NOTICE_HEIGHT: f32 = 28.0;
-pub const NOTICE_RISE: f32 = 6.0;
-pub const NOTICE_PRESSED_OPACITY: f32 = 0.7;
-pub const NOTICE_REST_SCALE: f32 = 0.96;
-
-pub fn notice_scale(appear: f32) -> f32 {
-    NOTICE_REST_SCALE + (1.0 - NOTICE_REST_SCALE) * appear
-}
-pub const NOTICE_MOTION: Duration = Duration::from_millis(150);
-pub const NOTICE_LASTS: Duration = Duration::from_millis(3500);
 pub const TAB_SWIPE_DISTANCE: f32 = 16.0;
 pub const HAIRLINE: f32 = 0.5;
 const UNRESPONSIVE_WIDTH: f32 = 320.0;
@@ -685,180 +702,69 @@ impl StatusPresence {
 
 #[derive(Clone, Debug, Default)]
 struct LoadingPresence {
+    tab: Option<TabId>,
+    fill: Option<LoadFill>,
     loading_since: Option<Instant>,
     long_counted: bool,
-    cycle_start: Option<Instant>,
-    opacity: Option<Motion>,
-    scale: Option<Motion>,
-    leave_at: Option<Instant>,
-    leaving: bool,
-    reduce_motion: bool,
-}
-
-pub fn sweep_at(elapsed: Duration, reduce_motion: bool) -> f32 {
-    let sweep = LOADING_SWEEP.as_secs_f32();
-    let t = elapsed.as_secs_f32();
-    if reduce_motion {
-        return Curve::EaseInOutQuad.apply(t / sweep);
-    }
-    let period = 2.0 * sweep + LOADING_REST.as_secs_f32();
-    let phase = t % period;
-    if phase < sweep {
-        Curve::EaseInOutQuad.apply(phase / sweep)
-    } else if phase < 2.0 * sweep {
-        1.0 + Curve::EaseInOutQuad.apply((phase - sweep) / sweep)
-    } else {
-        2.0
-    }
-}
-
-pub fn sweep_offset(sweep: f32) -> f32 {
-    (sweep - 1.0) * LOADING_TRACK_WIDTH
 }
 
 impl LoadingPresence {
-    fn mounted(&self) -> bool {
-        self.cycle_start.is_some()
+    fn follow(&mut self, tab: Option<&TabId>) {
+        if self.tab.as_ref() != tab {
+            *self = LoadingPresence {
+                tab: tab.cloned(),
+                ..LoadingPresence::default()
+            };
+        }
     }
 
-    fn sync(&mut self, loading: bool, reduce_motion: bool, now: Instant) -> bool {
-        self.reduce_motion = reduce_motion;
-        if loading {
+    fn shown(&self, now: Instant) -> bool {
+        self.fill.as_ref().is_some_and(|fill| fill.shown(now))
+    }
+
+    fn sync(&mut self, load: LoadingInput, now: Instant) -> bool {
+        if load.loading {
             let since = *self.loading_since.get_or_insert(now);
-            let lasting = now.saturating_duration_since(since) >= LOADING_SHOW_AFTER;
-            if lasting
-                && !self.long_counted
+            if !self.long_counted
                 && now.saturating_duration_since(since) >= LOADING_LONG_SHOW + LOADING_SHOW_AFTER
             {
                 self.long_counted = true;
                 ardia_telemetry::counts::count("loading_pill_long_shows");
             }
-            if lasting && (!self.mounted() || self.leaving) {
-                if !self.mounted() {
-                    ardia_telemetry::counts::count("loading_pill_shows");
-                }
-                self.cycle_start = Some(now);
-                self.leaving = false;
-                self.leave_at = None;
-                self.scale = Some(Motion::rest(1.0));
-                let opacity = self.opacity.get_or_insert(Motion::rest(0.0));
-                opacity.go(1.0, LOADING_SHOW, Curve::EaseOut, now);
+        } else {
+            if self.loading_since.is_some() && !self.shown(now) {
+                ardia_telemetry::counts::count("loading_pill_skips");
             }
-            return !lasting || self.mounted();
+            self.loading_since = None;
+            self.long_counted = false;
         }
-        if self.loading_since.is_some() && !self.mounted() {
-            ardia_telemetry::counts::count("loading_pill_skips");
-        }
-        self.loading_since = None;
-        self.long_counted = false;
-        let Some(start) = self.cycle_start else {
-            return false;
-        };
-        if !self.leaving {
-            let elapsed = now.saturating_duration_since(start);
-            let period = 2 * LOADING_SWEEP + LOADING_REST;
-            let into = if reduce_motion {
-                elapsed.min(LOADING_SWEEP)
-            } else {
-                Duration::from_secs_f64(elapsed.as_secs_f64() % period.as_secs_f64())
-            };
-            let grows_for = LOADING_SWEEP.saturating_sub(into);
-            self.leave_at = Some(
-                now + if into < LOADING_SWEEP {
-                    grows_for
-                } else {
-                    Duration::ZERO
-                },
-            );
-            self.leaving = true;
-        }
-        if let Some(leave_at) = self.leave_at
-            && now >= leave_at
-        {
-            self.leave_at = None;
-            if let Some(opacity) = self.opacity.as_mut() {
-                opacity.go(0.0, LOADING_HIDE, Curve::EaseInQuad, now);
-            }
-            if let Some(scale) = self.scale.as_mut() {
-                scale.go(LOADING_LEAVE_SCALE, LOADING_HIDE, Curve::EaseInQuad, now);
-            }
-        }
-        let fading = self.opacity.is_some_and(|opacity| opacity.running(now));
-        if self.leave_at.is_none() && !fading {
-            self.cycle_start = None;
-            self.leaving = false;
-            self.opacity = None;
-            self.scale = None;
-            return false;
-        }
-        true
+        let fill = self
+            .fill
+            .get_or_insert_with(|| LoadFill::counting(now, "loading_pill_shows"));
+        fill.sync(
+            load.loading,
+            load.progress,
+            loading_glow_width(load.page_width),
+            now,
+            load.reduce_motion,
+        );
+        fill.animating(now)
     }
 
-    fn sweep(&self, now: Instant) -> f32 {
-        match self.cycle_start {
-            Some(_) if self.leaving && self.leave_at.is_none() => 1.0,
-            Some(start) => sweep_at(now.saturating_duration_since(start), self.reduce_motion),
-            None => 0.0,
-        }
+    fn frame(&self, now: Instant) -> Option<LoadFrame> {
+        self.fill
+            .as_ref()
+            .filter(|fill| fill.shown(now))
+            .map(|fill| fill.frame(now))
     }
 }
 
-#[derive(Clone, Debug, Default)]
-struct NoticePresence {
-    shown: Option<NewTabNotice>,
-    live: bool,
-    appear: Option<Motion>,
-    deadline: Option<Instant>,
-    held: bool,
-    ended: HashSet<u64>,
-}
-
-impl NoticePresence {
-    fn sync(&mut self, notice: Option<NewTabNotice>, now: Instant) -> bool {
-        let notice = notice.filter(|notice| !self.ended.contains(&notice.id));
-        if let (Some(deadline), Some(shown)) = (self.deadline, self.shown.as_ref())
-            && !self.held
-            && now >= deadline
-            && self.live
-        {
-            self.ended.insert(shown.id);
-        }
-        let notice = notice.filter(|notice| !self.ended.contains(&notice.id));
-        let appear = self.appear.get_or_insert(Motion::rest(0.0));
-        match notice {
-            Some(notice) => {
-                if self.shown.as_ref().map(|shown| shown.id) != Some(notice.id) {
-                    self.deadline = Some(now + NOTICE_LASTS);
-                    self.held = false;
-                }
-                self.shown = Some(notice);
-                self.live = true;
-                if appear.target() < 1.0 {
-                    appear.go(1.0, NOTICE_MOTION, Curve::EaseOut, now);
-                }
-            }
-            None => {
-                self.live = false;
-                self.deadline = None;
-                if appear.target() > 0.0 {
-                    appear.go(0.0, NOTICE_MOTION, Curve::EaseInQuad, now);
-                } else if !appear.running(now) {
-                    self.shown = None;
-                }
-            }
-        }
-        appear.running(now) || (self.live && !self.held) || (!self.live && self.shown.is_some())
-    }
-
-    fn hold(&mut self, held: bool, now: Instant) {
-        if !self.live || self.held == held {
-            return;
-        }
-        self.held = held;
-        if !held {
-            self.deadline = Some(now + NOTICE_LASTS);
-        }
-    }
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LoadingInput {
+    pub loading: bool,
+    pub progress: f32,
+    pub page_width: f32,
+    pub reduce_motion: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -866,12 +772,14 @@ struct ControlPresence {
     shown: Option<ProgramControl>,
     seen_runs: Option<u64>,
     live: bool,
+    reduce_motion: bool,
     hide_at: Option<Instant>,
     appear: Option<Motion>,
 }
 
 impl ControlPresence {
-    fn sync(&mut self, control: &ProgramControl, now: Instant) -> bool {
+    fn sync(&mut self, control: &ProgramControl, reduce_motion: bool, now: Instant) -> bool {
+        self.reduce_motion = reduce_motion;
         let appear = self.appear.get_or_insert(Motion::rest(0.0));
         let ran = self.seen_runs.is_some_and(|seen| seen != control.runs);
         self.seen_runs = Some(control.runs);
@@ -903,6 +811,7 @@ impl ControlPresence {
             self.shown = None;
         }
         if let Some(shown) = self.shown.as_mut() {
+            shown.connected = control.connected;
             shown.compact = control.compact;
             shown.hidden = control.hidden;
         }
@@ -936,8 +845,8 @@ struct SwipeTrack {
 pub struct PaneOverlays {
     status: StatusPresence,
     loading: LoadingPresence,
-    notice: NoticePresence,
     history: Option<HistoryMenu>,
+    placement: Option<HistoryPlacement>,
     swipe: SwipeTrack,
     empty_cards: HashSet<TabId>,
     control: ControlPresence,
@@ -951,25 +860,8 @@ pub fn shows_empty_card(state: &BrowserState, tab: &ardia_state::tabs::Tab) -> b
 pub struct OverlayInput<'a> {
     pub tab: Option<&'a TabId>,
     pub overlay: &'a PageOverlay,
-    pub loading: bool,
-    pub reduce_motion: bool,
-    pub notice: Option<NewTabNotice>,
+    pub loading: LoadingInput,
     pub control: ProgramControl,
-}
-
-pub fn shown_notice(
-    state: &BrowserState,
-    window: &str,
-    active: Option<&TabId>,
-    notice: Option<NewTabNotice>,
-) -> Option<NewTabNotice> {
-    notice.filter(|notice| {
-        Some(&notice.source) == active
-            && Some(&notice.tab) != active
-            && state
-                .tab(notice.tab.as_str())
-                .is_some_and(|tab| tab.window_id.as_str() == window)
-    })
 }
 
 impl PaneOverlays {
@@ -980,10 +872,12 @@ impl PaneOverlays {
             input.overlay.status_at_top,
             now,
         );
-        let loading = self.loading.sync(input.loading, input.reduce_motion, now);
-        let notice = self.notice.sync(input.notice, now);
-        let control = self.control.sync(&input.control, now);
-        status || loading || notice || control
+        self.loading.follow(input.tab);
+        let loading = self.loading.sync(input.loading, now);
+        let control = self
+            .control
+            .sync(&input.control, input.loading.reduce_motion, now);
+        status || loading || control
     }
 
     pub fn first_time_over_empty_card(&mut self, tab: &TabId) -> bool {
@@ -1000,6 +894,27 @@ impl PaneOverlays {
 
     pub fn close_history(&mut self) -> bool {
         self.history.take().is_some()
+    }
+
+    pub fn place_history(&mut self, placement: HistoryPlacement) -> bool {
+        self.placement = Some(placement);
+        let Some(menu) = self.history.as_mut().filter(|menu| menu.anchor.is_some()) else {
+            return false;
+        };
+        let Some(before) = menu.placed_in.replace(placement) else {
+            return false;
+        };
+        if !before.holds(&placement) {
+            self.history = None;
+            return true;
+        }
+        if let (Some(anchor), Some(from), Some(to)) =
+            (menu.anchor.as_mut(), before.live, placement.live)
+        {
+            anchor.x += to.x - from.x;
+            anchor.y += to.y - from.y;
+        }
+        false
     }
 
     pub fn close_history_of(&mut self, tab: Option<&TabId>) -> bool {
@@ -1024,17 +939,11 @@ impl PaneOverlays {
         now: Instant,
     ) -> Option<&'static str> {
         match msg {
-            PaneOverlayMsg::HoldNotice(held) => self.notice.hold(held, now),
-            PaneOverlayMsg::GoToNotice => {
-                if let Some(notice) = self.notice.shown.clone().filter(|_| self.notice.live) {
-                    ardia_telemetry::counts::count("new_tab_notice_presses");
-                    self.notice.ended.insert(notice.id);
-                    if state.tab(notice.tab.as_str()).is_some() {
-                        host.dispatch(Action::ActivateTab { tab: notice.tab });
-                    }
-                }
-            }
-            PaneOverlayMsg::ToggleHistory { tab, direction } => {
+            PaneOverlayMsg::ToggleHistory {
+                tab,
+                direction,
+                anchor,
+            } => {
                 if self
                     .history
                     .as_ref()
@@ -1050,6 +959,8 @@ impl PaneOverlays {
                         tab,
                         direction,
                         items,
+                        anchor,
+                        placed_in: self.placement,
                     });
                 }
             }
@@ -1169,16 +1080,8 @@ impl PaneOverlays {
         } else if overlay.unresponsive {
             out.push(unresponsive_dialog(c, page, tab));
         }
-        if self.loading.mounted() {
-            let opacity = self.loading.opacity.map_or(1.0, |o| o.value(now));
-            let scale = self.loading.scale.map_or(1.0, |s| s.value(now));
-            out.push(loading_pill(
-                c,
-                page,
-                opacity,
-                scale,
-                self.loading.sweep(now),
-            ));
+        if let Some(frame) = self.loading.frame(now) {
+            out.push(loading_glow(c, page, frame));
         }
         if let Some(control) = self.control.shown.as_ref() {
             let appear = self.control.appear.map_or(0.0, |a| a.value(now));
@@ -1189,19 +1092,9 @@ impl PaneOverlays {
                     control,
                     appear,
                     self.control.interactive(),
+                    self.control.reduce_motion,
                 ));
             }
-        }
-        if let Some(notice) = self.notice.shown.as_ref() {
-            let appear = self.notice.appear.map_or(0.0, |a| a.value(now));
-            out.push(new_tab_notice(
-                c,
-                page,
-                notice,
-                appear,
-                self.notice.live,
-                self.notice.live && self.notice.held,
-            ));
         }
         out
     }
@@ -1214,24 +1107,70 @@ impl PaneOverlays {
         forward: f32,
     ) -> Option<AnyElement> {
         let menu = self.history.as_ref()?;
-        let want = if c.layout.toolbar > 0.0 {
-            under_button(match menu.direction {
-                HistoryDirection::Back => back,
-                HistoryDirection::Forward => forward,
-            })
-        } else if c.layout.trailing {
+        if let Some(anchor) = menu.anchor {
+            return Some(history_popover_below(c, menu, anchor));
+        }
+        if c.layout.toolbar > 0.0 {
+            return self.render_history_under(c, page, back, forward);
+        }
+        let want = if c.layout.trailing {
             f32::INFINITY
         } else {
             f32::NEG_INFINITY
         };
-        let left = fit_left(want, page.w, HISTORY_MENU_WIDTH);
-        Some(history_popover(
-            c,
-            menu,
-            page.x + left,
-            page.y + panel::POPOVER_MARGIN,
-        ))
+        Some(history_popover_in(c, menu, page, want))
     }
+
+    pub fn render_history_under(
+        &self,
+        c: &Chrome,
+        page: Rect,
+        back: f32,
+        forward: f32,
+    ) -> Option<AnyElement> {
+        let menu = self.history.as_ref()?;
+        let want = under_button(match menu.direction {
+            HistoryDirection::Back => back,
+            HistoryDirection::Forward => forward,
+        });
+        Some(history_popover_in(c, menu, page, want))
+    }
+}
+
+fn history_popover_in(c: &Chrome, menu: &HistoryMenu, page: Rect, want: f32) -> AnyElement {
+    let left = fit_left(want, page.w, HISTORY_MENU_WIDTH);
+    history_popover(
+        c,
+        menu,
+        history_rows_that_fit(page.h),
+        page.x + left,
+        page.y + panel::POPOVER_MARGIN,
+    )
+}
+
+fn history_popover_below(c: &Chrome, menu: &HistoryMenu, anchor: Rect) -> AnyElement {
+    let left = fit_left(
+        under_button(anchor.x + anchor.w / 2.0),
+        c.layout.width,
+        HISTORY_MENU_WIDTH,
+    );
+    let top = anchor.bottom();
+    history_popover(
+        c,
+        menu,
+        history_rows_that_fit(c.layout.height - top),
+        left,
+        top + panel::POPOVER_MARGIN,
+    )
+}
+
+fn history_rows_that_fit(height: f32) -> usize {
+    let frame = 2.0 * panel::POPOVER_MARGIN
+        + 2.0 * panel::LIST_PADDING
+        + 2.0 * panel::SEPARATOR_GAP
+        + HAIRLINE
+        + panel::ROW_HEIGHT;
+    ((height - frame) / panel::ROW_HEIGHT).floor().max(1.0) as usize
 }
 
 fn status_bubble(c: &Chrome, page: Rect, text: &str, at_top: bool, opacity: f32) -> AnyElement {
@@ -1349,14 +1288,9 @@ fn unresponsive_dialog(c: &Chrome, page: Rect, tab: &TabId) -> AnyElement {
         .items_center()
         .justify_center()
         .child(
-            div()
+            glass_panel("unresponsive-surface", p.glass, radius::sheet(), p)
                 .w(px(UNRESPONSIVE_WIDTH))
                 .p(px(space::XL))
-                .rounded(px(radius::sheet()))
-                .bg(p.popover_fill)
-                .border(px(HAIRLINE))
-                .border_color(p.popover_border)
-                .shadow(vec![shadow(p.shadow, 10.0, 48.0)])
                 .flex()
                 .flex_col()
                 .child(
@@ -1402,121 +1336,82 @@ fn unresponsive_dialog(c: &Chrome, page: Rect, tab: &TabId) -> AnyElement {
         .into_any_element()
 }
 
-fn loading_pill(c: &Chrome, page: Rect, opacity: f32, scale: f32, sweep: f32) -> AnyElement {
-    let p = c.p;
-    let width = (LOADING_WIDTH + 2.0 * HAIRLINE) * scale;
-    let height = (LOADING_HEIGHT + 2.0 * HAIRLINE) * scale;
-    let track = LOADING_TRACK_WIDTH * scale;
-    let thickness = LOADING_TRACK_HEIGHT * scale;
-    let top = page.y + LOADING_TOP + (LOADING_HEIGHT + 2.0 * HAIRLINE - height) / 2.0;
+pub fn loading_glow_width(page_width: f32) -> f32 {
+    LOADING_GLOW_WIDTH.min(page_width.max(0.0) * LOADING_GLOW_PAGE_SHARE)
+}
+
+fn loading_glow(c: &Chrome, page: Rect, frame: LoadFrame) -> AnyElement {
+    use crate::content::load_fill::{centred_fade, edge_layers};
+    let width = loading_glow_width(page.w);
+    let height = LOADING_GLOW_HEIGHT.min(page.h.max(0.0));
     div()
-        .id("loading-pill")
+        .id("loading-glow")
         .a11y(Role::ProgressIndicator, "Loading page")
+        .debug_selector(|| "loading-glow".into())
         .absolute()
-        .debug_selector(|| "loading-pill".into())
         .left(px(page.x + (page.w - width) / 2.0))
-        .top(px(top))
-        .opacity(opacity)
-        .child(
-            hud_plate(HudShape::Capsule, height, c.look.dark)
-                .w(px(width))
-                .h(px(height))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    div()
-                        .relative()
-                        .w(px(track))
-                        .h(px(thickness))
-                        .rounded(px(thickness / 2.0))
-                        .overflow_hidden()
-                        .child(div().absolute().inset_0().bg(p.progress_track.opacity(0.4)))
-                        .child(
-                            div()
-                                .absolute()
-                                .top_0()
-                                .left(px(sweep_offset(sweep) * scale))
-                                .w(px(track))
-                                .h(px(thickness))
-                                .bg(p.text.opacity(0.8)),
-                        ),
-                ),
-        )
+        .top(px(page.y))
+        .w(px(width))
+        .h(px(height))
+        .child(edge_layers(
+            frame,
+            crate::content::toolbar::field_load_color(c),
+            width,
+            height,
+            &centred_fade(LOADING_GLOW_EDGE_SHARE),
+        ))
         .into_any_element()
 }
 
-fn new_tab_notice(
-    c: &Chrome,
-    page: Rect,
-    notice: &NewTabNotice,
-    appear: f32,
-    live: bool,
-    hovered: bool,
-) -> AnyElement {
-    let p = c.p;
-    let colors = window_colors(c.look.dark);
-    let hold = c.emit.clone();
-    let id = SharedString::from(format!("new-tab-notice-{}", notice.id));
+fn control_pill_badge(c: &Chrome, control: &ProgramControl, line: &str) -> AnyElement {
+    let p = *c.p;
+    let app_icon = control
+        .caller
+        .as_ref()
+        .and_then(|caller| caller.app.as_deref())
+        .and_then(|app| c.host.file_icon(app, CONTROL_DOT));
+    let badge: AnyElement = match app_icon {
+        Some(image) => div()
+            .debug_selector(|| "control-pill-app-icon".into())
+            .size(px(CONTROL_DOT))
+            .rounded(px(4.0))
+            .overflow_hidden()
+            .child(
+                gpui::img(image)
+                    .size(px(CONTROL_DOT))
+                    .object_fit(gpui::ObjectFit::Contain),
+            )
+            .into_any_element(),
+        None => div()
+            .size(px(CONTROL_DOT))
+            .rounded_full()
+            .bg(p.text)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                icon(Icon::Terminal, 10.5, p.on_go)
+                    .weight(SymbolWeight::Bold)
+                    .centres_ink(),
+            )
+            .into_any_element(),
+    };
     div()
-        .absolute()
-        .right(px(c.layout.width - page.x - page.w + panel::POPOVER_MARGIN))
-        .top(px(
-            page.y + panel::POPOVER_MARGIN - NOTICE_RISE * (1.0 - appear)
-        ))
-        .opacity(appear)
-        .when(appear < 1.0, |this| this.scale(notice_scale(appear)))
-        .child(
-            hud_plate(HudShape::Capsule, NOTICE_HEIGHT, c.look.dark).child(
-                div()
-                    .id(id)
-                    .a11y_button("New tab opened. Go to the new tab.")
-                    .debug_selector(|| "new-tab-notice".into())
-                    .h(px(NOTICE_HEIGHT))
-                    .px(px(space::L))
-                    .rounded(px(NOTICE_HEIGHT / 2.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(space::S))
-                    .text_size(px(crate::primitives::tokens::type_size::small()))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.text)
-                    .when(live, |this| {
-                        this.cursor_pointer()
-                            .hover(move |style| style.bg(colors.notice_hover))
-                            .active(|style| style.opacity(NOTICE_PRESSED_OPACITY))
-                            .on_hover(move |hovered, window, cx| {
-                                hold.send(
-                                    Msg::PaneOverlay(PaneOverlayMsg::HoldNotice(*hovered)),
-                                    window,
-                                    cx,
-                                )
-                            })
-                            .on_click(c.emit.click(Msg::PaneOverlay(PaneOverlayMsg::GoToNotice)))
-                    })
-                    .child(
-                        div()
-                            .size(px(14.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(icon(Icon::PlusSquareOnSquare, 12.0, p.icon)),
-                    )
-                    .child(div().whitespace_nowrap().child("New tab opened"))
-                    .child(
-                        div()
-                            .size(px(14.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(icon(
-                                Icon::ArrowRight,
-                                10.0,
-                                if hovered { p.text } else { p.text_secondary },
-                            )),
-                    ),
-            ),
-        )
+        .id("control-pill-icon")
+        .debug_selector(|| "control-pill-icon".into())
+        .relative()
+        .size(px(CONTROL_DOT))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .when(control.compact, |this| {
+            this.tooltip(crate::primitives::controls::tooltip(
+                SharedString::from(line.to_owned()),
+                &p,
+            ))
+        })
+        .child(badge)
         .into_any_element()
 }
 
@@ -1526,118 +1421,121 @@ fn control_pill(
     control: &ProgramControl,
     appear: f32,
     live: bool,
+    reduce_motion: bool,
 ) -> AnyElement {
     let p = *c.p;
     let (lead, name, rest) = control_line(control.caller.as_ref());
     let line = format!("{lead}{name}{rest}");
-    let row =
-        div()
-            .id("control-pill-row")
-            .a11y(Role::Alert, line.clone())
-            .h(px(CONTROL_PILL_HEIGHT))
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(if control.compact { space::S } else { space::M }))
-            .pl(px(space::S))
-            .pr(px(space::XS))
-            .child(
-                div()
-                    .id("control-pill-icon")
-                    .size(px(CONTROL_DOT))
-                    .flex_none()
-                    .rounded_full()
-                    .bg(p.text)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .when(control.compact, |this| {
-                        this.tooltip(crate::primitives::controls::tooltip(
-                            SharedString::from(line.clone()),
-                            &p,
-                        ))
-                    })
-                    .child(icon(Icon::Command, 9.0, p.on_go)),
+    let has_name = !name.is_empty();
+    let stop_button = {
+        let button = PillButton::new("control-pill-stop", "Stop", c.p)
+            .chip()
+            .height(CONTROL_STOP_HEIGHT);
+        if live {
+            button.on_click(
+                c.emit
+                    .click(Msg::PaneOverlay(PaneOverlayMsg::StopProgramControl)),
             )
-            .when(!control.compact, |this| {
-                this.child(
-                    div()
-                        .flex_none()
-                        .max_w(px((page.w - 120.0).max(0.0)))
-                        .overflow_hidden()
-                        .flex()
-                        .flex_row()
-                        .whitespace_nowrap()
-                        .text_size(px(crate::primitives::tokens::type_size::small()))
-                        .text_color(p.text_secondary)
-                        .child(SharedString::from(lead))
-                        .child(
-                            div()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.text_secondary)
-                                .child(SharedString::from(name)),
-                        )
-                        .child(SharedString::from(rest)),
+        } else {
+            button
+        }
+    };
+    let hide_button = {
+        let button =
+            crate::primitives::controls::IconButton::new("control-pill-hide", Icon::XMark, c.p)
+                .size(ardia_theme::tokens::icon_button::M)
+                .capsule()
+                .color(p.text_secondary)
+                .disabled(!live)
+                .tooltip("Hide control pill", c.p);
+        if live {
+            let emit = c.emit.clone();
+            button.on_click(move |_, window, cx| {
+                emit.send(
+                    Msg::PaneOverlay(PaneOverlayMsg::DismissControlPill),
+                    window,
+                    cx,
                 )
             })
-            .child(
+        } else {
+            button
+        }
+    };
+    let row = div()
+        .id("control-pill-row")
+        .a11y(Role::Alert, line.clone())
+        .h(px(CONTROL_PILL_HEIGHT))
+        .min_w_0()
+        .max_w_full()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(if control.compact { space::S } else { space::M }))
+        .pl(px(space::S))
+        .pr(px(space::XS))
+        .child(control_pill_badge(c, control, &line))
+        .when(!control.compact, |this| {
+            this.child(
                 div()
-                    .flex_none()
+                    .debug_selector(|| "control-pill-label".into())
+                    .flex_shrink(1.0)
+                    .min_w_0()
+                    .overflow_hidden()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(space::S))
-                    .child(
-                        div()
-                            .id("control-pill-stop")
-                            .a11y_button("Stop")
-                            .debug_selector(|| "control-pill-stop".into())
-                            .h(px(24.0))
-                            .px(px(space::ML))
-                            .rounded(px(12.0))
-                            .flex()
-                            .items_center()
-                            .bg(p.chip_fill)
-                            .border(px(HAIRLINE))
-                            .border_color(p.chip_border)
-                            .text_size(px(crate::primitives::tokens::type_size::small()))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.chip_text)
-                            .when(live, |this| {
-                                this.cursor_pointer()
-                                    .hover(move |style| style.bg(p.control_hover))
-                                    .active(move |style| style.bg(p.control_pressed))
-                                    .on_click(c.emit.click(Msg::PaneOverlay(
-                                        PaneOverlayMsg::StopProgramControl,
-                                    )))
-                            })
-                            .child("Stop"),
-                    )
-                    .child(
-                        div().debug_selector(|| "control-pill-hide".into()).child(
-                            crate::primitives::controls::IconButton::new(
-                                "control-pill-hide",
-                                Icon::XMark,
-                                c.p,
-                            )
-                            .size(ardia_theme::tokens::icon_button::M)
-                            .capsule()
-                            .color(p.text_secondary)
-                            .disabled(!live)
-                            .tooltip("Hide control pill", c.p)
-                            .on_click({
-                                let emit = c.emit.clone();
-                                move |_, window, cx| {
-                                    emit.send(
-                                        Msg::PaneOverlay(PaneOverlayMsg::DismissControlPill),
-                                        window,
-                                        cx,
-                                    )
-                                }
-                            }),
-                        ),
-                    ),
-            );
+                    .whitespace_nowrap()
+                    .text_size(px(crate::primitives::tokens::type_size::small()))
+                    .text_color(p.text_secondary)
+                    .when(!lead.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .flex_none()
+                                .when(!has_name, |this| {
+                                    this.font_weight(FontWeight::MEDIUM).text_color(p.text)
+                                })
+                                .child(SharedString::from(lead)),
+                        )
+                    })
+                    .when(has_name, |this| {
+                        this.child(
+                            div()
+                                .debug_selector(|| "control-pill-caller".into())
+                                .flex_shrink(1.0)
+                                .min_w_0()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text)
+                                .child(SharedString::from(name)),
+                        )
+                    })
+                    .child(div().flex_none().child(SharedString::from(rest))),
+            )
+        })
+        .child(
+            div()
+                .flex_none()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(space::XS))
+                .child(
+                    div()
+                        .debug_selector(|| "control-pill-stop".into())
+                        .child(stop_button),
+                )
+                .child(
+                    div()
+                        .debug_selector(|| "control-pill-hide".into())
+                        .child(hide_button),
+                ),
+        );
+    let slide = if reduce_motion {
+        0.0
+    } else {
+        8.0 * (1.0 - appear)
+    };
     div()
         .absolute()
         .debug_selector(|| "control-pill".into())
@@ -1646,28 +1544,42 @@ fn control_pill(
         .top(px(page.y + page.h
             - CONTROL_PILL_BOTTOM
             - CONTROL_PILL_HEIGHT
-            + 8.0 * (1.0 - appear)))
+            + slide))
         .flex()
         .justify_center()
         .opacity(appear)
         .child(
-            hud_plate(HudShape::Capsule, CONTROL_PILL_HEIGHT, c.look.dark)
-                .max_w_full()
-                .child(row),
+            glass_panel(
+                "control-pill-shell",
+                c.look.glass,
+                capsule(CONTROL_PILL_HEIGHT),
+                c.p,
+            )
+            .debug_selector(|| "control-pill-shell".into())
+            .min_w_0()
+            .max_w_full()
+            .flex()
+            .child(row),
         )
         .into_any_element()
 }
 
 fn history_open_mode(event: &ClickEvent) -> OpenMode {
     let modifiers = event.modifiers();
-    open_mode_for(modifiers.platform, modifiers.shift, modifiers.alt, false)
+    open_mode_for(
+        crate::keybindings::primary_held(&modifiers),
+        modifiers.shift,
+        modifiers.alt,
+        false,
+    )
 }
 
-fn history_popover(c: &Chrome, menu: &HistoryMenu, left: f32, top: f32) -> AnyElement {
+fn history_popover(c: &Chrome, menu: &HistoryMenu, fits: usize, left: f32, top: f32) -> AnyElement {
     let p = *c.p;
     let profile = c.window.profile_id.clone();
     let history = c.state.history_of(&profile).cloned();
-    let rows = menu.items.iter().enumerate().map(|(index, item)| {
+    let shown = menu.items.iter().take(fits);
+    let rows = shown.enumerate().map(|(index, item)| {
         let favicon_url = history
             .as_ref()
             .and_then(|history| history.get(&item.url))
@@ -1734,7 +1646,7 @@ fn history_popover(c: &Chrome, menu: &HistoryMenu, left: f32, top: f32) -> AnyEl
                             Msg::PaneOverlay(PaneOverlayMsg::PickHistory {
                                 index,
                                 mode: open_mode_for(
-                                    modifiers.platform,
+                                    crate::keybindings::primary_held(&modifiers),
                                     modifiers.shift,
                                     modifiers.alt,
                                     true,
@@ -1769,7 +1681,7 @@ fn history_popover(c: &Chrome, menu: &HistoryMenu, left: f32, top: f32) -> AnyEl
         .top(px(top))
         .child(crate::primitives::appear::rise(
             "history-menu-in",
-            popover("history-menu", false, HISTORY_MENU_WIDTH, &p)
+            popover("history-menu", p.glass, HISTORY_MENU_WIDTH, &p)
                 .debug_selector(|| "history-menu".into())
                 .children(rows)
                 .child(separator(&p))
@@ -1853,6 +1765,7 @@ pub fn tab_swipe_handler(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ardia_state::model::EffectiveLayout;
 
     fn step(url: &str, title: &str, current: bool) -> NavigationStep {
         NavigationStep {
@@ -1970,11 +1883,11 @@ mod tests {
         assert!(on.is_some());
         let start = Instant::now();
         let mut pill = LoadingPresence::default();
-        pill.sync(true, false, start);
-        pill.sync(false, false, start + Duration::from_millis(100));
-        pill.sync(true, false, start + Duration::from_secs(1));
+        pill.sync(load(true, 0.1), start);
+        pill.sync(load(false, 1.0), start + Duration::from_millis(100));
+        pill.sync(load(true, 0.1), start + Duration::from_secs(1));
         for at in [1_200, 1_300, 5_000, 11_200, 11_300, 12_000] {
-            pill.sync(true, false, start + Duration::from_millis(at));
+            pill.sync(load(true, 0.4), start + Duration::from_millis(at));
         }
         let mut status = StatusPresence::default();
         status.sync(None, Some("https://a.test/"), true, start);
@@ -1990,59 +1903,129 @@ mod tests {
         assert_eq!(field("loading_pill_skips"), 1);
         assert_eq!(field("loading_pill_shows"), 1);
         assert_eq!(field("loading_pill_long_shows"), 1);
+        assert_eq!(field("loading_field_shows"), 0);
         assert_eq!(field("status_bubble_top_shows"), 1);
         ardia_telemetry::client::stop();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn load(loading: bool, progress: f32) -> LoadingInput {
+        LoadingInput {
+            loading,
+            progress,
+            page_width: 1200.0,
+            reduce_motion: false,
+        }
     }
 
     #[test]
     fn short_loads_never_show_the_pill() {
         let start = Instant::now();
         let mut pill = LoadingPresence::default();
-        assert!(pill.sync(true, false, start));
-        assert!(!pill.mounted());
-        assert!(!pill.sync(false, false, start + Duration::from_millis(100)));
-        assert!(!pill.mounted());
+        assert!(pill.sync(load(true, 0.2), start));
+        assert!(pill.frame(start).is_none());
+        assert!(!pill.sync(load(false, 1.0), start + Duration::from_millis(100)));
+        assert!(pill.frame(start + Duration::from_millis(100)).is_none());
     }
 
     #[test]
-    fn a_lasting_load_sweeps_then_finishes_its_grow_before_shrinking() {
+    fn the_glow_light_follows_the_pages_progress() {
+        use crate::content::load_fill::PROGRESS;
+        fn on(overlays: &mut PaneOverlays, tab: &str, load: LoadingInput, at: Instant) -> bool {
+            overlays.sync(
+                OverlayInput {
+                    tab: Some(&TabId::new(tab)),
+                    overlay: &PageOverlay::default(),
+                    loading: load,
+                    control: ProgramControl::default(),
+                },
+                at,
+            )
+        }
         let start = Instant::now();
-        let mut pill = LoadingPresence::default();
-        pill.sync(true, false, start);
+        let mut overlays = PaneOverlays::default();
+        on(&mut overlays, "a", load(true, 0.2), start);
         let shown = start + LOADING_SHOW_AFTER;
-        pill.sync(true, false, shown);
-        assert!(pill.mounted());
-        assert_eq!(pill.sweep(shown), 0.0);
-        let mid_grow = shown + Duration::from_millis(165);
-        pill.sync(true, false, mid_grow);
-        let stopped = mid_grow;
-        assert!(pill.sync(false, false, stopped));
-        assert!(pill.leave_at.is_some());
-        let left = stopped + Duration::from_millis(165);
-        pill.sync(false, false, left);
-        assert_eq!(pill.sweep(left), 1.0);
-        let scale = pill
-            .scale
-            .map(|s| s.value(left + LOADING_HIDE))
-            .unwrap_or(1.0);
-        assert!((scale - LOADING_LEAVE_SCALE).abs() < 1e-4);
-        pill.sync(false, false, left + LOADING_HIDE);
-        assert!(!pill.mounted());
+        on(&mut overlays, "a", load(true, 0.2), shown);
+        let glow = &overlays.loading;
+        let early = glow.frame(shown + PROGRESS).expect("a lasting load shows");
+        assert!((early.filled - 0.2).abs() < 1e-3, "filled {}", early.filled);
+        let later = shown + Duration::from_millis(400);
+        on(&mut overlays, "a", load(true, 0.5), later);
+        let glow = &overlays.loading;
+        let mid = glow.frame(later + PROGRESS / 2).expect("still loading");
+        assert!(mid.filled > early.filled && mid.filled < 0.5);
+        let moved = glow.frame(later + PROGRESS).expect("still loading");
+        assert!((moved.filled - 0.5).abs() < 1e-3, "filled {}", moved.filled);
+        assert_eq!(moved.comet, 0.0);
+
+        let switched = later + PROGRESS;
+        on(&mut overlays, "b", load(true, 0.15), switched);
+        assert!(
+            overlays.loading.frame(switched).is_none(),
+            "a's glow carried to b"
+        );
+        let b_shown = switched + LOADING_SHOW_AFTER;
+        on(&mut overlays, "b", load(true, 0.15), b_shown);
+        let b = overlays
+            .loading
+            .frame(b_shown + PROGRESS)
+            .expect("b's lasting load shows");
+        assert!((b.filled - 0.15).abs() < 1e-3, "filled {}", b.filled);
+        let loaded = b_shown + PROGRESS;
+        assert!(!on(&mut overlays, "c", load(false, 1.0), loaded));
+        assert!(
+            overlays.loading.frame(loaded).is_none(),
+            "b's finish swept over c"
+        );
     }
 
     #[test]
-    fn the_sweep_grows_wipes_and_rests() {
-        assert_eq!(sweep_at(Duration::ZERO, false), 0.0);
-        assert!((sweep_at(LOADING_SWEEP, false) - 1.0).abs() < 1e-3);
-        assert!((sweep_at(LOADING_SWEEP * 2 - Duration::from_millis(1), false) - 2.0).abs() < 1e-2);
-        assert_eq!(
-            sweep_at(LOADING_SWEEP * 2 + Duration::from_millis(100), false),
-            2.0
-        );
-        assert_eq!(sweep_at(Duration::from_secs(5), true), 1.0);
-        assert_eq!(sweep_offset(0.0), -LOADING_TRACK_WIDTH);
-        assert_eq!(sweep_offset(2.0), LOADING_TRACK_WIDTH);
+    fn a_finished_load_sweeps_the_glow_across_then_fades_it_like_the_field() {
+        use crate::content::load_fill::{FINISH, HIDE, HOLD};
+        let start = Instant::now();
+        let mut glow = LoadingPresence::default();
+        glow.sync(load(true, 0.3), start);
+        glow.sync(load(true, 0.3), start + LOADING_SHOW_AFTER);
+        let done = start + Duration::from_millis(600);
+        assert!(glow.sync(load(false, 1.0), done));
+        let swept = glow.frame(done + FINISH).expect("the sweep is still on");
+        assert!((swept.filled - 1.0).abs() < 1e-3);
+        assert!((swept.comet - 1.0).abs() < 1e-3);
+        assert!((swept.opacity - 1.0).abs() < 1e-3);
+        let fading = glow
+            .frame(done + FINISH + HOLD + HIDE / 2)
+            .expect("fading out");
+        assert!(fading.opacity > 0.0 && fading.opacity < 1.0);
+        let gone = done + FINISH + HOLD + HIDE;
+        assert!(!glow.sync(load(false, 1.0), gone));
+        assert!(glow.frame(gone).is_none());
+    }
+
+    #[test]
+    fn reduced_motion_jumps_the_glow_to_its_progress_and_finish() {
+        let start = Instant::now();
+        let still = |loading: bool, progress: f32| LoadingInput {
+            reduce_motion: true,
+            ..load(loading, progress)
+        };
+        let mut glow = LoadingPresence::default();
+        glow.sync(still(true, 0.4), start);
+        let shown = start + LOADING_SHOW_AFTER;
+        glow.sync(still(true, 0.4), shown);
+        let frame = glow.frame(shown).expect("a lasting load shows");
+        assert!((frame.filled - 0.4).abs() < 1e-3);
+        let done = shown + Duration::from_millis(100);
+        glow.sync(still(false, 1.0), done);
+        let finished = glow.frame(done).expect("the finish holds");
+        assert_eq!((finished.filled, finished.comet), (1.0, 1.0));
+    }
+
+    #[test]
+    fn the_glow_fits_narrow_pages() {
+        assert_eq!(loading_glow_width(1200.0), LOADING_GLOW_WIDTH);
+        assert_eq!(loading_glow_width(200.0), 200.0 * LOADING_GLOW_PAGE_SHARE);
+        assert_eq!(loading_glow_width(-5.0), 0.0);
     }
 
     #[test]
@@ -2059,12 +2042,14 @@ mod tests {
             compact: false,
             hidden: false,
         };
-        pill.sync(&on, start);
+        pill.sync(&on, false, start);
         assert!(pill.live);
+        assert_eq!(pill.shown.as_ref().map(|s| s.connected), Some(true));
         let off = ProgramControl::default();
-        pill.sync(&off, start + Duration::from_secs(1));
+        pill.sync(&off, false, start + Duration::from_secs(1));
         assert!(pill.live);
-        pill.sync(&off, start + Duration::from_secs(1) + CONTROL_HOLD);
+        assert_eq!(pill.shown.as_ref().map(|s| s.connected), Some(false));
+        pill.sync(&off, false, start + Duration::from_secs(1) + CONTROL_HOLD);
         assert!(!pill.live);
         assert_eq!(
             pill.shown
@@ -2073,7 +2058,7 @@ mod tests {
                 .map(|c| c.name.as_str()),
             Some("Agent")
         );
-        pill.sync(&off, start + Duration::from_secs(5));
+        pill.sync(&off, false, start + Duration::from_secs(5));
         assert!(pill.shown.is_none());
         assert_eq!(control_line(None).0, "A program");
     }
@@ -2086,17 +2071,17 @@ mod tests {
             connected: true,
             ..ProgramControl::default()
         };
-        pill.sync(&on, start);
+        pill.sync(&on, false, start);
         assert!(pill.interactive());
         let hidden = ProgramControl {
             hidden: true,
             ..on.clone()
         };
-        pill.sync(&hidden, start + Duration::from_millis(10));
+        pill.sync(&hidden, false, start + Duration::from_millis(10));
         assert!(pill.live);
         assert!(!pill.interactive());
         assert_eq!(pill.appear.map(|a| a.target()), Some(0.0));
-        pill.sync(&on, start + Duration::from_secs(1));
+        pill.sync(&on, false, start + Duration::from_secs(1));
         assert!(pill.interactive());
         assert_eq!(pill.appear.map(|a| a.target()), Some(1.0));
     }
@@ -2110,44 +2095,18 @@ mod tests {
                 connected: true,
                 ..ProgramControl::default()
             },
+            false,
             start,
         );
         pill.sync(
             &ProgramControl::default(),
+            false,
             start + Duration::from_millis(100),
         );
         assert!(pill.live && pill.hide_at.is_some());
         pill.dismissed(start + Duration::from_millis(200));
         assert!(!pill.live);
         assert!(!pill.interactive());
-    }
-
-    #[test]
-    fn the_new_tab_notice_lasts_unless_held() {
-        let start = Instant::now();
-        let notice = NewTabNotice {
-            id: 1,
-            tab: TabId::new("b"),
-            source: TabId::new("a"),
-        };
-        let mut presence = NoticePresence::default();
-        presence.sync(Some(notice.clone()), start);
-        assert!(presence.live);
-        presence.hold(true, start + Duration::from_secs(1));
-        presence.sync(Some(notice.clone()), start + Duration::from_secs(10));
-        assert!(presence.live);
-        let released = start + Duration::from_secs(10);
-        presence.hold(false, released);
-        presence.sync(Some(notice.clone()), released + NOTICE_LASTS);
-        assert!(!presence.live);
-        presence.sync(Some(notice), released + NOTICE_LASTS + NOTICE_MOTION);
-        assert!(presence.shown.is_none());
-    }
-
-    #[test]
-    fn the_new_tab_notice_grows_from_ninety_six_percent() {
-        assert_eq!(notice_scale(0.0), 0.96);
-        assert_eq!(notice_scale(1.0), 1.0);
     }
 
     #[test]
@@ -2412,5 +2371,80 @@ mod tests {
         assert!((light.status_text.a - 0xC7 as f32 / 255.0).abs() < 1e-4);
         assert_eq!(hud_radius(HudShape::Capsule, 28.0), 14.0);
         assert_eq!(hud_radius(HudShape::Tile, 22.0), radius::tile());
+    }
+
+    fn layout_of(kind: EffectiveLayout, dock: f32, peek: f32) -> ChromeLayout {
+        crate::window::layout::chrome_layout(crate::window::layout::LayoutInput {
+            width: 1200.0,
+            height: 800.0,
+            layout: kind,
+            inset: 9.0,
+            sidebar_width: 236.0,
+            trailing: false,
+            dock,
+            peek,
+            compact: false,
+            full_screen: false,
+            page_full_screen: false,
+            has_sidebar: true,
+            field_hidden: false,
+            extension_row: false,
+            window_radius: crate::window::layout::WINDOW_CORNER_RADIUS,
+            window_edge_radius: crate::window::layout::WINDOW_CORNER_RADIUS,
+        })
+    }
+
+    fn opened_in(placement: HistoryPlacement) -> PaneOverlays {
+        let mut overlays = PaneOverlays::default();
+        overlays.place_history(placement);
+        overlays.history = Some(HistoryMenu {
+            tab: TabId::from("tab"),
+            direction: HistoryDirection::Back,
+            items: Vec::new(),
+            anchor: Some(Rect::new(120.0, 20.0, 30.0, 30.0)),
+            placed_in: overlays.placement,
+        });
+        overlays
+    }
+
+    #[test]
+    fn a_toolbar_history_menu_ignores_a_floating_sidebar_and_closes_when_the_toolbar_folds() {
+        let hidden = layout_of(EffectiveLayout::Sidebar, 0.0, 0.0);
+        let floating = layout_of(EffectiveLayout::Sidebar, 0.0, 1.0);
+        let mut overlays = opened_in(HistoryPlacement::of(&hidden));
+        assert!(!overlays.place_history(HistoryPlacement::of(&floating)));
+        assert!(overlays.history_open());
+        let mut folded = floating;
+        folded.toolbar = 0.0;
+        assert!(overlays.place_history(HistoryPlacement::of(&folded)));
+        assert!(!overlays.history_open());
+    }
+
+    #[test]
+    fn a_sidebar_history_menu_follows_a_floating_sidebar_still_sliding_in() {
+        let sliding = layout_of(EffectiveLayout::ArcSidebar, 0.0, 0.5);
+        let out = layout_of(EffectiveLayout::ArcSidebar, 0.0, 1.0);
+        let moved = out.peek.expect("out").x - sliding.peek.expect("sliding").x;
+        assert!(moved > 0.0, "the floating sidebar is still sliding in");
+        let mut overlays = opened_in(HistoryPlacement::of(&sliding));
+        assert!(!overlays.place_history(HistoryPlacement::of(&out)));
+        let anchor = overlays
+            .history()
+            .and_then(|menu| menu.anchor)
+            .expect("open");
+        assert_eq!(anchor.x, 120.0 + moved);
+        let docked = layout_of(EffectiveLayout::ArcSidebar, 1.0, 0.0);
+        assert!(overlays.place_history(HistoryPlacement::of(&docked)));
+        assert!(!overlays.history_open());
+    }
+
+    #[test]
+    fn a_history_menu_closes_when_the_window_resizes_before_it_draws() {
+        let before = layout_of(EffectiveLayout::ArcSidebar, 1.0, 0.0);
+        let mut overlays = opened_in(HistoryPlacement::of(&before));
+        let mut wider = before;
+        wider.width += 100.0;
+        assert!(overlays.place_history(HistoryPlacement::of(&wider)));
+        assert!(!overlays.history_open());
     }
 }

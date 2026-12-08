@@ -20,6 +20,7 @@ class TalkSpeakerTest {
     ) : TalkSpeaker.Track {
         var head = 0L
         var written = 0L
+        var output = TalkSpeaker.Output.Speaker
         var playing = false
         var released = false
 
@@ -58,11 +59,16 @@ class TalkSpeakerTest {
         var recordingFailsAfterHeader = false
         var recordingFailsAtHeader = false
         var recordingsClosed = 0
+        var beforeEachRecordingWrite: ((Int) -> Unit)? = null
+        private var recordingWrites = 0
         var stopped = false
 
-        override fun track(onHead: () -> Unit): TalkSpeaker.Track {
+        override fun track(output: TalkSpeaker.Output, onHead: () -> Unit): TalkSpeaker.Track {
             if (trackFails) throw UnsupportedOperationException("no audio track")
-            return FakeTrack(onHead, deadOnPadding-- > 0, refuseWith, startThreshold).also { tracks += it }
+            return FakeTrack(onHead, deadOnPadding-- > 0, refuseWith, startThreshold).also {
+                it.output = output
+                tracks += it
+            }
         }
         override fun work(task: () -> Unit): Boolean {
             if (stopped) return false
@@ -79,6 +85,10 @@ class TalkSpeakerTest {
             later += (clock + millis) to task
         }
         override fun now(): Long = clock
+        override fun beforeRecording() {
+            recordingWrites += 1
+            beforeEachRecordingWrite?.invoke(recordingWrites)
+        }
 
         override fun recordingFile(file: File): RandomAccessFile {
             val failAt = when {
@@ -114,6 +124,13 @@ class TalkSpeakerTest {
 
         fun runMain() {
             while (mainQueue.isNotEmpty()) mainQueue.removeFirst()()
+        }
+
+        fun tickOnly(at: Long) {
+            val next = later.minByOrNull { it.first } ?: error("no timer is waiting")
+            later.remove(next)
+            clock = at
+            next.second()
         }
 
         fun advance(millis: Long) {
@@ -281,6 +298,113 @@ class TalkSpeakerTest {
         speaker.resume()
         seams.advance(TalkSpeaker.STALL_MILLIS - 1)
         assertEquals(1, seams.tracks.size)
+    }
+
+    @Test
+    fun aLateWatchTickRightAfterAudioArrivesLeavesAHealthyTrackAlone() {
+        speaker.play(listOf("only"))
+        seams.tickOnly(1_000)
+        seams.clock = 3_999
+        seams.runAll()
+        seams.tickOnly(4_000)
+        assertEquals("the queue was empty at 1 s and audio arrived at 3.999 s, so nothing has stalled for 3 s", 1, seams.tracks.size)
+        seams.advance(TalkSpeaker.STALL_MILLIS)
+        assertEquals("3 s of queued audio with the head still now is a stall", 2, seams.tracks.size)
+    }
+
+    @Test
+    fun firstAudioIsReportedOncePerAnswerEvenWhenATrackIsReplaced() {
+        var reports = 0
+        speaker.onFirstAudio = { reports++ }
+        seams.deadOnPadding = 1
+        speaker.play(listOf("only"))
+        seams.runAll()
+        assertEquals(2, seams.tracks.size)
+        assertEquals(1, reports)
+        speaker.play(listOf("again"))
+        seams.runAll()
+        assertEquals(2, reports)
+    }
+
+    @Test
+    fun aBlockReplayedOnANewTrackIsRecordedOnce() {
+        val folder = Files.createTempDirectory("talk-replay").toFile()
+        val wav = File(folder, "out.wav")
+        seams.deadOnPadding = 1
+        assertTrue(speaker.record(wav).isSuccess)
+        speaker.play(listOf("first", "second"))
+        seams.runAll()
+        assertEquals(2, seams.tracks.size)
+        assertTrue(speaker.finishRecording().isSuccess)
+        val header = java.nio.ByteBuffer.wrap(wav.readBytes(), 40, 4).order(java.nio.ByteOrder.LITTLE_ENDIAN).int
+        assertEquals("two blocks of three chunks, each once", 2 * 3 * TalkSpeaker.PREROLL_FRAMES * 2, header)
+        assertEquals(44L + header, wav.length())
+        folder.deleteRecursively()
+    }
+
+    @Test
+    fun movingToTheEarpieceMidAnswerRestartsAtTheBlockHeardOnAnEarpieceTrack() {
+        val block = 3L * TalkSpeaker.PREROLL_FRAMES
+        speaker.play(listOf("first", "second", "third"))
+        seams.runAll()
+        val first = seams.tracks.single()
+        assertEquals(TalkSpeaker.Output.Speaker, first.output)
+        first.head = block + 5
+        speaker.route(TalkSpeaker.Output.Earpiece)
+        seams.runAll()
+        assertEquals(2, seams.tracks.size)
+        assertTrue(first.released)
+        assertEquals(TalkSpeaker.Output.Earpiece, seams.tracks[1].output)
+        assertEquals(listOf("first", "second", "third", "second", "third"), engine.spoken)
+        repeat(TalkSpeaker.MAX_DEAD_RESTARTS + 2) { index ->
+            speaker.route(if (index % 2 == 0) TalkSpeaker.Output.Speaker else TalkSpeaker.Output.Earpiece)
+            seams.runAll()
+        }
+        assertTrue("moving between outputs never counts as a dead track", failures.isEmpty())
+        assertTrue(speaker.isSpeaking)
+    }
+
+    @Test
+    fun movingOutputWhilePausedTakesEffectOnResume() {
+        speaker.play(listOf("only"))
+        seams.runAll()
+        speaker.pause()
+        speaker.route(TalkSpeaker.Output.Earpiece)
+        seams.runAll()
+        assertEquals(1, seams.tracks.size)
+        speaker.resume()
+        seams.runAll()
+        assertEquals(TalkSpeaker.Output.Earpiece, seams.tracks.last().output)
+        assertEquals(2, seams.tracks.size)
+    }
+
+    @Test
+    fun audioTheOldPlaybackWritesAfterAMoveToTheEarNeverReachesTheRecording() {
+        val folder = Files.createTempDirectory("talk-generations").toFile()
+        val wav = File(folder, "out.wav")
+        assertTrue(speaker.record(wav).isSuccess)
+        seams.beforeEachRecordingWrite = { write -> if (write == 4) speaker.route(TalkSpeaker.Output.Earpiece) }
+        speaker.play(listOf("first", "second"))
+        seams.runAll()
+        assertEquals(2, seams.tracks.size)
+        assertTrue(speaker.finishRecording().isSuccess)
+        val data = java.nio.ByteBuffer.wrap(wav.readBytes(), 40, 4).order(java.nio.ByteOrder.LITTLE_ENDIAN).int
+        assertEquals("the replay from the first block, and nothing the old worker wrote after the cut", 2 * 3 * TalkSpeaker.PREROLL_FRAMES * 2, data)
+        folder.deleteRecursively()
+    }
+
+    @Test
+    fun aNewAnswerNeverRecordsTheOldAnswersLateAudio() {
+        val folder = Files.createTempDirectory("talk-new-answer").toFile()
+        val wav = File(folder, "out.wav")
+        assertTrue(speaker.record(wav).isSuccess)
+        seams.beforeEachRecordingWrite = { write -> if (write == 2) speaker.play(listOf("next")) }
+        speaker.play(listOf("first"))
+        seams.runAll()
+        assertTrue(speaker.finishRecording().isSuccess)
+        val data = java.nio.ByteBuffer.wrap(wav.readBytes(), 40, 4).order(java.nio.ByteOrder.LITTLE_ENDIAN).int
+        assertEquals("one chunk of the first answer before it was replaced, then all of the next", (1 + 3) * TalkSpeaker.PREROLL_FRAMES * 2, data)
+        folder.deleteRecursively()
     }
 
     @Test

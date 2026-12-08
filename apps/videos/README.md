@@ -65,7 +65,7 @@ Martian Mono, with the tie's blue and the stamp's red.
 - `kit.tsx` has the window (real footage, the macOS corner and shadow, a camera that can aim a window's corner at
   the frame, and motion blur used only on the dive), the pointer, the trackpad glyph, the type styles, the springs
   and the paper.
-- `Mark.tsx` draws the logo (docs/brand/ardia): the hills and the sun as two layers cut from the same painting, so
+- `Mark.tsx` draws the logo (assets/brand/ardia): the hills and the sun as two layers cut from the same painting, so
   the sun can rise from behind the hills, hop and glow while the hills rise, lean and shove. Pure in time.
 - `Film.tsx` places the shots on the beat grid and plays the score. `footage.json` indexes the captured frames;
   `scripts/capture/composite.py` writes it.
@@ -118,7 +118,7 @@ It ends on a chat callback ("it's all in the folder 📁") and the end card. Cap
 
 ### Footage
 
-Every Ardia pixel is captured from hidden Debug instances whose `sharedFolders` location is a scratch folder they share. The sync is the app's own (`docs/shared-folders.md`, "Testing it"), and nothing touches iCloud Drive.
+Every Ardia pixel is captured from hidden Debug instances whose `sharedFolders` location is a scratch folder they share. The sync is the app's own (`packages/sync/shared-folders.md`, "Testing it"), and nothing touches iCloud Drive.
 
 ```bash
 scripts/capture/sf-run.sh <Debug Ardia.app> <scratch dir>          # Priya and Tomás: share, add, drop, rename, reorder, subfolder
@@ -159,21 +159,20 @@ To recreate the mix, run `python3 scripts/music/shared-folders.py --check`. It w
 Every release's before-and-after film (`fixes-<id>`) is `src/lib/fixes-film/Film.tsx` fed with data: the composition's
 `index.tsx` names the release, the build before it and the channel, and `segments.json` holds the clips.
 `scripts/fixes` films and builds that data (`run.mjs`, `gen.py <id>`, `sessions-lib.mjs`); the release skill's
-step 6b has the steps. `pnpm test` checks that the two scored films' beat grids in `plan.ts` match their `cuts.json`.
+step 6b has the steps.
 
 ## Recreating the media (not in git)
 
-`public/footage`, `public/music`, `public/fonts`, `public/brand` and `.capture` are gitignored. To rebuild them:
+`public/footage`, `public/music`, `public/fonts`, `public/brand` and `.capture` are gitignored. To rebuild shared assets and audio:
 
 ```bash
 cd apps/videos
 scripts/prepare-assets.sh          # fonts, the logo (app icon, mark, its sun and hills), macOS pointers (AppKit)
-python3 scripts/capture/sites/fetch-images.py   # CC0 / public-domain photos for the stand-in sites
 scripts/music/fetch-samples.sh     # the CC0 samples (public/music/samples)
 python3 scripts/music/score.py     # public/music/launch.wav, teaser.wav (numpy + scipy)
-# footage: scripts/capture drove the React Native app's dev harness and is being ported to the GPUI app (#5188)
-scripts/capture/run-all.sh <app> <scratch dir> [scene…]
 ```
+
+For release before-and-after footage, use `scripts/fixes/run.mjs` and `scripts/fixes/gen.py` as described in `.agents/skills/release/SKILL.md` step 6b.
 
 ### How the footage is made
 

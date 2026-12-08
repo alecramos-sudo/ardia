@@ -332,9 +332,9 @@ pub(crate) fn init_app_menus(platform: &dyn Platform, cx: &App) {
     platform.on_will_open_app_menu(Box::new({
         let cx = cx.to_async();
         move || {
-            if let Some(app) = cx.app.upgrade() {
-                app.borrow_mut().update(|cx| cx.clear_pending_keystrokes());
-            }
+            crate::app::update_app_when_unborrowed(&cx.app, |cx| {
+                cx.update(|cx| cx.clear_pending_keystrokes())
+            });
         }
     }));
 
@@ -343,7 +343,11 @@ pub(crate) fn init_app_menus(platform: &dyn Platform, cx: &App) {
         move |action| {
             cx.app
                 .upgrade()
-                .map(|app| app.borrow_mut().update(|cx| cx.is_action_available(action)))
+                .and_then(|app| {
+                    app.try_borrow_mut()
+                        .ok()
+                        .map(|mut app| app.update(|cx| cx.is_action_available(action)))
+                })
                 .unwrap_or(false)
         }
     }));
@@ -351,9 +355,10 @@ pub(crate) fn init_app_menus(platform: &dyn Platform, cx: &App) {
     platform.on_app_menu_action(Box::new({
         let cx = cx.to_async();
         move |action| {
-            if let Some(app) = cx.app.upgrade() {
-                app.borrow_mut().update(|cx| cx.dispatch_action(action));
-            }
+            let action = action.boxed_clone();
+            crate::app::update_app_when_unborrowed(&cx.app, move |cx| {
+                cx.update(|cx| cx.dispatch_action(action.as_ref()))
+            });
         }
     }));
 }

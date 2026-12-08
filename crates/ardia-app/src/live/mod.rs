@@ -1,4 +1,5 @@
 pub mod oauth;
+pub mod session;
 pub mod sources;
 
 use std::collections::{HashMap, HashSet};
@@ -19,6 +20,7 @@ use serde_json::{Map, Value, json};
 
 use crate::net::Transport;
 use crate::secrets::SecretStore;
+use session::{CoordinatorSessionRunner, SessionPageRunner};
 use sources::{Endpoints, GithubAuth, GithubClient, Net};
 
 pub const CANONICAL_DOC: &str = "live.canonical.json";
@@ -65,7 +67,7 @@ struct FetchRun {
     source_gen: u64,
 }
 
-type FetchKey = (LiveSourceId, Option<i64>, String, u64);
+type FetchKey = (LiveSourceId, Option<i64>, Option<String>, String, u64);
 type Fetched = Result<Vec<LiveItem>, LiveError>;
 type ResolveKey = (LiveSourceId, Option<i64>, Vec<(String, String)>, u64);
 type Resolved = Result<HashMap<String, CompletionState>, LiveError>;
@@ -77,6 +79,7 @@ pub struct LiveHub {
     dir: Option<PathBuf>,
     secrets: SecretStore,
     transport: Option<Arc<dyn Transport>>,
+    session: Mutex<Option<Arc<dyn SessionPageRunner>>>,
     endpoints: Endpoints,
     github: Mutex<GithubClient>,
     github_auth: Mutex<GithubAuth>,
@@ -97,6 +100,7 @@ pub struct LiveHub {
     shared_resolves: Mutex<HashMap<ResolveKey, (u64, bool, bool, Resolved)>>,
     main: Mutex<Option<MainRunner>>,
     last_saved: Mutex<Option<Value>>,
+    revision: AtomicU64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -141,6 +145,7 @@ impl LiveHub {
             dir,
             secrets,
             transport,
+            session: Mutex::new(None),
             endpoints,
             github: Mutex::new(GithubClient::default()),
             github_auth: Mutex::new(GithubAuth::default()),
@@ -161,11 +166,29 @@ impl LiveHub {
             shared_resolves: Mutex::new(HashMap::new()),
             main: Mutex::new(None),
             last_saved: Mutex::new(None),
+            revision: AtomicU64::new(1),
         })
     }
 
     pub fn set_main_runner(&self, runner: MainRunner) {
         *self.main.lock() = Some(runner);
+    }
+
+    pub fn set_session_runner(&self, runner: Arc<dyn SessionPageRunner>) {
+        *self.session.lock() = Some(runner);
+    }
+
+    fn has_session_runner(&self) -> bool {
+        self.session.lock().is_some()
+    }
+
+    fn github_uses_token(&self, net: &Net, state: &LiveState) -> bool {
+        state.accounts.contains_key(&LiveSourceId::Github)
+            || matches!(
+                net.secrets
+                    .read(&net.endpoints.account(LiveSourceId::Github)),
+                crate::secrets::SecretRead::Found(_) | crate::secrets::SecretRead::Error
+            )
     }
 
     pub(crate) fn on_main(&self, work: MainWork) {
@@ -180,11 +203,16 @@ impl LiveHub {
         Arc::clone(&self.state.lock())
     }
 
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
+    }
+
     pub fn subscribe(&self, notify: Notify) {
         self.notify.lock().push(notify);
     }
 
     fn changed(&self, persist: bool) {
+        self.revision.fetch_add(1, Ordering::AcqRel);
         if persist {
             self.schedule(now_ms() + SAVE_DELAY_MS, Timer::Save);
         }
@@ -745,10 +773,14 @@ impl LiveHub {
         source: LiveSourceId,
         folder: &LiveFolder,
         run: FetchRun,
+        use_github_session: bool,
     ) -> Fetched {
+        let session_profile = (source == LiveSourceId::Github && use_github_session)
+            .then(|| folder.profile_id.clone());
         let key: FetchKey = (
             source,
             state.accounts.get(&source).map(|a| a.connected_at),
+            session_profile,
             serde_json::to_string(&folder.filters).unwrap_or_default(),
             if source == LiveSourceId::Github {
                 run.github_gen
@@ -769,8 +801,15 @@ impl LiveHub {
             return fetched;
         }
         ardia_telemetry::counts::count("live_source_fetches");
-        let (fetched, held) =
-            self.fetch_source_now(net, state, source, folder, run.interactive, run.github_gen);
+        let (fetched, held) = self.fetch_source_now(
+            net,
+            state,
+            source,
+            folder,
+            run.interactive,
+            run.github_gen,
+            use_github_session,
+        );
         if (source != LiveSourceId::Github
             || self.github_generation.load(Ordering::Acquire) == run.github_gen)
             && self.source_gen(source) == run.source_gen
@@ -782,6 +821,7 @@ impl LiveHub {
         fetched
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn fetch_source_now(
         &self,
         net: &Net,
@@ -790,10 +830,24 @@ impl LiveHub {
         folder: &LiveFolder,
         interactive: bool,
         github_gen: u64,
+        use_github_session: bool,
     ) -> (Fetched, bool) {
         let now = now_ms();
         match source {
             LiveSourceId::Github => {
+                if use_github_session {
+                    let runner = self.session.lock().clone();
+                    if let Some(runner) = runner {
+                        return (
+                            session::fetch_github_session(
+                                runner.as_ref(),
+                                &folder.profile_id,
+                                folder.filters,
+                            ),
+                            false,
+                        );
+                    }
+                }
                 let mut github = self.github.lock();
                 let res = github.fetch_folder_for_gen(
                     &self.github_auth,
@@ -856,6 +910,9 @@ impl LiveHub {
         }
         let (resolved, held) = match source {
             LiveSourceId::Github => {
+                if !self.github_uses_token(net, state) && self.has_session_runner() {
+                    return Ok(HashMap::new());
+                }
                 let mut github = self.github.lock();
                 let res = github.resolve_gone_for_gen(
                     &self.github_auth,
@@ -954,6 +1011,8 @@ impl LiveHub {
             })
         });
         let has_github = folder.sources.contains(&LiveSourceId::Github);
+        let use_github_session =
+            has_github && !self.github_uses_token(&net, &before) && self.has_session_runner();
         let mut fetched: Vec<LiveItem> = Vec::new();
         let mut failed: Vec<(LiveSourceId, LiveError)> = Vec::new();
         for (source, source_gen) in &source_gens {
@@ -963,7 +1022,14 @@ impl LiveHub {
                 github_gen,
                 source_gen: *source_gen,
             };
-            match self.fetch_source(&net, &before, *source, &folder, fetch_run) {
+            match self.fetch_source(
+                &net,
+                &before,
+                *source,
+                &folder,
+                fetch_run,
+                use_github_session,
+            ) {
                 Ok(items) => fetched.extend(items),
                 Err(error) => failed.push((*source, error)),
             }
@@ -978,6 +1044,7 @@ impl LiveHub {
             });
             if folder.sources.iter().any(|s| *s != LiveSourceId::Github)
                 || landed.accounts.contains_key(&LiveSourceId::Github)
+                || self.has_session_runner()
             {
                 self.ask_refresh(folder_id.to_owned(), interactive);
             }
@@ -1081,6 +1148,7 @@ impl LiveHub {
                 });
                 if folder.sources.iter().any(|s| *s != LiveSourceId::Github)
                     || self.snapshot().accounts.contains_key(&LiveSourceId::Github)
+                    || self.has_session_runner()
                 {
                     self.ask_refresh(folder_id.to_owned(), interactive);
                 }
@@ -1097,10 +1165,10 @@ impl LiveHub {
                 .is_none_or(|f| f.sources != folder.sources || f.filters != folder.filters);
             if accounts_changed || folder_changed {
                 let exists = guard.folders.contains_key(folder_id);
-                let any_connected = folder
-                    .sources
-                    .iter()
-                    .any(|src| guard.accounts.contains_key(src));
+                let any_connected = folder.sources.iter().any(|src| {
+                    guard.accounts.contains_key(src)
+                        || (*src == LiveSourceId::Github && self.has_session_runner())
+                });
                 if exists {
                     let s = Arc::make_mut(&mut guard);
                     s.set_status(folder_id, |st| st.state = FolderState::Idle);
@@ -1212,7 +1280,8 @@ impl LiveHub {
                             } else if matches!(
                                 f,
                                 Some(LiveErrorKind::SignedOut | LiveErrorKind::NotConfigured)
-                            ) {
+                            ) && !(src == LiveSourceId::Github && use_github_session)
+                            {
                                 i64::MAX
                             } else {
                                 normal
@@ -1681,6 +1750,7 @@ impl crate::coordinator::AppCoordinator {
             Endpoints::from_env(),
             Some(Arc::clone(&self.store)),
         );
+        created.set_session_runner(CoordinatorSessionRunner::new(self.weak()));
         let weak = self.weak();
         created.set_main_runner(Arc::new(move |work: MainWork| {
             if let Some(coordinator) = weak.upgrade() {

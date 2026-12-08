@@ -11,6 +11,7 @@ pub mod journeys;
 pub mod local;
 pub mod native_crash;
 pub mod perf;
+pub mod plugins_v3;
 pub mod sanitize;
 pub mod schema;
 pub mod scope;

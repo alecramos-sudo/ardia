@@ -1,11 +1,11 @@
-use std::sync::Arc;
-
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use ardia_state::actions::Action;
 use ardia_state::new_tab_extensions::{
-    NewTabCandidate, NewTabChoice, NewTabExtensions, NewTabPlace, OverridableTabs, is_extension_id,
-    new_tab_override_ranks, new_tab_place,
+    NewTabCandidate, NewTabChoice, NewTabExtensions, NewTabPlace, NewTabVia, OverridableTabs,
+    is_extension_id, new_tab_override_ranks, new_tab_place, same_page_address,
 };
 use ardia_state::state::BrowserState;
 use ardia_state::windows::WindowKind;
@@ -28,9 +28,38 @@ pub struct LateHome {
 pub struct NewTabPages {
     book: NewTabExtensions<LateHome>,
     overridable: OverridableTabs<TabId>,
+    override_tabs: HashMap<TabId, String>,
 }
 
 impl NewTabPages {
+    pub(crate) fn note_opened(&mut self, tab: &TabId, choice: &NewTabChoice) {
+        if choice.via == Some(NewTabVia::Override)
+            && let Some(url) = &choice.url
+        {
+            self.override_tabs.insert(tab.clone(), url.clone());
+        }
+    }
+
+    pub(crate) fn note_typed(&mut self, tab: &TabId, input: &str, current: Option<&str>) {
+        let typed_home = |url: &str| same_page_address(input, url);
+        if self
+            .override_tabs
+            .get(tab)
+            .is_some_and(|recorded| typed_home(recorded) || current.is_some_and(typed_home))
+        {
+            self.override_tabs.remove(tab);
+        }
+    }
+
+    pub(crate) fn keep_tabs(&mut self, open: impl Fn(&TabId) -> bool) {
+        self.override_tabs.retain(|tab, _| open(tab));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn override_tab_count(&self) -> usize {
+        self.override_tabs.len()
+    }
+
     pub fn has_waiter(&self, profile: &ProfileId) -> bool {
         self.book.has_waiter(profile)
     }
@@ -146,6 +175,12 @@ pub async fn read_new_tab_candidates(
     read.await.ok()
 }
 
+fn shows_bare_new_tab(tab: &ardia_state::tabs::Tab) -> bool {
+    ardia_state::tabs::is_new_tab_url(&tab.url)
+        && tab.live.navigation.is_none()
+        && tab.page.pending_restore().is_none()
+}
+
 fn home_window_profile(state: &BrowserState, profile: Option<ProfileId>) -> ProfileId {
     let focused = state
         .focus_order
@@ -193,6 +228,35 @@ impl AppCoordinator {
         self.choose_new_tab_page(&state, place.as_ref())
     }
 
+    pub(crate) fn extension_new_tab_page_in(
+        &self,
+        window: &WindowId,
+        tab: &TabId,
+    ) -> Option<String> {
+        let state = self.store().snapshot();
+        let place = new_tab_place(&state, Some(window.as_str()), None);
+        let bridge = self.bridge.lock();
+        let pages = &bridge.new_tab_pages;
+        let recorded = pages.override_tabs.get(tab)?;
+        let choice = pages.book.choice(&state.settings, place.as_ref());
+        (choice.via == Some(NewTabVia::Override)).then(|| recorded.clone())
+    }
+
+    fn current_new_tab_override(&self, tab: &TabId) -> Option<String> {
+        let state = self.store().snapshot();
+        let window = state.tab(tab.as_str())?.window_id.clone();
+        let place = new_tab_place(&state, Some(window.as_str()), None);
+        let choice = self
+            .bridge
+            .lock()
+            .new_tab_pages
+            .book
+            .choice(&state.settings, place.as_ref());
+        choice
+            .url
+            .filter(|_| choice.via == Some(NewTabVia::Override))
+    }
+
     pub(crate) fn open_home_window_now(&self, profile: Option<ProfileId>) {
         let state = self.store().snapshot();
         let place = NewTabPlace {
@@ -203,18 +267,43 @@ impl AppCoordinator {
         let opened = self.dispatch_action(Action::OpenWindow {
             kind: WindowKind::Main,
             profile,
-            url: choice.url,
+            url: choice.url.clone(),
             frame: None,
         });
         match opened {
-            Ok(outcome) if choice.waits => {
-                if let (Some(window), Some(tab)) = (outcome.window, outcome.tab) {
+            Ok(outcome) => {
+                if let Some(tab) = &outcome.tab {
+                    self.note_new_tab_page_opened(tab, &choice);
+                }
+                if choice.waits
+                    && let (Some(window), Some(tab)) = (outcome.window, outcome.tab)
+                {
                     self.settle_new_tab_page(&window, &tab);
                 }
             }
-            Ok(_) => {}
             Err(problem) => log::debug!("OpenWindow changed nothing: {problem}"),
         }
+    }
+
+    pub(crate) fn note_new_tab_page_opened(&self, tab: &TabId, choice: &NewTabChoice) {
+        self.bridge.lock().new_tab_pages.note_opened(tab, choice);
+    }
+
+    pub(crate) fn note_typed_new_tab_page(&self, tab: &TabId, input: &str) {
+        if !self
+            .bridge
+            .lock()
+            .new_tab_pages
+            .override_tabs
+            .contains_key(tab)
+        {
+            return;
+        }
+        let current = self.current_new_tab_override(tab);
+        self.bridge
+            .lock()
+            .new_tab_pages
+            .note_typed(tab, input, current.as_deref());
     }
 
     pub(crate) fn settle_new_tab_page(&self, window: &WindowId, tab: &TabId) {
@@ -241,6 +330,33 @@ impl AppCoordinator {
                 let _ = self.resolve_profile(&waited);
                 self.fetch_extensions(&waited);
             }
+        }
+    }
+
+    pub(crate) fn open_new_tab_home_in(&self, tab: &TabId) {
+        let state = self.store().snapshot();
+        let Some(listed) = state
+            .tab(tab.as_str())
+            .filter(|listed| shows_bare_new_tab(listed))
+        else {
+            return;
+        };
+        let window = listed.window_id.clone();
+        let place = new_tab_place(&state, Some(window.as_str()), Some(&listed.profile_id));
+        let choice = self.choose_new_tab_page(&state, place.as_ref());
+        let Some(url) = choice.url.clone() else {
+            if choice.waits {
+                self.settle_new_tab_page(&window, tab);
+            }
+            return;
+        };
+        let navigated = self.dispatch_action(Action::Navigate {
+            tab: tab.clone(),
+            input: url,
+        });
+        match navigated {
+            Ok(_) => self.note_new_tab_page_opened(tab, &choice),
+            Err(problem) => log::debug!("{tab} didn't open its New Tab page: {problem}"),
         }
     }
 
@@ -317,7 +433,7 @@ impl AppCoordinator {
             .window(tab.window_id.as_str())
             .is_some_and(|w| w.chrome.command_bar.open);
         if tab.profile_id != late.profile
-            || !crate::tab_lifecycle::is_blank_new_tab(tab)
+            || !shows_bare_new_tab(tab)
             || crate::control_decide::typed_opening_waits(&late.tab)
             || bar_open
         {
@@ -332,6 +448,7 @@ impl AppCoordinator {
             .choice(&state.settings, place.as_ref());
         let Some(url) = choice
             .url
+            .clone()
             .filter(|url| !crate::control_decide::is_gated_url(url))
         else {
             return;
@@ -345,8 +462,9 @@ impl AppCoordinator {
                 input: url,
             })
         });
-        if let Err(problem) = navigated {
-            log::debug!("{} didn't open its New Tab page: {problem}", late.tab);
+        match navigated {
+            Ok(_) => self.note_new_tab_page_opened(&late.tab, &choice),
+            Err(problem) => log::debug!("{} didn't open its New Tab page: {problem}", late.tab),
         }
     }
 }

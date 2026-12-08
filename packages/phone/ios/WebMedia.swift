@@ -289,9 +289,9 @@ final class WebMedia {
     return accepted
   }
 
-  private func prepare(_ command: PageMediaCommand, pageID: String, token: String, seconds: Int?, stamp: Int = 0) -> (WKWebView, WKFrameInfo, String)? {
+  private func prepare(_ command: PageMediaCommand, pageID: String, token: String, seconds: Int?, stamp: Int = 0, leftAt: Int = 0) -> (WKWebView, WKFrameInfo, String)? {
     Self.trace("command \(pageID) \(token) \(command.rawValue) \(seconds.map(String.init) ?? "")\(stamp > 0 ? " stamp=\(stamp)" : "")")
-    guard let frame = frames[pageID]?[token]?.frame ?? known[pageID]?[token]?.frame, let webView = host.webView(pageID), let script = command.script(token: token, seconds: seconds, stamp: stamp) else { return nil }
+    guard let frame = frames[pageID]?[token]?.frame ?? known[pageID]?[token]?.frame, let webView = host.webView(pageID), let script = command.script(token: token, seconds: seconds, stamp: stamp, leftAt: leftAt) else { return nil }
     return (webView, frame, script)
   }
 
@@ -300,6 +300,35 @@ final class WebMedia {
     guard let (webView, frame, script) = prepare(command, pageID: pageID, token: token, seconds: seconds, stamp: stamp) else { return false }
     webView.evaluateJavaScript(script, in: frame, in: .page) { _ in }
     return true
+  }
+
+  static func pictureInPictureQuery(floatsFullScreen: Bool) -> String {
+    """
+    (() => {
+      const getter = (prototype, name) => Object.getOwnPropertyDescriptor(prototype, name)?.get;
+      const floating = getter(Document.prototype, "pictureInPictureElement");
+      if (floating && floating.call(document) instanceof HTMLVideoElement) return true;
+      const mode = getter(HTMLVideoElement.prototype, "webkitPresentationMode");
+      const paused = getter(HTMLMediaElement.prototype, "paused");
+      if (!mode || !paused) return false;
+      const floatsFullScreen = \(floatsFullScreen);
+      return Array.prototype.some.call(Document.prototype.querySelectorAll.call(document, "video"), (video) => {
+        const shown = mode.call(video);
+        return shown === "picture-in-picture" || (floatsFullScreen && shown === "fullscreen" && !paused.call(video));
+      });
+    })()
+    """
+  }
+
+  func pictureInPictureShown(automatic: Bool) async -> Bool {
+    if automatic && WebVideoFloat.isPresentingWebVideo { return true }
+    let query = Self.pictureInPictureQuery(floatsFullScreen: automatic)
+    let reporting = frames.flatMap { pageID, pageFrames in pageFrames.values.map { (pageID, $0.frame) } }
+    for (pageID, frame) in reporting {
+      guard let webView = host.webView(pageID) else { continue }
+      if (try? await webView.evaluateJavaScript(query, in: frame, contentWorld: .defaultClient)) as? Bool == true { return true }
+    }
+    return false
   }
 
   private func willLeave() {
@@ -343,7 +372,7 @@ final class WebMedia {
       },
       depart: { [weak self] order in
         guard let self else { return 0 }
-        let paused = PageMediaDeparture.pausedCount(await self.answer(.depart, pageID: order.frame.pageID, token: order.frame.token, seconds: order.argument, stamp: departed))
+        let paused = PageMediaDeparture.pausedCount(await self.answer(.depart, pageID: order.frame.pageID, token: order.frame.token, seconds: order.argument, stamp: departed, leftAt: order.leftAt))
         Self.trace("departed \(order.frame.pageID) \(order.frame.token) paused=\(paused)")
         return paused
       },
@@ -358,8 +387,8 @@ final class WebMedia {
     return reporting + announced
   }
 
-  private func answer(_ command: PageMediaCommand, pageID: String, token: String, seconds: Int?, stamp: Int = 0) async -> Any? {
-    guard let (webView, frame, script) = prepare(command, pageID: pageID, token: token, seconds: seconds, stamp: stamp) else { return nil }
+  private func answer(_ command: PageMediaCommand, pageID: String, token: String, seconds: Int?, stamp: Int = 0, leftAt: Int = 0) async -> Any? {
+    guard let (webView, frame, script) = prepare(command, pageID: pageID, token: token, seconds: seconds, stamp: stamp, leftAt: leftAt) else { return nil }
     return try? await webView.evaluateJavaScript(script, in: frame, contentWorld: .page)
   }
 

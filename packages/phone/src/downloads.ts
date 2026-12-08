@@ -14,6 +14,8 @@ type DownloadsNative = {
   delete?(uri: string): Promise<boolean>;
   deleteAll?(): Promise<number>;
   preview?(uri: string): Promise<boolean>;
+  openNotified?(id: string): Promise<boolean>;
+  dismissNotices?(ids: string[]): Promise<void>;
   share?(uri: string): Promise<boolean>;
   handOffAppUpdate?(url: string, title: string): Promise<unknown>;
   appUpdateStatus?(id: string): Promise<unknown>;
@@ -47,6 +49,8 @@ export const downloads = {
   delete: (uri: string): Promise<boolean> => native().delete?.(uri) ?? Promise.resolve(false),
   deleteAll: (): Promise<number> => native().deleteAll?.() ?? Promise.resolve(0),
   preview: (uri: string): Promise<boolean> => native().preview?.(uri) ?? Promise.resolve(false),
+  openNotified: (id: string): Promise<boolean> => native().openNotified?.(id) ?? Promise.resolve(false),
+  dismissNotices: (ids: readonly string[]): Promise<void> => native().dismissNotices?.([...ids]) ?? Promise.resolve(),
   share: (uri: string): Promise<boolean> => native().share?.(uri) ?? native().open(uri),
   handsOffAppUpdates: (): boolean => typeof native().handOffAppUpdate === "function",
   handOffAppUpdate: (url: string, title: string): Promise<unknown> => native().handOffAppUpdate?.(url, title) ?? Promise.resolve({ handoff: "unavailable" }),

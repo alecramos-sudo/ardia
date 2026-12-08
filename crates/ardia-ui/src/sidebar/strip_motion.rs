@@ -11,8 +11,8 @@ use gpui::{AnyElement, IntoElement, Styled, canvas};
 use crate::sidebar::strip_layout::{EDGE_FADE, TabWidths};
 
 pub const SLIDE: Duration = Duration::from_millis(200);
-pub const APPEAR: Duration = Duration::from_millis(140);
-pub const GHOST_FADE: Duration = Duration::from_millis(100);
+pub const APPEAR: Duration = Duration::from_millis(170);
+pub const GHOST_FADE: Duration = Duration::from_millis(140);
 pub const TOGGLE: Duration = Duration::from_millis(180);
 pub const TUCK_FADE: Duration = Duration::from_millis(120);
 pub const EDGE_FADE_FLOOR: f32 = 0.25;
@@ -24,7 +24,7 @@ pub fn slide_ease(t: f32) -> f32 {
 }
 
 pub fn appear_ease(t: f32) -> f32 {
-    CubicBezier::EASE_OUT.ease(f64::from(t.clamp(0.0, 1.0))) as f32
+    CubicBezier::EMIL_EASE_OUT.ease(f64::from(t.clamp(0.0, 1.0))) as f32
 }
 
 pub fn toggle_ease(t: f32) -> f32 {
@@ -84,7 +84,7 @@ impl Toggle {
     }
 
     pub fn running(&self, now: Instant) -> bool {
-        progress(self.start, now, TOGGLE) < 1.0
+        self.from != self.to && progress(self.start, now, TOGGLE) < 1.0
     }
 }
 
@@ -341,14 +341,16 @@ impl StripMotion {
             .map_or(1.0, |at| appear_ease(progress(*at, now, APPEAR)))
     }
 
-    pub fn running(&self, now: Instant) -> bool {
+    pub fn structural_running(&self, now: Instant) -> bool {
         !self.slides.is_empty()
             || !self.appears.is_empty()
             || !self.ghosts.is_empty()
-            || self
-                .groups
-                .values()
-                .any(|(_, a, b)| a.running(now) || b.running(now))
+            || self.groups.values().any(|(_, a, _)| a.running(now))
+    }
+
+    pub fn running(&self, now: Instant) -> bool {
+        self.structural_running(now)
+            || self.groups.values().any(|(_, _, b)| b.running(now))
             || self.chip_widths.values().any(|w| w.running(now))
     }
 
@@ -358,7 +360,7 @@ impl StripMotion {
             to: width,
             start: now,
         });
-        if (entry.to - width).abs() > 0.25 {
+        if !glide || (entry.to - width).abs() > 0.25 {
             if glide {
                 ardia_telemetry::counts::count("tab_strip_chip_width_glides");
             }
@@ -466,6 +468,20 @@ pub fn frame_driver(running: bool) -> AnyElement {
         move |_, window, _| {
             if running {
                 window.request_animation_frame();
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .size(px(0.))
+    .into_any_element()
+}
+
+pub fn interactive_frame_driver(running: bool) -> AnyElement {
+    canvas(
+        move |_, window, _| {
+            if running {
+                window.request_interactive_frame();
             }
         },
         |_, _, _, _| {},
@@ -709,6 +725,7 @@ mod tests {
         assert_eq!(m.chip_width("a", 173.0, now, true), 92.0);
         let mid = m.chip_width("a", 173.0, now + TOGGLE / 2, true);
         assert!(mid > 92.0 && mid < 173.0);
+        assert_eq!(m.chip_width("a", 173.0, now + TOGGLE / 2, false), 173.0);
         assert_eq!(m.chip_width("a", 173.0, now + TOGGLE, true), 173.0);
         assert_eq!(m.chip_width("a", 120.0, now + TOGGLE, false), 120.0);
     }
@@ -722,6 +739,8 @@ mod tests {
         assert_eq!((open, width), (0.0, 50.0));
         let (open, width) = m.group("g", true, 400.0, now + TOGGLE, false);
         assert_eq!((open, width), (1.0, 400.0));
+        assert_eq!(m.group("g", false, 50.0, now + TOGGLE, true), (0.0, 50.0));
+        assert!(!m.running(now + TOGGLE));
     }
 
     #[test]

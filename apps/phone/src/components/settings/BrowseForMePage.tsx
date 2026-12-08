@@ -2,9 +2,11 @@ import { useEffect, useState } from "react";
 import { StyleSheet, Text, View } from "react-native";
 import { chooseChatGPTEffort, chooseChatGPTModel, clearChatGPTProblem, connectChatGPT, disconnectChatGPT, openChatGPTUsage, refreshChatGPTAccount, useChatGPTAccount } from "../../state/browseForMe/store";
 import { chatGPTEffortName, browseForMeSubtitle } from "../../state/browseForMe/copy";
+import { talkToMeOffered } from "../../state/browseForMe/talkToMe";
 import { popSettings } from "../../state/settings/nav";
 import { ConfirmDialog, font, PrimaryButton, settingsTint, space, useTheme } from "../ui";
 import { ButtonRow, Group, IconTile, PickerRow, SettingsPage, ValueRow } from "./SettingsKit";
+import { TalkToMeSettings } from "./TalkToMeSettings";
 
 const PRIVACY = "Your search and the text of the pages it read go straight from this phone to OpenAI on your plan, never through a server of ours. Usage counts toward your ChatGPT limits.";
 const NEEDS_PLAN = "Needs ChatGPT Plus or Pro. Your search and the text of the pages it read go straight from this phone to OpenAI, never through a server of ours.";
@@ -56,9 +58,10 @@ export function BrowseForMePage() {
           <Text style={[font.footnote, { color: theme.secondaryLabel }]}>{NEEDS_PLAN}</Text>
         </View>
       )}
+      {talkToMeOffered() ? <TalkToMeSettings /> : null}
       {confirmsDisconnect ? (
         <ConfirmDialog
-          confirmation={{ title: "Disconnect ChatGPT?", message: "Browse for Me goes back to answering on this phone.", action: "Disconnect", run: () => void disconnectChatGPT() }}
+          confirmation={{ title: "Disconnect ChatGPT?", message: "Browse for Me goes back to answering with Gemini Nano on this phone, where it’s available.", action: "Disconnect", run: () => void disconnectChatGPT() }}
           onClose={() => setConfirmsDisconnect(false)}
         />
       ) : null}

@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 use crate::scale::px;
-use ardia_theme::motion::{CubicBezier, Spring, ease_out_cubic};
+use ardia_theme::motion::{CubicBezier, Spring};
 use gpui::{BoxShadow, Hsla, black, point};
 
 pub use ardia_theme::tokens::{
@@ -162,7 +162,7 @@ impl Curve {
         let t = f64::from(progress.clamp(0.0, 1.0));
         let eased = match self {
             Curve::Linear => t,
-            Curve::Enter => ease_out_cubic(t),
+            Curve::Enter => CubicBezier::EMIL_EASE_OUT.ease(t),
             Curve::Exit => t * t,
             Curve::Move => {
                 if t < 0.5 {
@@ -299,7 +299,8 @@ mod tests {
         assert_eq!(radius::sheet(), 16.0);
         assert_eq!(SheetSize::Xs.width(), 320.0);
         assert_eq!(SheetSize::Xl.width(), 560.0);
-        assert_eq!(toast_layout::BOTTOM, 24.0);
+        assert_eq!(toast_layout::CAPSULE_HEIGHT, 32.0);
+        assert_eq!(toast_layout::STACK_GAP, 6.0);
         assert_eq!(toast_layout::EDGE, 12.0);
         assert_eq!(concentric(4.0, 1.0), 3.0);
         assert_eq!(concentric(1.0, 4.0), 0.0);

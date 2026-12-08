@@ -133,6 +133,121 @@ mod macos {
         unsafe { msg_send![window, isVisible] }
     }
 
+    static FAKE_MINIMIZED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    static FAKE_DEMINIATURIZE_CALLS: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    extern "C-unwind" fn fake_is_miniaturized(
+        _this: *mut AnyObject,
+        _cmd: objc2::runtime::Sel,
+    ) -> objc2::runtime::Bool {
+        objc2::runtime::Bool::new(FAKE_MINIMIZED.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    extern "C-unwind" fn fake_deminiaturize(
+        this: *mut AnyObject,
+        _cmd: objc2::runtime::Sel,
+        sender: *mut AnyObject,
+    ) {
+        FAKE_DEMINIATURIZE_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        FAKE_MINIMIZED.store(false, std::sync::atomic::Ordering::SeqCst);
+        unsafe {
+            let _: () = msg_send![this, orderFront: sender];
+        }
+    }
+
+    fn minimizable_test_class() -> &'static objc2::runtime::AnyClass {
+        objc2::runtime::AnyClass::get(c"ArdiaTestMinimizableWindow").unwrap_or_else(|| {
+            let mut builder =
+                objc2::runtime::ClassBuilder::new(c"ArdiaTestMinimizableWindow", class!(NSWindow))
+                    .expect("a fresh class name");
+            unsafe {
+                builder.add_method(
+                    objc2::sel!(isMiniaturized),
+                    fake_is_miniaturized
+                        as extern "C-unwind" fn(
+                            *mut AnyObject,
+                            objc2::runtime::Sel,
+                        ) -> objc2::runtime::Bool,
+                );
+                builder.add_method(
+                    objc2::sel!(deminiaturize:),
+                    fake_deminiaturize
+                        as extern "C-unwind" fn(
+                            *mut AnyObject,
+                            objc2::runtime::Sel,
+                            *mut AnyObject,
+                        ),
+                );
+            }
+            builder.register()
+        })
+    }
+
+    fn restore_minimized_destination(run: &mut Run) {
+        use std::sync::atomic::Ordering;
+
+        ardia_app::window_frames::restore_minimized(NativeWindowHandle(std::ptr::null_mut()));
+
+        FAKE_MINIMIZED.store(false, Ordering::SeqCst);
+        FAKE_DEMINIATURIZE_CALLS.store(0, Ordering::SeqCst);
+        let tracked = window_of(minimizable_test_class());
+        let sender = std::ptr::null::<AnyObject>();
+        unsafe {
+            let _: () = msg_send![tracked, setAnimationBehavior: 2isize];
+            let _: () = msg_send![tracked, orderFront: sender];
+        }
+        ardia_app::window_frames::restore_minimized(handle(tracked));
+        let ignored_non_minimized = FAKE_DEMINIATURIZE_CALLS.load(Ordering::SeqCst) == 0;
+
+        unsafe {
+            let _: () = msg_send![tracked, orderOut: sender];
+        }
+        FAKE_MINIMIZED.store(true, Ordering::SeqCst);
+        ardia_app::window_frames::restore_minimized(handle(tracked));
+        let restored_tracked = FAKE_DEMINIATURIZE_CALLS.load(Ordering::SeqCst) == 1
+            && !FAKE_MINIMIZED.load(Ordering::SeqCst)
+            && visible(tracked);
+        close(tracked);
+
+        let destination = window(100.0, 100.0, 700.0, 500.0, TITLED);
+        unsafe {
+            let _: () = msg_send![destination, setAnimationBehavior: 2isize];
+            let _: () = msg_send![destination, orderFront: sender];
+            let _: () = msg_send![destination, miniaturize: sender];
+        }
+        let mut was_minimized = false;
+        for _ in 0..10 {
+            pump(Duration::from_millis(50));
+            was_minimized = unsafe { msg_send![destination, isMiniaturized] };
+            if was_minimized {
+                break;
+            }
+        }
+        let restored_real = if was_minimized {
+            ardia_app::window_frames::restore_minimized(handle(destination));
+            let mut ok = false;
+            for _ in 0..10 {
+                pump(Duration::from_millis(50));
+                let still_minimized: bool = unsafe { msg_send![destination, isMiniaturized] };
+                if !still_minimized && visible(destination) {
+                    ok = true;
+                    break;
+                }
+            }
+            ok
+        } else {
+            true
+        };
+        close(destination);
+
+        run.check(
+            "focusing a minimized destination restores its native window",
+            ignored_non_minimized && restored_tracked && restored_real,
+        );
+    }
+
     fn top(window: *mut AnyObject) -> f64 {
         let f = frame(window);
         f.origin.y + f.size.height
@@ -949,6 +1064,7 @@ mod macos {
         pump(Duration::from_millis(50));
 
         utility_windows(&mut run);
+        restore_minimized_destination(&mut run);
         window_manager_roles(&mut run);
         window_frames_released_on_close(&mut run);
         intro_cover(&mut run);

@@ -243,7 +243,6 @@ fn ntp_with(cx: &mut TestAppContext, extras: NtpExtras) -> Browser {
         host.stage(|staged| staged.ntp_extras = Some(extras))
     });
     browser.keys(cx, "cmd-t");
-    browser.keys(cx, "escape");
     frames(&browser, cx, 900);
     browser
 }

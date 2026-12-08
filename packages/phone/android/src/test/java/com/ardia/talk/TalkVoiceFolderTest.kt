@@ -206,6 +206,111 @@ class TalkVoiceFolderTest {
         root.deleteRecursively()
     }
 
+    private fun gone(folder: File): Boolean {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+        while (folder.exists() && System.nanoTime() < deadline) Thread.onSpinWait()
+        return !folder.exists()
+    }
+
+    @Test
+    fun aVoiceRemovedWhileItLoadsIsGoneAtOnceForReadersAndDeletedWhenTheLoadEnds() {
+        val root = Files.createTempDirectory("talk-remove-leased").toFile()
+        val store = File(root, "store")
+        val loading = TalkVoiceFolder.install(store, pinned) { contents.getValue(it.path).byteInputStream() }
+        TalkVoiceFolder.remove(store)
+        assertNull("a removed voice no longer counts as in", TalkVoiceFolder.staged(store, pinned))
+        assertTrue("the load still reads its files", File(loading.folder, "model.q8.gguf").isFile)
+        loading.close()
+        assertTrue("the copy goes once the load lets go", gone(loading.folder))
+        root.deleteRecursively()
+    }
+
+    @Test
+    fun anOutdatedCopyStillLoadingIsDeletedWhenItsLoadEnds() {
+        val root = Files.createTempDirectory("talk-outdated-leased").toFile()
+        val store = File(root, "store")
+        val loading = TalkVoiceFolder.install(store, pinned) { contents.getValue(it.path).byteInputStream() }
+        val newPins = pinned.map { if (it.path == "config.json") it.copy(sha256 = "0".repeat(64)) else it }
+        TalkVoiceFolder.reclaim(store, newPins)
+        assertTrue(loading.folder.isDirectory)
+        loading.close()
+        assertTrue(gone(loading.folder))
+        root.deleteRecursively()
+    }
+
+    @Test
+    fun installingTheSamePinsAgainWhileARemovedCopyStillLoadsMakesAFreshCopyAndTheOldOneGoes() {
+        val root = Files.createTempDirectory("talk-reinstall").toFile()
+        val store = File(root, "store")
+        val loading = TalkVoiceFolder.install(store, pinned) { contents.getValue(it.path).byteInputStream() }
+        TalkVoiceFolder.remove(store)
+        var opened = 0
+        val again = TalkVoiceFolder.install(store, pinned) { opened++; contents.getValue(it.path).byteInputStream() }
+        assertTrue("a removed voice is copied again, not brought back", opened > 0)
+        assertFalse(loading.folder == again.folder)
+        assertEquals(again.folder, TalkVoiceFolder.staged(store, pinned))
+        assertTrue("the old load still reads its files", File(loading.folder, "model.q8.gguf").isFile)
+        loading.close()
+        again.close()
+        assertTrue(gone(loading.folder))
+        assertEquals(again.folder, TalkVoiceFolder.staged(store, pinned))
+        assertEquals(listOf(again.folder.name), entries(store))
+        root.deleteRecursively()
+    }
+
+    @Test
+    fun theLastLoadEndingWhileRemoveDecidesStillDeletesTheCopy() {
+        val root = Files.createTempDirectory("talk-remove-race").toFile()
+        val store = File(root, "store")
+        val loading = TalkVoiceFolder.install(store, pinned) { contents.getValue(it.path).byteInputStream() }
+        TalkVoiceFolder.beforeLeaseCheck = { loading.close() }
+        try {
+            TalkVoiceFolder.remove(store)
+        } finally {
+            TalkVoiceFolder.beforeLeaseCheck = {}
+        }
+        assertNull(TalkVoiceFolder.staged(store, pinned))
+        assertTrue("nothing reads the copy any more, so it goes", gone(loading.folder))
+        root.deleteRecursively()
+    }
+
+    @Test
+    fun aVoiceRemovedWhileItLoadsStaysRemovedWhenTheAppDiesBeforeTheLoadEnds() {
+        val root = Files.createTempDirectory("talk-remove-death").toFile()
+        val store = File(root, "store")
+        val loading = TalkVoiceFolder.install(store, pinned) { contents.getValue(it.path).byteInputStream() }
+        TalkVoiceFolder.remove(store)
+        val restarted = File(root, "restarted")
+        Files.walk(store.toPath()).use { paths ->
+            paths.forEach { path -> Files.copy(path, restarted.toPath().resolve(store.toPath().relativize(path).toString())) }
+        }
+        val copied = File(restarted, loading.folder.name)
+        assertTrue("the files outlived the app", File(copied, "model.q8.gguf").isFile)
+        assertNull("a new process sees no voice", TalkVoiceFolder.staged(restarted, pinned))
+        assertNull(TalkVoiceFolder.use(restarted, pinned))
+        TalkVoiceFolder.reclaim(restarted, pinned)
+        assertFalse("the next check deletes what the dead process left", copied.exists())
+        loading.close()
+        root.deleteRecursively()
+    }
+
+    @Test
+    fun aRemovedCopyWithTwoLoadsGoesOnlyWhenBothEnd() {
+        val root = Files.createTempDirectory("talk-two-leases").toFile()
+        val store = File(root, "store")
+        TalkVoiceFolder.install(store, pinned) { contents.getValue(it.path).byteInputStream() }.close()
+        val first = TalkVoiceFolder.use(store, pinned)!!
+        val second = TalkVoiceFolder.use(store, pinned)!!
+        TalkVoiceFolder.remove(store)
+        assertNull(TalkVoiceFolder.staged(store, pinned))
+        first.close()
+        TalkVoiceFolder.reclaim(store, pinned)
+        assertTrue("the second load still reads it", File(second.folder, "model.q8.gguf").isFile)
+        second.close()
+        assertTrue(gone(second.folder))
+        root.deleteRecursively()
+    }
+
     private fun entries(store: File): List<String> = store.listFiles().orEmpty().map { it.name }.filter { !it.startsWith(".") }.sorted()
 
     @Test

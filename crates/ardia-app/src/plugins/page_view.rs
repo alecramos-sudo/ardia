@@ -863,7 +863,7 @@ pub fn count() -> usize {
     0
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -917,6 +917,16 @@ mod tests {
         let over = std::fs::File::create(folder.join("over.bin")).unwrap();
         over.set_len(MAX_PAGE_FILE as u64 + 1).unwrap();
         assert_eq!(source.read("over.bin"), Served::Refused);
+        std::fs::create_dir(folder.join("dir.js")).unwrap();
+        assert_eq!(source.read("dir.js"), Served::Refused);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_page_file_behind_a_link_or_a_pipe_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let (folder, source) = approved_folder(&root);
         std::os::unix::fs::symlink(folder.join("index.html"), folder.join("alias.html")).unwrap();
         assert_eq!(source.read("alias.html"), Served::Refused);
         std::os::unix::fs::symlink(folder.join("lib"), folder.join("linked")).unwrap();
@@ -924,8 +934,6 @@ mod tests {
         let fifo = std::ffi::CString::new(folder.join("pipe.js").to_str().unwrap()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
         assert_eq!(source.read("pipe.js"), Served::Refused);
-        std::fs::create_dir(folder.join("dir.js")).unwrap();
-        assert_eq!(source.read("dir.js"), Served::Refused);
     }
 
     #[test]
@@ -946,7 +954,15 @@ mod tests {
         std::fs::write(folder.join("plugin.json"), manifest).unwrap();
         std::fs::write(folder.join("index.html"), "<p>swapped</p>").unwrap();
         assert_eq!(source.read("index.html"), Served::Refused);
-        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_page_folder_swapped_for_a_link_to_the_approved_one_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let (folder, source) = approved_folder(&root);
+        std::fs::rename(&folder, root.join("moved")).unwrap();
         std::os::unix::fs::symlink(root.join("moved"), &folder).unwrap();
         assert_eq!(source.read("index.html"), Served::Refused);
         assert!(
@@ -1043,6 +1059,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn page_files_open_a_folder_another_user_owns_read_only() {
         let system = std::path::Path::new("/usr/lib");

@@ -1,7 +1,10 @@
 use std::sync::Arc;
 
 use ardia_state::windows::WindowKind;
-use gpui::{Entity, SharedString, TestAppContext, VisualTestContext, WindowHandle};
+use gpui::{
+    Bounds, Entity, Hsla, Modifiers, Pixels, Point, SharedString, TestAppContext,
+    VisualTestContext, WindowHandle, px, size,
+};
 
 use crate::host_data::{SyncDevice, SyncStatus, SyncedProfile};
 use crate::mock::{HostCall, MockUiHost};
@@ -14,8 +17,15 @@ use crate::sync_api::{
 use crate::{UiHost, bind_global_keybindings, open_settings_window};
 
 fn open(cx: &mut TestAppContext, host: &Arc<MockUiHost>) -> WindowHandle<SettingsWindowView> {
-    cx.update(bind_global_keybindings);
     host.open_window(WindowKind::Main, Some("https://example.com"));
+    open_settings(cx, host)
+}
+
+fn open_settings(
+    cx: &mut TestAppContext,
+    host: &Arc<MockUiHost>,
+) -> WindowHandle<SettingsWindowView> {
+    cx.update(bind_global_keybindings);
     let shared: Arc<dyn UiHost> = host.clone();
     let handle = cx
         .update(|cx| open_settings_window(shared, cx))
@@ -215,7 +225,7 @@ fn syncing_lists_devices_and_profiles_from_other_devices(cx: &mut TestAppContext
     cx.run_until_parked();
     assert!(shown(cx, handle, "sync-connect"));
     assert!(shown(cx, handle, "sync-advanced"));
-    assert!(shown(cx, handle, "sync-device-remove"));
+    assert!(shown(cx, handle, "sync-device-remove:PH"));
     assert!(shown(cx, handle, "sync-add-all"));
     assert!(shown(cx, handle, "sync-icon-on"));
     run(cx, handle, "addAll");
@@ -236,6 +246,176 @@ fn syncing_lists_devices_and_profiles_from_other_devices(cx: &mut TestAppContext
             .iter()
             .any(|a| matches!(a, SyncAction::RemoveDevice(id) if id == "PH"))
     );
+}
+
+fn with_other_devices_and_profiles() -> SyncStatus {
+    let mut status = on(SyncState::Updated);
+    status.engine.devices = [("first", "Phone"), ("second", "Laptop")]
+        .into_iter()
+        .map(|(id, name)| SyncedDevice {
+            id: id.into(),
+            name: name.into(),
+            ..SyncedDevice::default()
+        })
+        .collect();
+    status.engine.remote_profiles = [("first", "Personal"), ("second", "Work")]
+        .into_iter()
+        .map(|(id, name)| RemoteProfile {
+            sync_id: id.into(),
+            name: name.into(),
+            ..RemoteProfile::default()
+        })
+        .collect();
+    status
+}
+
+fn button_fills(visual: &mut VisualTestContext, bounds: Bounds<Pixels>) -> Vec<Hsla> {
+    visual.update(|window, _| {
+        let bounds = bounds.scale(window.scale_factor());
+        let center = bounds.center();
+        let near = |a: gpui::ScaledPixels, b: gpui::ScaledPixels| (a.0 - b.0).abs() <= 1.;
+        window
+            .painted_quads()
+            .into_iter()
+            .filter(|quad| {
+                quad.content_mask.bounds.contains(&center)
+                    && near(quad.bounds.left(), bounds.left())
+                    && near(quad.bounds.right(), bounds.right())
+                    && near(quad.bounds.top(), bounds.top())
+                    && near(quad.bounds.bottom(), bounds.bottom())
+            })
+            .filter_map(|quad| quad.background.as_solid())
+            .collect()
+    })
+}
+
+fn hover_second_button(
+    visual: &mut VisualTestContext,
+    first: &'static str,
+    second: &'static str,
+) -> Point<Pixels> {
+    visual.simulate_resize(size(px(850.), px(1200.)));
+    visual.run_until_parked();
+    let needed = visual.debug_bounds(second).expect(second).bottom() + px(80.);
+    if needed > px(1200.) {
+        visual.simulate_resize(size(px(850.), needed));
+        visual.run_until_parked();
+    }
+    let first_bounds = visual.debug_bounds(first).expect(first);
+    let second_bounds = visual.debug_bounds(second).expect(second);
+    let first_rest = button_fills(visual, first_bounds);
+    let second_rest = button_fills(visual, second_bounds);
+    assert!(!first_rest.is_empty(), "{first} paints a fill");
+    assert!(!second_rest.is_empty(), "{second} paints a fill");
+    let at = second_bounds.center();
+    visual.simulate_mouse_move(at, None, Modifiers::none());
+    visual.run_until_parked();
+    assert_ne!(
+        button_fills(visual, second_bounds),
+        second_rest,
+        "{second} should highlight"
+    );
+    assert_eq!(
+        button_fills(visual, first_bounds),
+        first_rest,
+        "{first} should keep its resting fill"
+    );
+    at
+}
+
+fn assert_only_confirmed(host: &MockUiHost, title: &str) {
+    let calls = host.calls();
+    let confirmations: Vec<_> = calls
+        .iter()
+        .filter_map(|call| match call {
+            HostCall::Confirm { window, question } => Some((window.as_str(), question)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(confirmations.len(), 1);
+    let (window, question) = confirmations[0];
+    assert_eq!(window, crate::host::SETTINGS_WINDOW_ID);
+    assert_eq!(question.title, title);
+    assert!(question.destructive);
+}
+
+#[gpui::test]
+fn device_remove_only_highlights_and_removes_the_clicked_device(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let host = MockUiHost::fresh();
+    host.set_sync_status(with_other_devices_and_profiles());
+    host.set_confirm_answer(true);
+    let handle = open_settings(cx, &host);
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    let at = hover_second_button(
+        &mut visual,
+        "sync-device-remove:first",
+        "sync-device-remove:second",
+    );
+    visual.simulate_click(at, Modifiers::none());
+    visual.run_until_parked();
+    assert_only_confirmed(&host, "Remove “Laptop” from Sync?");
+    let actions = host.sync_actions();
+    let removals: Vec<_> = actions
+        .iter()
+        .filter_map(|action| match action {
+            SyncAction::RemoveDevice(id) => Some(id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(removals, ["second"]);
+}
+
+#[gpui::test]
+fn remote_profile_remove_only_highlights_and_removes_the_clicked_profile(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let host = MockUiHost::fresh();
+    host.set_sync_status(with_other_devices_and_profiles());
+    host.set_confirm_answer(true);
+    let handle = open(cx, &host);
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    let at = hover_second_button(
+        &mut visual,
+        "sync-remote-remove:first",
+        "sync-remote-remove:second",
+    );
+    visual.simulate_click(at, Modifiers::none());
+    visual.run_until_parked();
+    assert_only_confirmed(&host, "Remove “Work” from Sync?");
+    let actions = host.sync_actions();
+    let removals: Vec<_> = actions
+        .iter()
+        .filter_map(|action| match action {
+            SyncAction::RemoveRemoteProfile(id) => Some(id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(removals, ["second"]);
+}
+
+#[gpui::test]
+fn remote_profile_add_only_highlights_and_adds_the_clicked_profile(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let host = MockUiHost::fresh();
+    host.set_sync_status(with_other_devices_and_profiles());
+    let handle = open(cx, &host);
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    let at = hover_second_button(
+        &mut visual,
+        "sync-remote-add:first",
+        "sync-remote-add:second",
+    );
+    visual.simulate_click(at, Modifiers::none());
+    visual.run_until_parked();
+    let actions = host.sync_actions();
+    let adds: Vec<_> = actions
+        .iter()
+        .filter_map(|action| match action {
+            SyncAction::AddRemoteProfile(id) => Some(id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(adds, ["second"]);
 }
 
 #[gpui::test]
@@ -306,6 +486,192 @@ fn a_locked_mac_offers_the_phrase_and_shows_why(cx: &mut TestAppContext) {
     assert!(!shown(cx, handle, "sync-phrase-change"));
 }
 
+fn locked_on(legacy: &str, folder_info: Option<FolderInfo>) -> SyncStatus {
+    let mut status = on(SyncState::Locked);
+    status.folder = Some(legacy.into());
+    status.engine.folder_info = folder_info;
+    status
+}
+
+fn type_words(cx: &mut TestAppContext, handle: WindowHandle<SettingsWindowView>) -> String {
+    let input: Entity<crate::primitives::text_input::TextInput> = handle
+        .read_with(cx, |view, _| view.sync.phrase_input.clone())
+        .expect("open")
+        .expect("input");
+    let words = ["abandon"; 24].join(" ");
+    cx.update(|cx| input.update(cx, |input, cx| input.set_text(words.clone(), false, cx)));
+    cx.run_until_parked();
+    words
+}
+
+fn phrase_error(
+    cx: &mut TestAppContext,
+    handle: WindowHandle<SettingsWindowView>,
+) -> Option<String> {
+    handle
+        .read_with(cx, |view, _| match &view.sync.sheet {
+            Some(crate::settings::sync_sheets::SyncSheet::Phrase { error, .. }) => error.clone(),
+            _ => None,
+        })
+        .expect("open")
+}
+
+#[gpui::test]
+fn a_locked_sheet_submits_to_its_saved_legacy_folder_while_it_is_disconnected(
+    cx: &mut TestAppContext,
+) {
+    let host = MockUiHost::fresh();
+    let handle = open(cx, &host);
+    let legacy = "/home/me/Library/Mobile Documents/com~apple~CloudDocs/Ardia Sync";
+    host.set_sync_status(locked_on(
+        legacy,
+        Some(FolderInfo {
+            path: legacy.into(),
+            default_path: String::new(),
+            exists: false,
+            writable: false,
+            has_sync_data: false,
+            ..folder()
+        }),
+    ));
+    cx.run_until_parked();
+    run(cx, handle, "lockedPhrase");
+    assert_eq!(sheet(cx, handle), Some("phrase"));
+    assert!(shown(cx, handle, "sync-phrase-folder"));
+    assert!(!shown(cx, handle, "sync-phrase-change"));
+    type_words(cx, handle);
+    host.queue_sync_answer(SyncAnswer::Phrase(Err(PhraseProblem::FolderMissing)));
+    run(cx, handle, "phraseConnect");
+    assert_eq!(sheet(cx, handle), Some("phrase"));
+    assert_eq!(
+        phrase_error(cx, handle).as_deref(),
+        Some(
+            "The sync folder isn’t connected. Reconnect it or wait for it to finish syncing, then try again."
+        )
+    );
+    host.queue_sync_answer(SyncAnswer::Phrase(Ok(())));
+    run(cx, handle, "phraseConnect");
+    assert_eq!(sheet(cx, handle), None);
+    let sent = host
+        .sync_actions()
+        .iter()
+        .filter(|a| matches!(a, SyncAction::EnterPhrase { folder, .. } if folder == legacy))
+        .count();
+    assert_eq!(sent, 2);
+}
+
+#[gpui::test]
+fn a_locked_sheet_submits_to_the_saved_folder_over_stale_cached_folder_info(
+    cx: &mut TestAppContext,
+) {
+    let host = MockUiHost::fresh();
+    let handle = open(cx, &host);
+    let legacy = "/home/me/Library/Mobile Documents/com~apple~CloudDocs/Ardia Sync";
+    let stale = "/home/me/Dropbox/Old Sync";
+    host.set_sync_status(locked_on(
+        legacy,
+        Some(FolderInfo {
+            path: stale.into(),
+            has_sync_data: true,
+            ..folder()
+        }),
+    ));
+    cx.run_until_parked();
+    run(cx, handle, "lockedPhrase");
+    let shown_folder = handle
+        .read_with(cx, |view, _| match &view.sync.sheet {
+            Some(crate::settings::sync_sheets::SyncSheet::Phrase { folder, .. }) => {
+                folder.as_ref().map(|info| info.path.clone())
+            }
+            _ => None,
+        })
+        .expect("open");
+    assert_eq!(shown_folder.as_deref(), Some(legacy));
+    assert!(!shown(cx, handle, "sync-phrase-no-saved-folder"));
+    type_words(cx, handle);
+    host.queue_sync_answer(SyncAnswer::Phrase(Ok(())));
+    run(cx, handle, "phraseConnect");
+    let sent: Vec<String> = host
+        .sync_actions()
+        .into_iter()
+        .filter_map(|a| match a {
+            SyncAction::EnterPhrase { folder, .. } => Some(folder),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sent, vec![legacy.to_owned()]);
+}
+
+#[gpui::test]
+fn a_locked_sheet_without_a_saved_folder_says_so_even_with_a_default_folder(
+    cx: &mut TestAppContext,
+) {
+    let host = MockUiHost::fresh();
+    let handle = open(cx, &host);
+    let mut status = on(SyncState::Locked);
+    status.folder = None;
+    status.engine.folder_info = Some(FolderInfo {
+        has_sync_data: true,
+        ..folder()
+    });
+    host.set_sync_status(status);
+    cx.run_until_parked();
+    run(cx, handle, "lockedPhrase");
+    assert_eq!(sheet(cx, handle), Some("phrase"));
+    assert!(shown(cx, handle, "sync-phrase-folder"));
+    assert!(shown(cx, handle, "sync-phrase-no-saved-folder"));
+    let placeholder = handle
+        .read_with(cx, |view, _| match &view.sync.sheet {
+            Some(crate::settings::sync_sheets::SyncSheet::Phrase { folder, change, .. }) => {
+                (folder.is_none())
+                    .then(|| crate::settings::sync_sheets::phrase_folder_placeholder(*change))
+            }
+            _ => None,
+        })
+        .expect("open");
+    assert_eq!(
+        placeholder,
+        Some(crate::settings::sync_sheets::NO_SAVED_FOLDER_LABEL)
+    );
+    type_words(cx, handle);
+    run(cx, handle, "phraseConnect");
+    assert!(
+        !host
+            .sync_actions()
+            .iter()
+            .any(|a| matches!(a, SyncAction::EnterPhrase { .. }))
+    );
+}
+
+#[gpui::test]
+fn a_locked_sheet_opened_before_the_folder_lookup_answers_uses_the_saved_folder(
+    cx: &mut TestAppContext,
+) {
+    let host = MockUiHost::fresh();
+    let handle = open(cx, &host);
+    let legacy = "/home/me/Library/Mobile Documents/com~apple~CloudDocs/Ardia Sync";
+    host.set_sync_status(locked_on(legacy, None));
+    cx.run_until_parked();
+    run(cx, handle, "lockedPhrase");
+    assert_eq!(sheet(cx, handle), Some("phrase"));
+    let folder = handle
+        .read_with(cx, |view, _| match &view.sync.sheet {
+            Some(crate::settings::sync_sheets::SyncSheet::Phrase { folder, .. }) => {
+                folder.as_ref().map(|info| info.path.clone())
+            }
+            _ => None,
+        })
+        .expect("open");
+    assert_eq!(folder.as_deref(), Some(legacy));
+    type_words(cx, handle);
+    host.queue_sync_answer(SyncAnswer::Phrase(Ok(())));
+    run(cx, handle, "phraseConnect");
+    assert!(host.sync_actions().iter().any(|a| matches!(
+        a,
+        SyncAction::EnterPhrase { folder, .. } if folder == legacy
+    )));
+}
+
 #[gpui::test]
 fn a_missing_folder_offers_recreate_and_reports_what_it_found(cx: &mut TestAppContext) {
     let host = MockUiHost::fresh();
@@ -354,14 +720,7 @@ fn a_missing_folder_offers_recreate_and_reports_what_it_found(cx: &mut TestAppCo
 #[gpui::test]
 fn recreate_asks_in_settings_when_no_browser_window_is_open(cx: &mut TestAppContext) {
     let host = MockUiHost::fresh();
-    cx.update(bind_global_keybindings);
-    let shared: Arc<dyn UiHost> = host.clone();
-    let handle = cx
-        .update(|cx| open_settings_window(shared, cx))
-        .expect("settings open")
-        .downcast::<SettingsWindowView>()
-        .expect("a settings window");
-    cx.run_until_parked();
+    let handle = open_settings(cx, &host);
     let mut status = on(SyncState::Offline);
     status.engine.folder_info = Some(FolderInfo {
         exists: false,
@@ -379,6 +738,67 @@ fn recreate_asks_in_settings_when_no_browser_window_is_open(cx: &mut TestAppCont
     );
 }
 
+fn phrase_folder(
+    cx: &mut TestAppContext,
+    handle: WindowHandle<SettingsWindowView>,
+) -> Option<String> {
+    handle
+        .read_with(cx, |view, _| match view.sync.sheet.as_ref() {
+            Some(crate::settings::sync_sheets::SyncSheet::Phrase { folder, .. }) => {
+                folder.as_ref().map(|info| info.path.clone())
+            }
+            _ => None,
+        })
+        .expect("open")
+}
+
+#[gpui::test]
+fn the_recovery_phrase_sheet_picks_a_folder_when_none_is_set_and_uses_the_one_picked(
+    cx: &mut TestAppContext,
+) {
+    let host = MockUiHost::fresh();
+    let handle = open(cx, &host);
+    run(cx, handle, "menu:phrase");
+    assert_eq!(sheet(cx, handle), Some("phrase"));
+    assert_eq!(phrase_folder(cx, handle), None);
+    assert!(shown(cx, handle, "sync-phrase-folder"));
+    assert!(shown(cx, handle, "sync-phrase-change"));
+
+    let picked = |path: &str| FolderInfo {
+        path: path.into(),
+        exists: true,
+        writable: true,
+        has_sync_data: true,
+        ..FolderInfo::default()
+    };
+    host.queue_sync_answer(SyncAnswer::Path(Some("/tmp/sync-test/First".into())));
+    host.queue_sync_answer(SyncAnswer::Folder(Some(picked("/tmp/sync-test/First"))));
+    run(cx, handle, "phraseChange");
+    assert_eq!(
+        phrase_folder(cx, handle).as_deref(),
+        Some("/tmp/sync-test/First")
+    );
+    assert!(shown(cx, handle, "sync-phrase-change"));
+
+    host.queue_sync_answer(SyncAnswer::Path(Some("/tmp/sync-test/Second".into())));
+    host.queue_sync_answer(SyncAnswer::Folder(Some(picked("/tmp/sync-test/Second"))));
+    run(cx, handle, "phraseChange");
+    assert_eq!(
+        phrase_folder(cx, handle).as_deref(),
+        Some("/tmp/sync-test/Second")
+    );
+    let asked: Vec<String> = host
+        .sync_actions()
+        .into_iter()
+        .filter_map(|action| match action {
+            SyncAction::FolderInfo(Some(path)) => Some(path),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(asked, ["/tmp/sync-test/First", "/tmp/sync-test/Second"]);
+}
+
+#[cfg(target_os = "macos")]
 #[gpui::test]
 fn a_cloud_drive_turned_off_offers_its_settings_instead(cx: &mut TestAppContext) {
     let host = MockUiHost::fresh();
@@ -394,6 +814,24 @@ fn a_cloud_drive_turned_off_offers_its_settings_instead(cx: &mut TestAppContext)
     cx.run_until_parked();
     assert!(shown(cx, handle, "sync-open-icloud"));
     assert!(!shown(cx, handle, "sync-recreate"));
+}
+
+#[cfg(not(target_os = "macos"))]
+#[gpui::test]
+fn an_icloud_folder_never_offers_icloud_settings_off_the_mac(cx: &mut TestAppContext) {
+    let host = MockUiHost::fresh();
+    let handle = open(cx, &host);
+    let mut status = on(SyncState::Offline);
+    status.engine.folder_info = Some(FolderInfo {
+        exists: false,
+        in_icloud: true,
+        icloud_available: false,
+        ..folder()
+    });
+    host.set_sync_status(status);
+    cx.run_until_parked();
+    assert!(!shown(cx, handle, "sync-open-icloud"));
+    assert!(shown(cx, handle, "sync-recreate"));
 }
 
 #[test]

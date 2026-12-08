@@ -1033,7 +1033,7 @@ pub fn share_picker(
                             return;
                         }
                         ardia_telemetry::counts::count("share_picker_screen_recording_asked");
-                        host.request_screen_recording()
+                        host.screen_share_command(crate::host::ScreenShareCommand::RequestRecording)
                     })
                     .child("Open System Settings"),
             )
@@ -1535,7 +1535,9 @@ pub fn share_bar(c: &Chrome, tab: &TabId) -> Option<AnyElement> {
         let tab = tab.clone();
         if is_shared {
             pill("share-stop", "Stop Sharing", p, move |_, _, _| {
-                host_ref.stop_sharing(capturer.clone())
+                host_ref.screen_share_command(crate::host::ScreenShareCommand::StopSharing(
+                    capturer.clone(),
+                ))
             })
         } else {
             pill_with(
@@ -1543,7 +1545,12 @@ pub fn share_bar(c: &Chrome, tab: &TabId) -> Option<AnyElement> {
                 "share-instead",
                 "Share This Tab Instead",
                 p,
-                move |_, _, _| host_ref.share_instead(capturer.clone(), tab.clone()),
+                move |_, _, _| {
+                    host_ref.screen_share_command(crate::host::ScreenShareCommand::ShareInstead {
+                        capturer: capturer.clone(),
+                        tab: tab.clone(),
+                    })
+                },
             )
         }
     };
@@ -1590,7 +1597,10 @@ pub fn share_bar(c: &Chrome, tab: &TabId) -> Option<AnyElement> {
             )
             .child(action)
             .child(pill("share-dismiss", "Dismiss", p, move |_, _, _| {
-                dismiss_host.dismiss_share_bar(capturer.clone(), dismiss_tab.clone())
+                dismiss_host.screen_share_command(crate::host::ScreenShareCommand::DismissBar {
+                    capturer: capturer.clone(),
+                    tab: dismiss_tab.clone(),
+                })
             }))
             .into_any_element(),
     )

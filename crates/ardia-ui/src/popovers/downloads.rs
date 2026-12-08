@@ -14,11 +14,14 @@ use gpui::{
     AnyElement, FontWeight, IntoElement, ParentElement, Pixels, Point, SharedString, Styled, div,
     prelude::*,
 };
-use gpui::{Hsla, PathBuilder, canvas};
+use gpui::{PathBuilder, canvas};
 
 use crate::msg::{MenuTarget, Msg};
 use crate::popovers::context_menu::{MenuEntry, MenuItem, sections};
-use crate::primitives::controls::{IconButton, popover, progress_bar, separator};
+use crate::primitives::controls::{
+    IconButton, panel_triangle_glass, popover, popover_tint, popover_triangle_material,
+    progress_bar, separator,
+};
 use crate::primitives::glass_states::{GlassBacking, GlassStates, stateful_glass_in};
 use crate::primitives::icons::{Icon, icon};
 use crate::primitives::virtual_list::{self, VirtualItem, virtual_list};
@@ -73,8 +76,8 @@ pub fn click_closed_panel(window: &WindowId) -> bool {
 fn closes_on_press_away(
     c: &Chrome,
     enabled: bool,
-    panel: gpui::Stateful<gpui::Div>,
-) -> gpui::Stateful<gpui::Div> {
+    panel: crate::primitives::controls::PagePanel,
+) -> crate::primitives::controls::PagePanel {
     if !enabled {
         return panel;
     }
@@ -292,6 +295,7 @@ fn row(c: &Chrome, download: &Download) -> AnyElement {
             crate::primitives::file_drag::drags_file(
                 this,
                 &download.path,
+                download.file,
                 c.host
                     .file_icon(&download.path, crate::primitives::file_drag::FILE_DRAG_ICON),
             )
@@ -367,6 +371,7 @@ fn row(c: &Chrome, download: &Download) -> AnyElement {
                     div()
                         .text_size(px(crate::primitives::tokens::type_size::caption()))
                         .line_height(px(crate::primitives::tokens::line_height::caption()))
+                        .font_features(crate::primitives::fade_label::tabular_digits())
                         .text_color(if blocked {
                             p.destructive
                         } else {
@@ -558,7 +563,7 @@ pub(crate) fn button_rect_in(
             size,
         ));
     }
-    let sidebar = layout.sidebar.or(layout.peek)?;
+    let sidebar = layout.shown_sidebar()?;
     if footer {
         let inset = footer_downloads_inset();
         return Some(Rect::new(
@@ -775,43 +780,94 @@ pub fn flight(c: &Chrome, motion: &Motion, now: Instant) -> Option<AnyElement> {
     )
 }
 
-fn arrow(fill: Hsla, edge: Hsla, up: bool, x: f32) -> impl IntoElement {
+pub const ARROW_OVERLAP: f32 = 0.5;
+pub const ARROW_GLASS_PAD: f32 = 6.0;
+
+pub fn arrow_corners(up: bool) -> [[f32; 2]; 3] {
+    let (tip, base) = if up { (0.0, 1.0) } else { (1.0, 0.0) };
+    [[0.0, base], [0.5, tip], [1.0, base]]
+}
+
+pub fn padded_arrow_corners(up: bool) -> [[f32; 2]; 3] {
+    let (width, height, pad) = (ARROW_WIDTH, ARROW_HEIGHT + ARROW_OVERLAP, ARROW_GLASS_PAD);
+    arrow_corners(up).map(|[u, v]| {
+        [
+            (pad + u * width) / (width + 2.0 * pad),
+            (pad + v * height) / (height + 2.0 * pad),
+        ]
+    })
+}
+
+fn triangle_paint(
+    corners: [[f32; 2]; 3],
+    fill: gpui::Hsla,
+    rim: Option<gpui::Hsla>,
+) -> impl IntoElement {
     canvas(
         |_, _, _| {},
         move |bounds, _, window, _| {
-            let o = bounds.origin;
-            let unit = |dx: f32, dy: f32| gpui::point(o.x + px(dx), o.y + px(dy));
-            let (tip, base) = if up {
-                (0.0, ARROW_HEIGHT + 0.5)
-            } else {
-                (ARROW_HEIGHT, -0.5)
+            let at = |[u, v]: [f32; 2]| {
+                gpui::point(
+                    bounds.origin.x + bounds.size.width * u,
+                    bounds.origin.y + bounds.size.height * v,
+                )
             };
             let mut builder = PathBuilder::fill();
-            builder.move_to(unit(0.0, base));
-            builder.line_to(unit(ARROW_WIDTH / 2.0, tip));
-            builder.line_to(unit(ARROW_WIDTH, base));
+            builder.move_to(at(corners[0]));
+            builder.line_to(at(corners[1]));
+            builder.line_to(at(corners[2]));
             builder.close();
             if let Ok(path) = builder.build() {
                 window.paint_path(path, fill);
             }
-            let mut rim = PathBuilder::stroke(px(0.5));
-            rim.move_to(unit(0.0, base));
-            rim.line_to(unit(ARROW_WIDTH / 2.0, tip));
-            rim.line_to(unit(ARROW_WIDTH, base));
-            if let Ok(path) = rim.build() {
-                window.paint_path(path, edge);
+            let Some(rim) = rim else {
+                return;
+            };
+            let mut edge = PathBuilder::stroke(px(0.5));
+            edge.move_to(at(corners[0]));
+            edge.line_to(at(corners[1]));
+            edge.line_to(at(corners[2]));
+            if let Ok(path) = edge.build() {
+                window.paint_path(path, rim);
             }
         },
     )
     .absolute()
-    .left(px(x - ARROW_WIDTH / 2.0))
-    .when(up, |this| this.top(px(-ARROW_HEIGHT)))
-    .when(!up, |this| this.bottom(px(-ARROW_HEIGHT)))
-    .w(px(ARROW_WIDTH))
-    .h(px(ARROW_HEIGHT))
+    .inset_0()
 }
 
-pub const SHRUNK: f32 = 0.94;
+fn arrow(glass: bool, p: &crate::look::Palette, up: bool, x: f32) -> impl IntoElement {
+    let corners = arrow_corners(up);
+    div()
+        .absolute()
+        .left(px(x - ARROW_WIDTH / 2.0))
+        .when(up, |this| this.top(px(-ARROW_HEIGHT)))
+        .when(!up, |this| this.bottom(px(-ARROW_HEIGHT)))
+        .w(px(ARROW_WIDTH))
+        .h(px(ARROW_HEIGHT + ARROW_OVERLAP))
+        .when(glass, |this| {
+            this.child(
+                div()
+                    .absolute()
+                    .left(px(-ARROW_GLASS_PAD))
+                    .top(px(-ARROW_GLASS_PAD))
+                    .w(px(ARROW_WIDTH + 2.0 * ARROW_GLASS_PAD))
+                    .h(px(ARROW_HEIGHT + ARROW_OVERLAP + 2.0 * ARROW_GLASS_PAD))
+                    .child(panel_triangle_glass(padded_arrow_corners(up), p)),
+            )
+        })
+        .when(!glass, |this| {
+            this.child(triangle_paint(corners, p.popover_fill, None))
+                .child(popover_triangle_material(corners, p.surface_dark))
+                .child(triangle_paint(
+                    corners,
+                    popover_tint(p.surface_dark),
+                    Some(p.popover_border),
+                ))
+        })
+}
+
+pub const SHRUNK: f32 = crate::primitives::appear::SHRUNK;
 
 pub fn appear_scale(appear: f32) -> f32 {
     SHRUNK + (1.0 - SHRUNK) * appear.clamp(0.0, 1.0)
@@ -832,7 +888,7 @@ pub fn downloads(c: &Chrome, appear: f32, closes_on_outside_press: bool) -> AnyE
     let clearance = arrow_clearance(button_rect(c).is_some());
     let shift = if upward { SHIFT } else { -SHIFT } * (1.0 - appear);
     let shown = crate::pages::downloads::shown_downloads(c.state, &c.window.id);
-    let (items, keys) = (shown.items, shown.keys);
+    let (items, keys, revision) = (shown.items, shown.keys, shown.revision);
     let clearable = items.iter().any(|d| d.state != DownloadState::Downloading);
     let chrome_height =
         PAD_TOP + HEADER + 0.5 + panel::SEPARATOR_GAP * 2.0 + panel::ROW_HEIGHT + PAD_BOTTOM;
@@ -874,16 +930,7 @@ pub fn downloads(c: &Chrome, appear: f32, closes_on_outside_press: bool) -> AnyE
             this.bottom(px(bottom + clearance - shift - dy))
         })
         .when(button_rect(c).is_some(), |this| {
-            this.child(arrow(
-                if c.look.glass {
-                    p.popover_fill.opacity(0.9)
-                } else {
-                    p.popover_fill
-                },
-                p.popover_border,
-                !upward,
-                arrow_x,
-            ))
+            this.child(arrow(c.look.glass, p, !upward, arrow_x))
         })
         .py(px(0.))
         .pt(px(PAD_TOP))
@@ -934,7 +981,9 @@ pub fn downloads(c: &Chrome, appear: f32, closes_on_outside_press: bool) -> AnyE
             let key = list_key(&c.window.id);
             let handle = virtual_list::scroll_handle(key.clone());
             let rows = virtual_list(key, &handle)
-                .items(keys.iter().map(|key| VirtualItem::new(key.clone(), ROW)))
+                .items_with(revision, keys.len(), |ix| {
+                    VirtualItem::new(keys[ix].clone(), ROW)
+                })
                 .render(|ix, _| row(c, &items[ix]));
             this.child(
                 div()
@@ -1301,6 +1350,8 @@ mod tests {
             has_sidebar: true,
             field_hidden: false,
             extension_row: false,
+            window_radius: crate::window::layout::WINDOW_CORNER_RADIUS,
+            window_edge_radius: crate::window::layout::WINDOW_CORNER_RADIUS,
         })
     }
 
@@ -1381,12 +1432,12 @@ mod tests {
 
     #[test]
     fn the_popover_grows_from_its_arrow_tip() {
-        assert_eq!(appear_scale(0.0), 0.94);
+        assert_eq!(appear_scale(0.0), SHRUNK);
         assert_eq!(appear_scale(1.0), 1.0);
         assert_eq!(scale_about(1.0, (150.0, -9.0), (300.0, 200.0)), (0.0, 0.0));
-        let (dx, dy) = scale_about(0.94, (150.0, -9.0), (300.0, 200.0));
+        let (dx, dy) = scale_about(SHRUNK, (150.0, -9.0), (300.0, 200.0));
         assert!(dx.abs() < 1e-4);
-        assert!((dy - 0.06 * (-109.0)).abs() < 1e-4);
+        assert!((dy - (1.0 - SHRUNK) * (-109.0)).abs() < 1e-4);
     }
 
     #[test]

@@ -1,7 +1,14 @@
 # Phone: iPhone and Android
 
 Rules for `apps/phone` and `packages/phone`. The root `AGENTS.md` still applies; the phone's architecture and
-tooling are in `docs/phone.md`.
+tooling are in `apps/phone/ARCHITECTURE.md`.
+
+## Platform capabilities
+
+Before adding an entitlement or a release signing requirement, read the vendor's documented platform availability.
+A macOS or Mac Catalyst entitlement is not evidence of an iOS requirement. Verify the supported browser API path,
+the effective signed binary and provisioning profile separately from simulator behavior. A successful simulator
+ceremony does not prove entitlement enforcement or that a newly added key caused the success.
 
 ## Both phones get the same features
 - **Every feature and fix reaches iPhone and Android.** Code in `apps/phone/src` is shared, so it is on both by
@@ -24,19 +31,16 @@ On iPhone, missing on Android:
 | Feature | Android today |
 |---|---|
 | Sync with the Mac: synced tabs, Spaces, Send to Your Mac, the Mac's tabs widget (#5710) | built, but off in release builds (`SyncOffer.kt`, lab builds only) |
-| Picture in Picture for web video | absent |
-| Setting for video and music playing on after leaving Ardia | absent: no media pane in Settings |
-| Talk to Me: Browse for Me answers read aloud, voices, speed, raise to ear | absent |
-| Page Zoom that scales the whole page (#5711) | scales text only (`pageZoomScalesTextOnly`) |
-| Clearing cookies and cache for a time range | all time only; history follows the range |
-| Incognito on every phone | needs a System WebView with profiles, else it asks for a WebView update |
-| Open and archived tabs in system search (#5712) | absent |
+| Search opening from the address bar morphs the bar's pill into the panel (#7240) | the panel springs up from 36pt below at 94% scale, like the unanchored open, without growing out of the pill |
+| Username-only password suggestion pill on 2-step login forms (#7373) | `PageLoginScript.kt` only reports a username field when paired with a password input on the same form |
 
 On Android, missing on iPhone:
 
 | Feature | iPhone today |
 |---|---|
-| Download notifications with Cancel and Retry | progress inside the app only |
+| Sync through Google Drive (#6549) | iCloud Drive sync |
+| The page's own player kept by the mini player while embedded frames crowd its 8-frame and 16-token bounds (#6377) | the entry updated longest ago is dropped, main frame or not |
+| Site icons fetched only from the public web (#6321) | favicons, Space tiles and the Mac tabs widget follow redirects to any address |
 
 Waiting on the owner (the other phone may have no way to match):
 - Handoff of the current page between iPhone and Mac.
@@ -55,3 +59,14 @@ These are decided and are not gaps:
 - Liquid Glass is drawn differently on each phone; the look is the same.
 - Control Center controls on iPhone are Quick Settings tiles on Android.
 - Full Page screenshots on iPhone is Capture more on Android.
+- Page Zoom scales the whole page on iPhone and only the text on Android (`pageZoomScalesTextOnly`, #5711).
+  WebView has no equivalent to `WKWebView.pageZoom`. The three attempts and their failures are in
+  [the phone docs](ARCHITECTURE.md#the-page-view).
+- Clearing cookies and cache on Android clears all time. History follows the chosen range. The WebView APIs are
+  listed in [the phone docs](ARCHITECTURE.md#the-page-view).
+- Incognito on Android requires System WebView profile support (`MULTI_PROFILE`, added in WebView 119).
+  On older WebViews, Ardia asks for a WebView update.
+- iPhone puts open and archived tabs in Spotlight (#5712). We found no documented way for a sideloaded app to put
+  those tabs in Pixel system search on Android 15 or 16. See [System entry points on Android](ARCHITECTURE.md#system-entry-points-on-android).
+- Synced passwords fill only in Ardia's own tabs, including private tabs, on both iPhone and Android
+  (owner, 2026-12-03).

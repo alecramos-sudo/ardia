@@ -20,7 +20,7 @@ function checkNetLog(path, options) {
 
 const USAGE = `usage: scripts/crawler/run-proof.mjs <app> [--out DIR]
 
-Runs the crawler-mode proof (docs/crawler-mode.md, Test plan) on hidden scratch instances of a GPUI build:
+Runs the crawler-mode proof (spec/crawler-mode.md, Test plan) on hidden scratch instances of a GPUI build:
   T2  the local fixture page (every vendor's embed, first-party beacons, sendBeacon, a service worker, iframes, a popup,
       a tab opened over CDP and never attached) with crawler mode on, and once off as the control; crawler.reset and a
       runtime failure over the control socket

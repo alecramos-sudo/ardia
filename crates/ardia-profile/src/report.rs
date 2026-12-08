@@ -467,6 +467,11 @@ impl Telemetry {
         }
     }
 
+    pub fn next_due_in(&self, now: Instant, interval: Duration) -> Option<Duration> {
+        let (_, since) = self.baseline.as_ref()?;
+        Some(interval.saturating_sub(now.saturating_duration_since(*since)))
+    }
+
     pub fn tick(
         &mut self,
         epoch: Option<&str>,
@@ -481,10 +486,9 @@ impl Telemetry {
             return Vec::new();
         };
         if self.epoch.as_deref() != Some(epoch) {
-            record::begin_hang_period();
             self.epoch = Some(epoch.to_owned());
             self.consent_since_ns = record::ns_at(now);
-            self.baseline = Some((period_totals(), now));
+            self.baseline = Some((record::begin_period(period_totals), now));
             return Vec::new();
         }
         let mut events = Vec::new();

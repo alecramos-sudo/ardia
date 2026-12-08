@@ -31,7 +31,7 @@ pub struct DotAim {
 pub const DOT_DROP_SCALE: f32 = 1.35;
 
 pub fn carries_profile(s: &DragState) -> bool {
-    s.dragging.is_some() && s.lifted && s.home.is_some()
+    s.dragging.is_some() && s.lift.is_lifted() && s.home.is_some()
 }
 
 fn pages_profiles(s: &DragState) -> bool {
@@ -39,7 +39,9 @@ fn pages_profiles(s: &DragState) -> bool {
 }
 
 fn dragged_group(s: &DragState) -> Option<&GroupId> {
-    s.group.as_ref().filter(|_| s.kind == Some(DragKind::Group))
+    s.subject
+        .group_id()
+        .filter(|_| s.kind == Some(DragKind::Group))
 }
 
 pub fn aim_dot(s: &mut DragState, profile: &ProfileId, shown: &ProfileId, inside: bool) -> DotAim {
@@ -105,12 +107,13 @@ pub fn drop_messages(s: &DragState, tab: &TabId, profile: &ProfileId) -> Vec<Msg
                 group: group.clone(),
                 profile: profile.clone(),
                 background: false,
+                place: None,
             }),
             Msg::Count("profile_dot_group_moves"),
         ];
     }
     let split = drag::split_row_id(tab).is_some();
-    let tabs = match &s.folder {
+    let tabs = match s.subject.folder() {
         Some((_, members)) if !members.is_empty() => members.as_ref().clone(),
         _ if split || s.moving.contains(tab) => s.moving.to_vec(),
         _ => vec![tab.clone()],
@@ -187,7 +190,7 @@ impl DotTarget {
         crate::press_telemetry::note_drag_ended(
             (!messages.is_empty()).then_some(crate::press_telemetry::SidebarDrop::ProfileIcon),
             !messages.is_empty(),
-            state.lifted,
+            state.lift.is_lifted(),
         );
         for msg in messages {
             self.emit.send(msg, win, cx);
@@ -199,12 +202,13 @@ impl DotTarget {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sidebar::drag::{DragSubject, LiftPhase};
 
     fn dragging(home: &str) -> DragState {
         let mut s = DragState::default();
         s.dragging = Some(TabId::new("t"));
         s.kind = Some(DragKind::Row);
-        s.lifted = true;
+        s.lift = LiftPhase::Lifted;
         s.home = Some(ProfileId::new(home));
         s
     }
@@ -240,7 +244,11 @@ mod tests {
         let a = ProfileId::new("a");
         let mut group = dragging("a");
         group.kind = Some(DragKind::Group);
-        group.group = Some(GroupId::new("g"));
+        group.subject = DragSubject::Group {
+            id: GroupId::new("g"),
+            members: std::rc::Rc::new(std::collections::HashSet::new()),
+            height: 0.0,
+        };
         let aim = aim_dot(&mut group, &b, &a, true);
         assert!(aim.changed && !aim.hold_started);
         assert!(group.profile_hold.is_none());
@@ -250,6 +258,7 @@ mod tests {
                     group: moved,
                     profile,
                     background: false,
+                    place: None,
                 }),
                 Msg::Count("profile_dot_group_moves"),
             ] => {
@@ -259,7 +268,7 @@ mod tests {
             other => panic!("unexpected {other:?}"),
         }
         let mut pressed = dragging("a");
-        pressed.lifted = false;
+        pressed.lift = LiftPhase::Pressed;
         assert!(!aim_dot(&mut pressed, &b, &a, true).changed);
     }
 
@@ -274,15 +283,21 @@ mod tests {
         assert!(hold_ripe(&mut s, &b, since + Duration::from_millis(500)));
         assert_eq!(
             drag::profile_shown(&mut s, &b),
-            Some(Some(DragProfileHold::Icon))
+            Some(drag::ProfileSwitchOrigin::Hold(DragProfileHold::Icon))
         );
-        assert_eq!(drag::profile_shown(&mut s, &c), Some(None));
+        assert_eq!(
+            drag::profile_shown(&mut s, &c),
+            Some(drag::ProfileSwitchOrigin::Direct)
+        );
         s.profile_hop = Some(drag::ProfileHop::Icon(b.clone()));
-        assert_eq!(drag::profile_shown(&mut s, &c), Some(None));
+        assert_eq!(
+            drag::profile_shown(&mut s, &c),
+            Some(drag::ProfileSwitchOrigin::Direct)
+        );
         s.profile_hop = Some(drag::ProfileHop::Edge);
         assert_eq!(
             drag::profile_shown(&mut s, &c),
-            Some(Some(DragProfileHold::Edge))
+            Some(drag::ProfileSwitchOrigin::Hold(DragProfileHold::Edge))
         );
         let mut idle = DragState::default();
         idle.profile_hop = Some(drag::ProfileHop::Edge);
@@ -314,10 +329,10 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
-        s.folder = Some((
-            "f".into(),
-            std::rc::Rc::new(vec![TabId::new("x"), TabId::new("y")]),
-        ));
+        s.subject = DragSubject::Folder {
+            id: "f".into(),
+            members: std::rc::Rc::new(vec![TabId::new("x"), TabId::new("y")]),
+        };
         match drop_messages(&s, &tab, &b).as_slice() {
             [Msg::Store(Action::MoveTabsToProfile { tabs, .. })] => assert_eq!(tabs.len(), 2),
             other => panic!("unexpected {other:?}"),

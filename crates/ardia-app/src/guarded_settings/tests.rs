@@ -21,6 +21,8 @@ fn launch_config(data: &Path, background: bool) -> crate::cli::LaunchConfig {
         program: "ardia".into(),
         data_dir: data.to_path_buf(),
         scratch: true,
+        force_low_power: false,
+        data_dir_from_env: false,
         engine: crate::cli::EngineChoice::Mock,
         background,
         allow_audio: false,
@@ -32,6 +34,9 @@ fn launch_config(data: &Path, background: bool) -> crate::cli::LaunchConfig {
         onboarding: false,
         ipc: false,
         force_release_notes: false,
+        kept_engine_dir: None,
+        tab_freezing: true,
+        safe_mode: false,
         crawler: None,
     }
 }

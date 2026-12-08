@@ -1,0 +1,231 @@
+name: Rust build environment
+description: Restores Cargo cache while the Rust toolchain installs, decides whether the run saves it, optional Linux dev packages with lld, macOS Metal toolchain, cargo-nextest, and cached source timestamps.
+inputs:
+  cache_prefix:
+    required: true
+  lock_hash:
+    required: true
+  cache_path:
+    default: |
+      ~/.cargo/registry/index
+      ~/.cargo/registry/cache
+      ~/.cargo/git/db
+      target
+  components:
+    default: ""
+  target:
+    default: ""
+  toolchain:
+    default: ""
+  nextest:
+    default: "false"
+  linux_packages:
+    default: "false"
+  use_lld:
+    default: "false"
+  metal:
+    default: "false"
+  restore_times:
+    default: "true"
+  times_file:
+    default: "target/gpui-source-times.json"
+outputs:
+  cache_hit:
+    value: ${{ steps.cache.outputs.cache-hit }}
+  matched_key:
+    value: ${{ steps.cache.outputs.cache-matched-key }}
+  xcode_build:
+    value: ${{ steps.xcode.outputs.build }}
+  key_prefix:
+    value: ${{ steps.key.outputs.base }}
+  lock:
+    value: ${{ inputs.lock_hash }}
+  main_scope:
+    value: ${{ steps.key.outputs.main_scope }}
+  save:
+    value: ${{ steps.policy.outputs.save }}
+runs:
+  using: composite
+  steps:
+    - id: xcode
+      if: runner.os == 'macOS'
+      shell: bash
+      run: scripts/ci/xcode-cache-build.sh
+    - id: key
+      shell: bash
+      env:
+        PREFIX: ${{ inputs.cache_prefix }}
+        XCODE: ${{ steps.xcode.outputs.build }}
+        LOCK: ${{ inputs.lock_hash }}
+        TOOLCHAIN: ${{ inputs.toolchain }}
+      run: |
+        set -euo pipefail
+        channel=$TOOLCHAIN
+        if [ -z "$channel" ] && [ -f rust-toolchain.toml ]; then
+          channel=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' rust-toolchain.toml)
+        fi
+        base=$PREFIX
+        if [ -n "$XCODE" ]; then base="$base-$XCODE"; fi
+        {
+          echo "base=$base-rust-${channel:-default}"
+          echo "legacy=$base-$LOCK"
+          if [ "$RUNNER_ENVIRONMENT" = github-hosted ]; then
+            echo "main_scope=main-$LOCK-$(date -u +%Y%m%d)"
+          else
+            echo "main_scope=main-$LOCK-$GITHUB_SHA"
+          fi
+        } >> "$GITHUB_OUTPUT"
+    - name: Exclude Rust and the workspace from Windows Defender
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        $paths = @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, $env:CARGO_HOME, $env:RUSTUP_HOME, $env:CARGO_TARGET_DIR, (Join-Path $env:USERPROFILE ".cargo"), (Join-Path $env:USERPROFILE ".rustup")) | Where-Object { $_ -and [System.IO.Path]::IsPathRooted($_) } | Select-Object -Unique
+        $processes = @("tar.exe", "zstd.exe", "cargo.exe", "rustc.exe", "rustup.exe", "rustdoc.exe", "clippy-driver.exe", "build-script-build.exe", "lld-link.exe", "link.exe", "cl.exe")
+        try {
+          Add-MpPreference -ExclusionPath $paths -ExclusionProcess $processes -ErrorAction Stop
+          Write-Host "Defender skips $($paths -join ', ') and $($processes.Count) build tools"
+        } catch {
+          Write-Host "Defender exclusions unavailable: $($_.Exception.Message)"
+        }
+    - name: Start the Rust toolchain install
+      shell: bash
+      env:
+        TOOLCHAIN: ${{ inputs.toolchain }}
+        COMPONENTS: ${{ inputs.components }}
+        TARGET: ${{ inputs.target }}
+      run: |
+        set -euo pipefail
+        export RUST_TOOLCHAIN_LOG="$RUNNER_TEMP/rust-toolchain.log"
+        export RUST_TOOLCHAIN_STATUS="$RUNNER_TEMP/rust-toolchain.status"
+        rm -f "$RUST_TOOLCHAIN_STATUS" "$RUST_TOOLCHAIN_STATUS.part"
+        if [ "$RUNNER_OS" = Windows ]; then
+          RUST_TOOLCHAIN_BASH=$(cygpath -w "$BASH") RUST_TOOLCHAIN_SCRIPT=$(cygpath -w "$GITHUB_ACTION_PATH/toolchain.sh") \
+            pwsh -NoProfile -NonInteractive -Command 'Start-Process -FilePath $env:RUST_TOOLCHAIN_BASH -ArgumentList ("`"" + $env:RUST_TOOLCHAIN_SCRIPT + "`"") -WorkingDirectory $env:GITHUB_WORKSPACE -WindowStyle Hidden'
+        else
+          nohup bash "$GITHUB_ACTION_PATH/toolchain.sh" >/dev/null 2>&1 </dev/null &
+        fi
+    - id: cache
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      with:
+        path: ${{ inputs.cache_path }}
+        key: ${{ steps.key.outputs.base }}-${{ github.event_name == 'pull_request' && format('pr-{0}-{1}', github.event.pull_request.number, inputs.lock_hash) || steps.key.outputs.main_scope }}
+        restore-keys: |
+          ${{ steps.key.outputs.base }}-main-${{ inputs.lock_hash }}-
+          ${{ steps.key.outputs.base }}-main-
+          ${{ steps.key.outputs.legacy }}-main-
+    - id: policy
+      shell: bash
+      env:
+        BASE: ${{ steps.key.outputs.base }}
+        LOCK: ${{ inputs.lock_hash }}
+        HIT: ${{ steps.cache.outputs.cache-hit }}
+        MATCHED: ${{ steps.cache.outputs.cache-matched-key }}
+        EVENT: ${{ github.event_name }}
+        SAME_REPO: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
+      run: |
+        set -euo pipefail
+        save=false
+        why="the exact key is already saved"
+        if [ "$HIT" != true ]; then
+          case "$EVENT" in
+            push|workflow_dispatch|workflow_call)
+              save=true
+              if [ "$RUNNER_ENVIRONMENT" = github-hosted ]; then
+                why="no GitHub-hosted cache of this lockfile from today"
+              else
+                why="Blacksmith keeps a cache for every main commit"
+              fi
+              ;;
+            pull_request)
+              if [ "$RUNNER_ENVIRONMENT" = github-hosted ]; then
+                why="GitHub-hosted pull requests restore main's cache read-only"
+              elif [ "$SAME_REPO" != true ]; then
+                why="forks cannot save"
+              elif [[ "$MATCHED" == "$BASE-main-$LOCK-"* ]]; then
+                why="main already has a cache of this lockfile"
+              else
+                save=true
+                why="this pull request changes the lockfile or toolchain"
+              fi
+              ;;
+            *)
+              why="$EVENT runs do not save"
+              ;;
+          esac
+        fi
+        echo "Cargo cache: restored ${MATCHED:-nothing}; save=$save ($why)"
+        echo "save=$save" >> "$GITHUB_OUTPUT"
+    - id: packages
+      if: runner.os == 'Linux' && inputs.linux_packages == 'true'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      with:
+        path: ${{ runner.temp }}/gpui-apt/*.deb
+        key: gpui-ubuntu-2404-dev-packages-${{ runner.arch }}-${{ hashFiles('scripts/ci/gpui-linux-dev-packages.sh') }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || 'main' }}
+        restore-keys: gpui-ubuntu-2404-dev-packages-${{ runner.arch }}-${{ hashFiles('scripts/ci/gpui-linux-dev-packages.sh') }}-main
+    - name: System packages
+      if: runner.os == 'Linux' && inputs.linux_packages == 'true'
+      shell: bash
+      run: scripts/ci/gpui-linux-dev-packages.sh "$RUNNER_TEMP/gpui-apt"
+    - if: ${{ runner.os == 'Linux' && inputs.linux_packages == 'true' && steps.packages.outputs.cache-hit != 'true' && (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      with:
+        path: ${{ runner.temp }}/gpui-apt/*.deb
+        key: gpui-ubuntu-2404-dev-packages-${{ runner.arch }}-${{ hashFiles('scripts/ci/gpui-linux-dev-packages.sh') }}-main
+    - name: Rust toolchain
+      shell: bash
+      env:
+        USE_LLD: ${{ inputs.use_lld }}
+      run: |
+        set -euo pipefail
+        log="$RUNNER_TEMP/rust-toolchain.log"
+        status="$RUNNER_TEMP/rust-toolchain.status"
+        deadline=$((SECONDS + 900))
+        until [ -f "$status" ] || (( SECONDS > deadline )); do sleep 1; done
+        [ -f "$log" ] && cat "$log"
+        if [ ! -f "$status" ]; then
+          echo "::error::The Rust toolchain install did not finish in 15 minutes"
+          exit 1
+        fi
+        rc=$(cat "$status")
+        if [ "$rc" != 0 ]; then
+          echo "::error::The Rust toolchain install failed with exit code $rc"
+          exit 1
+        fi
+        echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+        export PATH="$HOME/.cargo/bin:$PATH"
+        if [ "$RUNNER_OS" = Linux ] && [ "$USE_LLD" = true ] && command -v ld.lld >/dev/null; then
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS:+$CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS }-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS=${CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS:+$CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS }-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
+        fi
+        if [ "$RUNNER_OS" = Windows ] && [ "$USE_LLD" = true ]; then
+          if ! command -v lld-link >/dev/null && [ -x "/c/Program Files/LLVM/bin/lld-link.exe" ]; then
+            echo "C:\Program Files\LLVM\bin" >> "$GITHUB_PATH"
+            export PATH="/c/Program Files/LLVM/bin:$PATH"
+          fi
+          if command -v lld-link >/dev/null; then
+            echo "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link" >> "$GITHUB_ENV"
+            echo "CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER=lld-link" >> "$GITHUB_ENV"
+          fi
+        fi
+        rustc --version
+    - name: Metal toolchain
+      if: runner.os == 'macOS' && inputs.metal == 'true'
+      shell: bash
+      run: scripts/ci/metal-toolchain.sh
+    - if: inputs.nextest == 'true'
+      uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83
+      with:
+        tool: cargo-nextest@0.9.114
+    - if: inputs.restore_times == 'true' && runner.os == 'Windows'
+      uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+      with:
+        python-version: "3.12"
+    - name: Reuse Cargo artifacts for unchanged sources
+      if: inputs.restore_times == 'true'
+      shell: bash
+      env:
+        TIMES_FILE: ${{ inputs.times_file }}
+      run: |
+        python_cmd=python3
+        if [ "$RUNNER_OS" = Windows ]; then python_cmd=python; fi
+        "$python_cmd" -I scripts/ci/gpui-cache-times.py restore "$GITHUB_SHA" "$TIMES_FILE"

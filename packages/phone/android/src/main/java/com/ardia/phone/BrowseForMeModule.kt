@@ -69,5 +69,24 @@ class BrowseForMeModule : Module() {
         AsyncFunction("clearProblem") { -> host.account.clearProblem() }.runOnQueue(Queues.MAIN)
 
         AsyncFunction("openUsage") { -> host.openLink(ChatGPTAccount.USAGE_URL) }.runOnQueue(Queues.MAIN)
+
+        AsyncFunction("talkToMe") { ->
+            host.talk.talk.refresh()
+            host.talkToMePayload()
+        }.runOnQueue(Queues.MAIN)
+
+        AsyncFunction("setTalkToMeOn") { on: Boolean -> host.talk.talk.setOn(on) }.runOnQueue(Queues.MAIN)
+
+        AsyncFunction("downloadTalkToMeVoice") { -> host.talk.talk.startDownload() }.runOnQueue(Queues.MAIN)
+
+        AsyncFunction("cancelTalkToMeVoice") { -> host.talk.talk.cancelDownload() }.runOnQueue(Queues.MAIN)
+
+        AsyncFunction("removeTalkToMeVoice") { -> host.talk.talk.removeDownload() }.runOnQueue(Queues.MAIN)
+
+        AsyncFunction("setTalkToMeSpeed") { speed: Double -> host.talk.talk.setSpeed(speed) }.runOnQueue(Queues.MAIN)
+
+        AsyncFunction("sampleTalkToMeVoice") { name: String -> host.talk.talk.sample(name) }.runOnQueue(Queues.MAIN)
+
+        AsyncFunction("talkToMeNotices") { -> runCatching { context.assets.open("phonon/THIRD_PARTY_NOTICES.txt").use { it.readBytes().toString(Charsets.UTF_8) } }.getOrNull() }
     }
 }

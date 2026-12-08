@@ -219,6 +219,227 @@ mod appkit {
         Ok(())
     }
 
+    mod unhides {
+        use std::sync::{Mutex, OnceLock};
+
+        use objc2::rc::Retained;
+        use objc2::runtime::{AnyClass, AnyObject, ClassBuilder, NSObject, Sel};
+        use objc2::{ClassType, msg_send, sel};
+        use objc2_foundation::NSString;
+
+        pub type Event = (String, bool, bool);
+
+        static EVENTS: Mutex<Vec<Event>> = Mutex::new(Vec::new());
+
+        extern "C-unwind" fn observed(_: &NSObject, _: Sel, note: *mut AnyObject) {
+            let name_obj: *mut NSString = unsafe { msg_send![note, name] };
+            let name = if name_obj.is_null() {
+                String::new()
+            } else {
+                unsafe { (*name_obj).to_string() }
+            };
+            let app: *mut AnyObject =
+                unsafe { msg_send![objc2::class!(NSApplication), sharedApplication] };
+            let hidden: bool = unsafe { msg_send![app, isHidden] };
+            let active: bool = unsafe { msg_send![app, isActive] };
+            if let Ok(mut events) = EVENTS.lock() {
+                events.push((name, hidden, active));
+            }
+        }
+
+        fn observer_class() -> &'static AnyClass {
+            static CLASS: OnceLock<&'static AnyClass> = OnceLock::new();
+            CLASS.get_or_init(|| {
+                let mut builder =
+                    ClassBuilder::new(c"ArdiaHideOrderObserver", NSObject::class()).unwrap();
+                unsafe {
+                    builder.add_method(sel!(observed:), observed as extern "C-unwind" fn(_, _, _));
+                }
+                builder.register()
+            })
+        }
+
+        pub struct Recorder {
+            observer: Retained<AnyObject>,
+        }
+
+        impl Recorder {
+            pub fn start() -> Self {
+                if let Ok(mut events) = EVENTS.lock() {
+                    events.clear();
+                }
+                let observer: Retained<AnyObject> = unsafe { msg_send![observer_class(), new] };
+                let center: *mut AnyObject =
+                    unsafe { msg_send![objc2::class!(NSNotificationCenter), defaultCenter] };
+                for name in [
+                    "NSApplicationDidHideNotification",
+                    "NSApplicationDidUnhideNotification",
+                ] {
+                    let name = NSString::from_str(name);
+                    let _: () = unsafe {
+                        msg_send![
+                            center,
+                            addObserver: &*observer,
+                            selector: sel!(observed:),
+                            name: &*name,
+                            object: std::ptr::null::<AnyObject>()
+                        ]
+                    };
+                }
+                Self { observer }
+            }
+
+            pub fn take(&self) -> Vec<Event> {
+                EVENTS
+                    .lock()
+                    .map(|mut events| std::mem::take(&mut *events))
+                    .unwrap_or_default()
+            }
+        }
+
+        impl Drop for Recorder {
+            fn drop(&mut self) {
+                let center: *mut AnyObject =
+                    unsafe { msg_send![objc2::class!(NSNotificationCenter), defaultCenter] };
+                let _: () = unsafe { msg_send![center, removeObserver: &*self.observer] };
+            }
+        }
+
+        pub fn post(name: &str, object: *mut AnyObject) {
+            let center: *mut AnyObject =
+                unsafe { msg_send![objc2::class!(NSNotificationCenter), defaultCenter] };
+            let name = NSString::from_str(name);
+            let _: () = unsafe { msg_send![center, postNotificationName: &*name, object: object] };
+        }
+
+        pub fn pump(secs: f64) {
+            unsafe {
+                let until: *mut AnyObject =
+                    msg_send![objc2::class!(NSDate), dateWithTimeIntervalSinceNow: secs];
+                let run_loop: *mut AnyObject = msg_send![objc2::class!(NSRunLoop), currentRunLoop];
+                let _: () = msg_send![run_loop, runUntilDate: until];
+            }
+        }
+    }
+
+    fn background_guard_unhides_an_app_macos_hid_without_activating(
+        mtm: MainThreadMarker,
+    ) -> Result<(), String> {
+        let app = NSApplication::sharedApplication(mtm);
+        platform::install_background_guard().map_err(|e| e.to_string())?;
+        let recorder = unhides::Recorder::start();
+
+        let frame = NSRect::new(NSPoint::new(40.0, 40.0), NSSize::new(320.0, 200.0));
+        let window: Retained<NSWindow> = unsafe {
+            NSWindow::initWithContentRect_styleMask_backing_defer(
+                NSWindow::alloc(mtm),
+                frame,
+                NSWindowStyleMask::Borderless,
+                NSBackingStoreType::Buffered,
+                false,
+            )
+        };
+        unsafe { window.setReleasedWhenClosed(false) };
+        window.orderBack(None);
+        unhides::pump(0.15);
+
+        let open_events = recorder.take();
+        if let Some(hide_pos) = open_events
+            .iter()
+            .position(|(name, _, _)| name == "NSApplicationDidHideNotification")
+        {
+            let unhide_pos = open_events
+                .iter()
+                .position(|(name, _, _)| name == "NSApplicationDidUnhideNotification")
+                .ok_or("macOS hid the app on first window order without unhiding")?;
+            ensure(
+                hide_pos < unhide_pos,
+                format!("DidHide must reach observers before DidUnhide: {open_events:?}"),
+            )?;
+            ensure(
+                open_events[hide_pos].1,
+                format!("app must still be hidden during DidHide: {open_events:?}"),
+            )?;
+        }
+        ensure(
+            open_events.iter().all(|(_, _, active)| !active),
+            format!("the app activated during first-window recovery: {open_events:?}"),
+        )?;
+        ensure(
+            !app.isHidden(),
+            "the first ordered window must not leave the background app hidden",
+        )?;
+        ensure(
+            window.isVisible(),
+            "the first ordered window must stay visible in background mode",
+        )?;
+
+        app.hide(None);
+        unhides::pump(0.08);
+        let asked_events = recorder.take();
+        ensure(
+            app.isHidden(),
+            "a hide the app asked for itself must stay hidden",
+        )?;
+        ensure(
+            asked_events
+                .iter()
+                .all(|(name, _, _)| name != "NSApplicationDidUnhideNotification"),
+            format!("an explicit hide must not trigger unhide: {asked_events:?}"),
+        )?;
+        ensure(
+            !app.isActive(),
+            "the app stays inactive during an explicit hide",
+        )?;
+
+        let bystander: Retained<objc2::runtime::NSObject> =
+            unsafe { objc2::msg_send![objc2::class!(NSObject), new] };
+        let bystander_ptr = Retained::as_ptr(&bystander) as *mut objc2::runtime::AnyObject;
+        unhides::post("NSApplicationDidUnhideNotification", bystander_ptr);
+        unhides::post("NSApplicationDidHideNotification", bystander_ptr);
+        unhides::pump(0.08);
+        let _ = recorder.take();
+        ensure(
+            app.isHidden(),
+            "notifications from another sender must not clear or trigger recovery",
+        )?;
+
+        let app_ptr = Retained::as_ptr(&app) as *mut objc2::runtime::AnyObject;
+        unhides::post("NSApplicationDidUnhideNotification", app_ptr);
+        let _ = recorder.take();
+        unhides::post("NSApplicationDidHideNotification", app_ptr);
+        let sync_events = recorder.take();
+        ensure(
+            sync_events.len() == 1
+                && sync_events[0].0 == "NSApplicationDidHideNotification"
+                && sync_events[0].1
+                && !sync_events[0].2,
+            format!("DidHide must complete before deferred recovery runs: {sync_events:?}"),
+        )?;
+        unhides::pump(0.15);
+        let deferred_events = recorder.take();
+        ensure(
+            deferred_events.iter().any(|(name, hidden, active)| {
+                name == "NSApplicationDidUnhideNotification" && !hidden && !active
+            }),
+            format!("deferred recovery must unhide without activating: {deferred_events:?}"),
+        )?;
+        ensure(
+            !app.isHidden(),
+            "deferred recovery must leave the real app unhidden",
+        )?;
+        ensure(
+            window.isVisible(),
+            "deferred recovery must leave the ordered window visible",
+        )?;
+        window.orderOut(None);
+        ensure(
+            app.activationPolicy() == NSApplicationActivationPolicy::Prohibited,
+            "the app stays prohibited from activating",
+        )?;
+        ensure(!app.isActive(), "the app never activates")
+    }
+
     fn dialogs_answer_without_showing_in_background(_: MainThreadMarker) -> Result<(), String> {
         let mut alert = Alert::confirm("Delete everything?", "", "Delete", "Keep").show(None);
         let answer = alert
@@ -248,6 +469,215 @@ mod appkit {
             "Finder stays put",
         )?;
         Ok(())
+    }
+
+    const REVEAL_CHECK_CHILD: &str = "--reveal-in-finder-child";
+    const REVEAL_TARGET: &str = "/private/tmp/ardia-reveal-check";
+
+    mod finder_stand_in {
+        use std::ffi::c_void;
+        use std::sync::Mutex;
+
+        use objc2::MainThreadMarker;
+        use objc2::rc::Retained;
+        use objc2::runtime::{AnyObject, Imp, Sel};
+        use objc2::{msg_send, sel};
+        use objc2_foundation::NSString;
+
+        #[derive(Clone, Debug, PartialEq)]
+        pub enum Seen {
+            Returned,
+            Leading,
+            Reveal {
+                on_the_main_thread: bool,
+                paths: Vec<String>,
+            },
+            Trailing,
+        }
+
+        static SEEN: Mutex<Vec<Seen>> = Mutex::new(Vec::new());
+
+        unsafe extern "C" {
+            static _dispatch_main_q: c_void;
+            fn dispatch_async_f(
+                queue: *const c_void,
+                context: *mut c_void,
+                work: extern "C" fn(*mut c_void),
+            );
+        }
+
+        pub fn note(seen: Seen) {
+            SEEN.lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(seen);
+        }
+
+        pub fn seen() -> Vec<Seen> {
+            SEEN.lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+        }
+
+        extern "C" fn leading(_: *mut c_void) {
+            note(Seen::Leading);
+        }
+
+        extern "C" fn trailing(_: *mut c_void) {
+            note(Seen::Trailing);
+        }
+
+        fn on_the_main_queue(work: extern "C" fn(*mut c_void)) {
+            unsafe {
+                dispatch_async_f(&raw const _dispatch_main_q, std::ptr::null_mut(), work);
+            }
+        }
+
+        pub fn enqueue_leading_marker() {
+            on_the_main_queue(leading);
+        }
+
+        pub fn enqueue_trailing_marker() {
+            on_the_main_queue(trailing);
+        }
+
+        unsafe extern "C-unwind" fn record(_: *mut AnyObject, _: Sel, urls: *mut AnyObject) {
+            let mut paths = Vec::new();
+            if !urls.is_null() {
+                let count: usize = unsafe { msg_send![urls, count] };
+                for index in 0..count {
+                    let url: *mut AnyObject = unsafe { msg_send![urls, objectAtIndex: index] };
+                    let path: Option<Retained<NSString>> = unsafe { msg_send![url, path] };
+                    paths.push(path.map(|path| path.to_string()).unwrap_or_default());
+                }
+            }
+            note(Seen::Reveal {
+                on_the_main_thread: MainThreadMarker::new().is_some(),
+                paths,
+            });
+        }
+
+        pub fn install_for_the_process() -> Result<(), String> {
+            let workspace: *mut AnyObject =
+                unsafe { msg_send![objc2::class!(NSWorkspace), sharedWorkspace] };
+            let workspace = unsafe { workspace.as_ref() }.ok_or("no shared NSWorkspace")?;
+            let selector = sel!(activateFileViewerSelectingURLs:);
+            let method = workspace
+                .class()
+                .instance_method(selector)
+                .ok_or("NSWorkspace can't reveal files")?;
+            let stand_in = unsafe {
+                std::mem::transmute::<
+                    unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject),
+                    Imp,
+                >(record)
+            };
+            unsafe { method.set_implementation(stand_in) };
+            let answered = workspace
+                .class()
+                .instance_method(selector)
+                .map(|method| method.implementation());
+            if answered.is_some_and(|answered| std::ptr::fn_addr_eq(answered, stand_in)) {
+                Ok(())
+            } else {
+                Err("Finder couldn't be stood in for, so nothing was revealed".into())
+            }
+        }
+    }
+
+    fn reveal_in_finder_child(_: MainThreadMarker) -> Result<(), String> {
+        use finder_stand_in::Seen;
+        const MOST_PUMPS: usize = 500;
+        const SETTLE_PUMPS: usize = 20;
+        ensure(
+            std::env::var_os("ARDIA_BACKGROUND").is_none(),
+            "the reveal check process runs outside background mode",
+        )?;
+        finder_stand_in::install_for_the_process()?;
+        ensure(
+            !platform::background_guard_installed(),
+            "the reveal check process has no background guard",
+        )?;
+        let target = PathBuf::from(REVEAL_TARGET);
+        finder_stand_in::enqueue_leading_marker();
+        let answer = platform::reveal_in_finder(std::slice::from_ref(&target));
+        finder_stand_in::note(Seen::Returned);
+        finder_stand_in::enqueue_trailing_marker();
+        ensure(
+            answer == Ok(true),
+            format!("the reveal was accepted ({answer:?})"),
+        )?;
+        let mut pumps = 0;
+        while !finder_stand_in::seen().contains(&Seen::Trailing) {
+            ensure(
+                pumps < MOST_PUMPS,
+                format!(
+                    "the main queue reached the trailing marker: {:?}",
+                    finder_stand_in::seen()
+                ),
+            )?;
+            unhides::pump(0.01);
+            pumps += 1;
+        }
+        for _ in 0..SETTLE_PUMPS {
+            unhides::pump(0.01);
+        }
+        let seen = finder_stand_in::seen();
+        let before_returning = seen
+            .iter()
+            .take_while(|seen| **seen != Seen::Returned)
+            .filter(|seen| matches!(seen, Seen::Reveal { .. }))
+            .count();
+        ensure(
+            before_returning == 0,
+            format!("Finder was asked while the caller was still on the stack: {seen:?}"),
+        )?;
+        ensure(
+            seen == [
+                Seen::Returned,
+                Seen::Leading,
+                Seen::Reveal {
+                    on_the_main_thread: true,
+                    paths: vec![target.display().to_string()],
+                },
+                Seen::Trailing,
+            ],
+            format!(
+                "Finder was asked exactly once, on the main thread, between the main-queue markers: {seen:?}"
+            ),
+        )
+    }
+
+    fn a_reveal_reaches_finder_only_after_the_callers_stack_unwinds(
+        _: MainThreadMarker,
+    ) -> Result<(), String> {
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+        const MOST_WAIT: Duration = Duration::from_secs(60);
+        let this_binary = std::env::current_exe().map_err(|e| e.to_string())?;
+        let mut child = Command::new(this_binary)
+            .arg(REVEAL_CHECK_CHILD)
+            .env_remove("ARDIA_BACKGROUND")
+            .stdin(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("the reveal check process didn't start: {e}"))?;
+        let deadline = Instant::now() + MOST_WAIT;
+        let status = loop {
+            if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "the reveal check process finished within {MOST_WAIT:?}"
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        ensure(
+            status.success(),
+            format!("the reveal check process passed ({status}); its problem is printed above"),
+        )
     }
 
     mod pane_tabs {
@@ -1041,7 +1471,20 @@ mod appkit {
             eprintln!("appkit checks need the main thread");
             return 1;
         };
-        let checks: [(&str, Check); 17] = [
+        if std::env::args().nth(1).as_deref() == Some(REVEAL_CHECK_CHILD) {
+            return match reveal_in_finder_child(mtm) {
+                Ok(()) => 0,
+                Err(problem) => {
+                    eprintln!("reveal check process FAILED: {problem}");
+                    1
+                }
+            };
+        }
+        let checks: [(&str, Check); 19] = [
+            (
+                "a reveal reaches Finder only after the caller's stack unwinds",
+                a_reveal_reaches_finder_only_after_the_callers_stack_unwinds,
+            ),
             (
                 "a hosted quit asks the host with no app delegate and after one is set",
                 a_hosted_quit_asks_the_host_with_no_app_delegate_and_after_one_is_set,
@@ -1093,6 +1536,10 @@ mod appkit {
             (
                 "background guard keeps test instances from activating",
                 background_guard_keeps_test_instances_from_activating,
+            ),
+            (
+                "background guard unhides an app macOS hid without activating",
+                background_guard_unhides_an_app_macos_hid_without_activating,
             ),
             (
                 "dialogs answer without showing in background",

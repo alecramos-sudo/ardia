@@ -84,9 +84,12 @@ final class PhonePages {
     engine.onOpenLink = { [weak self] url, opener, inBackground in self?.linkOpened(url, from: opener, inBackground: inBackground) }
     engine.onPrivateBrowsingEnded = { [weak self] in self?.privateBrowsingEnded() }
     engine.onPageScriptController = { [weak self] controller in self?.media?.attach(to: controller) }
+    PageLoginSaves.shared.start(engine)
+    PageLoginOffers.shared.start()
     media = makeMedia()
     engine.downloads.onStart = { [weak self] start, webView in self?.downloadStarted(start, in: webView) }
     engine.downloads.onProgress = { [weak self] list in
+      DownloadNotifications.shared.progressed(list)
       self?.downloadSink?(["name": "downloads.progress", "downloads": list.map(PagePayloads.download)])
     }
     engine.downloads.onOutcome = { [weak self] outcome, id in self?.downloadFinished(outcome, id: id) }
@@ -102,8 +105,11 @@ final class PhonePages {
 
   private func saveWaitingTabsOnLeave(_ tabs: TabStore) {
     leaveObservers = [UIApplication.didEnterBackgroundNotification, UIApplication.willTerminateNotification].map { name in
-      NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak tabs] _ in
-        MainActor.assumeIsolated { tabs?.saveWaitingChanges() }
+      NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self, weak tabs] _ in
+        MainActor.assumeIsolated {
+          if name == UIApplication.didEnterBackgroundNotification { self?.setShownPage(nil, isBackground: true) }
+          tabs?.saveWaitingChanges()
+        }
       }
     }
   }
@@ -118,16 +124,19 @@ final class PhonePages {
     if let keeping { _ = activate(keeping) }
   }
 
-  func setShownPage(_ pageID: String?) {
+  func setShownPage(_ pageID: String?, isBackground: Bool = false) {
+    if !isBackground, pageID == nil, let shownPageID, PageView.host(of: shownPageID)?.passwordFill?.keepsShownPageDuringAuthentication == true { return }
     shownPageID = pageID
     engine.show(pageID.flatMap { tabIDs[$0] })
+    PageLoginSaves.shared.shownPageChanged(pageID)
+    PageLoginOffers.shared.shownPageChanged(pageID)
   }
 
   func loadHTML(_ pageID: String, html: String, baseURL: String) throws {
     guard let base = URL(string: baseURL), ["http", "https"].contains(base.scheme?.lowercased() ?? "") else {
       throw PagePayloads.badArgs("baseUrl must be an http or https address")
     }
-    guard let page = activate(pageID), page.navigate({ $0.loadHTMLString(html, baseURL: base) }) else { throw PagePayloads.error("ERR_NO_PAGE", "No page is open with id \(pageID)") }
+    guard let page = activate(pageID), page.loadHTML(html, baseURL: base) else { throw PagePayloads.error("ERR_NO_PAGE", "No page is open with id \(pageID)") }
   }
 
   func evaluate(_ pageID: String, script: String) async throws -> String? {
@@ -179,6 +188,17 @@ final class PhonePages {
 
   func page(_ pageID: String) -> WebTab? {
     tabIDs[pageID].flatMap(engine.existingWebTab)
+  }
+
+  func pageID(of tabID: UUID) -> String? {
+    pageIDs[tabID]
+  }
+
+  func page(showing webView: WKWebView) -> (String, WebTab)? {
+    for (tabID, pageID) in pageIDs {
+      if let page = engine.existingWebTab(tabID), page.webView === webView { return (pageID, page) }
+    }
+    return nil
   }
 
   func require(_ pageID: String) throws -> WebTab {
@@ -239,6 +259,8 @@ final class PhonePages {
     visuals.forget(pageID)
     finds[pageID] = nil
     if let tabID = tabIDs.removeValue(forKey: pageID) {
+      PageLoginSaves.shared.forget(tabID)
+      PageLoginOffers.shared.forget(tabID)
       pageIDs[tabID] = nil
       desktopTabs.remove(tabID)
     }
@@ -252,13 +274,14 @@ final class PhonePages {
   }
 
   private func privateBrowsingEnded() {
+    DownloadNotifications.shared.endPrivateSession()
     popups = popups.filter { !$0.value.isPrivate }
     PageSnapshots.endPrivateBrowsing()
     pageSink?(["name": "pages.privateSessionEnded"])
   }
 
   func saveState(_ pageID: String) -> String? {
-    guard let tabID = tabIDs[pageID] else { return nil }
+    guard let tabID = tabIDs[pageID], engine.existingWebTab(tabID)?.hasSyntheticHistory != true else { return nil }
     return PageSession.toSave(from: engine.existingWebTab(tabID)?.webView, stored: engine.tabs.tab(tabID)?.interactionState)?.base64EncodedString()
   }
 
@@ -403,6 +426,7 @@ final class PhonePages {
 
   private func downloadStarted(_ start: DownloadStart, in webView: WKWebView?) {
     guard let webView, let entry = tabIDs.first(where: { engine.existingWebTab($0.value)?.webView === webView }) else { return }
+    DownloadNotifications.shared.started(start, isPrivate: engine.tabs.isPrivate(entry.value))
     send(entry.key, "page.download", [
       "downloadId": start.id.uuidString,
       "url": start.url?.absoluteString ?? "",
@@ -414,6 +438,7 @@ final class PhonePages {
   }
 
   private func downloadFinished(_ outcome: DownloadOutcome, id: UUID) {
+    DownloadNotifications.shared.finished(outcome, id: id)
     switch outcome {
     case .finished(let url):
       downloadSink?(["name": "downloads.finished", "id": id.uuidString, "fileName": url.lastPathComponent, "uri": url.absoluteString, "failure": nil])

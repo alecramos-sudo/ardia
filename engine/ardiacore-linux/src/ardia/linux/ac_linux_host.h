@@ -3,7 +3,9 @@
 
 namespace ardia {
 
+void PrepareLinuxHost();
 void StartLinuxHost();
+void StopLinuxHost();
 
 }
 

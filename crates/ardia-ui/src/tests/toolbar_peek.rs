@@ -166,3 +166,241 @@ fn the_toolbar_can_shrink_above_a_bookmarks_bar(cx: &mut TestAppContext) {
     assert_eq!(shrunk_bookmarks.top(), collapsed.bottom());
     assert_eq!(shrunk_bookmarks.size, bookmarks.size);
 }
+
+#[gpui::test]
+fn scrolling_down_glides_the_toolbar_shut_on_its_own_frames(cx: &mut TestAppContext) {
+    struct Stepped;
+    impl Drop for Stepped {
+        fn drop(&mut self) {
+            crate::sidebar::motion_clock::run_freely();
+        }
+    }
+    crate::sidebar::motion_clock::step_by_hand();
+    let _stepped = Stepped;
+    let browser = Browser::open(cx);
+    browser.act(
+        cx,
+        Action::UpdateSettings {
+            patch: SettingsPatch::new().set("hideToolbarWhileScrolling", true),
+            from_sync: false,
+        },
+    );
+    let full = browser.bounds(cx, "toolbar").expect("the full toolbar");
+    let tab = browser.active();
+    for _ in 0..2 {
+        browser.host.scroll_toolbar_down(&tab);
+        cx.run_until_parked();
+        let mut frames = 0;
+        for _ in 0..30 {
+            crate::sidebar::motion_clock::advance(GLIDE / 8);
+            frames += cx
+                .update_window(browser.handle.into(), |_, window, cx| {
+                    window.simulate_next_frame(cx)
+                })
+                .expect("the window is open");
+            cx.run_until_parked();
+        }
+        assert!(frames > 0, "the collapse asks for its own frames");
+        assert_settled(&browser, cx);
+        let page = browser.bounds(cx, "page").expect("the page");
+        assert_eq!(page.top(), full.top() + px(STRIP_HEIGHT));
+        assert!(browser.bounds(cx, "toolbar").is_none());
+
+        browser.host.reveal_toolbar(&tab);
+        cx.run_until_parked();
+        for _ in 0..30 {
+            crate::sidebar::motion_clock::advance(GLIDE / 8);
+            cx.update_window(browser.handle.into(), |_, window, cx| {
+                window.simulate_next_frame(cx)
+            })
+            .expect("the window is open");
+            cx.run_until_parked();
+        }
+        assert_eq!(browser.bounds(cx, "toolbar"), Some(full));
+        assert_settled(&browser, cx);
+    }
+}
+
+fn assert_settled(browser: &Browser, cx: &mut TestAppContext) {
+    crate::sidebar::motion_clock::advance(GLIDE);
+    let frames = cx
+        .update_window(browser.handle.into(), |_, window, cx| {
+            window.simulate_next_frame(cx)
+        })
+        .expect("the window is open");
+    cx.run_until_parked();
+    let after = cx
+        .update_window(browser.handle.into(), |_, window, cx| {
+            window.simulate_next_frame(cx)
+        })
+        .expect("the window is open");
+    assert_eq!(
+        (frames, after),
+        (0, 0),
+        "a settled toolbar stops asking for frames"
+    );
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PageFrame {
+    held: f32,
+    height: f32,
+    top: f32,
+    shown_top: f32,
+    shown_bottom: f32,
+    round_visible_clip: bool,
+}
+
+fn page_frame(browser: &Browser, cx: &mut TestAppContext) -> PageFrame {
+    let held = f32::from(
+        browser
+            .bounds(cx, "page-held")
+            .expect("the held page")
+            .size
+            .height,
+    );
+    cx.update_window(browser.handle.into(), |_, window, _| {
+        let scale = window.scale_factor();
+        let scene = window.rendered_scene().flatten_groups();
+        let native = scene
+            .attached_native_views()
+            .next()
+            .expect("the native page");
+        let shown = native.bounds.intersect(&native.content_mask.bounds);
+        PageFrame {
+            held,
+            height: native.bounds.size.height.0 / scale,
+            top: native.bounds.origin.y.0 / scale,
+            shown_top: shown.origin.y.0 / scale,
+            shown_bottom: (shown.origin.y.0 + shown.size.height.0) / scale,
+            round_visible_clip: native.round_visible_clip,
+        }
+    })
+    .expect("the window is open")
+}
+
+fn glide_frames(browser: &Browser, cx: &mut TestAppContext) -> Vec<PageFrame> {
+    let mut frames = vec![page_frame(browser, cx)];
+    for _ in 0..40 {
+        crate::sidebar::motion_clock::advance(GLIDE / 32);
+        cx.update_window(browser.handle.into(), |_, window, cx| {
+            window.simulate_next_frame(cx)
+        })
+        .expect("the window is open");
+        cx.run_until_parked();
+        frames.push(page_frame(browser, cx));
+    }
+    frames
+}
+
+fn sizes(frames: &[PageFrame], size: impl Fn(&PageFrame) -> f32) -> Vec<f32> {
+    let mut sizes: Vec<f32> = Vec::new();
+    for frame in frames {
+        if sizes.last() != Some(&size(frame)) {
+            sizes.push(size(frame));
+        }
+    }
+    sizes
+}
+
+#[gpui::test]
+fn the_page_keeps_one_size_while_the_toolbar_glides(cx: &mut TestAppContext) {
+    struct Stepped;
+    impl Drop for Stepped {
+        fn drop(&mut self) {
+            crate::sidebar::motion_clock::run_freely();
+        }
+    }
+    crate::sidebar::motion_clock::step_by_hand();
+    let _stepped = Stepped;
+    let browser = Browser::open(cx);
+    let tab = browser.active();
+    browser.host.set_native_views(
+        tab.clone(),
+        Some(ardia_engine::NativeViewHandle(
+            0x4200_0200 as *mut std::ffi::c_void,
+        )),
+        None,
+    );
+    browser.act(
+        cx,
+        Action::UpdateSettings {
+            patch: SettingsPatch::new().set("hideToolbarWhileScrolling", true),
+            from_sync: false,
+        },
+    );
+    let full = browser.bounds(cx, "toolbar").expect("the full toolbar");
+    let shown = page_frame(&browser, cx);
+    let card_bottom = shown.shown_bottom;
+    let travel = f32::from(full.size.height) - STRIP_HEIGHT;
+
+    browser.host.scroll_toolbar_down(&tab);
+    cx.run_until_parked();
+    let collapse: Vec<PageFrame> = std::iter::once(shown)
+        .chain(glide_frames(&browser, cx))
+        .collect();
+    let collapsed = *collapse.last().expect("a frame");
+    assert_eq!(
+        sizes(&collapse, |frame| frame.height),
+        vec![shown.height, collapsed.height],
+        "the page changes size once as the toolbar collapses: {collapse:?}"
+    );
+    assert_eq!(
+        sizes(&collapse, |frame| frame.held),
+        vec![shown.held, collapsed.held],
+        "the held page changes size once as the toolbar collapses: {collapse:?}"
+    );
+    assert!((collapsed.height - shown.height - travel).abs() < 0.5);
+
+    browser.host.reveal_toolbar(&tab);
+    cx.run_until_parked();
+    let show: Vec<PageFrame> = std::iter::once(collapsed)
+        .chain(glide_frames(&browser, cx))
+        .collect();
+    assert_eq!(
+        sizes(&show, |frame| frame.height),
+        vec![collapsed.height, shown.height],
+        "the page changes size once as the toolbar comes back: {show:?}"
+    );
+    assert_eq!(
+        sizes(&show, |frame| frame.held),
+        vec![collapsed.held, shown.held],
+        "the held page changes size once as the toolbar comes back: {show:?}"
+    );
+    assert_eq!(*show.last().expect("a frame"), shown);
+
+    assert!(!shown.round_visible_clip);
+    assert!(!collapsed.round_visible_clip);
+    assert!(
+        collapse
+            .iter()
+            .any(|frame| frame.height > frame.shown_bottom - frame.shown_top + 0.5),
+        "collapse glides through clipped overhang frames: {collapse:?}"
+    );
+    assert!(
+        show.iter()
+            .any(|frame| frame.height > frame.shown_bottom - frame.shown_top + 0.5),
+        "show glides through clipped overhang frames: {show:?}"
+    );
+    for frame in collapse.iter().chain(&show) {
+        assert_eq!(
+            frame.top, frame.shown_top,
+            "the page's top edge follows the toolbar: {frame:?}"
+        );
+        assert!(
+            (frame.shown_bottom - card_bottom).abs() < 0.5,
+            "the page reaches the card's bottom on every frame: {frame:?}"
+        );
+        if frame.height > frame.shown_bottom - frame.shown_top + 0.5 {
+            assert!(
+                frame.round_visible_clip,
+                "clipped overhang frames round the visible bottom corners: {frame:?}"
+            );
+        }
+    }
+    let tops: Vec<f32> = collapse.iter().map(|frame| frame.top).collect();
+    assert!(
+        tops.windows(2).all(|pair| pair[1] <= pair[0]) && tops.first() > tops.last(),
+        "the page glides up with the toolbar: {tops:?}"
+    );
+}

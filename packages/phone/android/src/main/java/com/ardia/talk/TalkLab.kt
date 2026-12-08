@@ -44,6 +44,7 @@ object TalkLab {
     private val sessions = TalkLabSessions(now = { SystemClock.elapsedRealtime() }, report = { Log.i(TAG, "TALKTOME $it") })
 
     fun startIfAsked(activity: Activity) {
+        TalkToMeLab.note(LaunchExtras.arguments(LaunchExtras.of(activity.intent)))
         val launch = launchOf(activity) ?: return
         Log.i(TAG, "TALKTOME lab: engine ${Phonon.problem ?: "present"}")
         val session = sessions.begin(launch.outputs)
@@ -81,10 +82,12 @@ object TalkLab {
             return null
         }
         val recordName = (arguments[RECORD] as? String)?.takeIf { it.isNotBlank() }
-        val labFolder = File(activity.getExternalFilesDir(null) ?: activity.filesDir, TalkLabSessions.FOLDER)
-        val outputs = recordName?.let { TalkLabSessions.outputs(it, labFolder) }
-        if (recordName != null && outputs == null) {
-            Log.i(TAG, "TALKTOME recording refused: give a plain file name ending in .wav; it is written to ${labFolder.path}")
+        val labFolder = activity.getExternalFilesDir(null)?.let { File(it, TalkLabSessions.FOLDER) }
+        val outputs = if (recordName == null || labFolder == null) null else TalkLabSessions.outputs(recordName, labFolder)
+        when {
+            recordName == null -> Unit
+            labFolder == null -> Log.i(TAG, "TALKTOME recording refused: this phone has no external files folder to write it to")
+            outputs == null -> Log.i(TAG, "TALKTOME recording refused: give a plain file name ending in .wav; it is written to ${labFolder.path}")
         }
         val switchAfter = number(arguments[SWITCH_AFTER])
         return Launch(

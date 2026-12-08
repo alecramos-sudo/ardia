@@ -12,5 +12,6 @@ struct ArdiaWidgets: WidgetBundle {
     SearchControl()
     VoiceSearchControl()
     IncognitoTabControl()
+    DownloadActivityWidget()
   }
 }

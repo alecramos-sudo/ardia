@@ -9,6 +9,7 @@
 #   --record         after your own `cargo clippy ... -D warnings`: run fmt and the touched crates' tests, then record
 #   --inputs         print the paths the push guard treats as Rust
 #   --print-touched  print the touched crates as a --crates value
+#   --print-scope    print the base the touched crates are measured against, then the --print-touched line
 #
 # On a Mac outside CI the run goes through scripts/agent/run: a free cargo slot here (the check lane, or the build lane
 # when bundle is a step), else the Agent check workflow on CI, whose passing run the push guard accepts. With
@@ -31,7 +32,7 @@ export GIT_NO_REPLACE_OBJECTS=1 GIT_GRAFT_FILE=/dev/null
 . "$repo/scripts/lib/current-copy.sh"
 refuse_old_copy "$0"
 cd "$repo"
-all_crates=(ardia-app ardia-app-host ardia-state ardia-engine ardia-ui ardia-theme ardia-telemetry ardia-profile)
+all_crates=(ardia-app ardia-app-host ardia-state ardia-engine ardia-ui ardia-theme ardia-telemetry ardia-profile ardia-shell)
 rust_inputs=(crates third_party/gpui Cargo.toml Cargo.lock rust-toolchain.toml rustfmt.toml clippy.toml)
 
 package_flags() {
@@ -138,9 +139,28 @@ checked_inputs() {
   own_changes "$base" "$tree"
 }
 
+known_steps=(fmt lint check clippy test bundle attached dialogs apphost)
+
+refuse_unknown_steps() {
+  local arg known
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --crates) shift 2 || return 0 ;;
+      -*) shift ;;
+      *) break ;;
+    esac
+  done
+  for arg in "$@"; do
+    for known in "${known_steps[@]}"; do [ "$arg" = "$known" ] && continue 2; done
+    echo "gpui-checks: no step '$arg' (${known_steps[*]}); nothing ran" >&2
+    exit 64
+  done
+}
+refuse_unknown_steps "$@"
+
 if [ -z "${GPUI_CHECKS_HERE:-}${CI:-}" ] && { [ "$(uname -s)" = Darwin ] || [ -n "${GPUI_CHECKS_CI:-}" ]; } && [ -x "$repo/scripts/agent/run" ]; then
   case " $* " in
-    *" --inputs "* | *" --print-touched "*) ;;
+    *" --inputs "* | *" --print-touched "* | *" --print-scope "*) ;;
     *)
       lane=(--check)
       case " $* " in
@@ -165,8 +185,9 @@ scope=all
 while [ $# -gt 0 ]; do
   case "$1" in
     --inputs) printf '%s\n' "${rust_inputs[@]}"; exit 0 ;;
-    --print-touched)
+    --print-touched | --print-scope)
       resolved_base="$(change_base)"
+      if [ "$1" = --print-scope ]; then echo "$resolved_base"; fi
       touched="$(touched_crates | paste -sd, -)"
       if [ "$touched" = all ]; then echo all; elif [ -z "$touched" ]; then echo none; else echo "$touched"; fi
       exit 0
@@ -233,18 +254,13 @@ for step in "${steps[@]}"; do
       else
         read -r -a flags <<<"$(package_flags "${tested[@]}" | tr '\n' ' ')"
         logs="$(mktemp -d "${TMPDIR:-/tmp}/gpui-tests.XXXXXX")"
-        lanes=()
         stop_lanes() {
-          local lane children child
-          for lane in ${lanes[@]+"${lanes[@]}"}; do
-            children=$(pgrep -P "$lane" 2>/dev/null || true)
-            kill -TERM "$lane" 2>/dev/null || true
-            for child in $children; do kill -TERM "$child" 2>/dev/null || true; done
-          done
+          local lane
+          for lane in $(jobs -p); do kill -TERM "$lane" 2>/dev/null || true; done
           wait 2>/dev/null || true
           rm -rf "$logs"
         }
-        trap stop_lanes EXIT
+        trap 'trap "" TERM INT; stop_lanes' EXIT
         trap 'exit 130' INT
         trap 'exit 143' TERM
         if [ "${ARDIA_REQUIRE_TRANSLATE_SHIM:-}" = 1 ] && [[ " ${tested[*]} " == *" ardia-app "* ]]; then
@@ -276,24 +292,29 @@ PY
           local start=$SECONDS
           local status=0
           local selection
+          local current="" stopped=0
           local bounded=("$repo/scripts/agent/deadline" --timeout 2400 --)
           case "$(uname -s)" in MINGW* | MSYS* | CYGWIN*) bounded=() ;; esac
+          trap 'stopped=1; [ -z "$current" ] || kill -TERM "$current" 2>/dev/null || true' TERM
           for selection in "$@"; do
+            [ "$stopped" = 0 ] || break
             read -ra selection <<<"$selection"
-            ${bounded[@]+"${bounded[@]}"} cargo test --locked --no-fail-fast "${flags[@]}" "${selection[@]}" >>"$logs/$name.log" 2>&1 || status=$?
+            ${bounded[@]+"${bounded[@]}"} cargo test --locked --no-fail-fast "${flags[@]}" "${selection[@]}" >>"$logs/$name.log" 2>&1 &
+            current=$!
+            [ "$stopped" = 0 ] || kill -TERM "$current" 2>/dev/null || true
+            wait "$current" || status=$?
+            [ "$stopped" = 0 ] || wait "$current" 2>/dev/null || true
+            current=""
           done
           echo "$status $((SECONDS - start))" >"$logs/$name.status"
         }
         run_group race-lab "--lib race_lab::" &
-        lanes+=($!)
         targets="--bins"
         if cargo metadata --locked --no-deps --format-version 1 | python3 -I -c 'import json, sys; tested = set(sys.argv[1:]); sys.exit(0 if any("test" in target["kind"] for package in json.load(sys.stdin)["packages"] if package["name"] in tested for target in package["targets"]) else 1)' "${tested[@]}"; then
           targets="--bins --test *"
         fi
         run_group rest "--lib -- --skip race_lab::" "$targets" "--doc" &
-        lanes+=($!)
-        wait ${lanes[@]+"${lanes[@]}"}
-        lanes=()
+        wait
         failed=0
         for name in "${groups[@]}"; do
           read -r status seconds <"$logs/$name.status"
@@ -328,7 +349,8 @@ PY
       case "$(uname -s)" in
         Linux) GPUI_ATTACHED_REQUIRE_DISPLAY=1 xvfb-run -a -s "-screen 0 1280x1024x24" cargo test --locked -p ardia-app --features attached-harness --test refusal_dialog_attached ;;
         MINGW* | MSYS* | CYGWIN*) cargo test --locked -p ardia-app --features attached-harness --test refusal_dialog_attached ;;
-        *) echo "gpui-checks: the dialogs harness runs on Linux and Windows" >&2; exit 64 ;;
+        Darwin) cargo test --locked -p ardia-app --test quit_question_attached ;;
+        *) echo "gpui-checks: no dialogs harness for $(uname -s)" >&2; exit 64 ;;
       esac
       ;;
     apphost)
@@ -338,7 +360,7 @@ PY
         *) echo "gpui-checks: the app library runs inside the Linux and Windows engines; apphost runs there" >&2 ;;
       esac
       ;;
-    *) echo "gpui-checks: no step '$step' (fmt, lint, check, clippy, test, bundle, attached, dialogs, apphost)" >&2; exit 64 ;;
+    *) echo "gpui-checks: no step '$step' (${known_steps[*]})" >&2; exit 64 ;;
   esac
 done
 

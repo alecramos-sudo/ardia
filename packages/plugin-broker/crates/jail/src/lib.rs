@@ -1,9 +1,7 @@
 #![cfg(target_os = "linux")]
 
-#[cfg(not(target_arch = "x86_64"))]
-compile_error!(
-    "the plugin jail compiles syscall tables for x86-64 only; AArch64 needs its own tables first"
-);
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+compile_error!("the plugin jail has seccomp tables for x86-64 and AArch64 only");
 
 pub mod cgroup;
 pub mod elf;

@@ -58,25 +58,50 @@ class SyncKeys(entropy: ByteArray) {
         return Base64.getEncoder().encodeToString(byteArrayOf(PASSWORD_VERSION) + nonce + box)
     }
 
-    fun openPassword(sealed: String, origin: String, username: String): String {
-        val data = try {
-            Base64.getDecoder().decode(sealed)
-        } catch (error: IllegalArgumentException) {
-            throw Failure.Format
-        }
-        if (data.size < 1 + NONCE_BYTES + TAG_BYTES + 4 || data[0] != PASSWORD_VERSION) throw Failure.Format
-        val nonce = data.copyOfRange(1, 1 + NONCE_BYTES)
-        val plain = try {
-            gcm(Cipher.DECRYPT_MODE, passwordKey, nonce, passwordAssociatedData(origin, username)).doFinal(data, 1 + NONCE_BYTES, data.size - 1 - NONCE_BYTES)
-        } catch (error: java.security.GeneralSecurityException) {
-            throw Failure.Authentication
-        }
-        val bytes = unpadded(plain)
-        val decoder = Charsets.UTF_8.newDecoder()
+    fun sealPasswordChars(password: CharArray, origin: String, username: String): String {
+        val encoded = Charsets.UTF_8.newEncoder()
+            .onMalformedInput(java.nio.charset.CodingErrorAction.REPLACE)
+            .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPLACE)
+            .encode(java.nio.CharBuffer.wrap(password))
+        val bytes = ByteArray(encoded.remaining()).also { encoded.get(it) }
+        if (encoded.hasArray()) encoded.array().fill(0)
+        val plain = padded(bytes, PASSWORD_PADDING)
+        bytes.fill(0)
         return try {
-            decoder.decode(ByteBuffer.wrap(bytes)).toString()
-        } catch (error: java.nio.charset.CharacterCodingException) {
-            throw Failure.Format
+            val aad = passwordAssociatedData(origin, username)
+            val synthetic = u32(aad.size) + aad + plain
+            val nonce = hmac(passwordNonceKey, synthetic).copyOf(NONCE_BYTES)
+            synthetic.fill(0)
+            val box = gcm(Cipher.ENCRYPT_MODE, passwordKey, nonce, aad).doFinal(plain)
+            Base64.getEncoder().encodeToString(byteArrayOf(PASSWORD_VERSION) + nonce + box)
+        } finally {
+            plain.fill(0)
+        }
+    }
+
+    fun openPassword(sealed: String, origin: String, username: String): String {
+        val chars = openPasswordChars(sealed, origin, username)
+        return try {
+            String(chars)
+        } finally {
+            chars.fill('\u0000')
+        }
+    }
+
+    fun openPasswordChars(sealed: String, origin: String, username: String): CharArray = openPasswordWith(passwordKey, sealed, origin, username)
+
+    fun wrapPasswordKey(public: java.security.PublicKey, binding: ByteArray): ByteArray {
+        require(binding.size == BINDING_BYTES)
+        val plain = ByteArray(PASSWORD_KEY_BYTES + BINDING_BYTES)
+        System.arraycopy(passwordKey, 0, plain, 0, PASSWORD_KEY_BYTES)
+        System.arraycopy(binding, 0, plain, PASSWORD_KEY_BYTES, BINDING_BYTES)
+        return try {
+            Cipher.getInstance(KEY_WRAP).run {
+                init(Cipher.ENCRYPT_MODE, public, KEY_WRAP_PARAMETERS)
+                doFinal(plain)
+            }
+        } finally {
+            plain.fill(0)
         }
     }
 
@@ -86,9 +111,53 @@ class SyncKeys(entropy: ByteArray) {
         const val PADDING = 1024
         private const val PASSWORD_PADDING = 32
         private const val PASSWORD_VERSION: Byte = 1
+
+        fun isPasswordEnvelope(sealed: String): Boolean = runCatching {
+            val bytes = Base64.getDecoder().decode(sealed)
+            bytes.size >= 1 + NONCE_BYTES + TAG_BYTES && bytes[0] == PASSWORD_VERSION
+        }.getOrDefault(false)
         private const val NONCE_BYTES = 12
         private const val TAG_BYTES = 16
+        const val PASSWORD_KEY_BYTES = 32
+        const val BINDING_BYTES = 32
+        const val KEY_WRAP = "RSA/ECB/OAEPPadding"
+        val KEY_WRAP_PARAMETERS: javax.crypto.spec.OAEPParameterSpec =
+            javax.crypto.spec.OAEPParameterSpec("SHA-256", "MGF1", java.security.spec.MGF1ParameterSpec.SHA1, javax.crypto.spec.PSource.PSpecified.DEFAULT)
         private val random = SecureRandom()
+
+        fun openPasswordWith(key: ByteArray, sealed: String, origin: String, username: String): CharArray {
+            val data = try {
+                Base64.getDecoder().decode(sealed)
+            } catch (error: IllegalArgumentException) {
+                throw Failure.Format
+            }
+            if (data.size < 1 + NONCE_BYTES + TAG_BYTES + 4 || data[0] != PASSWORD_VERSION) throw Failure.Format
+            val nonce = data.copyOfRange(1, 1 + NONCE_BYTES)
+            val plain = try {
+                gcm(Cipher.DECRYPT_MODE, key, nonce, passwordAssociatedData(origin, username)).doFinal(data, 1 + NONCE_BYTES, data.size - 1 - NONCE_BYTES)
+            } catch (error: java.security.GeneralSecurityException) {
+                throw Failure.Authentication
+            }
+            val length = (0 until 4).fold(0L) { acc, i -> (acc shl 8) or (plain[i].toLong() and 0xff) }
+            if (length > plain.size - 4) {
+                plain.fill(0)
+                throw Failure.Format
+            }
+            val decoder = Charsets.UTF_8.newDecoder()
+                .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+            val out = java.nio.CharBuffer.allocate(length.toInt())
+            try {
+                val result = decoder.decode(ByteBuffer.wrap(plain, 4, length.toInt()), out, true)
+                if (result.isError) throw Failure.Format
+                val flushed = decoder.flush(out)
+                if (flushed.isError) throw Failure.Format
+                return out.array().copyOf(out.position())
+            } finally {
+                out.array().fill('\u0000')
+                plain.fill(0)
+            }
+        }
 
         fun newFileId(): String = Base32.encode(ByteArray(16).also { random.nextBytes(it) })
 

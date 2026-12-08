@@ -93,19 +93,12 @@ fn is_release_notes_retired(dir: &Path) -> bool {
         .is_some_and(|s| s.dir == dir && s.retired_release_notes.load(Ordering::Acquire))
 }
 
-pub fn commit_release_notes_for_launch(
-    dir: &Path,
-    doc: &ntp_extras::ReleaseNotesDoc,
-    should_write: impl FnOnce() -> bool,
-    on_saved: impl FnOnce(&ntp_extras::ReleaseNotesDoc),
-) -> Option<ntp_extras::ReleaseNotesDoc> {
-    ntp_extras::commit_release_notes_if(
-        &DataDir::new(dir),
-        doc,
-        should_write,
-        || is_release_notes_retired(dir),
-        on_saved,
-    )
+pub fn save_release_notes_for_launch(dir: &Path, doc: &ntp_extras::ReleaseNotesDoc) -> bool {
+    let mut doc = doc.clone();
+    if is_release_notes_retired(dir) {
+        doc.pending = None;
+    }
+    ntp_extras::save_release_notes(&DataDir::new(dir), &doc)
 }
 
 pub fn preload_from_release_notes(dir: &Path, release_notes: &ntp_extras::ReleaseNotesDoc) {

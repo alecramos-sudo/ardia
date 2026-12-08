@@ -4,7 +4,7 @@ import { pages, type PageEngineEvent } from "../../platform/pages";
 import { loadDownloads, openLibrary, useLibrary } from "../library/store";
 import { settled } from "../pages/store";
 import { noteDownloadEnded, noteDownloadsReported, noteDownloadStarted, useRunningDownloads } from "../downloads/running";
-import { forgetDownloadOutcomes, forgetFailedDownload, forgetFailuresOfLink, noteDownloadFailed, noteDownloadStopped, noteDownloadSucceeded, useDownloadOutcomes } from "../downloads/outcomes";
+import { forgetDownloadOutcomes, forgetFailedDownload, forgetFailuresOfLink, noteDownloadFailed, noteDownloadStopped, noteDownloadSucceeded, onFailuresForgotten, useDownloadOutcomes } from "../downloads/outcomes";
 import { anyPrivate, downloadSlot, slotAnnouncement, type FailedDownload } from "../downloads/runningRules";
 import { currentTabs, useTabs } from "../tabs/store";
 import { findTab } from "../tabs/tabsState";
@@ -38,6 +38,11 @@ const retryKey = (pageId: string, url: string) => `${pageId} ${url}`;
 const quietly = (call: () => Promise<unknown>) => void settled(call, undefined);
 
 const browsingPrivately = () => useTabs.getState().incognito;
+
+onFailuresForgotten((ids) => {
+  for (const id of ids) retries.delete(id);
+  quietly(() => downloads.dismissNotices(ids));
+});
 
 const downloadsShowing = () => {
   const { open, section } = useLibrary.getState();
@@ -84,17 +89,26 @@ export function downloadCancelledElsewhere(id: string) {
   noteDownloadStopped();
 }
 
-export function retryDownload(id: string) {
+export async function retryDownload(id: string): Promise<boolean> {
   const retry = retries.get(id);
-  if (!retry || !findTab(currentTabs(), retry.pageId)) return;
+  if (!retry || !findTab(currentTabs(), retry.pageId)) return false;
   retries.delete(id);
+  const key = retryKey(retry.pageId, retry.url);
+  retrying.set(key, retry.fileName);
+  const started = await settled(() => pages.download(retry.pageId, retry.url, retry.fileName || null).then(() => true), false);
+  if (!started) {
+    retrying.delete(key);
+    if (useDownloadOutcomes.getState().failed.some((entry) => entry.id === id)) rememberRetry(id, retry);
+    return false;
+  }
   forgetFailedDownload(id);
-  countUsage("downloads_retried");
-  retrying.set(retryKey(retry.pageId, retry.url), retry.fileName);
-  quietly(() => pages.download(retry.pageId, retry.url, retry.fileName || null));
+  if (!browsingPrivately()) countUsage("downloads_retried");
+  return true;
 }
 
-export const downloadRetryRequested = retryDownload;
+export async function downloadRetryRequested(id: string) {
+  if (!(await retryDownload(id))) openDownloadsAlone();
+}
 
 export const removeFailedDownload = forgetFailedDownload;
 
@@ -105,7 +119,7 @@ export function useFailedCanRetry(entry: FailedDownload) {
 }
 
 function askForNotificationsOnce() {
-  if (askedForNotifications || Platform.OS !== "android") return;
+  if (askedForNotifications) return;
   askedForNotifications = true;
   quietly(() => downloads.askForDownloadNotifications());
 }
@@ -122,6 +136,7 @@ function rememberRetry(id: string, retry: Retry) {
 
 function recordFailure(entry: Omit<FailedDownload, "seen">) {
   if (entry.retries) rememberRetry(entry.id, { pageId: entry.pageId, url: entry.url, fileName: entry.fileName });
+  else retries.delete(entry.id);
   noteDownloadFailed({ ...entry, seen: downloadsShowing() });
 }
 

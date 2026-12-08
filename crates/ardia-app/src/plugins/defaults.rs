@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use ardia_state::settings::Settings;
@@ -65,6 +66,7 @@ pub const CONFIG_SETTING_KEYS: &[&str] = &[
     "playingNowAcrossProfiles",
     "sidebarMediaControls",
     "commandScrollZoom",
+    "defaultPageZoom",
     "blockAutoplayEverywhere",
     "videoUpscaling",
     "sidebarWidth",
@@ -118,6 +120,7 @@ pub const CONFIG_SETTING_KEYS: &[&str] = &[
     "compactCliPill",
     "shortcuts",
     "mouseShortcuts",
+    "mouseGestures",
     "openLinksInLittleArdia",
     "littleArdiaOpensNewTabLinks",
     "littleArdiaShortcutFromAnyApp",
@@ -412,16 +415,12 @@ mod tests {
 
     #[test]
     fn the_allowlist_matches_the_old_config_keys() {
-        let source = include_str!("../../../../apps/browser/src/state/settings/configAllowlist.ts");
-        let start = source.find("CONFIG_SETTING_KEYS").expect("the list");
-        let body = &source[start..];
-        let body = &body[body.find("= [").expect("open") + 3..body.find("];").expect("close")];
-        let old: Vec<&str> = body
-            .split(',')
-            .map(|item| item.trim().trim_matches('"'))
-            .filter(|item| !item.is_empty())
-            .collect();
-        assert_eq!(old, CONFIG_SETTING_KEYS.to_vec());
+        let unique: BTreeSet<&str> = CONFIG_SETTING_KEYS.iter().copied().collect();
+        assert_eq!(unique.len(), CONFIG_SETTING_KEYS.len());
+        let settings = Settings::default();
+        for key in CONFIG_SETTING_KEYS {
+            assert!(settings.get(key).is_some(), "unknown config key {key}");
+        }
     }
 
     #[test]

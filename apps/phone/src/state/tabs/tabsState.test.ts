@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { AUTO_ARCHIVE_INTERVALS, autoArchiveSymbol, coverIsCapturable, offersArchiveCard, isAutoArchiveDue, pageStatePatch, POSITION_STEP, tabMatchesQuery, titleAfterFailedLoad } from "./tabModels.ts";
+import { AUTO_ARCHIVE_INTERVALS, autoArchiveSymbol, coverIsCapturable, offersArchiveCard, isAutoArchiveDue, pageStatePatch, plusMenuCloses, POSITION_STEP, tabMatchesQuery, titleAfterFailedLoad } from "./tabModels.ts";
 import {
   isPrivateOnScreen,
   archiveTabs,
@@ -11,6 +11,7 @@ import {
   closeTab,
   deckOrder,
   emptyTabs,
+  forgetAllTabs,
   launchTabs,
   openTab,
   reopenLastClosed,
@@ -307,4 +308,43 @@ test("Search Tabs matches a tab's title or address as main's TabText.matches doe
 test("every Archive Inactive Tabs choice has its own icon in the menu", () => {
   const symbols = (Object.keys(AUTO_ARCHIVE_INTERVALS) as (keyof typeof AUTO_ARCHIVE_INTERVALS)[]).map((interval) => [interval, autoArchiveSymbol(interval)]);
   assert.deepEqual(Object.fromEntries(symbols), { oneHour: "clock", fourHours: "clock", twelveHours: "clock", day: "calendar", threeDays: "calendar", week: "calendar", never: "infinity" });
+});
+
+test("the + menu in Incognito closes only the Incognito tabs, and offers nothing when there are none to close", () => {
+  assert.equal(plusMenuCloses(true, 2, 31), "incognito");
+  assert.equal(plusMenuCloses(true, 0, 29), null);
+  assert.equal(plusMenuCloses(false, 2, 31), "all");
+  assert.equal(plusMenuCloses(false, 0, 1), "all");
+  assert.equal(plusMenuCloses(false, 0, 0), null);
+});
+
+test("forgetting every tab removes open tabs in every space, private tabs, the archive and Reopen Closed Tab", () => {
+  let data = threeTabs().data;
+  const closed = closeTab(data, data.open[0]!.id, 10);
+  data = closed.data;
+  const privateTab = opened(data, "https://private.example/", 11, { isPrivate: true });
+  data = { ...privateTab.change.data, archive: [...(privateTab.change.data.archive ?? [])], archivedCount: 1 };
+  const otherSpace = { ...data.open[0]!, id: "elsewhere", profileSyncId: "other-space", position: 99 };
+  data = { ...data, open: [...data.open, otherSpace] };
+  const openIds = data.open.map((t) => t.id);
+  const change = forgetAllTabs(data);
+  assert.deepEqual(change.data.open, []);
+  assert.deepEqual(change.data.privates, []);
+  assert.equal(change.data.selectedId, null);
+  assert.deepEqual(change.data.undo, []);
+  assert.deepEqual(change.data.archive, []);
+  assert.equal(change.data.archivedCount, 0);
+  assert.equal(change.clearArchived, true);
+  assert.deepEqual(change.put, []);
+  assert.deepEqual(new Set(change.remove), new Set(openIds));
+  assert.deepEqual(new Set(change.endedPages), new Set([...openIds, privateTab.tab.id]));
+  assert.ok(openIds.includes("elsewhere"));
+});
+
+test("forgetting every tab leaves an unloaded archive unloaded", () => {
+  const data = { ...threeTabs().data, archive: null, archivedCount: 5 };
+  const change = forgetAllTabs(data);
+  assert.equal(change.data.archive, null);
+  assert.equal(change.data.archivedCount, 0);
+  assert.equal(change.clearArchived, true);
 });

@@ -31,7 +31,7 @@ use x11rb::{
         AtomEnum, ChangeWindowAttributesAux, ClientMessageData, ClientMessageEvent,
         ConnectionExt as _, EventMask, Visibility,
     },
-    protocol::{Event, dri3, randr, render, xinput, xkb, xproto},
+    protocol::{Event, dri3, randr, render, shape, xinput, xkb, xproto},
     resource_manager::Database,
     wrapper::ConnectionExt as _,
     xcb_ffi::XCBConnection,
@@ -210,6 +210,8 @@ pub struct X11ClientState {
     pub(crate) windows: HashMap<xproto::Window, WindowRef>,
     pub(crate) mouse_focused_window: Option<xproto::Window>,
     pub(crate) keyboard_focused_window: Option<xproto::Window>,
+    last_active_window: Option<xproto::Window>,
+    floating_windows: HashSet<xproto::Window>,
     pub(crate) xkb: xkbc::State,
     keyboard_layout: LinuxKeyboardLayout,
     pub(crate) ximc: Option<X11rbClient<Rc<XCBConnection>>>,
@@ -239,10 +241,27 @@ pub struct X11ClientState {
     pub(crate) clipboard: Clipboard,
     pub(crate) clipboard_item: Option<ClipboardItem>,
     pub(crate) xdnd_state: Xdnd,
+    pub(crate) fast_dragged_out: crate::fast::x11_pointer_exit::DraggedOut,
 }
 
 #[derive(Clone)]
 pub struct X11ClientStatePtr(pub Weak<RefCell<X11ClientState>>);
+
+impl X11ClientState {
+    fn note_active(&mut self, window: xproto::Window) {
+        if !self.floating_windows.contains(&window) {
+            self.last_active_window = Some(window);
+        }
+    }
+
+    fn floating_parent(&self) -> Option<xproto::Window> {
+        crate::linux::toplevel_role::floating_parent(
+            self.keyboard_focused_window,
+            self.last_active_window,
+            |window| self.floating_windows.contains(window),
+        )
+    }
+}
 
 impl X11ClientStatePtr {
     pub fn get_client(&self) -> Option<X11Client> {
@@ -268,6 +287,10 @@ impl X11ClientStatePtr {
         if state.keyboard_focused_window == Some(x_window) {
             state.keyboard_focused_window = None;
         }
+        if state.last_active_window == Some(x_window) {
+            state.last_active_window = None;
+        }
+        state.floating_windows.remove(&x_window);
         if state.cursor_hidden_window == Some(x_window) {
             state.cursor_hidden_window = None;
         }
@@ -354,8 +377,20 @@ impl Drop for X11Connection {
             state.loop_handle.remove(token);
         }
         let windows = std::mem::take(&mut state.windows);
+        let gpu_context = state.gpu_context.clone();
         drop(state);
         drop(windows);
+        if let Ok(mut slot) = gpu_context.try_borrow_mut() {
+            *slot = None;
+        }
+    }
+}
+
+impl Drop for X11ClientState {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = self.gpu_context.try_borrow_mut() {
+            *slot = None;
+        }
     }
 }
 
@@ -385,6 +420,7 @@ impl X11Connection {
         xcb_connection.prefetch_extension_information(randr::X11_EXTENSION_NAME)?;
         xcb_connection.prefetch_extension_information(render::X11_EXTENSION_NAME)?;
         xcb_connection.prefetch_extension_information(xinput::X11_EXTENSION_NAME)?;
+        xcb_connection.prefetch_extension_information(shape::X11_EXTENSION_NAME)?;
 
         // Announce to X server that XInput up to 2.4 is supported.
         // Version 2.4 is needed for gesture events (GesturePinchBegin/Update/End).
@@ -469,11 +505,7 @@ impl X11Connection {
         };
         let compose_state = get_xkb_compose_state(&xkb_context);
         let layout_idx = xkb_state.serialize_layout(STATE_LAYOUT_EFFECTIVE);
-        let layout_name = xkb_state
-            .get_keymap()
-            .layout_get_name(layout_idx)
-            .to_string();
-        let keyboard_layout = LinuxKeyboardLayout::new(layout_name.into());
+        let keyboard_layout = LinuxKeyboardLayout::from_keymap(&xkb_state.get_keymap(), layout_idx);
 
         let resource_database = x11rb::resource_manager::new_from_default(&xcb_connection)
             .context("Failed to create resource database")?;
@@ -531,6 +563,8 @@ impl X11Connection {
                 windows: HashMap::default(),
                 mouse_focused_window: None,
                 keyboard_focused_window: None,
+                last_active_window: None,
+                floating_windows: HashSet::default(),
                 xkb: xkb_state,
                 keyboard_layout,
                 ximc,
@@ -554,6 +588,7 @@ impl X11Connection {
                 clipboard,
                 clipboard_item: None,
                 xdnd_state: Xdnd::default(),
+                fast_dragged_out: crate::fast::x11_pointer_exit::DraggedOut::default(),
             })
         })));
         // From here on, `Drop` removes whatever was registered if a later step fails.
@@ -824,6 +859,9 @@ impl X11Client {
         if !state.has_xim() {
             return;
         }
+        if !crate::fast::xim::is_handshake_complete(state.xim_handler.as_ref()) {
+            return;
+        }
 
         let Some((mut ximc, xim_handler)) = state.take_xim() else {
             return;
@@ -893,22 +931,43 @@ impl X11Client {
         })
     }
 
+    pub(crate) fn floating_parent_for(&self, floating: xproto::Window) -> Option<X11WindowStatePtr> {
+        let state = self.0.borrow();
+        state
+            .floating_parent()
+            .filter(|parent| *parent != floating)
+            .and_then(|parent| state.windows.get(&parent))
+            .map(|window_reference| window_reference.window.clone())
+    }
+
     pub(crate) fn get_window(&self, win: xproto::Window) -> Option<X11WindowStatePtr> {
         let state = self.0.borrow();
         state
             .windows
             .get(&win)
             .map(|window_reference| window_reference.window.clone())
+            .or_else(|| crate::fast::composition::x11::input_window(win))
     }
 
     fn handle_event(&self, event: Event) -> Option<()> {
+        crate::fast::composition::x11::observe_stacking(&self.0.borrow().xcb_connection, &event);
         match event {
             Event::DestroyNotify(event) => {
                 if let Some((window, _)) = self.native_view_owner(event.window) {
                     window.native_views.view_destroyed(event.window);
                 }
             }
+            Event::ShapeNotify(event) if event.shape_kind == shape::SK::BOUNDING => {
+                if let Some((window, _)) = self.native_view_owner(event.affected_window) {
+                    window
+                        .native_views
+                        .view_reshaped(event.affected_window, event.shaped);
+                }
+            }
             Event::UnmapNotify(event) => {
+                if let Some(window) = self.get_window(event.window) {
+                    crate::fast::x11_window_move::unmapped(&window);
+                }
                 let mut state = self.0.borrow_mut();
                 if let Some(window_ref) = state.windows.get_mut(&event.window) {
                     window_ref.is_mapped = false;
@@ -980,8 +1039,10 @@ impl X11Client {
                         || "Failed to query pointer position",
                         state.xcb_connection.query_pointer(event.window),
                     ) {
-                        state.xdnd_state.position =
-                            Point::new(px(pos.win_x as f32), px(pos.win_y as f32));
+                        state.xdnd_state.position = Point::new(
+                            px(pos.win_x as f32 / state.scale_factor),
+                            px(pos.win_y as f32 / state.scale_factor),
+                        );
                     }
                     if !state.xdnd_state.retrieved {
                         check_reply(
@@ -1084,16 +1145,20 @@ impl X11Client {
                     .context("X11: Failed to handle property notify")
                     .log_err();
             }
+            Event::FocusIn(event) | Event::FocusOut(event)
+                if crate::fast::x11_focus::is_inferior(event.detail) => {}
             Event::FocusIn(event) => {
                 let Some(window) = self.get_window(event.event) else {
                     if let Some((window, id)) = self.native_view_owner(event.event) {
                         window.native_views.notify_focused(id);
+                        self.0.borrow_mut().note_active(window.x_window);
                     }
                     return Some(());
                 };
                 window.set_active(true);
                 let mut state = self.0.borrow_mut();
                 state.keyboard_focused_window = Some(event.event);
+                state.note_active(event.event);
                 if let Some(handler) = state.xim_handler.as_mut() {
                     handler.window = event.event;
                 }
@@ -1141,30 +1206,40 @@ impl X11Client {
             }
             Event::XkbStateNotify(event) => {
                 let mut state = self.0.borrow_mut();
-                let old_layout = state.xkb.serialize_layout(STATE_LAYOUT_EFFECTIVE);
-                let new_layout = u32::from(event.group);
-                state.xkb.update_mask(
+                let last = (
+                    state.last_modifiers_changed_event,
+                    state.last_capslock_changed_event,
+                );
+                let focused_window_id = state.keyboard_focused_window;
+                let mask: [u32; 6] = [
                     event.base_mods.into(),
                     event.latched_mods.into(),
                     event.locked_mods.into(),
                     event.base_group as u32,
                     event.latched_group as u32,
                     event.locked_group.into(),
+                ];
+                let change = apply_xkb_state(
+                    &mut state.xkb,
+                    mask,
+                    u32::from(event.group),
+                    last,
+                    focused_window_id.is_some(),
                 );
-                let modifiers = modifiers_from_xkb(&state.xkb);
-                let capslock = capslock_from_xkb(&state.xkb);
-                if state.last_modifiers_changed_event == modifiers
-                    && state.last_capslock_changed_event == capslock
-                {
-                    drop(state);
-                } else {
-                    let focused_window_id = state.keyboard_focused_window?;
+                if let Some((modifiers, capslock)) = change.modifiers {
                     state.modifiers = modifiers;
                     state.last_modifiers_changed_event = modifiers;
                     state.capslock = capslock;
                     state.last_capslock_changed_event = capslock;
-                    drop(state);
+                }
+                drop(state);
 
+                if change.layout_changed {
+                    self.handle_keyboard_layout_change();
+                }
+                if let (Some((modifiers, capslock)), Some(focused_window_id)) =
+                    (change.modifiers, focused_window_id)
+                {
                     let focused_window = self.get_window(focused_window_id)?;
                     focused_window.handle_input(PlatformInput::ModifiersChanged(
                         ModifiersChangedEvent {
@@ -1172,10 +1247,6 @@ impl X11Client {
                             capslock,
                         },
                     ));
-                }
-
-                if new_layout != old_layout {
-                    self.handle_keyboard_layout_change();
                 }
             }
             Event::KeyPress(event) => {
@@ -1265,8 +1336,15 @@ impl X11Client {
                 window.handle_input(PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }));
             }
             Event::XinputButtonPress(event) => {
-                let window = self.get_window(event.event)?;
+                let window = self
+                    .get_window(event.event)
+                    .or_else(|| crate::fast::composition::x11::pointer_window(event.event))?;
+                if window.x_window == event.event {
+                    window.note_origin_at_pointer_event(window_origin_at(&event));
+                }
+                crate::fast::x11_window_move::pressed(&window, &event);
                 let mut state = self.0.borrow_mut();
+                crate::fast::x11_pointer_exit::pressed(&mut state.fast_dragged_out, event.event);
 
                 let modifiers = modifiers_from_xinput_info(event.mods);
                 state.modifiers = modifiers;
@@ -1274,6 +1352,11 @@ impl X11Client {
                 let position = point(
                     px(event.event_x as f32 / u16::MAX as f32 / state.scale_factor),
                     px(event.event_y as f32 / u16::MAX as f32 / state.scale_factor),
+                );
+                let position = crate::fast::composition::x11::pointer_position(
+                    event.event,
+                    position,
+                    state.scale_factor,
                 );
 
                 if state.composing && state.ximc.is_some() {
@@ -1348,14 +1431,26 @@ impl X11Client {
                 }
             }
             Event::XinputButtonRelease(event) => {
-                let window = self.get_window(event.event)?;
+                let window = self
+                    .get_window(event.event)
+                    .or_else(|| crate::fast::composition::x11::pointer_window(event.event))?;
+                if window.x_window == event.event {
+                    window.note_origin_at_pointer_event(window_origin_at(&event));
+                }
+                crate::fast::x11_window_move::released(&window, &event);
                 let mut state = self.0.borrow_mut();
+                crate::fast::x11_pointer_exit::released(&mut state.fast_dragged_out, &event);
                 let modifiers = modifiers_from_xinput_info(event.mods);
                 state.modifiers = modifiers;
 
                 let position = point(
                     px(event.event_x as f32 / u16::MAX as f32 / state.scale_factor),
                     px(event.event_y as f32 / u16::MAX as f32 / state.scale_factor),
+                );
+                let position = crate::fast::composition::x11::pointer_position(
+                    event.event,
+                    position,
+                    state.scale_factor,
                 );
                 match button_or_scroll_from_event_detail(event.detail) {
                     Some(ButtonOrScroll::Button(button)) => {
@@ -1373,7 +1468,16 @@ impl X11Client {
                 }
             }
             Event::XinputMotion(event) => {
-                let window = self.get_window(event.event)?;
+                let window = self
+                    .get_window(event.event)
+                    .or_else(|| crate::fast::composition::x11::pointer_window(event.event))?;
+                if crate::fast::x11_window_move::moved(&window, &event) {
+                    let mut state = self.0.borrow_mut();
+                    if let Some(pointer) = state.pointer_device_states.get_mut(&event.sourceid) {
+                        get_scroll_delta_and_update_state(pointer, &event);
+                    }
+                    return Some(());
+                }
                 let mut state = self.0.borrow_mut();
                 state.restore_cursor_after_hide();
                 if window.is_blocked() {
@@ -1408,9 +1512,17 @@ impl X11Client {
                     px(event.event_x as f32 / u16::MAX as f32 / state.scale_factor),
                     px(event.event_y as f32 / u16::MAX as f32 / state.scale_factor),
                 );
+                let position = crate::fast::composition::x11::pointer_position(
+                    event.event,
+                    position,
+                    state.scale_factor,
+                );
                 let modifiers = modifiers_from_xinput_info(event.mods);
                 state.modifiers = modifiers;
                 drop(state);
+                if window.x_window == event.event {
+                    window.note_origin_at_pointer_event(window_origin_at(&event));
+                }
 
                 if event.valuator_mask[0] & 3 != 0 {
                     window.handle_input(PlatformInput::MouseMove(gpui::MouseMoveEvent {
@@ -1435,28 +1547,61 @@ impl X11Client {
                 }
             }
             Event::XinputEnter(event) if event.mode == xinput::NotifyMode::NORMAL => {
-                let window = self.get_window(event.event)?;
+                let window = self
+                    .get_window(event.event)
+                    .or_else(|| crate::fast::composition::x11::pointer_window(event.event))?;
                 window.set_hovered(true);
                 let mut state = self.0.borrow_mut();
-                state.mouse_focused_window = Some(event.event);
+                crate::fast::x11_pointer_exit::entered(&mut state.fast_dragged_out, event.event);
+                state.mouse_focused_window = Some(
+                    crate::fast::composition::x11::pointer_window_id(event.event),
+                );
                 state.restore_cursor_after_hide();
-            }
-            Event::XinputLeave(event) if event.mode == xinput::NotifyMode::NORMAL => {
-                let mut state = self.0.borrow_mut();
-
-                // Set last scroll values to `None` so that a large delta isn't created if scrolling is done outside the window (the valuator is global)
-                reset_all_pointer_device_scroll_positions(&mut state.pointer_device_states);
-                state.mouse_focused_window = None;
                 let pressed_button = pressed_button_from_mask(event.buttons[0]);
                 let position = point(
                     px(event.event_x as f32 / u16::MAX as f32 / state.scale_factor),
                     px(event.event_y as f32 / u16::MAX as f32 / state.scale_factor),
                 );
+                let position = crate::fast::composition::x11::pointer_position(
+                    event.event,
+                    position,
+                    state.scale_factor,
+                );
+                let modifiers = modifiers_from_xinput_info(event.mods);
+                state.modifiers = modifiers;
+                drop(state);
+                if window.x_window == event.event {
+                    window.note_origin_at_pointer_event(window_origin_at_enter(&event));
+                }
+                window.handle_input(PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                    position,
+                    pressed_button,
+                    modifiers,
+                }));
+            }
+            Event::XinputLeave(event) if crate::fast::x11_pointer_exit::is_exit(self, &event) => {
+                let mut state = self.0.borrow_mut();
+
+                // Set last scroll values to `None` so that a large delta isn't created if scrolling is done outside the window (the valuator is global)
+                reset_all_pointer_device_scroll_positions(&mut state.pointer_device_states);
+                crate::fast::x11_pointer_exit::exited(&mut state.mouse_focused_window, event.event);
+                let pressed_button = pressed_button_from_mask(event.buttons[0]);
+                let position = point(
+                    px(event.event_x as f32 / u16::MAX as f32 / state.scale_factor),
+                    px(event.event_y as f32 / u16::MAX as f32 / state.scale_factor),
+                );
+                let position = crate::fast::composition::x11::pointer_position(
+                    event.event,
+                    position,
+                    state.scale_factor,
+                );
                 let modifiers = modifiers_from_xinput_info(event.mods);
                 state.modifiers = modifiers;
                 drop(state);
 
-                let window = self.get_window(event.event)?;
+                let window = self
+                    .get_window(event.event)
+                    .or_else(|| crate::fast::composition::x11::pointer_window(event.event))?;
                 window.handle_input(PlatformInput::MouseExited(gpui::MouseExitEvent {
                     pressed_button,
                     position,
@@ -1654,9 +1799,11 @@ impl X11Client {
         let mut state = self.0.borrow_mut();
         let layout_idx = state.xkb.serialize_layout(STATE_LAYOUT_EFFECTIVE);
         let keymap = state.xkb.get_keymap();
-        let layout_name = keymap.layout_get_name(layout_idx);
-        if layout_name != state.keyboard_layout.name() {
-            state.keyboard_layout = LinuxKeyboardLayout::new(layout_name.to_string().into());
+        let refreshed = LinuxKeyboardLayout::from_keymap(&keymap, layout_idx);
+        if refreshed.name() != state.keyboard_layout.name()
+            || refreshed.shifted_symbols() != state.keyboard_layout.shifted_symbols()
+        {
+            state.keyboard_layout = refreshed;
             let callback = state
                 .common
                 .borrow_mut()
@@ -1734,14 +1881,21 @@ impl X11Client {
         params: WindowParams,
     ) -> anyhow::Result<Box<dyn PlatformWindow>> {
         let mut state = self.0.borrow_mut();
-        let parent_window = state
-            .keyboard_focused_window
-            .and_then(|focused_window| state.windows.get(&focused_window))
+        let parent_window = crate::linux::toplevel_role::opening_parent(
+            crate::linux::toplevel_role::ToplevelRole::of(&params.kind),
+            state.keyboard_focused_window,
+            state.last_active_window,
+            |window| state.floating_windows.contains(window),
+        )
+        .and_then(|parent| state.windows.get(&parent))
             .map(|w| w.window.clone());
         let x_window = state
             .xcb_connection
             .generate_id()
             .context("X11: Failed to generate window ID")?;
+        if crate::linux::toplevel_role::ToplevelRole::of(&params.kind).parented {
+            state.floating_windows.insert(x_window);
+        }
 
         let xcb_connection = state.xcb_connection.clone();
         let client_side_decorations_supported = state.client_side_decorations_supported;
@@ -2432,7 +2586,7 @@ fn check_compositor_present(xcb_connection: &XCBConnection, root: xproto::Window
         method3
     );
 
-    method1 || method2 || method3
+    crate::fast::x11_compositor::compositor_present(xcb_connection, root)
 }
 
 fn check_gtk_frame_extents_supported(
@@ -2663,6 +2817,21 @@ fn get_axis_scroll_delta_and_update_state(
     }
 }
 
+fn window_origin_at(event: &xinput::ButtonPressEvent) -> Point<i32> {
+    window_origin_from(event.root_x, event.root_y, event.event_x, event.event_y)
+}
+
+fn window_origin_at_enter(event: &xinput::EnterEvent) -> Point<i32> {
+    window_origin_from(event.root_x, event.root_y, event.event_x, event.event_y)
+}
+
+fn window_origin_from(root_x: i32, root_y: i32, event_x: i32, event_y: i32) -> Point<i32> {
+    Point::new(
+        (root_x >> 16) - (event_x >> 16),
+        (root_y >> 16) - (event_y >> 16),
+    )
+}
+
 fn make_scroll_wheel_event(
     position: Point<Pixels>,
     scroll_delta: Point<f32>,
@@ -2774,6 +2943,10 @@ fn get_scale_factor(
     {
         let scale = dpi / 96.0; // base dpi
         log::info!("Using scale factor from Xft.dpi: {}", scale);
+        return scale;
+    }
+
+    if let Some(scale) = crate::fast::x11_scale::gdk_scale() {
         return scale;
     }
 
@@ -2990,9 +3163,71 @@ fn xkb_state_for_key_event(xkb: &xkbc::State, event_state: xproto::KeyButMask) -
     key_event_state
 }
 
+struct XkbStateChange {
+    layout_changed: bool,
+    modifiers: Option<(Modifiers, Capslock)>,
+}
+
+fn apply_xkb_state(
+    xkb: &mut xkbc::State,
+    mask: [u32; 6],
+    group: u32,
+    last: (Modifiers, Capslock),
+    focused: bool,
+) -> XkbStateChange {
+    let old_layout = xkb.serialize_layout(STATE_LAYOUT_EFFECTIVE);
+    let [
+        base_mods,
+        latched_mods,
+        locked_mods,
+        base_group,
+        latched_group,
+        locked_group,
+    ] = mask;
+    xkb.update_mask(
+        base_mods,
+        latched_mods,
+        locked_mods,
+        base_group,
+        latched_group,
+        locked_group,
+    );
+    let modifiers = modifiers_from_xkb(xkb);
+    let capslock = capslock_from_xkb(xkb);
+    XkbStateChange {
+        layout_changed: group != old_layout,
+        modifiers: (focused && last != (modifiers, capslock)).then_some((modifiers, capslock)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unfocused_state_change_still_switches_the_layout() {
+        let keymap = test_keymap("us,de");
+        let mut xkb = xkbc::State::new(&keymap);
+        let shift = 1 << keymap.mod_get_index(xkbc::MOD_NAME_SHIFT);
+        let unchanged = (Modifiers::default(), Capslock::default());
+        let change = apply_xkb_state(&mut xkb, [shift, 0, 0, 0, 0, 1], 1, unchanged, false);
+        assert!(
+            change.layout_changed,
+            "the group moved to German while Shift went down and no window had focus"
+        );
+        assert!(change.modifiers.is_none(), "no window takes the modifiers");
+        assert_eq!(xkb.serialize_layout(STATE_LAYOUT_EFFECTIVE), 1);
+        let released = apply_xkb_state(&mut xkb, [0, 0, 0, 0, 0, 1], 1, unchanged, false);
+        assert!(!released.layout_changed, "the group was already German");
+        let focused = apply_xkb_state(&mut xkb, [shift, 0, 0, 0, 0, 0], 0, unchanged, true);
+        assert!(focused.layout_changed);
+        assert!(
+            focused
+                .modifiers
+                .is_some_and(|(modifiers, _)| modifiers.shift),
+            "a focused window gets Shift"
+        );
+    }
 
     #[test]
     fn scroll_carries_the_server_event_time() {

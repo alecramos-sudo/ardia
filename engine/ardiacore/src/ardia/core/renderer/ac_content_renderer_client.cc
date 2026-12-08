@@ -1,4 +1,5 @@
 #include "ardia/core/renderer/ac_content_renderer_client.h"
+#include "ardia/core/renderer/ac_renderer_scripts.h"
 
 #include <algorithm>
 #include <map>
@@ -26,6 +27,7 @@
 #include "mojo/public/cpp/bindings/associated_receiver_set.h"
 #include "mojo/public/cpp/bindings/associated_remote.h"
 #include "ardia/core/ac_page_limits.h"
+#include "ardia/core/ac_page_script_report.h"
 #include "ardia/core/ac_prerender_posts.h"
 #include "ardia/core/mojom/ardiacore.mojom.h"
 #include "third_party/blink/public/common/associated_interfaces/associated_interface_provider.h"
@@ -56,7 +58,6 @@
 namespace blink {
 BLINK_EXPORT bool ArdiaBeginMainWorldEvaluation(WebLocalFrame& frame);
 BLINK_EXPORT bool ArdiaAllowsPageWindowDrag(const WebNode& hit,
-                                            v8::Isolate* isolate,
                                             int app_script_id,
                                             double x,
                                             double y);
@@ -69,46 +70,6 @@ namespace {
 std::string& PageScript() {
   static base::NoDestructor<std::string> script;
   return *script;
-}
-
-constexpr char kPictureInPictureCandidates[] =
-    "const videos = [...document.querySelectorAll('video')].filter((v) => "
-    "v.readyState > 0 && v.clientWidth * v.clientHeight > 0);";
-
-constexpr char kHasPictureInPictureCandidateScript[] =
-    "return videos.length > 0;";
-
-constexpr char kPictureInPictureForUserScript[] =
-    "videos.sort((a, b) => (b.paused ? 0 : 1) - (a.paused ? 0 : 1) || "
-    "b.clientWidth * b.clientHeight - a.clientWidth * a.clientHeight);"
-    "if (!videos.length) return false;"
-    "if (document.pictureInPictureElement === videos[0]) return true;"
-    "return videos[0].requestPictureInPicture().then(() => true, () => false);";
-
-std::string PictureInPictureScript(const char* body) {
-  return std::string("(() => {") + kPictureInPictureCandidates + body + "})()";
-}
-
-bool FitsUtf8(v8::Isolate* isolate, v8::Local<v8::String> text, size_t limit) {
-  return static_cast<size_t>(text->Length()) <= limit &&
-         text->Utf8Length(isolate) <= limit;
-}
-
-blink::WebScriptSource Source(const std::string& code, const char* url) {
-  return blink::WebScriptSource(blink::WebString::FromUtf8(code),
-                                blink::WebURL(GURL(url)));
-}
-
-v8::MaybeLocal<v8::Function> CompileEvaluation(v8::Isolate* isolate,
-                                               v8::Local<v8::Context> context,
-                                               const std::string& code) {
-  v8::TryCatch compile_errors(isolate);
-  v8::ScriptCompiler::Source source(
-      gin::StringToV8(isolate, "'use strict';\n" + code),
-      v8::ScriptOrigin(gin::StringToV8(isolate, "ardia://evaluate")));
-  v8::Local<v8::String> parameters[] = {gin::StringToV8(isolate, "post")};
-  return v8::ScriptCompiler::CompileFunction(context, &source,
-                                             std::size(parameters), parameters);
 }
 
 class ACPageObserver : public content::RenderFrameObserver,
@@ -128,6 +89,15 @@ class ACPageObserver : public content::RenderFrameObserver,
   }
 
   void OnDestruct() override { delete this; }
+
+  void DidCommitProvisionalLoad(ui::PageTransition transition) override {
+    blink::WebLocalFrame* frame = render_frame()->GetWebFrame();
+    if (!frame || !frame->IsOutermostMainFrame()) {
+      return;
+    }
+    page_script_.Committed(frame->GetDocument().Token());
+    MaybeReportPageScript();
+  }
 
   void DidCreateScriptContext(v8::Local<v8::Context> context,
                               int32_t world_id) override {
@@ -206,12 +176,25 @@ class ACPageObserver : public content::RenderFrameObserver,
     page_script_id_ = script_id;
     receive_.Reset(isolate, receive.As<v8::Function>());
     receive_context_.Reset(isolate, context);
+    if (installed_for_web_ && frame->IsOutermostMainFrame()) {
+      page_script_.Installed(frame->GetDocument().Token(), script_id);
+      MaybeReportPageScript();
+    }
   }
 
   void WillReleaseScriptContext(v8::Local<v8::Context> context,
                                 int32_t world_id) override {
     if (world_id != content::ISOLATED_WORLD_ID_GLOBAL) {
       return;
+    }
+    if (std::optional<blink::DocumentToken> reported =
+            page_script_.Released();
+        reported && host_.is_bound()) {
+      blink::WebLocalFrame* frame = render_frame()->GetWebFrame();
+      if (frame && frame->IsOutermostMainFrame() &&
+          !frame->GetDocument().IsPrerendering()) {
+        host_->NotePageScript(*reported, 0);
+      }
     }
     receive_.Reset();
     receive_context_.Reset();
@@ -265,7 +248,7 @@ class ACPageObserver : public content::RenderFrameObserver,
     std::move(reply).Run(
         valid && alive &&
         blink::ArdiaAllowsPageWindowDrag(
-            blink::WebNode::FromV8Value(isolate, target), isolate, page_script_id_,
+            blink::WebNode::FromV8Value(isolate, target), page_script_id_,
             x.As<v8::Number>()->Value(), y.As<v8::Number>()->Value()));
   }
 
@@ -486,6 +469,28 @@ class ACPageObserver : public content::RenderFrameObserver,
     }
   }
 
+  void MaybeReportPageScript() {
+    blink::WebLocalFrame* frame = render_frame()->GetWebFrame();
+    if (!frame || !frame->IsOutermostMainFrame()) {
+      return;
+    }
+    blink::WebDocument document = frame->GetDocument();
+    if (!page_script_.Ready(document.Token())) {
+      return;
+    }
+    if (document.IsPrerendering()) {
+      document.AddPostPrerenderingActivationStep(
+          base::BindOnce(&ACPageObserver::MaybeReportPageScript,
+                         weak_factory_.GetWeakPtr()));
+      return;
+    }
+    if (!host_.is_bound()) {
+      render_frame()->GetRemoteAssociatedInterfaces()->GetInterface(&host_);
+    }
+    auto [reported, script_id] = page_script_.Take();
+    host_->NotePageScript(reported, script_id);
+  }
+
   void Answer(int id, std::optional<std::string> json) {
     auto it = evaluations_.find(id);
     if (it == evaluations_.end()) {
@@ -513,6 +518,7 @@ class ACPageObserver : public content::RenderFrameObserver,
   std::map<int, EvaluateCallback> evaluations_;
   int last_evaluation_ = 0;
   std::string page_color_;
+  PageScriptReport<blink::DocumentToken> page_script_;
   bool installed_for_web_ = false;
   bool installing_ = false;
   raw_ptr<content::RenderFrame> registered_frame_;

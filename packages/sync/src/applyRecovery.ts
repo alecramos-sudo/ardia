@@ -1,7 +1,7 @@
 import { canonical } from "./canon.ts";
 import { ABSENT, launchOf, queueRecovered } from "./applyBatches.ts";
 import { dropBase, putBase, visible } from "./scopeKeys.ts";
-import type { ApplyBatch, Extraction, ScopeOptions, ScopeState } from "./scopeState.ts";
+import { own, type ApplyBatch, type Extraction, type ScopeOptions, type ScopeState } from "./scopeState.ts";
 
 type Step = { at: number; from: string; to: string; partial: boolean };
 export type ExtractWith = (baseJson: (key: string) => string | undefined) => Promise<Extraction | null>;
@@ -19,14 +19,20 @@ function setBase(state: ScopeState, key: string, json: string) {
 
 function chainsOf(batches: ApplyBatch[], skip: (key: string) => boolean) {
   const chains = new Map<string, Step[]>();
-  batches.forEach((batch, at) => {
+  let at = -1;
+  let lastId: number | undefined;
+  for (const batch of batches) {
+    if (batch.id !== lastId) {
+      at++;
+      lastId = batch.id;
+    }
     for (const [key, [from, to]] of Object.entries(batch.k)) {
       if (skip(key)) continue;
       let chain = chains.get(key);
       if (!chain) chains.set(key, (chain = []));
       chain.push({ at, from: from ?? ABSENT, to: to ?? ABSENT, partial: !batch.ok });
     }
-  });
+  }
   return chains;
 }
 
@@ -45,10 +51,10 @@ async function tryHypothesis(state: ScopeState, chains: Map<string, Step[]>, hyp
   const overrides = new Map<string, string>();
   for (const [key, chain] of chains) overrides.set(key, valueAt(chain, hypothesis));
   const baseJson = (key: string) => {
-    const json = overrides.has(key) ? overrides.get(key)! : state.base[key];
+    const json = overrides.has(key) ? overrides.get(key)! : own(state.base, key);
     return json === ABSENT ? undefined : json;
   };
-  const same = [...overrides].every(([key, json]) => (state.base[key] ?? ABSENT) === json);
+  const same = [...overrides].every(([key, json]) => (own(state.base, key) ?? ABSENT) === json);
   const extraction = same || !extractWith ? first : await extractWith(baseJson);
   if (!extraction) return { hypothesis, extraction: first, matches: -1, baseJson };
   let matches = 0;
@@ -83,8 +89,9 @@ export async function recoverBatches(state: ScopeState, prefix: string, first: E
     if (batches.some((b) => !b.r)) keepUnresolved(state, batches, new Set());
     return first;
   }
+  const steps = new Set(batches.map((b) => b.id)).size;
   let best: Trial | null = null;
-  for (let hypothesis = 0; hypothesis <= batches.length; hypothesis++) {
+  for (let hypothesis = 0; hypothesis <= steps; hypothesis++) {
     const trial = await tryHypothesis(state, chains, hypothesis, first, extractWith);
     if (trial.matches < 0) return null;
     if (!best || trial.matches > best.matches) best = trial;

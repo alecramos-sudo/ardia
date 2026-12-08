@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use ardia_state::{BrowserState, GroupId, TabId};
 
@@ -27,6 +27,7 @@ pub const CHIP_PAD_LEFT: f32 = 9.5;
 pub const CHIP_PAD_RIGHT: f32 = 6.0;
 pub const FAVICON: f32 = 16.0;
 pub const AUDIO_BADGE: f32 = 12.0;
+pub const AUDIO_BADGE_OVERHANG: f32 = AUDIO_BADGE / 2.0;
 pub const CHIP_LABEL_GAP: f32 = 5.0;
 pub const CHIP_HAIRLINE: f32 = 0.5;
 pub const GROUP_CHIP_PAD_LEFT: f32 = 8.5;
@@ -494,18 +495,20 @@ pub struct StripLayout {
     pub titled_shown: usize,
 }
 
-fn shown_tabs(m: &Member, active: &TabId) -> Vec<TabId> {
+pub(crate) fn split_shown_tabs(tabs: &[TabId], active: &TabId) -> Vec<TabId> {
+    if tabs.len() <= 2 || !tabs.contains(active) || tabs.iter().take(2).any(|t| t == active) {
+        tabs.iter().take(2).cloned().collect()
+    } else {
+        std::iter::once(active.clone())
+            .chain(tabs.iter().filter(|t| *t != active).cloned())
+            .take(2)
+            .collect()
+    }
+}
+
+pub(crate) fn shown_tabs(m: &Member, active: &TabId) -> Vec<TabId> {
     match m {
-        Member::Split { tabs, .. } => {
-            if tabs.contains(active) {
-                std::iter::once(active.clone())
-                    .chain(tabs.iter().filter(|t| *t != active).cloned())
-                    .take(2)
-                    .collect()
-            } else {
-                tabs.iter().take(2).cloned().collect()
-            }
-        }
+        Member::Split { tabs, .. } => split_shown_tabs(tabs, active),
         Member::Folder { tabs, .. } => {
             if tabs.contains(active) {
                 vec![active.clone()]
@@ -858,27 +861,29 @@ pub fn drop_lane(state: &BrowserState, window: &str, target: &TabId) -> Option<D
     let groups = &state.groups;
     let inner = ardia_state::groups::innermost_group_of(groups, target.as_str())?;
     let root = ardia_state::groups::root(groups, inner.as_str())?;
-    let order: Vec<TabId> = state.window(window)?.tab_ids.clone();
-    let members: Vec<TabId> = groups
+    let order = &state.window(window)?.tab_ids;
+    let root_set: HashSet<&TabId> = groups
         .get(root.as_str())
-        .map(|g| {
-            order
-                .iter()
-                .filter(|t| g.tab_ids.contains(t))
-                .cloned()
-                .collect()
-        })
+        .map(|g| g.tab_ids.iter().collect())
         .unwrap_or_default();
+    let mut members: Vec<TabId> = Vec::with_capacity(root_set.len());
+    let mut last: Option<usize> = None;
+    for (i, t) in order.iter().enumerate() {
+        if root_set.contains(t) {
+            members.push(t.clone());
+            last = Some(i);
+        }
+    }
     let folder = groups
         .values()
         .find(|g| g.parent_id.as_ref() == Some(&root) && g.tab_ids.contains(target));
     let anchor = folder
-        .and_then(|f| order.iter().find(|t| f.tab_ids.contains(t)).cloned())
+        .and_then(|f| {
+            let folder_set: HashSet<&TabId> = f.tab_ids.iter().collect();
+            order.iter().find(|t| folder_set.contains(t)).cloned()
+        })
         .unwrap_or_else(|| target.clone());
     let at = members.iter().position(|t| t == target).unwrap_or(0);
-    let last = members
-        .last()
-        .and_then(|l| order.iter().position(|t| t == l));
     Some(DropLane {
         late: at * 2 >= members.len(),
         before_group: members.first().cloned(),
@@ -1128,5 +1133,69 @@ mod tests {
             },
             "or after it, from the group's right half"
         );
+    }
+
+    #[test]
+    fn drop_lane_matches_nested_folder_and_group_boundaries() {
+        use ardia_state::Action;
+        use ardia_state::actions::NewTab;
+        use ardia_state::ids::IdGen;
+        use ardia_state::store::BrowserStore;
+        use ardia_state::windows::WindowKind;
+
+        let store = BrowserStore::in_memory(BrowserState::default(), IdGen::with_launch("dl"));
+        store
+            .dispatch(Action::OpenWindow {
+                kind: WindowKind::Main,
+                profile: None,
+                url: Some("https://lead.test/".into()),
+                frame: None,
+            })
+            .expect("window");
+        let window = store
+            .read(|s| s.windows.keys().next().cloned())
+            .expect("window");
+        let mut tabs = Vec::new();
+        for i in 0..8 {
+            let tab = store
+                .dispatch(Action::NewTab {
+                    window: window.clone(),
+                    tab: NewTab {
+                        url: Some(format!("https://t{i}.test/")),
+                        background: true,
+                        ..NewTab::default()
+                    },
+                })
+                .expect("tab")
+                .tab
+                .expect("tab id");
+            tabs.push(tab);
+        }
+        store
+            .dispatch(Action::GroupTabs {
+                tabs: tabs[1..6].to_vec(),
+                name: "Outer".into(),
+                pinned: false,
+            })
+            .expect("outer group");
+        store
+            .dispatch(Action::GroupTabs {
+                tabs: tabs[2..4].to_vec(),
+                name: "Inner".into(),
+                pinned: false,
+            })
+            .expect("inner folder");
+        let state = store.snapshot();
+        assert_eq!(drop_lane(&state, window.as_str(), &tabs[0]), None);
+        let early = drop_lane(&state, window.as_str(), &tabs[3]).expect("folder member lane");
+        assert_eq!(early.members, tabs[1..6]);
+        assert_eq!(early.anchor, tabs[2]);
+        assert_eq!(early.before_group, Some(tabs[1].clone()));
+        assert_eq!(early.after_group, Some(tabs[6].clone()));
+        assert!(!early.late);
+        let late = drop_lane(&state, window.as_str(), &tabs[5]).expect("late member lane");
+        assert_eq!(late.anchor, tabs[5]);
+        assert!(late.late);
+        assert_eq!(late.after_group, Some(tabs[6].clone()));
     }
 }

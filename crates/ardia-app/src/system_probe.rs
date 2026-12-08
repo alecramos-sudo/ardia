@@ -88,6 +88,26 @@ impl<T: Copy + PartialEq + Send + 'static> ProbeCache<T> {
         }
     }
 
+    pub fn prewarm_with(
+        &'static self,
+        probe: fn() -> T,
+        on_ready: impl FnOnce(T) + Send + 'static,
+    ) {
+        if let Some((value, _)) = *self.known.lock() {
+            on_ready(value);
+            return;
+        }
+        self.refresh_in_background(
+            probe,
+            move || {
+                if let Some((value, _)) = *self.known.lock() {
+                    on_ready(value);
+                }
+            },
+            true,
+        );
+    }
+
     pub fn forget(&self) {
         let mut known = self.known.lock();
         self.generation.fetch_add(1, Ordering::AcqRel);
@@ -165,7 +185,12 @@ const LOGIN_ITEM_FRESH_FOR: Duration = Duration::from_secs(2);
 
 static LOGIN_ITEM: ProbeCache<LoginItem> = ProbeCache::new(LOGIN_ITEM_FRESH_FOR);
 
+pub const SETTINGS_CAN_CHANGE_SYSTEM: bool = cfg!(target_os = "macos");
+
 pub fn cached_login_item(on_change: impl FnOnce() + Send + 'static) -> Option<LoginItem> {
+    if !SETTINGS_CAN_CHANGE_SYSTEM {
+        return None;
+    }
     LOGIN_ITEM.peek(login_item, on_change)
 }
 
@@ -178,11 +203,18 @@ const DEFAULT_BROWSER_FRESH_FOR: Duration = Duration::from_secs(2);
 static DEFAULT_BROWSER: ProbeCache<bool> = ProbeCache::new(DEFAULT_BROWSER_FRESH_FOR);
 
 pub fn cached_default_browser(on_change: impl FnOnce() + Send + 'static) -> Option<bool> {
+    if !SETTINGS_CAN_CHANGE_SYSTEM {
+        return None;
+    }
     DEFAULT_BROWSER.peek(is_default_browser, on_change)
 }
 
 pub fn prewarm_default_browser() {
     DEFAULT_BROWSER.prewarm(is_default_browser);
+}
+
+pub fn prewarm_default_browser_then(on_ready: impl FnOnce(bool) + Send + 'static) {
+    DEFAULT_BROWSER.prewarm_with(is_default_browser, on_ready);
 }
 
 pub fn reprobe_default_browser() -> bool {
@@ -352,6 +384,17 @@ pub fn set_open_at_login(_on: bool) -> bool {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn settings_is_offered_no_default_browser_or_login_item_it_cannot_change() {
+        DEFAULT_BROWSER.reprobe(is_default_browser);
+        LOGIN_ITEM.reprobe(login_item);
+        assert!(DEFAULT_BROWSER.known.lock().is_some());
+        assert!(LOGIN_ITEM.known.lock().is_some());
+        assert_eq!(cached_default_browser(|| {}), None);
+        assert_eq!(cached_login_item(|| {}), None);
+    }
 
     #[test]
     fn login_status_maps_like_the_old_module() {

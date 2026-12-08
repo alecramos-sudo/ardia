@@ -1,8 +1,9 @@
 export { appIcon } from "./appIcon";
 export { blocking } from "./blocking";
-export { browseForMe, BrowseForMeSettings, type BrowseForMeEvent, type BrowseForMeOutcome, type ChatGPTAccountState, type ChatGPTModelChoice } from "./browseForMe";
+export { browseForMe, BrowseForMeSettings, type BrowseForMeEvent, type BrowseForMeOutcome, type ChatGPTAccountState, type ChatGPTModelChoice, type TalkToMeDownload, type TalkToMeState } from "./browseForMe";
 export { defaultBrowser, type DefaultBrowserStatus } from "./defaultBrowser";
 export { downloads } from "./downloads";
+export { logins, loginsStateOf, type LoginsState } from "./logins";
 export { isRefusedSnapshot } from "./pageTypes";
 export type { DownloadedFile, DownloadedFileKind } from "./downloads";
 export {
@@ -35,7 +36,7 @@ export { forcedDuoCanvas, ScreenLayoutProbe, screenLayoutIsNative, type DuoCanva
 export * as settingsUI from "./settingsUI";
 export { sync } from "./sync";
 export { syncLab, type SyncRuntimeCheck } from "./syncLab";
-export { hardwareKeyboardShown, labFrameMark, labLog, labSlice, restorableState, system, systemLab, type KeyboardWarmUp, type SystemLink, type SystemLinkSource } from "./system";
+export { hardwareKeyboardShown, labFrameMark, subscribeHardwareKeyboard, labLog, labSlice, restorableState, system, systemLab, type KeyboardWarmUp, type SystemLink, type SystemLinkSource } from "./system";
 export { predictiveBack, TRAY_BACK_TRAVEL, trayBack, type PredictiveBackHandlers, type TrayBackHandlers } from "./back";
 export { scanLab, scanner, ScanView, type ScanError, type ScanPermission, type ScanViewProps } from "./scan";
 export { clipboard, type ClipboardOffer } from "./clipboard";
@@ -96,6 +97,7 @@ export type {
   PinnedTile,
   ReceivedTab,
   RemoteTab,
+  SendState,
   SyncAttention,
   SyncedDevice,
   SyncFolderPick,
@@ -161,3 +163,4 @@ export type {
 } from "./pageTypes";
 export { MATERIAL_ROLES, materialColors, type MaterialRole, type MaterialSchemeChange, type NativeMaterialScheme, type NativeMaterialSchemes } from "./material";
 export { MaterialSearchBar, materialSearchBarIsNative, type MaterialSearchAppearance, type MaterialSearchBarHandle, type MaterialSearchBarProps } from "./materialSearchBar";
+export { MaterialMenuView, materialMenuIsNative, type MaterialMenuAppearance, type MaterialMenuItem, type MaterialMenuProps } from "./materialMenu";

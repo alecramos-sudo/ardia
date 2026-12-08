@@ -2,7 +2,7 @@
 
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { appendFileSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -342,7 +342,7 @@ export function renderIssueBody(report) {
     "",
     renderReport(report),
     "",
-    "To catch up, bump the pins together (engine/patches/build/env.sh and both helium-pins.ini files) as docs/engine-build.md, “Tracking upstream”, describes, and publish a Windows engine built from them for scripts/windows/engine/prebuilt.json (docs/engine-build-windows.md).",
+    "To catch up, bump the pins together (engine/patches/build/env.sh and both helium-pins.ini files) as spec/engine/build.md, “Tracking upstream”, describes, and publish a Windows engine built from them for scripts/windows/engine/prebuilt.json (spec/engine/build-windows.md).",
   ].join("\n");
 }
 
@@ -589,7 +589,7 @@ async function main(argv) {
   const problems = checkPinConsistency(pins, { windowsIniAtSource: windowsIniAt(pins.windowsPrebuilt.source) });
   if (problems.length) {
     for (const problem of problems) console.error(`upstream-pins: ${problem}`);
-    console.error("upstream-pins: the pin files disagree; fix them first (docs/engine-build.md, “Tracking upstream”)");
+    console.error("upstream-pins: the pin files disagree; fix them first (spec/engine/build.md, “Tracking upstream”)");
     return 1;
   }
   if (args.has("--check")) {
@@ -635,6 +635,6 @@ async function main(argv) {
   }
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+if (process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {
   process.exitCode = await main(process.argv.slice(2));
 }

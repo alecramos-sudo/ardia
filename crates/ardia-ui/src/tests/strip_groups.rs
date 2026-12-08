@@ -710,6 +710,18 @@ fn dropping_on_the_group_chip_leaves_the_group_before_it(cx: &mut TestAppContext
         "it lands before the group: {:?}",
         order(&d.browser)
     );
+    mouse_drag(
+        &d.browser,
+        cx,
+        key("strip-tab", d.g[0].as_str()),
+        key("strip-group", d.outer.as_str()),
+    );
+    assert_eq!(innermost(&d.browser, &d.g[0]), None);
+    assert!(
+        before(&d.browser, &d.g[0], &d.g[1]),
+        "the group's first tab lands before the rest of it: {:?}",
+        order(&d.browser)
+    );
 }
 
 #[gpui::test]
@@ -811,6 +823,21 @@ fn with_few_tabs_a_fold_moves_every_chip_one_way_as_widths_glide(cx: &mut TestAp
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+struct StripWithoutWindowButtons;
+
+impl StripWithoutWindowButtons {
+    fn on() -> StripWithoutWindowButtons {
+        crate::window::caption_buttons::draw_as(Some(ardia_state::shortcuts::Platform::Mac));
+        StripWithoutWindowButtons
+    }
+}
+
+impl Drop for StripWithoutWindowButtons {
+    fn drop(&mut self) {
+        crate::window::caption_buttons::draw_as(None);
+    }
+}
+
 fn crowded_with(cx: &mut TestAppContext, active: usize) -> World {
     let w = crowded(cx);
     w.browser.act(
@@ -827,6 +854,7 @@ fn crowded_with(cx: &mut TestAppContext, active: usize) -> World {
 fn every_titled_chip_moves_one_way_through_a_fold_wherever_the_active_tab_is(
     cx: &mut TestAppContext,
 ) {
+    let _geometry = StripWithoutWindowButtons::on();
     let mut wrong = Vec::new();
     for active in [7, 1] {
         let w = crowded_with(cx, active);

@@ -95,8 +95,8 @@ it: the Linux engine copies those three, so adding to them moves the Linux engin
 Linux or Windows updater to it folds it into `ardia_core` (one `use` in `ardia-ffi` and the GN targets). Until then,
 don't link both cargo static libraries into one binary: each carries Rust's standard library.
 
-It verifies the signed Linux self-update manifest (`ardia-linux-update 1`, see `docs/linux-port.md` › Signed
-manifest), the signed Windows JSON update manifest (`windows-update.json` + `.sig`, see `docs/windows.md` › Updates),
+It verifies the signed Linux self-update manifest (`ardia-linux-update 1`, see `scripts/linux/linux-port.md` › Signed
+manifest), the signed Windows JSON update manifest (`windows-update.json` + `.sig`, see `scripts/windows/windows.md` › Updates),
 and compares versions and channels:
 
 - `ardia_update_verify_linux` checks, in this order: the kind (`ARDIA_UPDATE_KIND_*`) and the 32-byte public key
@@ -136,7 +136,8 @@ built static for `x86_64-unknown-linux-musl` by `scripts/linux/update-verify.sh`
 (`ardia-update-verify.exe`, built static with `+crt-static`): `version <V>`, `manifest` and `package` over
 `verify_linux_update`, and `windows-manifest` and `windows-package` over `verify_windows_update`, with no rule of its
 own besides reading the key's PEM, capping and refusing to follow its inputs (including Windows reparse points), and
-hashing the package. It links `ardia-update-core` as a Rust crate, not `libardia_update`, and nothing in `BUILD.gn`
+hashing the package. `--channel stable` makes both refuse a signed nightly manifest (`manifest`, from
+`UpdateError::Channel`); `nightly`, the default, takes both, as the C entry points do. It links `ardia-update-core` as a Rust crate, not `libardia_update`, and nothing in `BUILD.gn`
 builds it, so no engine key moves.
 
 `tests/update-vectors.json` holds the shared vectors (`ARDIA_WRITE_UPDATE_VECTORS=1 cargo test -p ardia-update-core
@@ -275,7 +276,8 @@ and a folder or link with nothing else around it still counts. Rust:
   reference to 0, a surrogate or past U+10FFFF stays as text: Swift and Windows decode 0 to NUL and Windows makes lone
   surrogates, Swift reads `&#+65;`, and Linux takes at most 8 digits.
 - trims Unicode whitespace from titles after decoding, like Swift (Windows also trims U+FEFF; Linux trims ASCII
-  only), and a blank title takes the URL. URLs are trimmed the same way; Linux trims them of ASCII whitespace, and Swift
+  only), and a blank link title stays empty so a favicon-only bookmark survives an export and import (Swift and Linux
+  give a blank link title the URL). URLs are trimmed the same way; Linux trims them of ASCII whitespace, and Swift
   and Windows keep their whitespace, literal or decoded. A link needs a non-empty `HREF`; `place:` queries in any case
   are skipped like Linux's lowercase check. Every other scheme, bookmarklets included, is kept; scheme policy stays
   with `import:bookmarks`.

@@ -28,3 +28,11 @@ jobs:
         run: node apps/browser/src/conventions.test.mjs
       - name: GPUI route parity, layout, timer and smoke invariants
         run: node --test scripts/gpui-invariants.test.mjs scripts/gpui-ux-invariants.test.mjs
+      - name: Desktop network byte accounting
+        run: node --test scripts/benchmarks/desktop/byte-ledger.test.mjs
+      - name: Scripts run their main through symlinked paths
+        run: node --test scripts/lib/entry-guards.test.mjs
+      - name: OpenCode Side Chat stops a send that hasn't spawned yet
+        run: node --test extras/plugins/opencode-sidechat/test/session.test.ts
+      - name: Zen Tiling Shell tiles, focuses and closes panes
+        run: node --test extras/plugins/zen-tiling-shell/test/tiling.test.ts

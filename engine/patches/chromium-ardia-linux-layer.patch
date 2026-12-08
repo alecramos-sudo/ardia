@@ -27,7 +27,17 @@
  #include "chrome/browser/active_use_util.h"
  #include "chrome/browser/after_startup_task_utils.h"
  #include "chrome/browser/browser_features.h"
-@@ -1727,6 +1731,9 @@
+@@ -1704,6 +1708,9 @@
+ 
+ void ChromeBrowserMainParts::PreBrowserStart() {
+   TRACE_EVENT0("startup", "ChromeBrowserMainParts::PreBrowserStart");
++#if BUILDFLAG(IS_LINUX)
++  ardia::PrepareLinuxHost();
++#endif
+   for (auto& chrome_extra_part : chrome_extra_parts_) {
+     chrome_extra_part->PreBrowserStart();
+   }
+@@ -1731,6 +1738,9 @@
  
  void ChromeBrowserMainParts::PostBrowserStart() {
    TRACE_EVENT0("startup", "ChromeBrowserMainParts::PostBrowserStart");
@@ -37,6 +47,83 @@
    for (auto& chrome_extra_part : chrome_extra_parts_) {
      chrome_extra_part->PostBrowserStart();
    }
+@@ -2236,6 +2246,9 @@
+ 
+   web_usb_detector_.reset();
+ 
++#if BUILDFLAG(IS_LINUX)
++  ardia::StopLinuxHost();
++#endif
+   for (auto& chrome_extra_part : chrome_extra_parts_) {
+     chrome_extra_part->PostMainMessageLoopRun();
+   }
+--- a/chrome/browser/lifetime/application_lifetime_desktop.cc
++++ b/chrome/browser/lifetime/application_lifetime_desktop.cc
+@@ -76,6 +76,11 @@
+ #include "chrome/browser/sessions/session_data_service_factory.h"
+ #endif  // BUILDFLAG(ENABLE_SESSION_SERVICE)
+ 
++#if BUILDFLAG(IS_LINUX)
++void (*g_ardia_linux_before_shutdown)() = nullptr;
++bool (*g_ardia_linux_defer_quit)() = nullptr;
++#endif
++
+ namespace chrome {
+ 
+ namespace {
+@@ -361,6 +366,11 @@
+   // them down here to ensure they have a chance to persist their data.
+   ProfileManager::ShutdownSessionServices();
+ #endif  // BUILDFLAG(ENABLE_SESSION_SERVICE)
++#if BUILDFLAG(IS_LINUX)
++  if (g_ardia_linux_before_shutdown) {
++    g_ardia_linux_before_shutdown();
++  }
++#endif
+   browser_shutdown::NotifyAppTerminating();
+ #if BUILDFLAG(IS_CHROMEOS)
+   StopSession();
+@@ -376,6 +386,12 @@
+ }
+ 
+ void CloseAllBrowsers() {
++#if BUILDFLAG(IS_LINUX)
++  if (!browser_shutdown::ShouldIgnoreUnloadHandlers() &&
++      g_ardia_linux_defer_quit && g_ardia_linux_defer_quit()) {
++    return;
++  }
++#endif
+   // If there are no browsers and closing the last browser would quit the
+   // application, send the APP_TERMINATING action here. Otherwise, it will be
+   // sent by RemoveBrowser() when the last browser has closed.
+--- a/chrome/browser/lifetime/browser_close_manager.cc
++++ b/chrome/browser/lifetime/browser_close_manager.cc
+@@ -40,8 +40,12 @@
+ #if BUILDFLAG(ENABLE_CHROME_NOTIFICATIONS)
+ #include "chrome/browser/notifications/notification_ui_manager.h"
+ #endif
+ 
++#if BUILDFLAG(IS_LINUX)
++extern void (*g_ardia_linux_before_shutdown)();
++#endif
++
+ namespace {
+ 
+ // Navigates a browser window for |profile|, creating one if necessary, to the
+ // downloads page if there are downloads in progress for |profile|.
+@@ -405,7 +409,12 @@
+     if (waiting || linux_cancelled_) {
+       return;
+     }
+   }
++#if BUILDFLAG(IS_LINUX)
++  if (g_ardia_linux_before_shutdown) {
++    g_ardia_linux_before_shutdown();
++  }
++#endif
+ #if BUILDFLAG(ENABLE_SESSION_SERVICE)
+   // Before we close the browsers shutdown all session services. That way an
+   // exit can restore all browsers open before exiting.
 --- a/chrome/app/chrome_main_delegate.cc
 +++ b/chrome/app/chrome_main_delegate.cc
 @@ -41,6 +41,10 @@
@@ -50,7 +137,7 @@
  #include "chrome/common/buildflags.h"
  #include "chrome/common/channel_info.h"
  #include "chrome/common/chrome_constants.h"
-@@ -1192,8 +1196,19 @@
+@@ -1194,8 +1198,19 @@
            std::move(tracing_factory), unwinder_type);
  }
  

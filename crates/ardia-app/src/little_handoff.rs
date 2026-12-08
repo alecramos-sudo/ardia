@@ -118,7 +118,7 @@ impl<A> Returns<A> {
         }
     }
 
-    pub fn app_link_launched(&mut self, window: &WindowId) {
+    pub fn disarm(&mut self, window: &WindowId) {
         self.apps.remove(window);
         self.asked.remove(window);
     }
@@ -221,6 +221,12 @@ pub fn closed(window: &WindowId) {
     mac::closed(window);
 }
 
+pub fn promoted(window: &WindowId) {
+    forget_opening(window);
+    #[cfg(target_os = "macos")]
+    mac::disarm(window);
+}
+
 pub fn engine_close_asked(
     coordinator: &crate::coordinator::AppCoordinator,
     engine_window: ardia_engine::EngineWindowId,
@@ -291,15 +297,14 @@ mod mac {
 
     use super::*;
     use crate::coordinator::AppCoordinator;
+    use crate::counted::main_queue::later_under;
+    use crate::counted::token;
+    use crate::main_thread::mac::{app, app_active, on_main_thread};
 
     const REGULAR_POLICY: isize = 0;
     const USER_CANCELLED: isize = 3072;
 
     static BACKGROUND: AtomicBool = AtomicBool::new(false);
-
-    fn on_main(work: impl FnOnce() + Send + 'static) {
-        crate::counted::main_queue::later_under(crate::counted::token(), Duration::ZERO, work);
-    }
 
     #[derive(Default)]
     struct Handoff {
@@ -320,19 +325,6 @@ mod mac {
             .try_with(|handoff| handoff.try_borrow_mut().ok().map(|mut h| body(&mut h)))
             .ok()
             .flatten()
-    }
-
-    fn on_main_thread() -> bool {
-        objc2::MainThreadMarker::new().is_some()
-    }
-
-    fn app() -> *mut AnyObject {
-        unsafe { msg_send![class!(NSApplication), sharedApplication] }
-    }
-
-    fn app_active() -> bool {
-        let app = app();
-        !app.is_null() && unsafe { msg_send![app, isActive] }
     }
 
     fn current_app() -> Option<Retained<AnyObject>> {
@@ -544,6 +536,15 @@ mod mac {
         }
     }
 
+    pub fn disarm(window: &WindowId) {
+        if on_main_thread() {
+            with(|h| {
+                h.returns.disarm(window);
+                h.close_consent.remove(window);
+            });
+        }
+    }
+
     pub fn closed(window: &WindowId) {
         if !on_main_thread() {
             return;
@@ -623,11 +624,8 @@ mod mac {
         let Some(little) = little else {
             return;
         };
-        let coordinator = with(|h| {
-            h.returns.app_link_launched(&little);
-            h.coordinator.as_ref().and_then(ArcWeak::upgrade)
-        })
-        .flatten();
+        disarm(&little);
+        let coordinator = with(|h| h.coordinator.as_ref().and_then(ArcWeak::upgrade)).flatten();
         if let Some(coordinator) = coordinator {
             coordinator.close_little_ardia_for_app_link(&little);
         }
@@ -692,7 +690,7 @@ mod mac {
                         .map(|(s, _)| s.to_owned())
                         .unwrap_or_default();
                     log::info!("app link {scheme}: (background mode, not opened)");
-                    on_main(move || {
+                    later_under(token(), Duration::ZERO, move || {
                         let done = done;
                         app_link_launched(little);
                         if let Some(done) = done.0 {
@@ -710,7 +708,7 @@ mod mac {
                     let _counting = carried.enter();
                     if error.is_null() {
                         let little = little.clone();
-                        on_main(move || app_link_launched(little));
+                        later_under(token(), Duration::ZERO, move || app_link_launched(little));
                     }
                     if let Some(done) = done.0.as_ref() {
                         done.call((app, error));
@@ -861,9 +859,26 @@ mod tests {
     fn an_app_link_from_the_window_ends_its_way_back() {
         let mut returns = Returns::default();
         returns.opened(&id("w1"), Some("mail"));
-        returns.app_link_launched(&id("w1"));
+        returns.disarm(&id("w1"));
         returns.close_asked(&id("w1"), true, t0());
         assert_eq!(returns.closed(&id("w1"), t0()), Closed::Kept);
+    }
+
+    #[test]
+    fn promotion_disarms_an_already_asked_return_without_affecting_other_windows() {
+        let mut returns = Returns::default();
+        let little = id("little");
+        let other = id("other");
+        returns.opened(&little, Some("mail"));
+        returns.opened(&other, Some("chat"));
+        returns.close_asked(&little, true, t0());
+        returns.close_asked(&other, true, t0());
+
+        returns.disarm(&little);
+
+        assert!(!returns.has_return(&little));
+        assert_eq!(returns.closed(&little, t0()), Closed::Kept);
+        assert_eq!(returns.closed(&other, t0()), Closed::ReturnTo("chat"));
     }
 
     #[test]

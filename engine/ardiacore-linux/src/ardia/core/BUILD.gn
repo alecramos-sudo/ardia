@@ -7,6 +7,7 @@ source_set("hooks") {
 
 source_set("launch_switches") {
   sources = [
+    "../linux/ac_linux_app_launch_policy.h",
     "../linux/ac_linux_cast_core.h",
     "../linux/ac_linux_launch_config.h",
     "ac_launch_switches.h",
@@ -14,6 +15,7 @@ source_set("launch_switches") {
   ]
 
   deps = [
+    "//ardia/linux:hand_off",
     "//base",
     "//chrome/common:non_code_constants",
     "//content/public/common",

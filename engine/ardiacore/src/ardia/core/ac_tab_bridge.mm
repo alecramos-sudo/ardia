@@ -49,6 +49,7 @@ TabBridge::TabBridge(content::WebContents* contents)
   PageChannel::GetOrCreate(contents);
   WatchAutoplay(contents);
   WatchTabDiagnostics(contents);
+  load_signals_.NoteLoadingUi(contents->ShouldShowLoadingUI());
 }
 
 TabBridge::~TabBridge() = default;

@@ -41,6 +41,9 @@ done <"$scratch/dwarf" >"$scratch/available"
 
 if [ "$mode" = app ]; then
   echo "$required" >"$scratch/images"
+  if [ -d "$imageroot/Contents/Helpers" ]; then
+    (cd "$imageroot" && find Contents/Helpers -type f -perm -u+x | LC_ALL=C sort) >>"$scratch/images"
+  fi
 else
   (cd "$imageroot" && find . -type f \( -perm -u+x -o -name '*.dylib' \) | sed 's|^\./||' | LC_ALL=C sort) >"$scratch/images"
 fi

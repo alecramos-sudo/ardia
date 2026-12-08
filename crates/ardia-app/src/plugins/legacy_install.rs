@@ -1,19 +1,17 @@
-#[cfg(unix)]
-use std::ffi::{CStr, CString};
-#[cfg(unix)]
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-#[cfg(unix)]
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use super::programs::LEASES;
+use super::os_fs::{FileLock, TryLock, process_live_since};
 
-pub const KNOWN_ROOTS: [&str; 1] = ["Library/Application Support/Ardia/CLI"];
+pub const KNOWN_ROOTS: [&str; 2] = [
+    "Library/Application Support/Ardia/CLI",
+    ".local/share/ardia/cli",
+];
 pub const LOCK: &str = ".lock";
 pub const CLI_HOME_KEY: &str = "cliHome";
 const MAX_COMPONENT: usize = 64;
+const SHARED_LOCK_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LegacySpec {
@@ -47,6 +45,7 @@ pub fn is_component(text: &str) -> bool {
         && text != "."
         && text != ".."
         && !text.contains('/')
+        && !text.contains('\\')
         && !text.contains('\0')
 }
 
@@ -113,7 +112,8 @@ pub fn resolve(
         let base = PathBuf::from(cli_home?);
         (base.is_absolute().then_some(base)?, String::new())
     } else {
-        (home?.to_path_buf(), spec.root.clone())
+        let xdg_data_home = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from);
+        legacy_root_for(std::env::consts::OS, home, xdg_data_home.as_deref())?
     };
     Some(LegacyInstall {
         owner: owner.to_owned(),
@@ -124,218 +124,103 @@ pub fn resolve(
     })
 }
 
-#[cfg(unix)]
-fn c_name(name: &str) -> Option<CString> {
-    CString::new(name).ok()
-}
-
-#[cfg(unix)]
-fn open_dir_at(parent: RawFd, name: &str, follow: bool) -> Option<OwnedFd> {
-    let name = c_name(name)?;
-    let mut flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
-    if !follow {
-        flags |= libc::O_NOFOLLOW;
+pub fn legacy_root_for(
+    os: &str,
+    home: Option<&Path>,
+    xdg_data_home: Option<&Path>,
+) -> Option<(PathBuf, String)> {
+    match os {
+        "macos" => Some((home?.to_path_buf(), KNOWN_ROOTS[0].to_owned())),
+        "windows" => None,
+        _ => match xdg_data_home.filter(|path| path.is_absolute()) {
+            Some(data_home) => Some((data_home.to_path_buf(), "ardia/cli".to_owned())),
+            None => Some((home?.to_path_buf(), KNOWN_ROOTS[1].to_owned())),
+        },
     }
-    let fd = unsafe { libc::openat(parent, name.as_ptr(), flags) };
-    (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-#[cfg(unix)]
-fn stat_fd(fd: RawFd) -> Option<libc::stat> {
-    let mut info: libc::stat = unsafe { std::mem::zeroed() };
-    (unsafe { libc::fstat(fd, &mut info) } == 0).then_some(info)
+enum LockState {
+    Acquired(FileLock),
+    Busy,
+    Failed,
 }
 
-#[cfg(unix)]
-fn stat_at(dir: RawFd, name: &str) -> Option<libc::stat> {
-    let name = c_name(name)?;
-    let mut info: libc::stat = unsafe { std::mem::zeroed() };
-    (unsafe { libc::fstatat(dir, name.as_ptr(), &mut info, libc::AT_SYMLINK_NOFOLLOW) } == 0)
-        .then_some(info)
-}
-
-#[cfg(unix)]
-fn is_type(info: &libc::stat, kind: libc::mode_t) -> bool {
-    info.st_mode & libc::S_IFMT == kind
-}
-
-#[cfg(unix)]
-fn owned_folder_at(parent: RawFd, name: &str) -> Option<OwnedFd> {
-    let fd = open_dir_at(parent, name, false)?;
-    let info = stat_fd(fd.as_raw_fd())?;
-    (is_type(&info, libc::S_IFDIR) && info.st_uid == unsafe { libc::geteuid() }).then_some(fd)
-}
-
-#[cfg(unix)]
-fn open_path(path: &Path) -> Option<OwnedFd> {
-    let path = CString::new(path.as_os_str().as_bytes()).ok()?;
-    let fd = unsafe {
-        libc::open(
-            path.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-        )
-    };
-    (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) })
-}
-
-#[cfg(unix)]
-pub fn open_root(entry: &LegacyInstall) -> Option<OwnedFd> {
-    if !entry.base.is_absolute() {
-        return None;
-    }
-    if entry.relative.is_empty() {
-        let parent = open_path(entry.base.parent()?)?;
-        let name = entry.base.file_name()?.to_str()?;
-        return owned_folder_at(parent.as_raw_fd(), name);
-    }
-    let mut fd = open_path(&entry.base)?;
-    for part in entry.relative.split('/') {
-        if !is_component(part) {
-            return None;
-        }
-        fd = owned_folder_at(fd.as_raw_fd(), part)?;
-    }
-    Some(fd)
-}
-
-#[cfg(unix)]
-fn link_target_at(dir: RawFd, name: &str) -> Option<String> {
-    let name = c_name(name)?;
-    let mut buffer = vec![0u8; libc::PATH_MAX as usize + 1];
-    let count = unsafe {
-        libc::readlinkat(
-            dir,
-            name.as_ptr(),
-            buffer.as_mut_ptr().cast(),
-            libc::PATH_MAX as usize,
-        )
-    };
-    if count <= 0 {
-        return None;
-    }
-    buffer.truncate(count as usize);
-    String::from_utf8(buffer).ok()
-}
-
-#[cfg(unix)]
-fn launcher_is_file_at(root: RawFd, version: &str, program: &str) -> bool {
-    let Some(folder) = owned_folder_at(root, version) else {
-        return false;
-    };
-    let Some(bin) = owned_folder_at(folder.as_raw_fd(), "bin") else {
-        return false;
-    };
-    stat_at(bin.as_raw_fd(), program).is_some_and(|info| is_type(&info, libc::S_IFREG))
-}
-
-#[cfg(unix)]
-pub fn installed(entry: &LegacyInstall) -> bool {
-    let Some(root) = open_root(entry) else {
-        return false;
-    };
-    link_target_at(root.as_raw_fd(), &entry.current).is_some_and(|target| {
-        is_legacy_version(&target) && launcher_is_file_at(root.as_raw_fd(), &target, &entry.program)
-    })
-}
-
-#[cfg(unix)]
 pub struct Held {
-    root: Option<OwnedFd>,
-    lock: Option<OwnedFd>,
+    root: Option<os::Root>,
+    lock: Option<FileLock>,
     pub outcome: Adoption,
 }
 
-#[cfg(not(unix))]
-pub struct Held {
-    pub outcome: Adoption,
-}
-
-#[cfg(not(unix))]
-impl Held {
-    pub fn held(&self) -> bool {
-        false
-    }
-}
-
-#[cfg(not(unix))]
-pub fn installed(entry: &LegacyInstall) -> bool {
-    let _ = entry;
-    false
-}
-
-#[cfg(not(unix))]
-pub fn lock(entry: &LegacyInstall, managed: &Path) -> Held {
-    let _ = (entry, managed);
-    Held {
-        outcome: Adoption::None,
-    }
-}
-
-#[cfg(not(unix))]
-pub fn adopt_locked(held: &Held, entry: &LegacyInstall, managed: &Path) -> Adoption {
-    let _ = (held, entry, managed);
-    Adoption::Failed
-}
-
-#[cfg(unix)]
 impl Held {
     pub fn held(&self) -> bool {
         self.lock.is_some() && matches!(self.outcome, Adoption::Adopted | Adoption::Already)
     }
 }
 
-#[cfg(unix)]
+pub fn installed(entry: &LegacyInstall) -> bool {
+    let Some(root) = os::open_root(entry) else {
+        return false;
+    };
+    os::read_pointer(&root, &entry.current).is_some_and(|target| {
+        is_legacy_version(&target) && os::has_owned_launcher(&root, &target, &entry.program)
+    })
+}
+
+fn same_pointer(target: &str, managed: &Path) -> bool {
+    Path::new(target) == managed
+}
+
+fn lock_exclusive(root: &os::Root) -> LockState {
+    let Some(mut file) = os::open_lock(root) else {
+        return LockState::Failed;
+    };
+    let waiting_until = std::time::Instant::now() + SHARED_LOCK_GRACE;
+    loop {
+        match FileLock::try_acquire(file) {
+            TryLock::Held(lock) => return LockState::Acquired(lock),
+            TryLock::Failed(_) => return LockState::Failed,
+            TryLock::Busy(again) => {
+                if std::time::Instant::now() >= waiting_until {
+                    return LockState::Busy;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                file = again;
+            }
+        }
+    }
+}
+
 pub fn lock(entry: &LegacyInstall, managed: &Path) -> Held {
-    let Some(root) = open_root(entry) else {
+    let Some(root) = os::open_root(entry) else {
         return Held {
             root: None,
             lock: None,
             outcome: Adoption::None,
         };
     };
-    let held = |lock: Option<OwnedFd>, outcome| Held {
-        root: None,
-        lock,
-        outcome,
+    let lock = match lock_exclusive(&root) {
+        LockState::Acquired(lock) => lock,
+        LockState::Busy => {
+            return Held {
+                root: None,
+                lock: None,
+                outcome: Adoption::Busy,
+            };
+        }
+        LockState::Failed => {
+            return Held {
+                root: None,
+                lock: None,
+                outcome: Adoption::Failed,
+            };
+        }
     };
-    let Some(name) = c_name(LOCK) else {
-        return held(None, Adoption::Failed);
-    };
-    let fd = unsafe {
-        libc::openat(
-            root.as_raw_fd(),
-            name.as_ptr(),
-            libc::O_RDWR | libc::O_CREAT | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-            0o644 as libc::c_uint,
-        )
-    };
-    if fd < 0 {
-        return held(None, Adoption::Failed);
-    }
-    let lock = unsafe { OwnedFd::from_raw_fd(fd) };
-    let owned = stat_fd(fd).is_some_and(|info| {
-        is_type(&info, libc::S_IFREG) && info.st_uid == unsafe { libc::geteuid() }
-    });
-    if !owned {
-        return held(Some(lock), Adoption::Failed);
-    }
-    if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        let busy = std::io::Error::last_os_error().raw_os_error() == Some(libc::EWOULDBLOCK);
-        return held(
-            Some(lock),
-            if busy {
-                Adoption::Busy
-            } else {
-                Adoption::Failed
-            },
-        );
-    }
-    let outcome = match link_target_at(root.as_raw_fd(), &entry.current) {
+    let outcome = match os::read_pointer(&root, &entry.current) {
         None => Adoption::None,
-        Some(target) if Path::new(&target) == managed => Adoption::Already,
+        Some(target) if same_pointer(&target, managed) => Adoption::Already,
         Some(target)
             if is_legacy_version(&target)
-                && launcher_is_file_at(root.as_raw_fd(), &target, &entry.program) =>
+                && os::has_owned_launcher(&root, &target, &entry.program) =>
         {
             Adoption::Adopted
         }
@@ -348,174 +233,328 @@ pub fn lock(entry: &LegacyInstall, managed: &Path) -> Held {
     }
 }
 
-#[cfg(unix)]
-fn swap_link_at(dir: RawFd, name: &str, target: &Path) -> bool {
-    if stat_at(dir, name).is_some_and(|info| !is_type(&info, libc::S_IFLNK)) {
-        return false;
-    }
-    let temporary = format!(".{name}.{}-{}", std::process::id(), rand_tag());
-    let (Some(temp), Some(final_name), Ok(target)) = (
-        c_name(&temporary),
-        c_name(name),
-        CString::new(target.as_os_str().as_bytes()),
-    ) else {
-        return false;
-    };
-    if unsafe { libc::symlinkat(target.as_ptr(), dir, temp.as_ptr()) } != 0 {
-        return false;
-    }
-    if unsafe { libc::renameat(dir, temp.as_ptr(), dir, final_name.as_ptr()) } != 0 {
-        unsafe { libc::unlinkat(dir, temp.as_ptr(), 0) };
-        return false;
-    }
-    true
-}
-
-#[cfg(unix)]
-fn rand_tag() -> String {
-    uuid::Uuid::new_v4().simple().to_string()[..8].to_owned()
-}
-
-#[cfg(unix)]
-fn entries_at(dir: RawFd) -> Vec<String> {
-    let copy = unsafe { libc::dup(dir) };
-    if copy < 0 {
-        return Vec::new();
-    }
-    let stream = unsafe { libc::fdopendir(copy) };
-    if stream.is_null() {
-        unsafe { libc::close(copy) };
-        return Vec::new();
-    }
-    unsafe { libc::rewinddir(stream) };
-    let mut names = Vec::new();
-    loop {
-        let entry = unsafe { libc::readdir(stream) };
-        if entry.is_null() {
-            break;
-        }
-        let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
-        if let Ok(name) = name.to_str()
-            && name != "."
-            && name != ".."
-        {
-            names.push(name.to_owned());
-        }
-    }
-    unsafe { libc::closedir(stream) };
-    names
-}
-
-#[cfg(unix)]
-fn process_started(pid: i32) -> Option<u64> {
-    #[cfg(target_os = "macos")]
-    {
-        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-        let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
-        let read = unsafe {
-            libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size)
-        };
-        (read == size).then_some(info.pbi_start_tvsec)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        (unsafe { libc::kill(pid, 0) } == 0).then_some(0)
-    }
-}
-
-#[cfg(unix)]
-fn leased_at(root: RawFd, version: &str) -> bool {
-    let Some(folder) = owned_folder_at(root, version) else {
-        return false;
-    };
-    let Some(leases) = owned_folder_at(folder.as_raw_fd(), LEASES) else {
-        return false;
-    };
-    let mut live = false;
-    for name in entries_at(leases.as_raw_fd()) {
-        let Some(pid) = name.parse::<i32>().ok().filter(|p| *p > 0) else {
-            continue;
-        };
-        let Some(info) = stat_at(leases.as_raw_fd(), &name).filter(|i| is_type(i, libc::S_IFREG))
-        else {
-            continue;
-        };
-        let written = u64::try_from(info.st_mtime).unwrap_or(0);
-        if process_started(pid).is_some_and(|started| started <= written) {
-            live = true;
-        } else if let Some(name) = c_name(&name) {
-            unsafe { libc::unlinkat(leases.as_raw_fd(), name.as_ptr(), 0) };
-        }
-    }
-    live
-}
-
-#[cfg(unix)]
-fn remove_tree_at(parent: RawFd, name: &str) {
-    if let Some(folder) = owned_folder_at(parent, name) {
-        for entry in entries_at(folder.as_raw_fd()) {
-            match stat_at(folder.as_raw_fd(), &entry) {
-                Some(info) if is_type(&info, libc::S_IFDIR) => {
-                    remove_tree_at(folder.as_raw_fd(), &entry)
-                }
-                Some(_) => {
-                    if let Some(entry) = c_name(&entry) {
-                        unsafe { libc::unlinkat(folder.as_raw_fd(), entry.as_ptr(), 0) };
-                    }
-                }
-                None => {}
-            }
-        }
-    }
-    if let Some(name) = c_name(name) {
-        unsafe { libc::unlinkat(parent, name.as_ptr(), libc::AT_REMOVEDIR) };
-    }
-}
-
-#[cfg(unix)]
 pub fn adopt_locked(held: &Held, entry: &LegacyInstall, managed: &Path) -> Adoption {
     let Some(root) = held.root.as_ref().filter(|_| held.held()) else {
         return Adoption::Failed;
     };
-    let root = root.as_raw_fd();
-    let Some(target) = link_target_at(root, &entry.current) else {
+    let Some(target) = os::read_pointer(root, &entry.current) else {
         return Adoption::Failed;
     };
     let mut outcome = Adoption::Already;
-    if Path::new(&target) != managed {
-        if !is_legacy_version(&target) || !launcher_is_file_at(root, &target, &entry.program) {
+    if !same_pointer(&target, managed) {
+        if !is_legacy_version(&target) || !os::has_owned_launcher(root, &target, &entry.program) {
             return Adoption::Failed;
         }
-        if !swap_link_at(root, &entry.current, managed)
-            || link_target_at(root, &entry.current)
+        if !os::swap_pointer(root, &entry.current, managed)
+            || !os::read_pointer(root, &entry.current)
                 .as_deref()
-                .map(Path::new)
-                != Some(managed)
+                .is_some_and(|after| same_pointer(after, managed))
         {
             return Adoption::Failed;
         }
         outcome = Adoption::Adopted;
     }
-    for name in entries_at(root)
+    for name in os::list_entries(root)
         .into_iter()
         .filter(|n| is_legacy_version(n))
     {
-        if owned_folder_at(root, &name).is_none()
-            || !launcher_is_file_at(root, &name, &entry.program)
-            || leased_at(root, &name)
-        {
+        if !os::has_owned_launcher(root, &name, &entry.program) || os::is_leased(root, &name) {
             continue;
         }
-        let trash = format!(".trash-{}-{}", std::process::id(), rand_tag());
-        let (Some(from), Some(to)) = (c_name(&name), c_name(&trash)) else {
-            continue;
-        };
-        if unsafe { libc::renameat(root, from.as_ptr(), root, to.as_ptr()) } != 0 {
-            continue;
-        }
-        remove_tree_at(root, &trash);
+        os::trash_version(root, &name);
     }
     outcome
+}
+
+#[cfg(unix)]
+mod os {
+    use std::ffi::{CStr, CString};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+
+    use super::{LOCK, LegacyInstall, is_component, process_live_since};
+    use crate::plugins::programs::LEASES;
+
+    pub(super) type Root = OwnedFd;
+
+    fn rand_tag() -> String {
+        uuid::Uuid::new_v4().simple().to_string()[..8].to_owned()
+    }
+
+    fn c_name(name: &str) -> Option<CString> {
+        CString::new(name).ok()
+    }
+
+    fn open_dir_at(parent: RawFd, name: &str, follow: bool) -> Option<OwnedFd> {
+        let name = c_name(name)?;
+        let mut flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
+        if !follow {
+            flags |= libc::O_NOFOLLOW;
+        }
+        let fd = unsafe { libc::openat(parent, name.as_ptr(), flags) };
+        (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    fn stat_fd(fd: RawFd) -> Option<libc::stat> {
+        let mut info: libc::stat = unsafe { std::mem::zeroed() };
+        (unsafe { libc::fstat(fd, &mut info) } == 0).then_some(info)
+    }
+
+    fn stat_at(dir: RawFd, name: &str) -> Option<libc::stat> {
+        let name = c_name(name)?;
+        let mut info: libc::stat = unsafe { std::mem::zeroed() };
+        (unsafe { libc::fstatat(dir, name.as_ptr(), &mut info, libc::AT_SYMLINK_NOFOLLOW) } == 0)
+            .then_some(info)
+    }
+
+    fn is_type(info: &libc::stat, kind: libc::mode_t) -> bool {
+        info.st_mode & libc::S_IFMT == kind
+    }
+
+    fn owned_folder_at(parent: RawFd, name: &str) -> Option<OwnedFd> {
+        let fd = open_dir_at(parent, name, false)?;
+        let info = stat_fd(fd.as_raw_fd())?;
+        (is_type(&info, libc::S_IFDIR) && info.st_uid == unsafe { libc::geteuid() }).then_some(fd)
+    }
+
+    fn open_path(path: &Path) -> Option<OwnedFd> {
+        let path = CString::new(path.as_os_str().as_bytes()).ok()?;
+        let fd = unsafe {
+            libc::open(
+                path.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    pub(super) fn open_root(entry: &LegacyInstall) -> Option<Root> {
+        if !entry.base.is_absolute() {
+            return None;
+        }
+        if entry.relative.is_empty() {
+            let parent = open_path(entry.base.parent()?)?;
+            let name = entry.base.file_name()?.to_str()?;
+            return owned_folder_at(parent.as_raw_fd(), name);
+        }
+        let mut fd = open_path(&entry.base)?;
+        for part in entry.relative.split('/') {
+            if !is_component(part) {
+                return None;
+            }
+            fd = owned_folder_at(fd.as_raw_fd(), part)?;
+        }
+        Some(fd)
+    }
+
+    pub(super) fn open_lock(root: &Root) -> Option<std::fs::File> {
+        let name = c_name(LOCK)?;
+        let fd = unsafe {
+            libc::openat(
+                root.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDWR | libc::O_CREAT | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+                0o644 as libc::c_uint,
+            )
+        };
+        if fd < 0 {
+            return None;
+        }
+        let lock = unsafe { OwnedFd::from_raw_fd(fd) };
+        stat_fd(fd)
+            .is_some_and(|info| {
+                is_type(&info, libc::S_IFREG) && info.st_uid == unsafe { libc::geteuid() }
+            })
+            .then(|| std::fs::File::from(lock))
+    }
+
+    pub(super) fn read_pointer(root: &Root, name: &str) -> Option<String> {
+        let name = c_name(name)?;
+        let mut buffer = vec![0u8; libc::PATH_MAX as usize + 1];
+        let count = unsafe {
+            libc::readlinkat(
+                root.as_raw_fd(),
+                name.as_ptr(),
+                buffer.as_mut_ptr().cast(),
+                libc::PATH_MAX as usize,
+            )
+        };
+        if count <= 0 {
+            return None;
+        }
+        buffer.truncate(count as usize);
+        String::from_utf8(buffer).ok()
+    }
+
+    pub(super) fn swap_pointer(root: &Root, name: &str, target: &Path) -> bool {
+        let dir = root.as_raw_fd();
+        if stat_at(dir, name).is_some_and(|info| !is_type(&info, libc::S_IFLNK)) {
+            return false;
+        }
+        let temporary = format!(".{name}.{}-{}", std::process::id(), rand_tag());
+        let (Some(temp), Some(final_name), Ok(target)) = (
+            c_name(&temporary),
+            c_name(name),
+            CString::new(target.as_os_str().as_bytes()),
+        ) else {
+            return false;
+        };
+        if unsafe { libc::symlinkat(target.as_ptr(), dir, temp.as_ptr()) } != 0 {
+            return false;
+        }
+        if unsafe { libc::renameat(dir, temp.as_ptr(), dir, final_name.as_ptr()) } != 0 {
+            unsafe { libc::unlinkat(dir, temp.as_ptr(), 0) };
+            return false;
+        }
+        true
+    }
+
+    pub(super) fn has_owned_launcher(root: &Root, version: &str, program: &str) -> bool {
+        let Some(folder) = owned_folder_at(root.as_raw_fd(), version) else {
+            return false;
+        };
+        let Some(bin) = owned_folder_at(folder.as_raw_fd(), "bin") else {
+            return false;
+        };
+        stat_at(bin.as_raw_fd(), program).is_some_and(|info| is_type(&info, libc::S_IFREG))
+    }
+
+    fn entries_at(dir: RawFd) -> Vec<String> {
+        let copy = unsafe { libc::dup(dir) };
+        if copy < 0 {
+            return Vec::new();
+        }
+        let stream = unsafe { libc::fdopendir(copy) };
+        if stream.is_null() {
+            unsafe { libc::close(copy) };
+            return Vec::new();
+        }
+        unsafe { libc::rewinddir(stream) };
+        let mut names = Vec::new();
+        loop {
+            let entry = unsafe { libc::readdir(stream) };
+            if entry.is_null() {
+                break;
+            }
+            let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+            if let Ok(name) = name.to_str()
+                && name != "."
+                && name != ".."
+            {
+                names.push(name.to_owned());
+            }
+        }
+        unsafe { libc::closedir(stream) };
+        names
+    }
+
+    pub(super) fn list_entries(root: &Root) -> Vec<String> {
+        entries_at(root.as_raw_fd())
+    }
+
+    pub(super) fn is_leased(root: &Root, version: &str) -> bool {
+        let Some(folder) = owned_folder_at(root.as_raw_fd(), version) else {
+            return false;
+        };
+        let Some(leases) = owned_folder_at(folder.as_raw_fd(), LEASES) else {
+            return false;
+        };
+        let mut live = false;
+        for name in entries_at(leases.as_raw_fd()) {
+            let Some(pid) = name.parse::<u32>().ok().filter(|p| *p > 0) else {
+                continue;
+            };
+            let Some(info) =
+                stat_at(leases.as_raw_fd(), &name).filter(|i| is_type(i, libc::S_IFREG))
+            else {
+                continue;
+            };
+            let written = u64::try_from(info.st_mtime).unwrap_or(0);
+            if process_live_since(pid, written) {
+                live = true;
+            } else if let Some(name) = c_name(&name) {
+                unsafe { libc::unlinkat(leases.as_raw_fd(), name.as_ptr(), 0) };
+            }
+        }
+        live
+    }
+
+    fn remove_tree_at(parent: RawFd, name: &str) {
+        if let Some(folder) = owned_folder_at(parent, name) {
+            for entry in entries_at(folder.as_raw_fd()) {
+                match stat_at(folder.as_raw_fd(), &entry) {
+                    Some(info) if is_type(&info, libc::S_IFDIR) => {
+                        remove_tree_at(folder.as_raw_fd(), &entry)
+                    }
+                    Some(_) => {
+                        if let Some(entry) = c_name(&entry) {
+                            unsafe { libc::unlinkat(folder.as_raw_fd(), entry.as_ptr(), 0) };
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+        if let Some(name) = c_name(name) {
+            unsafe { libc::unlinkat(parent, name.as_ptr(), libc::AT_REMOVEDIR) };
+        }
+    }
+
+    pub(super) fn trash_version(root: &Root, name: &str) {
+        if owned_folder_at(root.as_raw_fd(), name).is_none() {
+            return;
+        }
+        let trash = format!(".trash-{}-{}", std::process::id(), rand_tag());
+        let (Some(from), Some(to)) = (c_name(name), c_name(&trash)) else {
+            return;
+        };
+        if unsafe {
+            libc::renameat(
+                root.as_raw_fd(),
+                from.as_ptr(),
+                root.as_raw_fd(),
+                to.as_ptr(),
+            )
+        } != 0
+        {
+            return;
+        }
+        remove_tree_at(root.as_raw_fd(), &trash);
+    }
+}
+
+#[cfg(not(unix))]
+#[allow(dead_code)]
+mod os {
+    use std::path::Path;
+
+    use super::LegacyInstall;
+
+    pub(super) struct Root;
+
+    pub(super) fn open_root(_entry: &LegacyInstall) -> Option<Root> {
+        None
+    }
+    pub(super) fn open_lock(_root: &Root) -> Option<std::fs::File> {
+        None
+    }
+    pub(super) fn read_pointer(_root: &Root, _name: &str) -> Option<String> {
+        None
+    }
+    pub(super) fn swap_pointer(_root: &Root, _name: &str, _target: &Path) -> bool {
+        false
+    }
+    pub(super) fn has_owned_launcher(_root: &Root, _version: &str, _program: &str) -> bool {
+        false
+    }
+    pub(super) fn list_entries(_root: &Root) -> Vec<String> {
+        Vec::new()
+    }
+    pub(super) fn is_leased(_root: &Root, _version: &str) -> bool {
+        false
+    }
+    pub(super) fn trash_version(_root: &Root, _name: &str) {}
 }
 
 #[cfg(all(test, unix))]

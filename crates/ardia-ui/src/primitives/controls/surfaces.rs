@@ -45,6 +45,7 @@ impl Render for EmptyDrag {
 pub const NATIVE_TOOLTIP_DELAY: Duration = Duration::from_millis(1530);
 pub const NATIVE_TOOLTIP_WARM_DELAY: Duration = Duration::from_millis(270);
 pub const GPUI_TOOLTIP_DELAY: Duration = Duration::from_millis(500);
+pub const TOOLTIP_WARM_WINDOW: Duration = Duration::from_millis(1000);
 pub const NATIVE_TOOLTIP_HEIGHT: f32 = 20.;
 pub const NATIVE_TOOLTIP_PAD_X: f32 = 6.;
 pub const NATIVE_TOOLTIP_RADIUS: f32 = 5.;
@@ -61,7 +62,8 @@ thread_local! {
 }
 
 pub fn tooltip_reveal_after(last_shown: Option<Instant>, now: Instant) -> Duration {
-    let warm = last_shown.is_some_and(|at| now.saturating_duration_since(at) <= GPUI_TOOLTIP_DELAY);
+    let warm =
+        last_shown.is_some_and(|at| now.saturating_duration_since(at) <= TOOLTIP_WARM_WINDOW);
     let wanted = if warm {
         NATIVE_TOOLTIP_WARM_DELAY
     } else {
@@ -88,15 +90,22 @@ pub struct TooltipView {
     text: SharedString,
     fill: Hsla,
     color: Hsla,
+    glass: bool,
+    glass_tint: Hsla,
     reveal_at: Instant,
     waiting: bool,
     beating: bool,
+    was_shown: bool,
 }
 
 pub const TOOLTIP_HEARTBEAT: Duration = Duration::from_millis(200);
 
 impl TooltipView {
     pub fn new(text: SharedString, dark: bool) -> Self {
+        Self::with_glass(text, dark, false, gpui::transparent_black())
+    }
+
+    pub fn with_glass(text: SharedString, dark: bool, glass: bool, glass_tint: Hsla) -> Self {
         let now = Instant::now();
         let (fill, color) = native_tooltip_colors(dark);
         let wait = tooltip_reveal_after(LAST_TOOLTIP_SHOWN.with(Cell::get), now);
@@ -104,9 +113,20 @@ impl TooltipView {
             text,
             fill,
             color,
+            glass,
+            glass_tint,
             reveal_at: now + wait,
             waiting: false,
             beating: false,
+            was_shown: false,
+        }
+    }
+}
+
+impl Drop for TooltipView {
+    fn drop(&mut self) {
+        if self.was_shown {
+            let _ = LAST_TOOLTIP_SHOWN.try_with(|last| last.set(Some(Instant::now())));
         }
     }
 }
@@ -116,6 +136,7 @@ impl Render for TooltipView {
         let now = Instant::now();
         let shown = now >= self.reveal_at;
         if shown {
+            self.was_shown = true;
             LAST_TOOLTIP_SHOWN.with(|last| last.set(Some(now)));
             if !self.beating {
                 self.beating = true;
@@ -144,12 +165,29 @@ impl Render for TooltipView {
             .when(!shown, |this| this.opacity(0.))
             .child(
                 div()
+                    .relative()
                     .h(px(NATIVE_TOOLTIP_HEIGHT))
                     .px(px(NATIVE_TOOLTIP_PAD_X))
                     .flex()
                     .items_center()
                     .rounded(px(NATIVE_TOOLTIP_RADIUS))
-                    .bg(self.fill)
+                    .when(shown, |this| {
+                        this.child(crate::content::web_slot::page_hole(NATIVE_TOOLTIP_RADIUS))
+                    })
+                    .when_else(
+                        self.glass && shown,
+                        |this| {
+                            this.child(
+                                crate::primitives::glass::liquid_glass_shell(
+                                    NATIVE_TOOLTIP_RADIUS,
+                                    self.glass_tint,
+                                )
+                                .absolute()
+                                .inset_0(),
+                            )
+                        },
+                        |this| this.bg(self.fill),
+                    )
                     .text_size(px(NATIVE_TOOLTIP_TEXT))
                     .text_color(self.color)
                     .whitespace_nowrap()
@@ -163,9 +201,12 @@ pub fn tooltip(
     p: &Palette,
 ) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
     let dark = p.surface_dark;
+    let glass = p.glass;
+    let glass_tint = p.glass_panel_tint;
     move |_, cx| {
         let text = text.clone();
-        cx.new(|_| TooltipView::new(text, dark)).into()
+        cx.new(|_| TooltipView::with_glass(text, dark, glass, glass_tint))
+            .into()
     }
 }
 
@@ -203,6 +244,19 @@ pub fn popover_material(radius: f32, p: &Palette) -> [AnyElement; 2] {
     ]
 }
 
+pub fn popover_triangle_material(corners: [[f32; 2]; 3], dark: bool) -> VisualEffect {
+    material_layer(POPOVER_MATERIAL, 0., 0., dark).triangle(corners)
+}
+
+pub fn panel_triangle_glass(corners: [[f32; 2]; 3], p: &Palette) -> impl IntoElement {
+    liquid_glass()
+        .absolute()
+        .inset_0()
+        .style(LiquidGlassStyle::Regular)
+        .tint(gpui::Rgba::from(p.glass_panel_tint))
+        .triangle(corners)
+}
+
 pub fn surface(glass: bool, radius: f32, p: &Palette) -> gpui::Div {
     if glass {
         div().rounded(px(radius))
@@ -217,12 +271,9 @@ pub fn surface(glass: bool, radius: f32, p: &Palette) -> gpui::Div {
     }
 }
 
-pub fn glass_panel(
-    id: impl Into<ElementId>,
-    glass: bool,
-    radius: f32,
-    p: &Palette,
-) -> gpui::Stateful<gpui::Div> {
+pub type PagePanel = crate::content::web_slot::PageHoleShell<gpui::Stateful<gpui::Div>>;
+
+pub fn glass_panel(id: impl Into<ElementId>, glass: bool, radius: f32, p: &Palette) -> PagePanel {
     let shell = div()
         .id(id)
         .relative()
@@ -230,7 +281,7 @@ pub fn glass_panel(
         .rounded(px(radius))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
-    if glass {
+    let shell = if glass {
         shell
             .shadow(crate::primitives::glass::glass_shadow(
                 crate::primitives::glass::GlassShadowSize::Panel,
@@ -252,15 +303,11 @@ pub fn glass_panel(
             .border_color(p.popover_border)
             .shadow(panel_shadows(p))
             .children(popover_material(radius, p))
-    }
+    };
+    crate::content::web_slot::page_hole_shell(shell, radius)
 }
 
-pub fn popover(
-    id: impl Into<ElementId>,
-    glass: bool,
-    width: f32,
-    p: &Palette,
-) -> gpui::Stateful<gpui::Div> {
+pub fn popover(id: impl Into<ElementId>, glass: bool, width: f32, p: &Palette) -> PagePanel {
     glass_panel(id, glass, panel::RADIUS, p)
         .w(px(width))
         .flex()
@@ -356,13 +403,51 @@ mod tests {
         let now = Instant::now();
         assert_eq!(tooltip_reveal_after(None, now), Duration::from_millis(1030));
         assert_eq!(
-            tooltip_reveal_after(Some(now - Duration::from_millis(600)), now),
+            tooltip_reveal_after(Some(now - Duration::from_millis(1200)), now),
             Duration::from_millis(1030)
+        );
+        assert_eq!(
+            tooltip_reveal_after(Some(now - Duration::from_millis(600)), now),
+            Duration::ZERO
         );
         assert_eq!(
             tooltip_reveal_after(Some(now - Duration::from_millis(16)), now),
             Duration::ZERO
         );
+    }
+
+    #[test]
+    fn tooltip_drop_stamps_warm_window_only_when_previously_shown() {
+        LAST_TOOLTIP_SHOWN.with(|last| last.set(None));
+        {
+            let _unshown = TooltipView {
+                text: "One".into(),
+                fill: gpui::black(),
+                color: gpui::white(),
+                glass: false,
+                glass_tint: gpui::transparent_black(),
+                reveal_at: Instant::now() + Duration::from_secs(1),
+                waiting: false,
+                beating: false,
+                was_shown: false,
+            };
+        }
+        assert!(LAST_TOOLTIP_SHOWN.with(Cell::get).is_none());
+        {
+            let _shown = TooltipView {
+                text: "Two".into(),
+                fill: gpui::black(),
+                color: gpui::white(),
+                glass: false,
+                glass_tint: gpui::transparent_black(),
+                reveal_at: Instant::now(),
+                waiting: false,
+                beating: false,
+                was_shown: true,
+            };
+        }
+        assert!(LAST_TOOLTIP_SHOWN.with(Cell::get).is_some());
+        LAST_TOOLTIP_SHOWN.with(|last| last.set(None));
     }
 
     #[test]

@@ -605,8 +605,7 @@ pub fn overlay(c: &Chrome, emit: &Emit, window: &mut Window, cx: &mut App) -> Op
                     }),
             ),
         );
-    let coach = div()
-        .id("tour-card")
+    let coach = crate::content::web_slot::page_hole_shell(div().id("tour-card"), radius::sheet())
         .debug_selector(|| "tour-card".into())
         .absolute()
         .left(px(cx_))

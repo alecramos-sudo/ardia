@@ -271,6 +271,7 @@ pub fn decode_bridge_value(event: &Value) -> Option<EngineEvent> {
         "reopen" => EngineEvent::DockReopen {
             has_visible_windows: flag(event, "visible"),
         },
+        "openWindow" => EngineEvent::WindowRequested,
         "menuCommand" => EngineEvent::MenuCommand {
             command: text(event, "command"),
             arg: optional_text(event, "arg"),
@@ -794,6 +795,10 @@ mod tests {
         assert_eq!(
             decoded(json!({"event": "continueActivity", "url": ""})),
             None
+        );
+        assert_eq!(
+            decoded(json!({"event": "openWindow"})),
+            Some(EngineEvent::WindowRequested)
         );
         assert_eq!(
             decoded(json!({"event": "openUrls", "urls": ["https://a", 3]})),

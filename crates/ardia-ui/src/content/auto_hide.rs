@@ -6,8 +6,8 @@ use crate::scale::px;
 use ardia_state::tabs::Tab;
 use ardia_state::{BrowserState, TabId, WindowId};
 use gpui::{
-    AnyElement, FontWeight, IntoElement, MouseButton, ParentElement, SharedString, Styled, canvas,
-    div, prelude::*,
+    AnyElement, FontWeight, IntoElement, MouseButton, ParentElement, SharedString, Styled, div,
+    prelude::*,
 };
 
 use crate::content::toolbar::ink_for;
@@ -50,6 +50,8 @@ pub struct HideMotion {
     pub hover_since: Option<std::time::Instant>,
     pub leave_at: Option<std::time::Instant>,
     pub peek: bool,
+    pub trail: f32,
+    pub drawn: Option<f32>,
 }
 
 impl HideMotion {
@@ -64,6 +66,14 @@ impl HideMotion {
         }
     }
 
+    pub fn draw_at(&mut self, height: f32, gliding: bool) {
+        self.trail = match self.drawn {
+            Some(drawn) if gliding => (drawn - height).abs(),
+            _ => 0.0,
+        };
+        self.drawn = gliding.then_some(height);
+    }
+
     pub fn set(&mut self, collapsed: bool, now: std::time::Instant, still: bool) {
         if collapsed == self.collapsed {
             return;
@@ -71,6 +81,9 @@ impl HideMotion {
         self.from = self.progress(now);
         self.collapsed = collapsed;
         self.start = (!still).then_some(now);
+        if !still {
+            ardia_telemetry::counts::count("toolbar_glide_page_holds");
+        }
         if !collapsed {
             self.peek = false;
             self.hover_since = None;
@@ -98,10 +111,12 @@ impl HideMotion {
     }
 
     pub fn running(&self, now: std::time::Instant) -> bool {
+        self.gliding(now) || self.hover_since.is_some() || self.leave_at.is_some()
+    }
+
+    pub fn gliding(&self, now: std::time::Instant) -> bool {
         self.start
             .is_some_and(|at| now.saturating_duration_since(at) < GLIDE)
-            || self.hover_since.is_some()
-            || self.leave_at.is_some()
     }
 }
 
@@ -117,7 +132,6 @@ pub fn label_fade(p: f32) -> f32 {
 thread_local! {
     static SHOWN: RefCell<HashMap<WindowId, TabId>> = RefCell::new(HashMap::new());
     static MOTION: RefCell<HashMap<WindowId, HideMotion>> = RefCell::new(HashMap::new());
-    static STILL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 pub(crate) fn forget_window(window: &WindowId) {
@@ -169,25 +183,64 @@ fn wants_collapse(state: &BrowserState, host: &Arc<dyn UiHost>, window: &WindowI
     }) == ToolbarMode::Collapsed
 }
 
+pub struct ToolbarHeight {
+    pub collapsed: Option<f32>,
+    pub moving: bool,
+    pub page: PageGlide,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PageGlide {
+    pub overhang: f32,
+}
+
+pub fn collapsed_height(full: f32, height: f32) -> Option<f32> {
+    (height < full - 0.25).then_some(height)
+}
+
+pub fn page_glide(full: f32, height: f32, gliding: bool) -> PageGlide {
+    PageGlide {
+        overhang: if gliding {
+            (collapsed_height(full, height).unwrap_or(full) - STRIP_HEIGHT).max(0.0)
+        } else {
+            0.0
+        },
+    }
+}
+
+pub fn held_page(page: Rect, overhang: f32) -> Rect {
+    Rect::new(page.x, page.y, page.w, page.h + overhang.max(0.0))
+}
+
 pub fn toolbar_height(
     state: &BrowserState,
     host: &Arc<dyn UiHost>,
     window: &WindowId,
     layout: &ChromeLayout,
-) -> Option<f32> {
+    now: std::time::Instant,
+) -> ToolbarHeight {
     if layout.toolbar <= STRIP_HEIGHT {
-        return None;
+        return ToolbarHeight {
+            collapsed: None,
+            moving: false,
+            page: PageGlide::default(),
+        };
     }
     let collapse = wants_collapse(state, host, window);
-    let now = std::time::Instant::now();
-    let still = STILL.with(|s| s.get());
-    let p = with_motion(window, |m| {
+    let still = crate::sidebar::motion_clock::still();
+    let (height, moving, gliding) = with_motion(window, |m| {
         m.set(collapse, now, still);
         m.tick(now);
-        m.progress(now)
+        let gliding = m.gliding(now);
+        let height = layout.toolbar + (STRIP_HEIGHT - layout.toolbar) * m.progress(now);
+        m.draw_at(height, gliding);
+        (height, m.running(now), gliding)
     });
-    let height = layout.toolbar + (STRIP_HEIGHT - layout.toolbar) * p;
-    (height < layout.toolbar - 0.25).then_some(height)
+    ToolbarHeight {
+        collapsed: collapsed_height(layout.toolbar, height),
+        moving,
+        page: page_glide(layout.toolbar, height, gliding),
+    }
 }
 
 pub fn collapsed_bar(
@@ -198,9 +251,8 @@ pub fn collapsed_bar(
     row_height: f32,
     full: impl FnOnce() -> AnyElement,
 ) -> AnyElement {
-    let now = std::time::Instant::now();
-    let (p, peek, running) =
-        with_motion(&c.window.id, |m| (m.progress(now), m.peek, m.running(now)));
+    let now = crate::sidebar::motion_clock::now();
+    let (p, peek, trail) = with_motion(&c.window.id, |m| (m.progress(now), m.peek, m.trail));
     let ink = ink_for(c, Some(tab));
     let host = Arc::clone(c.host);
     let reveal = tab.id.clone();
@@ -217,25 +269,12 @@ pub fn collapsed_bar(
         .w(px(card.w))
         .h(px(if peek { row_height } else { height }))
         .child(
-            canvas(
-                move |_, window, cx| {
-                    STILL.with(|s| s.set(cx.reduce_motion()));
-                    if running {
-                        window.request_animation_frame();
-                    }
-                },
-                |_, _, _, _| {},
-            )
-            .absolute()
-            .size_0(),
-        )
-        .child(
             div()
                 .absolute()
                 .left_0()
                 .top_0()
                 .w_full()
-                .h(px(height))
+                .h(px(height + if peek { 0.0 } else { trail }))
                 .rounded_t(px(c.layout.frame.radius))
                 .when_some(ink.fill, |this, fill| this.bg(fill))
                 .child(
@@ -249,8 +288,10 @@ pub fn collapsed_bar(
                 ),
         )
         .children((!peek).then(|| {
+            let show_incognito = p >= 0.6
+                && crate::content::toolbar::incognito_cue_placement(c)
+                    == crate::content::toolbar::IncognitoCuePlacement::ToolbarLeadingPane;
             div()
-                .id("toolbar-collapsed-label")
                 .absolute()
                 .left_0()
                 .top_0()
@@ -260,28 +301,60 @@ pub fn collapsed_bar(
                 .flex()
                 .items_center()
                 .justify_center()
+                .gap(px(4.))
                 .opacity(label_fade(p))
-                .cursor_pointer()
-                .on_hover(move |hovered, window, _| {
-                    with_motion(&enter, |m| {
-                        if *hovered && m.collapsed {
-                            m.hover_since = Some(std::time::Instant::now());
-                        } else {
-                            m.hover_since = None;
-                        }
-                    });
-                    window.refresh();
+                .child(
+                    div()
+                        .id("toolbar-collapsed-label")
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .w_full()
+                        .h(px(STRIP_HEIGHT))
+                        .cursor_pointer()
+                        .on_hover(move |hovered, window, _| {
+                            with_motion(&enter, |m| {
+                                if *hovered && m.collapsed {
+                                    m.hover_since = Some(crate::sidebar::motion_clock::now());
+                                } else {
+                                    m.hover_since = None;
+                                }
+                            });
+                            window.refresh();
+                        })
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, window, _| {
+                            with_motion(&click_window, |m| m.hover_since = None);
+                            host.reveal_toolbar(&reveal);
+                            window.refresh();
+                        })
+                        .tooltip(crate::primitives::controls::tooltip(
+                            "Show Toolbar".into(),
+                            c.p,
+                        )),
+                )
+                .when(show_incognito, |this| {
+                    use crate::primitives::a11y::Accessible;
+                    this.child(
+                        div()
+                            .id("auto-hide-incognito")
+                            .a11y(crate::primitives::a11y::Role::Group, "Incognito")
+                            .debug_selector(|| "auto-hide-incognito".into())
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .tooltip(crate::primitives::controls::tooltip(
+                                "Incognito".into(),
+                                c.p,
+                            ))
+                            .child(crate::primitives::icons::icon(
+                                crate::primitives::icons::Icon::Incognito,
+                                11.,
+                                ink.secondary,
+                            )),
+                    )
                 })
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(move |_, window, _| {
-                    with_motion(&click_window, |m| m.hover_since = None);
-                    host.reveal_toolbar(&reveal);
-                    window.refresh();
-                })
-                .tooltip(crate::primitives::controls::tooltip(
-                    "Show Toolbar".into(),
-                    c.p,
-                ))
                 .child(
                     div()
                         .min_w_0()
@@ -310,7 +383,8 @@ pub fn collapsed_bar(
                                 .on_hover(move |hovered, window, _| {
                                     with_motion(&leave, |m| {
                                         if m.peek {
-                                            m.leave_at = (!*hovered).then(std::time::Instant::now);
+                                            m.leave_at =
+                                                (!*hovered).then(crate::sidebar::motion_clock::now);
                                         }
                                     });
                                     window.refresh();
@@ -347,6 +421,58 @@ mod tests {
         assert!(!m.peek);
         m.set(false, now, true);
         assert_eq!(m.progress(now), 0.0);
+    }
+
+    #[test]
+    fn the_page_is_held_at_its_collapsed_height_while_the_toolbar_glides() {
+        let page = Rect::new(10.0, 52.0, 800.0, 600.0);
+        assert_eq!(page_glide(52.0, 52.0, false), PageGlide::default());
+        assert_eq!(
+            held_page(page, page_glide(52.0, STRIP_HEIGHT, true).overhang),
+            page
+        );
+        assert_eq!(
+            held_page(page, page_glide(52.0, 36.0, true).overhang),
+            Rect::new(10.0, 52.0, 800.0, 616.0)
+        );
+        let now = std::time::Instant::now();
+        let mut m = HideMotion::default();
+        m.set(true, now, false);
+        assert!(m.gliding(now));
+        assert!(!m.gliding(now + GLIDE));
+        m.hover_since = Some(now + GLIDE);
+        assert!(m.running(now + GLIDE) && !m.gliding(now + GLIDE));
+        let mut still = HideMotion::default();
+        still.set(true, now, true);
+        assert!(!still.gliding(now));
+    }
+
+    #[test]
+    fn the_held_page_is_one_height_at_every_point_of_the_glide() {
+        let (full, card) = (52.0, 800.0);
+        for step in 0..=3200 {
+            let height = STRIP_HEIGHT + (full - STRIP_HEIGHT) * step as f32 / 3200.0;
+            let toolbar = collapsed_height(full, height).unwrap_or(full);
+            let held = card - toolbar + page_glide(full, height, true).overhang;
+            assert_eq!(held, card - STRIP_HEIGHT, "toolbar at {height}");
+        }
+    }
+
+    #[test]
+    fn the_gliding_bar_reaches_down_by_its_last_step() {
+        let mut m = HideMotion::default();
+        m.draw_at(52.0, true);
+        assert_eq!(m.trail, 0.0);
+        m.draw_at(43.0, true);
+        assert_eq!(m.trail, 9.0);
+        m.draw_at(38.0, true);
+        assert_eq!(m.trail, 5.0);
+        m.draw_at(45.0, true);
+        assert_eq!(m.trail, 7.0);
+        m.draw_at(20.0, false);
+        assert_eq!(m.trail, 0.0);
+        m.draw_at(43.0, true);
+        assert_eq!(m.trail, 0.0);
     }
 
     #[test]

@@ -71,6 +71,28 @@ class MatcherTest {
     }
 
     @Test
+    fun aRequestWithNoFileExtensionTakesItsTypeFromItsAcceptHeader() {
+        val frame = "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"
+        val image = "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8"
+        val stylesheet = "text/css,*/*;q=0.1"
+        val anything = "*/*"
+        assertTrue(syntax.blocks("https://frames.example/f", "https://a.test/", accept = frame))
+        assertTrue(syntax.blocks("https://frames.example/ad.html?slot=1", "https://a.test/", accept = frame))
+        assertFalse(syntax.blocks("https://frames.example/f", "https://a.test/", accept = image))
+        assertFalse(syntax.blocks("https://frames.example/f", "https://a.test/", accept = anything))
+        assertFalse(syntax.blocks("https://frames.example/f", "https://a.test/", accept = "text/html, */*; q=0.01"))
+        assertTrue(syntax.blocks("https://tracker.example/collect", "https://news.example/", accept = image))
+        assertFalse(syntax.blocks("https://tracker.example/collect", "https://news.example/", accept = stylesheet))
+        assertFalse(syntax.blocks("https://tracker.example/collect", "https://news.example/", accept = anything))
+        assertTrue(syntax.blocks("https://notscript.example/a", "https://a.test/", accept = stylesheet))
+        assertFalse(syntax.blocks("https://notscript.example/a", "https://a.test/", accept = anything))
+        assertTrue(syntax.blocks("https://tracker.example/t.js", "https://news.example/", accept = stylesheet))
+        assertFalse(syntax.blocks("https://tracker.example/t.css", "https://news.example/", accept = image))
+        assertTrue(real.blocks("https://offers.example/go?id=1&subaffid=%7Bclick%7D", "https://news.test/", accept = frame))
+        assertFalse(real.blocks("https://offers.example/go?id=1&subaffid=%7Bclick%7D", "https://news.test/"))
+    }
+
+    @Test
     fun thirdPartyComparesSitesByThePublicSuffixList() {
         assertTrue(syntax.blocks("https://ads.example.com/x.js", "https://news.test/"))
         assertFalse(syntax.blocks("https://ads.example.com/x.js", "https://www.example.com/"))

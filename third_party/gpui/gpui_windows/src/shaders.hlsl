@@ -393,12 +393,12 @@ float4 background_color(PreparedBackground prepared, Background background, Boun
 
             // Dither to reduce banding in gradients (especially dark/alpha).
             float dither = dither_offset(position);
-            color.rgb += dither * 1.0 / 255.0;
-            color.a   += dither * 1.5 / 255.0;
+            color.rgb = saturate(color.rgb + dither * (1.0 / 255.0));
+            color.a   = saturate(color.a + dither * min(1.5 / 255.0, color.a));
             break;
         }
         case 2: {
-            float pattern_height_encoded = background.gradient_angle_or_pattern_height;
+            float pattern_height_encoded = abs(background.gradient_angle_or_pattern_height);
             float pattern_width = (pattern_height_encoded / 65535.0) / 255.0;
             float pattern_interval = fmod(pattern_height_encoded, 65535.0) / 255.0;
             float pattern_height = pattern_width + pattern_interval;
@@ -408,7 +408,11 @@ float4 background_color(PreparedBackground prepared, Background background, Boun
             float2 stripe_direction = float2(cos(stripe_angle), sin(stripe_angle));
             float pattern_period = pattern_height * sin(stripe_angle);
             float threshold = pattern_period * (pattern_width / pattern_height) / 2.0;
-            float pattern = fmod(dot(position - bounds.origin, stripe_direction), pattern_period);
+            float2 relative = position - bounds.origin;
+            if (background.gradient_angle_or_pattern_height < 0.0) {
+                relative.y = bounds.size.y - relative.y;
+            }
+            float pattern = fmod(dot(relative, stripe_direction), pattern_period);
             float distance = min(pattern, pattern_period - pattern) - threshold;
             color.a *= saturate(0.5 - distance);
             break;

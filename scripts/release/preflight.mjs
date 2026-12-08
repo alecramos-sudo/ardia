@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { releaseNote } from "../lib/release-note.mjs";
@@ -11,7 +11,7 @@ const USAGE = `usage: scripts/release/preflight.mjs <version> [--mode release|dr
 
 Checks in a few seconds what would stop the release of <version> later, with one
 network request (the published appcast):
-  the version fits a channel; docs/release-notes/<version>.md exists, has a body
+  the version fits a channel; apps/site/src/content/release-notes/<version>.md exists, has a body
   and its frontmatter reads; ARDIA_VERSION, ARDIA_BUILD and ARDIA_MIN_MACOS each
   have exactly one value in version.env and ARDIA_VERSION is <version>; the GPUI
   app's Info.plist template takes both from the build;
@@ -95,9 +95,17 @@ export function feedFacts(xml, version) {
   if ((xml.match(/<channel>/g) ?? []).length !== 1 || (xml.match(/<\/channel>/g) ?? []).length !== 1) return null;
   const parsed = parsedItems(xml);
   if (!parsed || parsed.length === 0) return null;
-  const items = xml.match(/<item>[\s\S]*?<\/item>/g) ?? [];
+  if ((xml.match(/<item[\s>]/g) ?? []).length !== parsed.length || (xml.match(/<\/item\s*>/g) ?? []).length !== parsed.length) return null;
+  const items = [];
+  for (let at = 0; ; ) {
+    const start = xml.indexOf("<item>", at);
+    if (start < 0) break;
+    const end = xml.indexOf("</item>", start + 6);
+    if (end < 0) return null;
+    items.push(xml.slice(start, end + 7));
+    at = end + 7;
+  }
   if (parsed.length !== items.length) return null;
-  if ((xml.match(/<item[\s>]/g) ?? []).length !== items.length || (xml.match(/<\/item\s*>/g) ?? []).length !== items.length) return null;
   let newest = null;
   let newestOther = null;
   const listedBuilds = [];
@@ -171,8 +179,8 @@ export async function preflight({ version, mode = "release", feed, feedOut, valu
   }
   pass(`version ${version} is a ${channel}`);
 
-  const notesPath = join(root, "docs/release-notes", `${version}.md`);
-  const notesName = `docs/release-notes/${version}.md`;
+  const notesPath = join(root, "apps/site/src/content/release-notes", `${version}.md`);
+  const notesName = `apps/site/src/content/release-notes/${version}.md`;
   if (!existsSync(notesPath)) {
     if (mode === "candidate") note(`no ${notesName}: the candidate uses a placeholder`);
     else fail(`no ${notesName}: write and commit the notes first`);
@@ -300,7 +308,7 @@ function parseArgs(argv) {
   return options;
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+if (process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {
   let options;
   try {
     options = parseArgs(process.argv.slice(2));

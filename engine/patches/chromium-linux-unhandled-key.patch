@@ -2,19 +2,19 @@ A tab hands a key its page left unhandled to the Ardia Linux host before the win
 the shell about an unhandled Escape (which closes Peek and Little Ardia windows) as the Mac does.
 --- a/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.cc
 +++ b/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.cc
-@@ -331,9 +331,16 @@
+@@ -370,9 +370,16 @@
    return window_->PreHandleKeyboardEvent(event);
  }
  
-+void (*g_ardia_linux_unhandled_key)(
++bool (*g_ardia_linux_unhandled_key)(
 +    content::WebContents*,
 +    const input::NativeWebKeyboardEvent&) = nullptr;
 +
  bool BrowserWebContentsDelegate::HandleKeyboardEvent(
      content::WebContents* source,
      const input::NativeWebKeyboardEvent& event) {
-+  if (g_ardia_linux_unhandled_key) {
-+    g_ardia_linux_unhandled_key(source, event);
++  if (g_ardia_linux_unhandled_key && g_ardia_linux_unhandled_key(source, event)) {
++    return true;
 +  }
    DevToolsWindow* devtools_window =
        DevToolsWindow::GetInstanceForInspectedWebContents(source);

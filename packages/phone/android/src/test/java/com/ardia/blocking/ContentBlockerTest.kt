@@ -43,6 +43,21 @@ class ContentBlockerTest {
     }
 
     @Test
+    fun aListRuleOverBudgetIsLeftOutReportedPerEngineAndTheRestStillBlock() = runBlocking {
+        Fixture(catalog).use { fixture ->
+            fixture.serveSamples()
+            fixture.downloader.serve("https://lists.test/easylist.txt", resource("easylist-sample.txt") + "\n/x[a-z]{0,1000}y/\n")
+            val reported = java.util.concurrent.CopyOnWriteArrayList<Int>()
+            val blocker = ContentBlocker(BlockingSettings(fixture.store), fixture.lists(), fixture.scope, onRegexRulesOverBudget = { reported += it })
+            blocker.refreshIfDue(fixture.clock.now)
+            assertEquals(1, blocker.engine.stats.regexRulesOverBudget)
+            assertEquals("each installed engine reports its distinct rules once", listOf(1), reported.distinct())
+            assertFalse(blocker.blocks("https://site.test/xabcy", "https://news.test/", false))
+            assertTrue(blocker.blocks("https://000491b06a.com/x", "https://news.test/", false))
+        }
+    }
+
+    @Test
     fun aRelaunchServesTheCachedListsWithoutTheNetwork() = runBlocking {
         Fixture(catalog).use { fixture ->
             fixture.serveSamples()
@@ -86,6 +101,24 @@ class ContentBlockerTest {
             assertEquals("Blockers enabled for fruugo.co.nz", blocker.setBlockersEnabled("https://fruugo.co.nz/x", true))
             assertTrue(blocker.blocks("https://securepubads.g.doubleclick.net/gpt.js", "https://fruugo.co.nz/", false))
             assertNull(blocker.setBlockersEnabled("about:blank", false))
+        }
+    }
+
+    @Test
+    fun aPageFilterBlocksAFrameItsAcceptHeaderGivesAway() = runBlocking {
+        Fixture(catalog).use { fixture ->
+            fixture.serveSamples()
+            val blocker = ContentBlocker(BlockingSettings(fixture.store), fixture.lists(), fixture.scope)
+            blocker.refreshIfDue(fixture.clock.now)
+            val counter = BlockedResourceCounter()
+            val page = blocker.pageFilter(counter = counter)
+            val frame = "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"
+            val offer = "https://offers.example/go?id=1&subaffid=%7Bclick%7D"
+            assertFalse(page.blocks(offer, "https://news.test/", false))
+            assertFalse(page.blocks(offer, "https://news.test/", false, "*/*"))
+            assertTrue(page.blocks(offer, "https://news.test/", false, frame))
+            assertFalse(page.blocks(offer, offer, true, frame))
+            assertEquals(1, counter.count.value)
         }
     }
 

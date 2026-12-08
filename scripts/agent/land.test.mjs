@@ -69,11 +69,18 @@ test("a PR GitHub would merge on the spot isn't merged, and land says it needs a
   assert.match(result.out, /Nothing was merged/);
 });
 
-test("a repository without auto-merge says so and exits as needing the agent", () => {
-  const { env } = setup({ gh: ghScript({ mutation: '{"errors":[{"message":"Auto merge is not allowed for this repository"}]}' }) });
-  const result = run(["7"], env);
-  assert.equal(result.status, 3, result.out);
-  assert.match(result.out, /doesn't allow auto-merge yet/);
+test("a repository that merges by hand takes the label, waits on a pending gate and says to merge a green PR by hand", () => {
+  const mutation = '{"errors":[{"message":"Auto merge is not allowed for this repository"}]}';
+  const pending = setup({ prs: [entry({ gate: "pending", autoMerge: false, gateReasons: ["Running: Mac / build"], stalled: ["Still waiting: Running: Mac / build"] })], gh: ghScript({ mutation }) });
+  const waiting = run(["7"], pending.env);
+  assert.equal(waiting.status, 0, waiting.out);
+  assert.match(waiting.out, /merges by hand/);
+  const green = setup({ prs: [entry({ autoMerge: false })], gh: ghScript({ mutation }) });
+  const ready = run(["7"], green.env);
+  assert.equal(ready.status, 3, ready.out);
+  assert.match(ready.out, /merge it by hand with gh pr merge 7 --squash/);
+  const log = spawnSync("cat", [join(green.dir, "gh.log")], { encoding: "utf8" }).stdout;
+  assert.doesNotMatch(log, /pr merge/);
 });
 
 test("status reads only the board and names what needs the agent", () => {
@@ -244,15 +251,17 @@ test("a board cache held by another fetch is given up on with exit 2, not waited
   assert.match(rest.join("\n"), /held its cache/);
 });
 
-test("a green PR with auto-merge off needs the agent once the repository allows auto-merge", () => {
+test("a green PR with auto-merge off needs the agent: to queue it where auto-merge is allowed, to merge it by hand where not", () => {
   const allowed = setup({ prs: [entry({ autoMerge: false })], generatedAt: "2026-11-30T20:01:00Z" });
   const board = JSON.parse(readFileSync(allowed.board, "utf8"));
   writeFileSync(allowed.board, JSON.stringify({ ...board, autoMergeAllowed: true }));
   const result = run(["--watch", "7", "--deadline", "5"], allowed.env);
   assert.equal(result.status, 3);
   assert.match(result.out, /auto-merge is off: run scripts\/agent\/land 7/);
-  const notYet = setup({ prs: [entry({ autoMerge: false })] });
-  assert.equal(run(["--status", "7"], notYet.env).status, 0);
+  const byHand = setup({ prs: [entry({ autoMerge: false })] });
+  const handResult = run(["--watch", "7", "--deadline", "5"], byHand.env);
+  assert.equal(handResult.status, 3);
+  assert.match(handResult.out, /merge it by hand with gh pr merge 7 --squash/);
 });
 
 test("land adds the land label, the author's opt-in, before it queues auto-merge", () => {
@@ -291,11 +300,12 @@ test("a board written before land queued auto-merge doesn't send the agent back 
 });
 
 const gate = createRequire(import.meta.url)("../../.github/land/gate.cjs");
-const gateCheck = (workflow, name, extra = {}) => ({ kind: "check", id: 1, suiteId: 1, app: "github-actions", workflow, event: workflow === "Linked issue" ? "pull_request_target" : "pull_request", runId: 1, name, status: "COMPLETED", conclusion: "SUCCESS", title: "", ...extra });
-const gateGreen = () => [gateCheck("Conventions", "conventions"), gateCheck("Linked issue", "linked-issue"), { ...gateCheck("", "Greptile Review"), app: "greptile-apps", workflow: "", event: "" }];
+const gateCheck = (workflow, name, extra = {}) => ({ kind: "check", id: 1, suiteId: 1, app: "github-actions", workflow, event: "pull_request", runId: 1, name, status: "COMPLETED", conclusion: "SUCCESS", title: "", ...extra });
+const gateGreen = () => [gateCheck("Conventions", "conventions"), { ...gateCheck("", "Greptile Review"), app: "greptile-apps", workflow: "", event: "" }];
+const linkedIssue = { state: "linked", numbers: [12] };
 
 test("a stale not-queued reason beside checks still running keeps the watch waiting, using the gate's own words", () => {
-  const verdict = gate.evaluate({ labels: ["vouch:trusted"], contexts: [...gateGreen(), gateCheck("Mac", "build", { id: 2, suiteId: 2, status: "IN_PROGRESS", conclusion: "" })] });
+  const verdict = gate.evaluate({ labels: ["vouch:trusted"], issue: linkedIssue, contexts: [...gateGreen(), gateCheck("Mac", "build", { id: 2, suiteId: 2, status: "IN_PROGRESS", conclusion: "" })] });
   assert.equal(verdict.state, "failure");
   assert.ok(verdict.reasons.some((reason) => reason.startsWith("Running:")));
   const { env } = setup({ prs: [entry({ gate: verdict.state, gateReasons: verdict.reasons, labels: ["vouch:trusted"] })], generatedAt: "2026-11-30T19:58:00Z" });
@@ -303,13 +313,32 @@ test("a stale not-queued reason beside checks still running keeps the watch wait
 });
 
 test("every reason the gate waits on reads as waiting to land, and every reason it fails on still needs the agent", () => {
-  const waiting = gate.evaluate({ labels: ["land"], contexts: [gateCheck("Mac", "build", { status: "IN_PROGRESS", conclusion: "" })], complete: false, labelsComplete: false, suitesComplete: false });
-  const failing = gate.evaluate({ labels: ["vouch:trusted", "land"], contexts: [...gateGreen(), gateCheck("Mac", "build", { id: 3, suiteId: 3, conclusion: "FAILURE" })] });
+  const waiting = gate.evaluate({ labels: ["land"], issue: { state: "unknown", detail: "Server Error" }, contexts: [gateCheck("Mac", "build", { status: "IN_PROGRESS", conclusion: "" })], complete: false, labelsComplete: false, suitesComplete: false });
+  const failing = gate.evaluate({ labels: ["vouch:trusted", "land"], issue: linkedIssue, contexts: [...gateGreen(), gateCheck("Mac", "build", { id: 3, suiteId: 3, conclusion: "FAILURE" })] });
+  assert.ok(waiting.reasons.some((reason) => reason.startsWith("Couldn't check whether it changes UI files")));
   const fresh = "2026-11-30T20:01:00Z";
   const waitOnly = setup({ prs: [entry({ gate: "failure", gateReasons: waiting.reasons, labels: ["land"] })], generatedAt: fresh });
   assert.equal(run(["--status", "7"], waitOnly.env).status, 0, waiting.reasons.join(" | "));
+  const unread = setup({ prs: [entry({ gate: "pending", gateReasons: [gate.GATE_UNCONFIRMED], labels: ["land"] })], generatedAt: fresh });
+  assert.equal(run(["--status", "7"], unread.env).status, 0);
   const failed = setup({ prs: [entry({ gate: "failure", gateReasons: [...failing.reasons, ...waiting.reasons], labels: ["land"] })], generatedAt: fresh });
   const result = run(["--status", "7"], failed.env);
   assert.equal(result.status, 3);
   assert.match(result.out, /Failed: Mac \/ build/);
+  const startup = gate.evaluate({ labels: ["vouch:trusted", "land"], issue: linkedIssue, contexts: gateGreen(), suites: [{ id: 3, runId: 4242, status: "COMPLETED", conclusion: "STARTUP_FAILURE", app: "github-actions", workflow: "Vouch", event: "pull_request_target", hasRun: true }] });
+  const policyBlocked = setup({ prs: [entry({ gate: startup.state, gateReasons: startup.reasons, labels: ["vouch:trusted", "land"] })], generatedAt: fresh });
+  const policyResult = run(["--status", "7"], policyBlocked.env);
+  assert.equal(policyResult.status, 3);
+  assert.match(policyResult.out, /Vouch didn't start \(run 4242/);
+});
+
+test("a PR that closes no issue needs the agent at once instead of waiting out the deadline on a check that may never run", () => {
+  for (const issue of [{ state: "missing" }, { state: "missing", base: "stack/a", why: ["#13 is a pull request"] }, { state: "unreadable", count: 1 }]) {
+    const verdict = gate.evaluate({ labels: ["vouch:trusted", "land"], issue, contexts: gateGreen() });
+    assert.equal(verdict.state, "failure", JSON.stringify(issue));
+    const { env } = setup({ prs: [entry({ gate: verdict.state, gateReasons: verdict.reasons, labels: ["vouch:trusted", "land"] })], generatedAt: "2026-11-30T20:01:00Z" });
+    const result = run(["--watch", "7", "--deadline", "5"], env);
+    assert.equal(result.status, 3, result.out);
+    assert.match(result.out, /Closes no issue/);
+  }
 });

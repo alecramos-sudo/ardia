@@ -266,12 +266,55 @@ impl RenderOnce for Mark {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+enum GlowPassState {
+    #[default]
+    Inactive,
+    Active(Option<f64>),
+}
+
+thread_local! {
+    static GLOWS_BUILT: std::cell::Cell<GlowPassState> =
+        const { std::cell::Cell::new(GlowPassState::Inactive) };
+}
+
+pub struct GlowPass {
+    outer: GlowPassState,
+}
+
+impl GlowPass {
+    pub fn begin() -> Self {
+        GlowPass {
+            outer: GLOWS_BUILT.replace(GlowPassState::Active(None)),
+        }
+    }
+
+    pub fn end(self) -> Option<std::time::Duration> {
+        let built = match GLOWS_BUILT.replace(self.outer) {
+            GlowPassState::Active(seconds) => seconds,
+            GlowPassState::Inactive => None,
+        };
+        built.map(|seconds_left| std::time::Duration::from_secs_f64(seconds_left.max(0.0)))
+    }
+}
+
+fn note_glow_built(seconds_left: f64) {
+    GLOWS_BUILT.with(|built| {
+        if let GlowPassState::Active(longest) = built.get() {
+            built.set(GlowPassState::Active(Some(
+                longest.map_or(seconds_left, |longest| longest.max(seconds_left)),
+            )));
+        }
+    });
+}
+
 fn power_up(c: &Chrome, tab: &Tab, page: Rect, bar: Rect) -> Option<AnyElement> {
     let palette = &c.look.theme.power_up_palette;
-    if palette.is_empty() || intro_seconds(&tab.id, fresh(tab)) >= f64::from(power_up::PAGE_SECONDS)
-    {
+    let seconds = intro_seconds(&tab.id, fresh(tab));
+    if palette.is_empty() || seconds >= f64::from(power_up::PAGE_SECONDS) {
         return None;
     }
+    note_glow_built(f64::from(power_up::PAGE_SECONDS) - seconds);
     let request = power_up::PowerUpRequest {
         key: tab.id.as_str().to_owned(),
         page: [page.w, page.h],

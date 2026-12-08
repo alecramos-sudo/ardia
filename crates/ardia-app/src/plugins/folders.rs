@@ -13,7 +13,18 @@ pub const OFFICIAL_PREFIX: &str = "official-";
 pub const BUNDLED_FOLDER_ID: &str = "bundled";
 pub(crate) const MANIFEST_LIMIT: u64 = 256 * 1024;
 const PIN_TEXT: &str = include_str!("../../../../apps/browser/official-plugins.json");
-const PLATFORM_ARTIFACT: &str = "macos-arm64";
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub const PLATFORM_ARTIFACT: &str = "macos-arm64";
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+pub const PLATFORM_ARTIFACT: &str = "macos-x64";
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub const PLATFORM_ARTIFACT: &str = "linux-x64";
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub const PLATFORM_ARTIFACT: &str = "linux-arm64";
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub const PLATFORM_ARTIFACT: &str = "windows-x64";
+#[cfg(all(windows, target_arch = "aarch64"))]
+pub const PLATFORM_ARTIFACT: &str = "windows-arm64";
 const TRUSTED_HISTORY: [&str; 3] = [
     "076c2139d35b59acc826ea4db8dbce4526f6406bc8e3b2ef5de440d0d28be022",
     "5f6442242c0a7d42d9ec592c599a167faa3675dbbc18999ef2cf34fc2336339e",
@@ -35,6 +46,7 @@ pub struct PinEntry {
     pub reserved_programs: Vec<String>,
     pub example: Option<String>,
     pub legacy_install: Option<super::legacy_install::LegacySpec>,
+    pub v3: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -199,6 +211,7 @@ pub fn parse_pin(text: &str) -> Vec<PinEntry> {
                 example: short_text(plugin.get("example"), 200),
                 reserved_programs,
                 legacy_install,
+                v3: plugin.get("manifest").and_then(Value::as_i64) == Some(3),
             })
         })
         .collect()
@@ -276,6 +289,73 @@ pub struct PluginFolders {
     pub pin: Vec<PinEntry>,
 }
 
+pub fn home_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    let named = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
+    #[cfg(not(windows))]
+    let named = std::env::var_os("HOME");
+    named
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(account_home)
+}
+
+#[cfg(unix)]
+pub fn account_home() -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut found: *mut libc::passwd = std::ptr::null_mut();
+    let mut buffer = vec![0u8; 16 << 10];
+    let status = unsafe {
+        libc::getpwuid_r(
+            libc::geteuid(),
+            &mut entry,
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+            &mut found,
+        )
+    };
+    if status != 0 || found.is_null() || entry.pw_dir.is_null() {
+        return None;
+    }
+    let dir = unsafe { std::ffi::CStr::from_ptr(entry.pw_dir) };
+    let path = PathBuf::from(std::ffi::OsStr::from_bytes(dir.to_bytes()));
+    path.is_absolute().then_some(path)
+}
+
+#[cfg(windows)]
+pub fn account_home() -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Security::TOKEN_QUERY;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows_sys::Win32::UI::Shell::GetUserProfileDirectoryW;
+    let mut token = std::ptr::null_mut();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return None;
+    }
+    let mut length = 0u32;
+    unsafe { GetUserProfileDirectoryW(token, std::ptr::null_mut(), &mut length) };
+    let mut buffer = vec![0u16; length as usize];
+    let read = length > 0
+        && unsafe { GetUserProfileDirectoryW(token, buffer.as_mut_ptr(), &mut length) } != 0;
+    unsafe { CloseHandle(token) };
+    if !read {
+        return None;
+    }
+    let end = buffer
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(buffer.len());
+    let path = PathBuf::from(std::ffi::OsString::from_wide(&buffer[..end]));
+    path.is_absolute().then_some(path)
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn account_home() -> Option<PathBuf> {
+    None
+}
+
 pub fn config_dir_for(data_dir: &Path, scratch: bool, home: Option<&Path>) -> PathBuf {
     if scratch {
         return data_dir.join("config");
@@ -302,17 +382,14 @@ pub fn folder_identity(path: &Path) -> Option<String> {
         .then(|| format!("{}:{}", meta.dev(), meta.ino()))
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
 pub fn folder_identity(path: &Path) -> Option<String> {
-    folder_id(path)
+    super::beneath::Folder::open_read_only(path).ok()?.id().ok()
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
 pub fn folder_id(path: &Path) -> Option<String> {
-    std::fs::metadata(path)
-        .ok()?
-        .is_dir()
-        .then(|| path.to_string_lossy().into_owned())
+    super::beneath::Folder::open_chosen(path).ok()?.id().ok()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -381,54 +458,6 @@ fn manifest_in(opened: Option<&Folder>) -> (String, Option<String>) {
 pub const APP_VERSION: &str = crate::cli::APP_VERSION;
 pub const APPROVED_SETTINGS: [&str; 2] = ["omniboxProviders", "launchActions"];
 
-pub fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
-    let parse = |v: &str| -> (Vec<u64>, String) {
-        let (core, pre) = v.split_once('-').unwrap_or((v, ""));
-        (
-            core.split('.').map(|p| p.parse().unwrap_or(0)).collect(),
-            pre.to_owned(),
-        )
-    };
-    let ((x, xp), (y, yp)) = (parse(a), parse(b));
-    for i in 0..3 {
-        let order = x
-            .get(i)
-            .copied()
-            .unwrap_or(0)
-            .cmp(&y.get(i).copied().unwrap_or(0));
-        if order != Ordering::Equal {
-            return order;
-        }
-    }
-    if xp == yp {
-        return Ordering::Equal;
-    }
-    if xp.is_empty() {
-        return Ordering::Greater;
-    }
-    if yp.is_empty() {
-        return Ordering::Less;
-    }
-    let (p, q): (Vec<&str>, Vec<&str>) = (xp.split('.').collect(), yp.split('.').collect());
-    for (m, n) in p.iter().zip(&q) {
-        if m == n {
-            continue;
-        }
-        let digits = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
-        return match (digits(m), digits(n)) {
-            (true, true) => m
-                .parse::<u64>()
-                .unwrap_or(0)
-                .cmp(&n.parse::<u64>().unwrap_or(0)),
-            (true, false) => Ordering::Less,
-            (false, true) => Ordering::Greater,
-            (false, false) => m.cmp(n),
-        };
-    }
-    p.len().cmp(&q.len())
-}
-
 const UNHEARD_EVENTS: &[&str] = &[
     "notification.shown",
     "permission.prompted",
@@ -481,7 +510,8 @@ pub fn app_problems(manifest: &super::manifest::PluginManifest, app_version: &st
     }
     if let Some(requires) = &manifest.requires
         && !app_version.is_empty()
-        && compare_versions(app_version, requires).is_lt()
+        && ardia_state::ntp_extras::compare_release_versions(app_version, requires)
+            .is_some_and(std::cmp::Ordering::is_lt)
     {
         problems.push(format!(
             "{MANIFEST_FILE}: needs Ardia {requires} or later (this is {app_version})"
@@ -559,12 +589,10 @@ fn official_copy_listing(
         true,
         legacy,
     );
-    if !legacy {
-        found.legacy_hash = found
-            .text
-            .as_deref()
-            .map(|text| approval_hash(text, BUNDLED_FOLDER_ID));
-    }
+    found.legacy_hash = found
+        .text
+        .as_deref()
+        .map(|text| approval_hash(text, BUNDLED_FOLDER_ID));
     if found.read.manifest.as_ref().is_some_and(|m| !m.official) {
         found.read = ManifestRead {
             manifest: None,
@@ -610,15 +638,12 @@ impl PluginFolders {
     }
 
     fn official_listing(&self, entry: &PinEntry) -> Option<Listing> {
-        let root = self.official_root().join(&entry.name);
-        let active = std::fs::read_link(root.join("active")).ok()?;
-        let sha = active.file_name()?.to_str()?.to_owned();
-        if !is_sha(&sha) || !entry.trusts(&sha) {
+        let store = super::official::Store::new(self.official_root());
+        let sha = store.active_sha(&entry.name)?;
+        if !entry.trusts(&sha) {
             return None;
         }
-        let copy = super::official::Store::new(self.official_root())
-            .verified_copy(&entry.name, &sha, false)
-            .ok()?;
+        let copy = store.verified_copy(&entry.name, &sha, false).ok()?;
         Some(official_copy_listing(
             &entry.name,
             copy.path,
@@ -632,6 +657,34 @@ impl PluginFolders {
         let folder = self.official_root().join(&entry.name).join(sha);
         let opened = Folder::open(&folder).ok();
         official_copy_listing(&entry.name, folder, opened.as_ref(), sha, false)
+    }
+
+    pub fn trusted_baseline(
+        &self,
+        entry: &PinEntry,
+        approved: &str,
+        exclude_sha: Option<&str>,
+    ) -> Option<Listing> {
+        let store = super::official::Store::new(self.official_root());
+        entry
+            .trusted
+            .iter()
+            .chain(std::iter::once(&entry.sha256))
+            .filter(|sha| is_sha(sha) && exclude_sha != Some(sha.as_str()))
+            .find_map(|sha| {
+                let copy = store.verified_copy(&entry.name, sha, false).ok()?;
+                let found = official_copy_listing(
+                    &entry.name,
+                    copy.path,
+                    Some(&copy.folder),
+                    sha,
+                    sha != &entry.sha256,
+                );
+                let matches = found.hash.as_deref() == Some(approved)
+                    || found.legacy_hash.as_deref() == Some(approved);
+                (matches && found.read.manifest.is_some() && found.read.problems.is_empty())
+                    .then_some(found)
+            })
     }
 
     pub fn list(&self) -> Vec<Listing> {
@@ -662,14 +715,17 @@ impl PluginFolders {
                 continue;
             }
             let folder = self.user_root().join(&name);
-            let real = std::fs::canonicalize(&folder).unwrap_or(folder);
-            let Ok(opened) = Folder::open_read_only(&real) else {
+            if super::v3::discovery::is_v3_folder(&folder) {
+                continue;
+            }
+            let canonical = std::fs::canonicalize(&folder).unwrap_or(folder);
+            let Ok(opened) = Folder::open_read_only(&canonical) else {
                 continue;
             };
             let Ok(id) = opened.id() else {
                 continue;
             };
-            let found = listing(&name, real, Some(&opened), id, false, false);
+            let found = listing(&name, canonical, Some(&opened), id, false, false);
             #[cfg(unix)]
             let found = found.pin_files(&opened);
             out.push(found);
@@ -731,20 +787,59 @@ impl PluginFolders {
         Ok(listing.folder.clone())
     }
 
+    pub fn approved_official_file(
+        &self,
+        listing: &Listing,
+        approved: &str,
+        relative: &str,
+        limit: usize,
+    ) -> Result<super::official::PinnedRead, String> {
+        let consent = ardia_telemetry::counts::consent_in_scope();
+        let sha =
+            super::official::sha_of_folder_id(&listing.folder_id).ok_or("its folder is gone")?;
+        let copy = super::official::Store::new(self.official_root())
+            .pinned_copy(&listing.name, sha)
+            .map_err(|problem| match problem {
+                super::official::CopyProblem::Gone => "its folder is gone",
+                _ => "it changed since you approved it",
+            })?;
+        if copy.path != listing.folder {
+            return Err("its folder was replaced".into());
+        }
+        Self::approved_in(listing, &copy.folder, approved)?;
+        let read = copy.pinned.read(&copy.folder, relative, limit);
+        if read == super::official::PinnedRead::Mismatched {
+            ardia_telemetry::counts::add_for(consent.as_ref(), "plugin_theme_files_mismatched", 1);
+        }
+        Ok(read)
+    }
+
     pub fn launch_folder(
         &self,
         listing: &Listing,
         approved: &str,
-    ) -> Result<(PathBuf, Option<super::official::VerifiedCopy>), String> {
+    ) -> Result<
+        (
+            PathBuf,
+            Option<super::official::VerifiedCopy>,
+            std::fs::File,
+        ),
+        String,
+    > {
         if !listing.official {
-            return self.approved_folder(listing, approved).map(|f| (f, None));
+            let opened =
+                Folder::open_read_only(&listing.folder).map_err(|_| "its folder is gone")?;
+            Self::approved_in(listing, &opened, approved)?;
+            let pinned = opened.pinned().map_err(|_| "its folder is gone")?;
+            return Ok((listing.folder.clone(), None, pinned));
         }
         let copy = self.verified_official(listing, true)?;
         Self::approved_in(listing, &copy.folder, approved)?;
         let root = copy
             .checked_root()
             .map_err(|_| "its folder is gone".to_owned())?;
-        Ok((root, Some(copy)))
+        let pinned = copy.folder.pinned().map_err(|_| "its folder is gone")?;
+        Ok((root, Some(copy), pinned))
     }
 }
 
@@ -753,9 +848,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_account_home_comes_from_the_system_when_home_is_unset() {
+        let home = account_home().expect("the test account has a home folder");
+        assert!(home.is_absolute());
+        assert!(home.is_dir(), "{}", home.display());
+    }
+
+    #[test]
     fn the_bundled_pin_reads_and_trusts_older_cli_builds() {
         let pin = bundled_pin();
-        let cli = pin.iter().find(|e| e.name == "cli").expect("cli is pinned");
+        let text: serde_json::Value = serde_json::from_str(PIN_TEXT).unwrap();
+        let built_here = text["plugins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|plugin| plugin["name"] == "cli")
+            .is_some_and(|plugin| plugin["artifacts"].get(PLATFORM_ARTIFACT).is_some());
+        let Some(cli) = pin.iter().find(|e| e.name == "cli") else {
+            assert!(
+                !built_here,
+                "the CLI has a {PLATFORM_ARTIFACT} build but isn't pinned"
+            );
+            return;
+        };
+        assert!(
+            built_here,
+            "the CLI is pinned without a {PLATFORM_ARTIFACT} build"
+        );
         assert!(cli.trusts(&cli.sha256));
         assert!(cli.trusts(TRUSTED_HISTORY[2]));
         assert!(!cli.trusts(&"0".repeat(64)));
@@ -812,9 +931,16 @@ mod tests {
             (false, vec!["plugin.json: contributes.settings.defaults: launchActions needs its own approval in Settings, so a plugin can't set it".to_owned()])
         );
         assert!(!problems("finder").0);
-        assert!(compare_versions("1.2.0-beta.2", "1.2.0-beta.10").is_lt());
-        assert!(compare_versions("1.2.0", "1.2.0-rc.1").is_gt());
-        assert!(compare_versions("0.10.0", "0.9.9").is_gt());
+        for (a, b, order) in [
+            ("1.2.0-beta.2", "1.2.0-beta.10", std::cmp::Ordering::Less),
+            ("1.2.0", "1.2.0-rc.1", std::cmp::Ordering::Greater),
+            ("0.10.0", "0.9.9", std::cmp::Ordering::Greater),
+        ] {
+            assert_eq!(
+                ardia_state::ntp_extras::compare_release_versions(a, b),
+                Some(order)
+            );
+        }
     }
 
     #[test]
@@ -1019,7 +1145,16 @@ mod tests {
             .find(|l| l.name == "kit")
             .unwrap();
         let hash = kit.hash.clone().unwrap();
-        let (root, verified) = folders.launch_folder(&kit, &hash).unwrap();
+        let (root, verified, pinned) = folders.launch_folder(&kit, &hash).unwrap();
+        assert_eq!(
+            Some(format!(
+                "{}:{}",
+                std::os::unix::fs::MetadataExt::dev(&pinned.metadata().unwrap()),
+                std::os::unix::fs::MetadataExt::ino(&pinned.metadata().unwrap())
+            )),
+            kit.identity,
+            "the launch carries the very folder its approval checked"
+        );
         let real = std::fs::canonicalize(&copy).unwrap();
         assert_eq!(root, real);
         let verified = verified.expect("an official launch is checked against its download");

@@ -191,6 +191,7 @@ fn the_group_menu_matches_the_old_sections(cx: &mut TestAppContext) {
         titles(&entries),
         [
             "New Tab in Group",
+            "Rename…",
             "Copy All Links",
             "Duplicate Group",
             "-",
@@ -203,6 +204,10 @@ fn the_group_menu_matches_the_old_sections(cx: &mut TestAppContext) {
             "Ungroup",
             "Close Group",
         ]
+    );
+    assert_eq!(
+        submenu_titles(&entries, &["Customize"]),
+        ["Add Icon…", "Color", "-", "New Nested Group"]
     );
     assert_eq!(
         submenu_titles(&entries, &["Customize", "Color"])[..4],
@@ -396,7 +401,10 @@ fn prompt_buttons_send_the_answers_the_host_understands(cx: &mut TestAppContext)
     browser.click(cx, "autofill-fill");
     assert!(browser.host.calls().iter().any(|call| matches!(
         call,
-        crate::mock::HostCall::Autofill { action, .. } if action == "accept"
+        crate::mock::HostCall::Autofill {
+            action: ardia_engine::AutofillPromptAction::Accept,
+            ..
+        }
     )));
     browser.act(
         cx,
@@ -412,7 +420,10 @@ fn prompt_buttons_send_the_answers_the_host_understands(cx: &mut TestAppContext)
     browser.click(cx, "password-not-now");
     assert!(browser.host.calls().iter().any(|call| matches!(
         call,
-        crate::mock::HostCall::Password { action, .. } if action == "dismiss"
+        crate::mock::HostCall::Password {
+            action: ardia_engine::PasswordPromptAction::Dismiss,
+            ..
+        }
     )));
 }
 
@@ -505,6 +516,7 @@ fn the_group_profile_menu_moves_the_whole_group(cx: &mut TestAppContext) {
                 group,
                 profile: work,
                 background: false,
+                place: None,
             })]
         ),
         other => panic!("{other:?}"),

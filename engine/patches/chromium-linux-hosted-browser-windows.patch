@@ -1,0 +1,135 @@
+--- a/chrome/browser/ui/window_feature_controller/window_feature_controller.cc
++++ b/chrome/browser/ui/window_feature_controller/window_feature_controller.cc
+@@ -10,6 +10,10 @@
+ #include "chrome/browser/ui/fullscreen/browser_window_fullscreen_controller.h"
+ #include "chrome/browser/ui/web_applications/app_browser_controller.h"
+ 
++#if BUILDFLAG(IS_LINUX)
++bool g_ardia_linux_hosts_normal_windows = false;
++#endif
++
+ DEFINE_USER_DATA(WindowFeatureController);
+ 
+ WindowFeatureController::WindowFeatureController(
+@@ -166,6 +170,12 @@
+ bool WindowFeatureController::SupportsWindowFeatureImpl(
+     WindowFeature feature,
+     bool check_can_support) const {
++#if BUILDFLAG(IS_LINUX)
++  if (g_ardia_linux_hosts_normal_windows &&
++      browser_type_ == BrowserWindowInterface::Type::TYPE_NORMAL) {
++    return false;
++  }
++#endif
+   switch (browser_type_) {
+     case BrowserWindowInterface::Type::TYPE_NORMAL:
+       return NormalBrowserSupportsWindowFeature(feature, check_can_support);
+--- a/chrome/browser/ui/views/frame/browser_frame_view_factory_views.cc
++++ b/chrome/browser/ui/views/frame/browser_frame_view_factory_views.cc
+@@ -25,6 +25,10 @@
+ #include "chrome/browser/ui/views/frame/picture_in_picture_browser_frame_view_linux.h"
+ #include "chrome/browser/ui/web_applications/app_browser_controller.h"
+ #include "ui/linux/linux_ui.h"
++
++std::unique_ptr<BrowserFrameView> (*g_ardia_linux_frame_view)(
++    BrowserWidget* widget,
++    BrowserView* browser_view) = nullptr;
+ #endif
+ 
+ namespace chrome {
+@@ -85,6 +89,12 @@
+         widget, browser_view);
+   }
+ 
++  if (g_ardia_linux_frame_view &&
++      browser_view->browser()->GetType() ==
++          BrowserWindowInterface::Type::TYPE_NORMAL) {
++    return g_ardia_linux_frame_view(widget, browser_view);
++  }
++
+   auto opaque_browser_view =
+       CreateOpaqueBrowserFrameViewLinux(widget, browser_view);
+   opaque_browser_view->InitViews();
+--- a/chrome/browser/ui/views/frame/browser_native_widget_aura_linux.cc
++++ b/chrome/browser/ui/views/frame/browser_native_widget_aura_linux.cc
+@@ -22,6 +22,7 @@
+ 
+ bool ArdiaLinuxFramelessApp(const BrowserWindowInterface* browser);
+ 
++extern bool g_ardia_linux_hosts_normal_windows;
+ const char* (*g_ardia_linux_window_class)(const BrowserWindowInterface*) =
+     nullptr;
+ bool (*g_ardia_linux_pins_window_size)(const BrowserWindowInterface*) =
+@@ -152,6 +153,10 @@
+     return false;
+   }
+ 
++  if (g_ardia_linux_hosts_normal_windows && browser_view()->GetIsNormalType()) {
++    return true;
++  }
++
+   if (ArdiaLinuxFramelessApp(browser_view()->browser())) {
+     return true;
+   }
+@@ -186,6 +191,10 @@
+ }
+ 
+ bool BrowserNativeWidgetAuraLinux::ShouldDrawRestoredFrameShadow() const {
++  if (g_ardia_linux_hosts_normal_windows && browser_view() &&
++      browser_view()->GetIsNormalType()) {
++    return false;
++  }
+   return host_->SupportsClientFrameShadow() && UseCustomFrame();
+ }
+ 
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -477,6 +477,36 @@
+   return browser && g_ardia_linux_borderless_frame(browser);
+ }
+ 
++#if BUILDFLAG(IS_LINUX)
++#include "ui/views/view_observer.h"
++
++extern bool g_ardia_linux_hosts_normal_windows;
++
++namespace {
++
++class ArdiaLinuxHostedSeparatorSuppressor : public views::ViewObserver {
++ public:
++  explicit ArdiaLinuxHostedSeparatorSuppressor(MultiContentsView* view)
++      : view_(view) {
++    view_->AddObserver(this);
++  }
++
++  void OnViewLayoutInvalidated(views::View* observed_view) override {
++    view_->SetShouldShowTopSeparator(false);
++  }
++
++  void OnViewIsDeleting(views::View* observed_view) override {
++    view_->RemoveObserver(this);
++    delete this;
++  }
++
++ private:
++  raw_ptr<MultiContentsView> view_;
++};
++
++}
++#endif
++
+ namespace {
+ 
+ bool ArdiaLinuxBackgroundInstance() {
+@@ -1150,6 +1180,11 @@
+   auto multi_contents_view = std::make_unique<MultiContentsView>(
+       this, std::make_unique<MultiContentsViewDelegateImpl>(*browser_));
+   multi_contents_view_ = AddChildView(std::move(multi_contents_view));
++#if BUILDFLAG(IS_LINUX)
++  if (g_ardia_linux_hosts_normal_windows && GetIsNormalType()) {
++    new ArdiaLinuxHostedSeparatorSuppressor(multi_contents_view_);
++  }
++#endif
+ 
+   set_contents_view(multi_contents_view_);
+ 

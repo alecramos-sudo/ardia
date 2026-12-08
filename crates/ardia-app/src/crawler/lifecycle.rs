@@ -478,7 +478,10 @@ impl AppCoordinator {
         let engine = self
             .engine()
             .ok_or_else(|| other("the engine isn't running"))?;
-        match engine.load_component_extension(id, &path.to_string_lossy()) {
+        match engine
+            .load_component_extension(id, &path.to_string_lossy())
+            .block()
+        {
             Ok(Some(loaded)) if loaded == expected => {
                 self.crawler(|book| {
                     if let Some(state) = book.profiles.get_mut(profile) {

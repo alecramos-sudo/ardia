@@ -119,6 +119,26 @@ struct IncognitoControlIntent: AppIntent {
   }
 }
 
+struct CancelDownloadIntent: LiveActivityIntent {
+  static let title: LocalizedStringResource = "Cancel Download"
+  static let isDiscoverable = false
+
+  @Parameter(title: "Download")
+  var downloadID: String
+
+  init() {}
+
+  init(downloadID: String) {
+    self.downloadID = downloadID
+  }
+
+  @MainActor
+  func perform() async throws -> some IntentResult {
+    DownloadNotifications.shared.cancelFromActivity(downloadID)
+    return .result()
+  }
+}
+
 enum IntentFailure: Error, CustomLocalizedStringResourceConvertible {
   case notWebPage
   case tabGone

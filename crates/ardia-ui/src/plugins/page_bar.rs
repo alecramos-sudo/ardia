@@ -1,7 +1,7 @@
 use ardia_state::tabs::Tab;
 use gpui::{
     AnyElement, ElementId, IntoElement, MouseButton, ParentElement, SharedString, Styled, canvas,
-    div, point, prelude::*,
+    div, prelude::*,
 };
 
 use super::model::{HostAction, PageBarButton, PageBarMatch};
@@ -112,7 +112,7 @@ fn action_icon(action: HostAction) -> (DevIcon, f32) {
     }
 }
 
-pub fn stripes(light_ink: bool) -> AnyElement {
+pub fn stripes(light_ink: bool, radius: f32, continuous: bool) -> AnyElement {
     let color = if light_ink {
         gpui::white().opacity(LIGHT_INK_OPACITY)
     } else {
@@ -120,23 +120,30 @@ pub fn stripes(light_ink: bool) -> AnyElement {
     };
     canvas(
         |_, _, _| {},
-        move |bounds, _, window, _| {
-            let width = f32::from(bounds.size.width);
-            let height = f32::from(bounds.size.height);
-            let mut x0 = -height - STRIPE_PERIOD;
-            while x0 < width {
-                let mut builder = gpui::PathBuilder::fill();
-                let at = |x: f32, y: f32| point(bounds.origin.x + px(x), bounds.origin.y + px(y));
-                builder.move_to(at(x0, 0.0));
-                builder.line_to(at(x0 + STRIPE_BAND, 0.0));
-                builder.line_to(at(x0 + STRIPE_BAND + height, height));
-                builder.line_to(at(x0 + height, height));
-                builder.close();
-                if let Ok(path) = builder.build() {
-                    window.paint_path(path, color);
-                }
-                x0 += STRIPE_PERIOD;
-            }
+        move |mut bounds, _, window, _| {
+            let radius = px(radius);
+            bounds.size.height += radius * 2.0 * gpui::BorderStyle::CONTINUOUS_EXTENT;
+            let scale = window.scale_factor();
+            window.paint_quad(gpui::quad(
+                bounds,
+                gpui::Corners {
+                    top_left: radius,
+                    top_right: radius,
+                    ..Default::default()
+                },
+                gpui::pattern_backslash(
+                    color,
+                    f32::from(px(STRIPE_BAND)) * scale,
+                    f32::from(px(STRIPE_PERIOD - STRIPE_BAND)) * scale,
+                ),
+                0.0,
+                gpui::transparent_black(),
+                if continuous {
+                    gpui::BorderStyle::Continuous
+                } else {
+                    gpui::BorderStyle::Solid
+                },
+            ));
         },
     )
     .absolute()
@@ -319,13 +326,13 @@ pub fn page_bar(c: &Chrome, tab: &Tab, bar: &PageBarMatch, width: f32) -> AnyEle
         .overflow_hidden()
         .when_some(ink.fill, |this, fill| this.bg(fill))
         .on_mouse_down(MouseButton::Left, |event, window, _| {
-            if event.click_count >= 2 {
-                window.titlebar_double_click();
-            } else {
-                crate::sidebar::header::move_window_natively(window);
-            }
+            crate::sidebar::header::titlebar_press(event, window)
         })
-        .child(stripes(light_ink))
+        .child(stripes(
+            light_ink,
+            c.layout.frame.radius,
+            c.layout.frame.inset == 0.0,
+        ))
         .child(
             div()
                 .absolute()
@@ -333,12 +340,27 @@ pub fn page_bar(c: &Chrome, tab: &Tab, bar: &PageBarMatch, width: f32) -> AnyEle
                 .flex()
                 .items_center()
                 .pl(px(LEADING_EDGE))
-                .pr(px(TRAILING_EDGE))
+                .pr(px(crate::window::caption_buttons::bar_trailing_edge(
+                    c.layout,
+                    crate::window::caption_buttons::platform(),
+                    width,
+                    TRAILING_EDGE,
+                )))
                 .when(!leading.is_empty(), |this| {
                     this.child(buttons_row(c, tab, &leading, ink, None))
                 })
                 .child(label)
-                .child(buttons_row(c, tab, &trailing, ink, None)),
+                .when(
+                    crate::content::toolbar::incognito_cue_placement(c)
+                        == crate::content::toolbar::IncognitoCuePlacement::CustomBar,
+                    |this| this.child(crate::content::toolbar::inline_incognito_pill(c, ink)),
+                )
+                .child(
+                    div()
+                        .debug_selector(|| "plugin-page-bar-trailing".into())
+                        .flex_none()
+                        .child(buttons_row(c, tab, &trailing, ink, None)),
+                ),
         )
         .child(
             div()

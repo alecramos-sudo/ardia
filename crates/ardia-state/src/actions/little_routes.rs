@@ -25,7 +25,10 @@ impl Tx<'_> {
 
     pub(super) fn promote_little_learning(&mut self, window: &WindowId) -> Result<(), ActionError> {
         let sent = self.site_sent_from(window);
-        let tab = self.promote_little(window)?;
+        self.promote_little(window)?;
+        let Some(tab) = self.out.tab.clone() else {
+            return Ok(());
+        };
         let Some(sent) = sent else {
             return Ok(());
         };

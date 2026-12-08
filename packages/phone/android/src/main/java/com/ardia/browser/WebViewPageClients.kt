@@ -26,7 +26,9 @@ internal class WebViewPageClient(private val page: WebViewPage) : WebViewClient(
         if (view !== page.webViewOrNull) return true
         val url = request.url.toString()
         val isMainFrame = request.isForMainFrame
-        when (val route = ExternalLinks.route(url, isMainFrame)) {
+        val route = ExternalLinks.route(url, isMainFrame)
+        if (isMainFrame && request.isRedirect && route != LinkRoute.Web) page.cancelLegacyRedirectCover(view)
+        when (route) {
             LinkRoute.Blocked -> return true
             is LinkRoute.External -> {
                 if (ExternalLinks.asksBeforeOpening(isMainFrame, request.hasGesture())) page.askToOpenExternal(url, route)
@@ -36,7 +38,7 @@ internal class WebViewPageClient(private val page: WebViewPage) : WebViewClient(
         }
         if (!isMainFrame) return false
         if (request.hasGesture() && !request.isRedirect && page.opensInApp(url)) return true
-        page.startRendererNavigation(view, url, if (request.isRedirect) null else page.rendererNavigationKind(request.hasGesture()))
+        page.startRendererNavigation(view, url, request.isRedirect, request.hasGesture())
         return false
     }
 
@@ -56,7 +58,7 @@ internal class WebViewPageClient(private val page: WebViewPage) : WebViewClient(
         val filter = page.engine.filterFor(page.isPrivate) ?: return null
         val requestUrl = uri.toString()
         val blocked = try {
-            filter.blocks(requestUrl, if (isMainFrame) requestUrl else page.filterPageUrl, isMainFrame)
+            filter.blocks(requestUrl, if (isMainFrame) requestUrl else page.filterPageUrl, isMainFrame, request.requestHeaders?.get("Accept"))
         } catch (error: RuntimeException) {
             false
         }
@@ -69,12 +71,15 @@ internal class WebViewPageClient(private val page: WebViewPage) : WebViewClient(
 
     override fun onPageFinished(view: WebView, url: String) = page.pageFinished(view, url)
 
+    override fun onPageCommitVisible(view: WebView, url: String) = page.pageCommitVisible(view)
+
     override fun doUpdateVisitedHistory(view: WebView, url: String, isReload: Boolean) = page.historyUpdated(view, url, isReload)
 
     override fun onScaleChanged(view: WebView, oldScale: Float, newScale: Float) = page.scaleChanged(view)
 
     override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
         if (!request.isForMainFrame) return
+        page.logins.navigated()
         if (error.errorCode == ERROR_UNSUPPORTED_SCHEME || error.description?.contains("ERR_ABORTED") == true) return
         page.failed(view, request.url.toString(), NetworkFailure.fromWebViewError(error.errorCode, page.engine.isOnline()))
     }
@@ -253,7 +258,7 @@ internal class WebViewPageChromeClient(private val page: WebViewPage) : WebChrom
             callback.onCustomViewHidden()
             return
         }
-        page.mutableFullscreen.value = FullscreenVideo(view) {
+        page.mutableFullscreen.value = heldFullscreenVideo(page.webViewOrNull, view) {
             if (page.mutableFullscreen.value?.view === view) {
                 page.mutableFullscreen.value = null
                 callback.onCustomViewHidden()

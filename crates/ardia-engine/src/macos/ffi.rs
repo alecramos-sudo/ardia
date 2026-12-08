@@ -123,6 +123,19 @@ unsafe extern "C" {
         out_json: *mut *mut c_char,
     ) -> Status;
     pub fn ardia_bridge_tab_async(tab: u64, json: *const c_char, request: u64) -> Status;
+    pub fn ardia_bridge_capture_copy(frame: u64, json: *const c_char, request: u64) -> Status;
+    pub fn ardia_bridge_capture_copy_image(
+        bytes: *const u8,
+        length: usize,
+        points_width: f64,
+        points_height: f64,
+        job: u64,
+        request: u64,
+    ) -> Status;
+    pub fn ardia_bridge_capture_begin_copy(tab: u64, job: u64) -> Status;
+    pub fn ardia_bridge_capture_cancel_copy(job: u64) -> Status;
+    pub fn ardia_bridge_capture_copy_is_live(job: u64) -> Status;
+    pub fn ardia_bridge_capture_release(frame: u64) -> Status;
     pub fn ardia_bridge_tab_view(tab: u64, which: u32, out_view: *mut *mut c_void) -> Status;
     pub fn ardia_bridge_tab_password(
         tab: u64,
@@ -173,6 +186,7 @@ unsafe extern "C" {
     pub fn ardia_bridge_alert(json: *const c_char, window: *mut c_void, request: u64) -> Status;
     pub fn ardia_bridge_alert_take_away(request: u64) -> Status;
     pub fn ardia_bridge_alert_describe(json: *const c_char, out_json: *mut *mut c_char) -> Status;
+    pub fn ardia_bridge_alert_dismiss(tag: *const c_char) -> Status;
     pub fn ardia_bridge_file_panel(
         json: *const c_char,
         window: *mut c_void,

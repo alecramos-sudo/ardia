@@ -7,7 +7,7 @@ use gpui::{
 use crate::host_data::{ExtensionInstallView, ExtensionList};
 use crate::msg::Msg;
 use crate::popovers::panel::{pill, primary_pill};
-use crate::primitives::controls::{Checkbox, shadow};
+use crate::primitives::controls::Checkbox;
 use crate::scale::px;
 use crate::window::chrome::Chrome;
 
@@ -44,19 +44,13 @@ fn dialog(
                 .absolute()
                 .inset_0()
                 .bg(scrim)
+                .child(crate::content::web_slot::page_cover())
                 .on_click(c.emit.click(dismiss)),
         )
         .child(
-            div()
-                .id("dialog-surface")
-                .relative()
+            crate::primitives::controls::glass_panel("dialog-surface", p.glass, radius::sheet(), p)
                 .w(px(DIALOG_WIDTH))
                 .p(px(space::XXL))
-                .rounded(px(radius::sheet()))
-                .bg(p.popover_fill)
-                .border(px(0.5))
-                .border_color(p.popover_border)
-                .shadow(vec![shadow(p.shadow, 10., 24.)])
                 .text_color(p.text)
                 .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .flex()

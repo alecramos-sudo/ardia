@@ -341,7 +341,7 @@ mod tests {
         ));
         match update_within(&before, &after, None) {
             UpdateVerdict::Within { runtime, .. } => assert!(runtime),
-            other => panic!("{other:?}"),
+            other @ UpdateVerdict::Prompt(_) => panic!("{other:?}"),
         }
     }
 }

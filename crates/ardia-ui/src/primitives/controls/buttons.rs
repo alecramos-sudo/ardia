@@ -1038,13 +1038,32 @@ impl RenderOnce for CloseButton {
                     .size(px(HUD_CLOSE_BOX))
                     .rounded(px(corner))
                     .overflow_hidden()
-                    .child(material_layer(
-                        gpui::VisualEffectMaterial::HudWindow,
-                        corner,
-                        0.0,
-                        p.surface_dark,
-                    ))
-                    .child(fill_layer(fill, corner))
+                    .when(p.glass, |this| {
+                        this.child(
+                            gpui::liquid_glass()
+                                .id(crate::primitives::glass::PANEL_GLASS_ID)
+                                .absolute()
+                                .inset_0()
+                                .rounded(px(corner))
+                                .style(gpui::LiquidGlassStyle::Regular)
+                                .tint(gpui::Rgba::from(p.glass_panel_tint)),
+                        )
+                        .when(shown.hovered, |this| this.child(fill_layer(fill, corner)))
+                    })
+                    .when(!p.glass, |this| {
+                        this.child(material_layer(
+                            gpui::VisualEffectMaterial::HudWindow,
+                            corner,
+                            0.0,
+                            p.surface_dark,
+                        ))
+                        .child(fill_layer(fill, corner))
+                        .child(border_layer(
+                            p.hud_close_border,
+                            1.0,
+                            corner,
+                        ))
+                    })
                     .child(div().relative().child(scaled_glyph(
                         Icon::XMark,
                         HUD_CLOSE_GLYPH,
@@ -1053,7 +1072,6 @@ impl RenderOnce for CloseButton {
                         shown.scale,
                         SymbolWeight::Medium,
                     )))
-                    .child(border_layer(p.hud_close_border, 1.0, corner))
             }
         }
     }

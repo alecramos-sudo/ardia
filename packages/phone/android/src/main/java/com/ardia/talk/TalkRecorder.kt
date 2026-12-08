@@ -13,9 +13,20 @@ internal class TalkRecorder private constructor(file: RandomAccessFile) {
     }
     private var samples = 0L
     private var failure: IOException? = null
+    private var generation = 0L
 
-    fun write(pcm: FloatArray) {
+    class Begun(val generation: Long, val recorded: Long)
+
+    fun begin(cutTo: Long?): Begun =
         synchronized(lock) {
+            if (cutTo != null) cut(cutTo)
+            generation += 1
+            Begun(generation, samples)
+        }
+
+    fun write(pcm: FloatArray, from: Long) {
+        synchronized(lock) {
+            if (from != generation) return
             val target = out ?: return
             val bytes = ByteBuffer.allocate(pcm.size * 2).order(ByteOrder.LITTLE_ENDIAN)
             for (sample in pcm) bytes.putShort((sample.coerceIn(-1f, 1f) * 32767f).toInt().toShort())
@@ -27,6 +38,20 @@ internal class TalkRecorder private constructor(file: RandomAccessFile) {
                 out = null
                 runCatching { target.close() }
             }
+        }
+    }
+
+    private fun cut(sample: Long) {
+        val target = out ?: return
+        if (sample < 0 || sample >= samples) return
+        try {
+            target.setLength(WAV_HEADER + sample * 2)
+            target.seek(WAV_HEADER + sample * 2)
+            samples = sample
+        } catch (error: IOException) {
+            failure = error
+            out = null
+            runCatching { target.close() }
         }
     }
 

@@ -39,9 +39,9 @@ class PageMediaKeeperTest {
     @Test
     fun pausedPagesAreKeptTenMinutesAndTheCheckIsDueWhenTheyLapse() {
         val keeper = PageMediaKeeper()
-        keeper.claim("a", paused(at = 0), now = 0)
-        keeper.claim("b", paused(at = 10), now = 10)
-        keeper.claim("c", paused(at = 20), now = 20)
+        keeper.claim("a", paused(at = 0).copy(hasVideo = false), now = 0)
+        keeper.claim("b", paused(at = 10).copy(hasVideo = false), now = 10)
+        keeper.claim("c", paused(at = 20).copy(hasVideo = false), now = 20)
         assertEquals(setOf("b", "c"), keeper.kept(20).whileMemoryAllows)
         assertEquals(10 + PageMediaKeeper.PAUSED_FOR_MS, keeper.nextCheckAt(20))
         assertEquals(setOf("c"), keeper.kept(10 + PageMediaKeeper.PAUSED_FOR_MS).whileMemoryAllows)

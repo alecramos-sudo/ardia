@@ -2,8 +2,12 @@
 set -euo pipefail
 usage='usage: scripts/linux/deb-install-test.sh <Ardia-<version>-linux-x64.deb> [<image>...]
 
-Installs the .deb with apt in fresh containers (docker or podman) and checks
-that its dependencies resolve, every library chrome needs is found, chrome
+Installs the .deb with apt in fresh containers (docker or podman), without its
+Recommends, and checks that its dependencies resolve, the EGL, GL and Vulkan
+libraries and Mesa drivers that the browser and the GPUI shell load at runtime
+are installed, a build from before the browser was renamed
+upgrades to it while its browser runs, and that browser relaunches through
+lib/ardia/chrome into lib/ardia/ardia, every library the ardia binary needs is found, ardia
 --version runs, chrome-sandbox is setuid root, ardia is an x-www-browser
 alternative that survives a rolled-back deconfigure or remove, curl is there for the bundled CLI installer, the AppArmor profile
 is written only where AppArmor reads the 4.0 ABI, and apt purge leaves the file
@@ -37,18 +41,90 @@ snapshot() {
 }
 apt-get update -qq
 if [ "$WITH_APPARMOR" = 1 ]; then apt-get install -y -qq --no-install-recommends apparmor >/dev/null; fi
-apt-get satisfy -y -qq "$(dpkg-deb -f /pkg/ardia.deb Depends), $(dpkg-deb -f /pkg/ardia.deb Recommends)" >/tmp/deps.log 2>&1 \
+apt-get satisfy -y -qq --no-install-recommends "$(dpkg-deb -f /pkg/ardia.deb Depends)" >/tmp/deps.log 2>&1 \
   || { cat /tmp/deps.log; fail "the dependencies do not resolve"; }
 echo "ok   dependencies resolve"
+version=$(dpkg-deb -f /pkg/ardia.deb Version)
+dpkg-deb -R /pkg/ardia.deb /tmp/prerename
+lib=/tmp/prerename/usr/lib/ardia
+mv "$lib/ardia" "$lib/chrome"
+sed -i "s|^browser=\"\$here/ardia\"$|browser=\"\$here/chrome\"|" "$lib/ardia-launch"
+grep -qx "browser=\"\$here/chrome\"" "$lib/ardia-launch" || fail "could not point the pre-rename build'"'"'s launcher at chrome"
+sed -i "s|^profile ardia /usr/lib/ardia/ardia |profile ardia /usr/lib/ardia/chrome |" /tmp/prerename/usr/share/ardia/apparmor/ardia
+grep -q "^profile ardia /usr/lib/ardia/chrome " /tmp/prerename/usr/share/ardia/apparmor/ardia || fail "could not attach the pre-rename build'"'"'s AppArmor profile to chrome"
+sed -i -e "\| usr/lib/ardia/chrome$|d" -e "s| usr/lib/ardia/ardia$| usr/lib/ardia/chrome|" /tmp/prerename/DEBIAN/md5sums
+sed -i "s|^Version: .*|Version: $version~prerename|" /tmp/prerename/DEBIAN/control
+dpkg-deb --root-owner-group -Znone --build /tmp/prerename /tmp/prerename.deb >/dev/null
+rm -rf /tmp/prerename
+as_nobody() { setpriv --reuid=65534 --regid=65534 --clear-groups -- "$@"; }
+exe_of() { as_nobody readlink "/proc/$1/exe"; }
+alive() { [ -r "/proc/$1/stat" ] && [ "$(cut -d " " -f 3 "/proc/$1/stat")" != Z ]; }
+stop_browser() {
+  kill "$1" 2>/dev/null || true
+  for _ in $(seq 1 300); do
+    alive "$1" || break
+    sleep 0.1
+  done
+  if alive "$1"; then
+    kill -9 "$1" 2>/dev/null || true
+    wait "$1" 2>/dev/null || true
+    tail -n 20 "$2"
+    fail "the browser did not stop within 30 s of SIGTERM"
+  fi
+  wait "$1" 2>/dev/null || true
+}
+browse() {
+  mkdir -p /tmp/browser-home && chown 65534:65534 /tmp/browser-home
+  HOME=/tmp/browser-home setpriv --reuid=65534 --regid=65534 --clear-groups -- "$1" --headless=new --no-sandbox --disable-dev-shm-usage \
+    --user-data-dir=/tmp/browser-profile --remote-debugging-port=0 about:blank >"$2" 2>&1 &
+  started=$!
+  for _ in $(seq 1 60); do
+    grep -q "DevTools listening on" "$2" && return 0
+    alive $started || break
+    sleep 1
+  done
+  cat "$2"
+  return 1
+}
 snapshot >/tmp/before
-apt-get install -y -qq /pkg/ardia.deb >/tmp/install.log 2>&1 || { cat /tmp/install.log; exit 1; }
-missing=$(ldd /usr/lib/ardia/chrome /usr/lib/ardia/chrome_crashpad_handler | grep "not found" || true)
+apt-get install -y -qq --no-install-recommends /tmp/prerename.deb >/tmp/prerename-install.log 2>&1 || { cat /tmp/prerename-install.log; fail "the pre-rename build does not install"; }
+if [ -e /etc/apparmor.d/abi/4.0 ]; then
+  grep -q "^profile ardia /usr/lib/ardia/chrome " /etc/apparmor.d/ardia || fail "the pre-rename build'"'"'s AppArmor profile is not attached to /usr/lib/ardia/chrome"
+fi
+browse /usr/lib/ardia/chrome /tmp/prerename-browser.log || fail "the pre-rename build'"'"'s browser does not start"
+running=$started
+apt-get install -y -qq --no-install-recommends /pkg/ardia.deb >/tmp/install.log 2>&1 || { cat /tmp/install.log; fail "the upgrade from the pre-rename build does not install"; }
+[ "$(dpkg-query -W -f="\${Version}" ardia)" = "$version" ] || fail "dpkg says ardia is $(dpkg-query -W -f="\${Version}" ardia), not $version"
+alive $running || { cat /tmp/prerename-browser.log; fail "the upgrade stopped the browser started before it"; }
+[ "$(exe_of $running)" = "/usr/lib/ardia/chrome (deleted)" ] || fail "the browser from before the upgrade runs $(exe_of $running)"
+IFS= read -r -d "" relaunch </proc/$running/cmdline || true
+[ "$relaunch" = /usr/lib/ardia/chrome ] || fail "the browser from before the upgrade would relaunch through $relaunch, not /usr/lib/ardia/chrome"
+stop_browser $running /tmp/prerename-browser.log
+browse "$relaunch" /tmp/relaunched-browser.log || fail "relaunching through $relaunch, the path a browser from before the rename restarts with, does not start ardia"
+[ "$(exe_of $started)" = /usr/lib/ardia/ardia ] || fail "relaunching through $relaunch runs $(exe_of $started), not /usr/lib/ardia/ardia"
+stop_browser $started /tmp/relaunched-browser.log
+echo "ok   the pre-rename build upgrades to $version; its running browser relaunches through $relaunch into /usr/lib/ardia/ardia"
+test -f /usr/lib/ardia/libardia_app.so || fail "no libardia_app.so"
+test ! -e /usr/lib/ardia/ardia-ui || fail "retired ardia-ui folder is present"
+check_bins=(/usr/lib/ardia/ardia /usr/lib/ardia/chrome_crashpad_handler /usr/lib/ardia/libardia_app.so)
+if [ -x /usr/lib/ardia/ardia-plugin-host ]; then check_bins+=(/usr/lib/ardia/ardia-plugin-host); fi
+linked=$(LD_LIBRARY_PATH=/usr/lib/ardia ldd "${check_bins[@]}" 2>&1) || fail "ldd could not inspect ${check_bins[*]}: $linked"
+missing=$(grep "not found" <<<"$linked" || true)
 [ -z "$missing" ] || fail "unresolved libraries: $missing"
 echo "ok   libraries resolve"
+for runtime in libEGL.so.1 libGL.so.1 libvulkan.so.1; do
+  ldconfig -p | grep "^[[:space:]]*$runtime " >/dev/null || fail "$runtime, which the browser or the GPUI shell loads at runtime, is not installed"
+done
+compgen -G "/usr/share/vulkan/icd.d/*.json" >/dev/null || fail "no Vulkan driver is installed"
+compgen -G "/usr/lib/x86_64-linux-gnu/dri/*" >/dev/null || compgen -G "/usr/lib/x86_64-linux-gnu/gbm/*" >/dev/null \
+  || fail "no Mesa EGL or GL driver is installed"
+echo "ok   EGL, GL and Vulkan libraries and drivers are installed"
 [ "$(stat -c "%a %U" /usr/lib/ardia/chrome-sandbox)" = "4755 root" ] || fail "chrome-sandbox is not setuid root"
 echo "ok   chrome-sandbox is setuid root"
 version=$(/usr/bin/ardia --version) || fail "ardia --version exited $?"
 echo "ok   $version"
+[ "$(/usr/lib/ardia/chrome --version)" = "$version" ] || fail "/usr/lib/ardia/chrome, the path a browser from before the rename relaunches, does not run ardia"
+echo "ok   /usr/lib/ardia/chrome still runs ardia"
 grep -qx "Exec=/usr/bin/ardia %U" /usr/share/applications/ardia.desktop || fail "the desktop entry does not run /usr/bin/ardia"
 for name in ardia-little ardia-settings ardia-import; do
   grep -qx "Exec=/usr/bin/ardia %U" "/usr/share/applications/$name.desktop" || fail "$name.desktop does not run /usr/bin/ardia"
@@ -72,7 +148,7 @@ update-alternatives --query x-www-browser | grep -x "Value: /usr/bin/ardia" >/de
 update-alternatives --query gnome-www-browser | grep -x "Alternative: /usr/bin/ardia" >/dev/null || fail "a rolled-back remove left ardia without its alternatives"
 echo "ok   alternatives survive a rolled-back deconfigure and remove"
 if [ -e /etc/apparmor.d/abi/4.0 ]; then
-  grep -q "profile ardia /usr/lib/ardia/chrome " /etc/apparmor.d/ardia || fail "no AppArmor profile for /usr/lib/ardia/chrome"
+  grep -q "profile ardia /usr/lib/ardia/ardia " /etc/apparmor.d/ardia || fail "no AppArmor profile for /usr/lib/ardia/ardia"
   echo "ok   AppArmor profile installed"
 else
   test ! -e /etc/apparmor.d/ardia || fail "an AppArmor profile without the 4.0 ABI"
@@ -84,25 +160,37 @@ diff -u /tmp/before /tmp/after || fail "apt purge changed the files above"
 echo "ok   apt purge leaves nothing behind"
 '
 
+logs=$(mktemp -d)
+trap 'rm -rf "$logs"' EXIT
+pids=()
+for i in "${!images[@]}"; do
+  image=${images[$i]}
+  (
+    with_apparmor=0
+    [[ "$image" == ubuntu:* ]] && with_apparmor=1
+    echo "== $image (AppArmor package: $([ $with_apparmor = 1 ] && echo yes || echo no))"
+    pulled=0
+    for attempt in 1 2 3; do
+      if "$engine" pull -q "$image" >/dev/null; then pulled=1; break; fi
+      echo "pull $image failed (attempt $attempt of 3)"
+      [ "$attempt" = 3 ] || sleep $((attempt * 10))
+    done
+    if [ "$pulled" = 0 ]; then
+      echo "FAIL $image: could not pull it"
+      exit 1
+    fi
+    if ! "$engine" run --rm -e WITH_APPARMOR=$with_apparmor -v "$deb:/pkg/ardia.deb:ro" "$image" bash -c "$check"; then
+      echo "FAIL $image"
+      exit 1
+    fi
+  ) >"$logs/$i.log" 2>&1 &
+  pids+=($!)
+done
 status=0
-for image in "${images[@]}"; do
-  with_apparmor=0
-  [[ "$image" == ubuntu:* ]] && with_apparmor=1
-  echo "== $image (AppArmor package: $([ $with_apparmor = 1 ] && echo yes || echo no))"
-  pulled=0
-  for attempt in 1 2 3; do
-    if "$engine" pull -q "$image" >/dev/null; then pulled=1; break; fi
-    echo "pull $image failed (attempt $attempt of 3)"
-    [ "$attempt" = 3 ] || sleep $((attempt * 10))
-  done
-  if [ "$pulled" = 0 ]; then
-    echo "FAIL $image: could not pull it"
-    status=1
-    continue
-  fi
-  if ! "$engine" run --rm -e WITH_APPARMOR=$with_apparmor -v "$deb:/pkg/ardia.deb:ro" "$image" bash -c "$check"; then
-    echo "FAIL $image"
-    status=1
-  fi
+for i in "${!pids[@]}"; do
+  rc=0
+  wait "${pids[$i]}" || rc=$?
+  cat "$logs/$i.log"
+  [ "$rc" = 0 ] || status=1
 done
 exit $status

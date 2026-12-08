@@ -23,6 +23,8 @@ pub const ARDIA_ENGINE_SURFACE_WIN32: u32 = 1;
 pub const ARDIA_ENGINE_SURFACE_X11: u32 = 2;
 pub const ARDIA_ENGINE_SURFACE_WAYLAND: u32 = 3;
 
+pub const ARDIA_ENGINE_WINDOW_SURFACE_V1_SIZE: u32 = 32;
+
 pub const ARDIA_APP_START_OK: i32 = 0;
 
 pub const ARDIA_APP_ABI_VERSION_SYMBOL: &str = "ArdiaAppAbiVersion";
@@ -38,7 +40,15 @@ pub const ARDIA_APP_LIBRARY_NAME: &str = "ArdiaApp.dll";
 pub const ARDIA_APP_LIBRARY_NAME: &str = "libardia_app.so";
 
 pub const UNSUPPORTED_REPLY: &str = "unsupported";
-pub const LEGACY_UNSUPPORTED_REPLIES: [&str; 2] = ["unknown verb", "unknown method"];
+pub const LEGACY_UNSUPPORTED_REPLIES: [&str; 3] = [
+    "unknown verb",
+    "unknown method",
+    "the ardia command is not on Windows yet",
+];
+
+pub fn is_unsupported_reply(message: &str) -> bool {
+    message == UNSUPPORTED_REPLY || LEGACY_UNSUPPORTED_REPLIES.contains(&message)
+}
 
 pub type HostCallFn = unsafe extern "C" fn(
     verb: *const c_char,
@@ -92,6 +102,8 @@ pub struct ArdiaEngineWindowSurface {
     pub window_handle: u64,
     pub native_display: *mut c_void,
     pub native_surface: *mut c_void,
+    pub native_shell_surface: *mut c_void,
+    pub native_toplevel: *mut c_void,
 }
 
 impl ArdiaEngineWindowSurface {
@@ -102,8 +114,42 @@ impl ArdiaEngineWindowSurface {
             window_handle,
             native_display: std::ptr::null_mut(),
             native_surface: std::ptr::null_mut(),
+            native_shell_surface: std::ptr::null_mut(),
+            native_toplevel: std::ptr::null_mut(),
         }
     }
+
+    pub fn wayland(display: *mut c_void, shell: WaylandShell) -> Self {
+        Self {
+            native_display: display,
+            native_surface: shell.surface,
+            native_shell_surface: shell.shell_surface,
+            native_toplevel: shell.toplevel,
+            ..Self::new(ARDIA_ENGINE_SURFACE_WAYLAND, shell.surface as usize as u64)
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WaylandShell {
+    pub surface: *mut c_void,
+    pub shell_surface: *mut c_void,
+    pub toplevel: *mut c_void,
+}
+
+pub type WaylandShellResolver = fn(surface: u64) -> Option<WaylandShell>;
+
+static WAYLAND_SHELL_RESOLVER: std::sync::OnceLock<WaylandShellResolver> =
+    std::sync::OnceLock::new();
+
+pub fn set_wayland_shell_resolver(resolver: WaylandShellResolver) {
+    let _ = WAYLAND_SHELL_RESOLVER.set(resolver);
+}
+
+pub fn resolve_wayland_shell(surface: u64) -> Option<WaylandShell> {
+    WAYLAND_SHELL_RESOLVER
+        .get()
+        .and_then(|resolver| resolver(surface))
 }
 
 #[repr(C)]
@@ -177,6 +223,8 @@ pub const WINDOW_SURFACE_FIELDS: &[CField] = c_fields!(ArdiaEngineWindowSurface 
     window_handle => "windowHandle",
     native_display => "nativeDisplay",
     native_surface => "nativeSurface",
+    native_shell_surface => "nativeShellSurface",
+    native_toplevel => "nativeToplevel",
 });
 
 #[repr(C)]
@@ -242,6 +290,21 @@ impl ArdiaEngineApi {
         Ok(table)
     }
 
+    pub fn wayland_display(&self) -> Option<*mut c_void> {
+        let display_fn = self.display?;
+        let display = unsafe { display_fn() };
+        if display.is_null() {
+            return None;
+        }
+        let size = unsafe { display.cast::<u32>().read() } as usize;
+        if size < offset_of!(ArdiaEngineDisplay, native_display) + size_of::<*mut c_void>() {
+            return None;
+        }
+        let display = unsafe { &*display };
+        (display.kind == ARDIA_ENGINE_SURFACE_WAYLAND && !display.native_display.is_null())
+            .then_some(display.native_display)
+    }
+
     pub fn speaks_v2(&self) -> bool {
         self.version >= 2
     }
@@ -249,10 +312,7 @@ impl ArdiaEngineApi {
 
 pub fn host_reply_error(error: EngineError) -> EngineError {
     match &error {
-        EngineError::Service { message, .. }
-            if message == UNSUPPORTED_REPLY
-                || LEGACY_UNSUPPORTED_REPLIES.contains(&message.as_str()) =>
-        {
+        EngineError::Service { message, .. } if is_unsupported_reply(message) => {
             EngineError::Unsupported("answer that host call on this engine")
         }
         _ => error,
@@ -751,6 +811,10 @@ mod tests {
             ("ARDIA_ENGINE_SURFACE_WIN32", ARDIA_ENGINE_SURFACE_WIN32),
             ("ARDIA_ENGINE_SURFACE_X11", ARDIA_ENGINE_SURFACE_X11),
             ("ARDIA_ENGINE_SURFACE_WAYLAND", ARDIA_ENGINE_SURFACE_WAYLAND),
+            (
+                "ARDIA_ENGINE_WINDOW_SURFACE_V1_SIZE",
+                ARDIA_ENGINE_WINDOW_SURFACE_V1_SIZE,
+            ),
         ] {
             assert_eq!(number(name), i64::from(value), "{name}");
         }
@@ -815,10 +879,15 @@ mod tests {
         assert_eq!(size_of::<ArdiaEngineDisplay>(), 24);
         assert_eq!(offset_of!(ArdiaEngineDisplay, name), 8);
         assert_eq!(offset_of!(ArdiaEngineDisplay, native_display), 16);
-        assert_eq!(size_of::<ArdiaEngineWindowSurface>(), 32);
+        assert_eq!(size_of::<ArdiaEngineWindowSurface>(), 48);
         assert_eq!(offset_of!(ArdiaEngineWindowSurface, window_handle), 8);
         assert_eq!(offset_of!(ArdiaEngineWindowSurface, native_display), 16);
         assert_eq!(offset_of!(ArdiaEngineWindowSurface, native_surface), 24);
+        assert_eq!(
+            offset_of!(ArdiaEngineWindowSurface, native_shell_surface),
+            ARDIA_ENGINE_WINDOW_SURFACE_V1_SIZE as usize
+        );
+        assert_eq!(offset_of!(ArdiaEngineWindowSurface, native_toplevel), 40);
     }
 
     #[repr(C)]
@@ -887,7 +956,12 @@ mod tests {
 
     #[test]
     fn unsupported_replies_become_unsupported_errors() {
-        for message in ["unsupported", "unknown verb", "unknown method"] {
+        for message in [
+            "unsupported",
+            "unknown verb",
+            "unknown method",
+            "the ardia command is not on Windows yet",
+        ] {
             assert!(matches!(
                 host_reply_error(EngineError::Service {
                     service: "tab.op".into(),

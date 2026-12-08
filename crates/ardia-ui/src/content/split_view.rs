@@ -70,10 +70,11 @@ fn cut(total: f32, sizes: &[f64], gap: f32) -> Vec<(f32, f32)> {
         .iter()
         .enumerate()
         .map(|(index, share)| {
+            let left = (free - used).max(0.0);
             let size = if index + 1 == sizes.len() {
-                free - used
+                left
             } else {
-                (free * *share as f32).round()
+                (free * *share as f32).round().clamp(0.0, left)
             };
             let out = (at, size);
             at += size + gap;
@@ -278,6 +279,7 @@ pub enum PaneDropSide {
     Top,
     Bottom,
     Center,
+    Replace,
 }
 
 impl PaneDropSide {
@@ -294,6 +296,18 @@ impl PaneDropSide {
         PaneDropSide::Bottom,
         PaneDropSide::Center,
     ];
+    pub const EDGES_OR_REPLACE: [PaneDropSide; 5] = [
+        PaneDropSide::Left,
+        PaneDropSide::Right,
+        PaneDropSide::Top,
+        PaneDropSide::Bottom,
+        PaneDropSide::Replace,
+    ];
+    pub const REPLACE: [PaneDropSide; 1] = [PaneDropSide::Replace];
+
+    pub fn fills_pane(self) -> bool {
+        matches!(self, PaneDropSide::Center | PaneDropSide::Replace)
+    }
 
     pub fn vertical(self) -> bool {
         matches!(self, PaneDropSide::Top | PaneDropSide::Bottom)
@@ -311,6 +325,7 @@ impl PaneDropSide {
             PaneDropSide::Bottom => Icon::HalfBottom,
             PaneDropSide::Center if stacked => Icon::SwapVertical,
             PaneDropSide::Center => Icon::SwapHorizontal,
+            PaneDropSide::Replace => Icon::ScreenShare,
         }
     }
 
@@ -321,11 +336,13 @@ impl PaneDropSide {
             (PaneDropSide::Top, false) => "Add top split",
             (PaneDropSide::Bottom, false) => "Add bottom split",
             (PaneDropSide::Center, false) => "Swap panes",
+            (PaneDropSide::Replace, false) => "Replace tab",
             (PaneDropSide::Left, true) => "Left",
             (PaneDropSide::Right, true) => "Right",
             (PaneDropSide::Top, true) => "Top",
             (PaneDropSide::Bottom, true) => "Bottom",
             (PaneDropSide::Center, true) => "Swap",
+            (PaneDropSide::Replace, true) => "Replace",
         }
     }
 }
@@ -362,7 +379,7 @@ pub fn pane_side_at(
     held: Option<PaneDropSide>,
 ) -> Option<PaneDropSide> {
     let mut best: Option<(PaneDropSide, f32)> = None;
-    for side in sides.iter().copied().filter(|s| *s != PaneDropSide::Center) {
+    for side in sides.iter().copied().filter(|s| !s.fills_pane()) {
         let depth = match side {
             PaneDropSide::Left => x - pane.x,
             PaneDropSide::Right => pane.right() - x,
@@ -375,7 +392,7 @@ pub fn pane_side_at(
         }
         let slack = match held {
             Some(h) if h == side => -HELD_SLACK,
-            Some(PaneDropSide::Center) => HELD_SLACK,
+            Some(h) if h.fills_pane() => HELD_SLACK,
             _ => 0.0,
         };
         let reach = (depth + slack) / band;
@@ -383,11 +400,8 @@ pub fn pane_side_at(
             best = Some((side, reach));
         }
     }
-    best.map(|(side, _)| side).or_else(|| {
-        sides
-            .contains(&PaneDropSide::Center)
-            .then_some(PaneDropSide::Center)
-    })
+    best.map(|(side, _)| side)
+        .or_else(|| sides.iter().copied().find(|s| s.fills_pane()))
 }
 
 pub fn pane_drop_target(
@@ -414,7 +428,7 @@ pub fn drop_preview_rect(pane: Rect, side: PaneDropSide) -> Rect {
         pane.h - inset * 2.0,
     );
     match side {
-        PaneDropSide::Center => whole,
+        PaneDropSide::Center | PaneDropSide::Replace => whole,
         PaneDropSide::Top | PaneDropSide::Bottom => {
             let h = pane.h / 2.0 - inset * 1.5;
             let y = if side == PaneDropSide::Top {
@@ -532,23 +546,21 @@ pub fn drop_rules(
             candidates: vec![(fallback.clone(), *rect)],
         });
     }
-    let own_pane = panes.len() > 1 && panes.iter().any(|(t, _)| t == dragged);
-    if panes.len() >= ardia_state::splits::MAX_SPLIT_PANES && !own_pane {
-        return None;
-    }
+    let split = panes.len() > 1;
+    let own_pane = split && panes.iter().any(|(t, _)| t == dragged);
+    let full = panes.len() >= ardia_state::splits::MAX_SPLIT_PANES;
     let candidates: Vec<(TabId, Rect)> = panes
         .iter()
         .filter(|(t, _)| t != dragged)
         .cloned()
         .collect();
-    (!candidates.is_empty()).then_some(DropRules {
-        sides: if own_pane {
-            &PaneDropSide::ALL
-        } else {
-            &PaneDropSide::EDGES
-        },
-        candidates,
-    })
+    let sides: &'static [PaneDropSide] = match (own_pane, split, full) {
+        (true, ..) => &PaneDropSide::ALL,
+        (false, true, true) => &PaneDropSide::REPLACE,
+        (false, true, false) => &PaneDropSide::EDGES_OR_REPLACE,
+        (false, false, _) => &PaneDropSide::EDGES,
+    };
+    (!candidates.is_empty()).then_some(DropRules { sides, candidates })
 }
 
 pub fn split_side(side: PaneDropSide) -> Option<SplitSide> {
@@ -557,12 +569,16 @@ pub fn split_side(side: PaneDropSide) -> Option<SplitSide> {
         PaneDropSide::Right => Some(SplitSide::Right),
         PaneDropSide::Top => Some(SplitSide::Top),
         PaneDropSide::Bottom => Some(SplitSide::Bottom),
-        PaneDropSide::Center => None,
+        PaneDropSide::Center | PaneDropSide::Replace => None,
     }
 }
 
 pub fn note_drop(dragged: &TabId, target: &PaneDrop, panes: &[(TabId, Rect)]) {
     let member = panes.iter().any(|(tab, _)| tab == dragged);
+    if target.side == PaneDropSide::Replace {
+        ardia_telemetry::counts::count("split_pane_drop_replaces");
+        return;
+    }
     match split_side(target.side) {
         None => ardia_telemetry::counts::count("split_pane_drag_swaps"),
         Some(_) if member => ardia_telemetry::counts::count("split_pane_drag_redocks"),
@@ -574,6 +590,12 @@ pub fn note_drop(dragged: &TabId, target: &PaneDrop, panes: &[(TabId, Rect)]) {
 }
 
 pub fn drop_actions(dragged: &TabId, target: &PaneDrop) -> Vec<Action> {
+    if target.side == PaneDropSide::Replace {
+        return vec![Action::PutTabInPane {
+            pane: target.tab.clone(),
+            tab: dragged.clone(),
+        }];
+    }
     match split_side(target.side) {
         None => vec![Action::SwapPanes {
             a: dragged.clone(),
@@ -593,6 +615,8 @@ struct HeldDrop {
     target: Option<PaneDrop>,
     on_page: bool,
     landing: LandingPresence,
+    layer: Option<gpui::HitboxLayer>,
+    counted_under_band: Option<u64>,
 }
 
 impl HeldDrop {
@@ -600,6 +624,7 @@ impl HeldDrop {
         self.dragged = None;
         self.target = None;
         self.on_page = false;
+        self.counted_under_band = None;
     }
 }
 
@@ -665,6 +690,7 @@ struct PaneDropTargets {
     area: Rect,
     exposed: [f32; 2],
     page: Rect,
+    band: Option<Rect>,
     bar: (Arc<dyn crate::UiHost>, crate::look::Palette),
 }
 
@@ -677,7 +703,7 @@ pub fn note_strip_drag(window: &str, tab: &TabId) {
     STRIP_DRAGS.with(|d| d.borrow_mut().insert(window.to_owned(), tab.clone()));
 }
 
-fn strip_drag(window: &str) -> Option<TabId> {
+pub(crate) fn strip_drag(window: &str) -> Option<TabId> {
     STRIP_DRAGS.with(|d| d.borrow().get(window).cloned())
 }
 
@@ -698,6 +724,7 @@ struct DropAim<'a> {
     panes: &'a [(TabId, Rect)],
     area: Rect,
     exposed: [f32; 2],
+    band: Option<Rect>,
     key: &'a str,
 }
 
@@ -706,12 +733,22 @@ impl DropAim<'_> {
         &self,
         held: &gpui::Entity<HeldDrop>,
         drag: TabId,
-        (x, y): (f32, f32),
+        position: gpui::Point<gpui::Pixels>,
+        window: &Window,
         cx: &mut App,
     ) -> bool {
+        let (x, y) = crate::scale::logical_point(position);
         let (px_, py_) = (x - self.area.x, y - self.area.y);
-        let inside = self.area.contains(x, y) && !crate::sidebar::drag::over_sidebar(self.key, x);
-        let rules = drop_rules(self.ctx, self.panes, &drag).filter(|_| inside);
+        let in_band = self.band.is_some_and(|band| band.contains(x, y));
+        let covered = self.area.contains(x, y)
+            && !in_band
+            && held
+                .read(cx)
+                .layer
+                .is_some_and(|layer| !layer.is_hovered_at(position, window));
+        let inside = self.area.contains(x, y) && !in_band && !covered;
+        let one_tab = crate::sidebar::drag::dragged_folder(self.key).is_none();
+        let rules = drop_rules(self.ctx, self.panes, &drag).filter(|_| inside && one_tab);
         let on_page = rules.is_some();
         let next = rules.and_then(|rules| {
             let current = held.read(cx).target.clone();
@@ -747,18 +784,59 @@ struct PaneLanding {
     area: Rect,
     exposed: [f32; 2],
     page: Rect,
+    band: Option<Rect>,
 }
 
 impl PaneLanding {
-    fn aim_at(&self, drag: TabId, at: (f32, f32), cx: &mut App) {
+    fn aim_at(
+        &self,
+        drag: TabId,
+        position: gpui::Point<gpui::Pixels>,
+        window: &Window,
+        cx: &mut App,
+    ) -> bool {
         DropAim {
             ctx: &self.ctx,
             panes: &self.panes,
             area: self.area,
             exposed: self.exposed,
+            band: self.band,
             key: &self.window_key,
         }
-        .apply(&self.held, drag, at, cx);
+        .apply(&self.held, drag, position, window, cx)
+    }
+
+    fn live_tab(&self, cx: &App) -> Option<TabId> {
+        let here = crate::sidebar::drag::live_drag(&self.window_key)
+            .or_else(|| strip_drag(&self.window_key))?;
+        Some(
+            cx.active_drag_value::<TabDrag>()
+                .map_or(here, |drag| drag.dragged().clone()),
+        )
+    }
+
+    fn aim_pointer(&self, window: &Window, cx: &mut App) -> bool {
+        if !cx.has_active_drag() {
+            return false;
+        }
+        let Some(drag) = self.live_tab(cx) else {
+            return false;
+        };
+        self.aim_at(drag, window.mouse_position(), window, cx)
+    }
+
+    fn note_zone_under_band(&self, window: &Window, cx: &mut App) {
+        let (x, y) = crate::scale::logical_point(window.mouse_position());
+        if !self.band.is_some_and(|band| band.contains(x, y)) {
+            return;
+        }
+        let serial = crate::sidebar::drag::drag_serial(&self.window_key).or(Some(u64::MAX));
+        if self.held.read(cx).counted_under_band == serial {
+            return;
+        }
+        self.held
+            .update(cx, |held, _| held.counted_under_band = serial);
+        ardia_telemetry::counts::add("pane_zone_under_floating_sidebar", 1);
     }
 
     fn land_unframed(
@@ -781,7 +859,7 @@ impl PaneLanding {
         else {
             return;
         };
-        self.aim_at(drag.clone(), at, cx);
+        self.aim_at(drag.clone(), event.position, window, cx);
         if !self.held.read(cx).on_page {
             return;
         }
@@ -816,13 +894,7 @@ impl PaneLanding {
             crate::bookmarks_bar::drop_tab(&bar, tab, cx);
             return;
         }
-        if self.held.read(cx).dragged.as_ref() != Some(tab) {
-            self.aim_at(
-                tab.clone(),
-                crate::scale::logical_point(window.mouse_position()),
-                cx,
-            );
-        }
+        self.aim_at(tab.clone(), window.mouse_position(), window, cx);
         self.land_on_pane(tab, window, cx);
     }
 
@@ -836,6 +908,9 @@ impl PaneLanding {
     }
 
     fn land_on_pane(&self, tab: &TabId, window: &mut Window, cx: &mut App) {
+        if self.held.read(cx).target.is_some() {
+            self.note_zone_under_band(window, cx);
+        }
         let (target, on_page) = self.release_held(cx);
         let actions = target
             .filter(|_| drop_rules(&self.ctx, &self.panes, tab).is_some())
@@ -847,7 +922,7 @@ impl PaneLanding {
         crate::primitives::haptics::tick_for_swaps(&actions);
         if !actions.is_empty() {
             self.emit.send(Msg::Stores(actions), window, cx);
-        } else if on_page && self.tears_off && self.ctx.recent.len() > 1 {
+        } else if on_page && self.tears_off && self.ctx.recent.len() > 1 && self.panes.len() <= 1 {
             self.emit.send(
                 Msg::TearOff {
                     tabs: vec![tab.clone()],
@@ -872,22 +947,22 @@ impl RenderOnce for PaneDropTargets {
         {
             held.update(cx, |held, _| held.forget());
         }
-        if cx.has_active_drag()
-            && held.read(cx).dragged.is_none()
-            && let Some(drag) = crate::sidebar::drag::live_drag(&self.window_key)
-                .or_else(|| strip_drag(&self.window_key))
-        {
-            let pointer = window.mouse_position();
-            let aim = DropAim {
-                ctx: &self.ctx,
-                panes: &self.panes,
-                area: self.area,
-                exposed: self.exposed,
-                key: &self.window_key,
-            };
-            if aim.apply(&held, drag, crate::scale::logical_point(pointer), cx) {
-                window.refresh();
-            }
+        let lander = Rc::new(PaneLanding {
+            held: held.clone(),
+            ctx: Arc::clone(&self.ctx),
+            panes: self.panes.clone(),
+            emit: self.emit.clone(),
+            tears_off: self.tears_off,
+            bar_host: Arc::clone(&self.bar.0),
+            bar_palette: self.bar.1,
+            window_key: self.window_key.clone(),
+            area: self.area,
+            exposed: self.exposed,
+            page: self.page,
+            band: self.band,
+        });
+        if lander.aim_pointer(window, cx) {
+            window.refresh();
         }
         let landing = {
             let now = held.read(cx);
@@ -911,6 +986,9 @@ impl RenderOnce for PaneDropTargets {
                 ))
             })
         };
+        if landing.is_some() {
+            lander.note_zone_under_band(window, cx);
+        }
         let shown = held.update(cx, |held, _| {
             held.landing.aim(landing, now);
             held.landing.visible(now)
@@ -918,63 +996,52 @@ impl RenderOnce for PaneDropTargets {
         if held.read(cx).landing.moving(now) {
             window.request_animation_frame();
         }
-        let panes = self.panes.clone();
-        let move_ctx = Arc::clone(&self.ctx);
-        let move_held = held.clone();
-        let move_key = self.window_key.clone();
-        let area = self.area;
-        let exposed = self.exposed;
-        let landing = Rc::new(PaneLanding {
-            held: held.clone(),
-            ctx: Arc::clone(&self.ctx),
-            panes: self.panes.clone(),
-            emit: self.emit.clone(),
-            tears_off: self.tears_off,
-            bar_host: Arc::clone(&self.bar.0),
-            bar_palette: self.bar.1,
-            window_key: self.window_key.clone(),
-            area,
-            exposed,
-            page: self.page,
-        });
         let dragging = cx.has_active_drag();
         div()
             .id("pane-drop-targets")
             .absolute()
             .inset_0()
             .when(dragging, |this| {
-                let landing = Rc::clone(&landing);
+                let mover = Rc::clone(&lander);
+                let dropper = Rc::clone(&lander);
                 this.on_drag_move(move |event: &DragMoveEvent<TabDrag>, window, cx| {
                     let drag = event.drag(cx).tab.clone();
-                    let at = crate::scale::logical_point(event.event.position);
-                    let aim = DropAim {
-                        ctx: &move_ctx,
-                        panes: &panes,
-                        area,
-                        exposed,
-                        key: &move_key,
-                    };
-                    if aim.apply(&move_held, drag, at, cx) {
+                    if mover.aim_at(drag, event.event.position, window, cx) {
                         window.refresh();
                     }
                 })
-                .on_drop(move |drag: &TabDrag, window, cx| landing.land(drag.dragged(), window, cx))
+                .on_drop(move |drag: &TabDrag, window, cx| dropper.land(drag.dragged(), window, cx))
             })
             .child(
                 gpui::canvas(
-                    move |_, window, _| (!dragging).then(|| window.hitbox_layer()),
-                    move |_, layer, window, _| {
-                        let press_held = landing.held.clone();
+                    {
+                        let held = held.clone();
+                        move |_, window, cx| {
+                            let layer = window.hitbox_layer();
+                            held.update(cx, |held, _| held.layer = Some(layer));
+                            layer
+                        }
+                    },
+                    move |_, layer, window, cx| {
+                        let press_held = lander.held.clone();
                         window.on_mouse_event(move |_: &MouseDownEvent, phase, _, cx| {
                             if phase == DispatchPhase::Capture && !cx.has_active_drag() {
                                 press_held.update(cx, |held, _| held.forget());
                             }
                         });
-                        if let Some(layer) = layer {
+                        if dragging {
+                            if lander.live_tab(cx).is_some() {
+                                window.on_next_frame(move |window, cx| {
+                                    if lander.aim_pointer(window, cx) {
+                                        window.refresh();
+                                    }
+                                });
+                            }
+                        } else {
                             window.on_mouse_event(
                                 move |event: &MouseUpEvent, phase, window, cx| {
                                     if phase == DispatchPhase::Bubble {
-                                        landing.land_unframed(event, layer, window, cx);
+                                        lander.land_unframed(event, layer, window, cx);
                                     }
                                 },
                             );
@@ -1090,6 +1157,7 @@ fn card_drop_targets(c: &Chrome, panes: Vec<(TabId, Rect)>) -> AnyElement {
         area: Rect::new(page.x, page.y - toolbar, page.w, page.h + toolbar),
         exposed,
         page,
+        band: c.layout.floating_band(),
         bar: (Arc::clone(c.host), *c.p),
     }
     .into_any_element()
@@ -1098,6 +1166,7 @@ fn card_drop_targets(c: &Chrome, panes: Vec<(TabId, Rect)>) -> AnyElement {
 pub fn focus_ring_corners(
     ring: Rect,
     window: [f32; 2],
+    window_edge_radius: f32,
     framed: bool,
     radius: f32,
     outset: f32,
@@ -1111,7 +1180,7 @@ pub fn focus_ring_corners(
             bottom_right: r,
         };
     }
-    let r = crate::window::layout::WINDOW_CORNER_RADIUS;
+    let r = window_edge_radius.max(0.0);
     let touches = |a: f32, b: f32| (a - b).abs() < 0.5;
     let left = touches(ring.x, 0.0);
     let top = touches(ring.y, 0.0);
@@ -1185,6 +1254,28 @@ fn handle_drag_grab(split: &SplitId, divider: DividerKind) -> Option<(Vec<f64>, 
             .filter(|g| &g.split == split && g.divider == divider)
             .map(|g| (g.sizes.clone(), g.pointer))
     })
+}
+
+pub fn cancel_divider_drag(
+    window: &mut gpui::Window,
+    cx: &mut gpui::App,
+) -> Option<Option<Action>> {
+    cx.active_drag_value::<SplitHandleDrag>()?;
+    cx.stop_active_drag(window);
+    let restore = HANDLE_GRAB
+        .with(|grab| grab.borrow_mut().take())
+        .and_then(|grab| match grab.divider {
+            DividerKind::Root(_) => Some(Action::ResizeSplit {
+                split: grab.split,
+                sizes: grab.sizes,
+            }),
+            DividerKind::Stack if grab.sizes.len() == 2 => Some(Action::RestackSplit {
+                split: grab.split,
+                stack_sizes: [grab.sizes[0], grab.sizes[1]],
+            }),
+            DividerKind::Stack => None,
+        });
+    Some(restore)
 }
 
 fn divider_handle(
@@ -1295,6 +1386,7 @@ pub fn split_view(
     page: Rect,
     radius: f32,
     panes: Vec<(TabId, Rect, AnyElement)>,
+    hovered: Option<&TabId>,
 ) -> AnyElement {
     let p = c.p;
     let ring: Hsla = c
@@ -1366,6 +1458,7 @@ pub fn split_view(
                     ring_box.h,
                 ),
                 window_size,
+                c.layout.window_edge_radius,
                 framed,
                 radius,
                 outset,
@@ -1387,6 +1480,9 @@ pub fn split_view(
                     .border_color(ring),
             )
         })
+        .children(crate::content::pane_handle::pane_handles(
+            c, &rects, page, hovered,
+        ))
         .child(page_drop_targets(c, rects.clone()))
         .child(crate::content::pane_drag::pane_drag_layer(
             rects,
@@ -1423,6 +1519,60 @@ mod tests {
         assert_eq!(rects[1].1, Rect::new(505.0, 0.0, 495.0, 600.0));
         let handles = handle_rects(&two(), 1000.0, 600.0, 9.0);
         assert_eq!(handles, vec![(0, Rect::new(494.0, 0.0, 13.0, 600.0))]);
+    }
+
+    #[test]
+    fn panes_never_go_negative_on_a_card_narrower_than_their_gaps_and_shares() {
+        let tabs = [TabId::new("a"), TabId::new("b"), TabId::new("c")];
+        let three = |shares: [f64; 3]| {
+            SplitView::new(
+                SplitId::new("s"),
+                WindowId::new("w"),
+                Orientation::Horizontal,
+                tabs.iter()
+                    .zip(shares)
+                    .map(|(tab, size)| SplitSlot::Pane {
+                        size,
+                        tab_id: tab.clone(),
+                    })
+                    .collect(),
+            )
+        };
+        let gap = 9.0;
+        for shares in [[1.0 / 3.0; 3], [0.2, 0.3, 0.5], [0.5, 0.3, 0.2]] {
+            let split = three(shares);
+            for tenth in 0..=600 {
+                let width = tenth as f32 / 10.0;
+                let rects = pane_rects(&split, width, 400.0, gap);
+                let ids: Vec<_> = rects.iter().map(|(tab, _)| tab.clone()).collect();
+                assert_eq!(ids, tabs, "width {width}");
+                let free = (width - 2.0 * gap).max(0.0);
+                let mut total = 0.0;
+                for (tab, rect) in &rects {
+                    assert!(
+                        rect.w.is_finite() && rect.w >= 0.0,
+                        "{tab:?} is {} wide at width {width} with {shares:?}",
+                        rect.w
+                    );
+                    total += rect.w;
+                }
+                assert!(
+                    (total - free).abs() < 1e-3,
+                    "width {width}: {total} != {free}"
+                );
+            }
+            let rects = pane_rects(&split, 1218.0, 400.0, gap);
+            for ((tab, rect), share) in rects.iter().zip(shares) {
+                let expected = 1200.0 * share as f32;
+                assert!(
+                    rect.w > 0.0 && (rect.w - expected).abs() <= 1.0,
+                    "{tab:?} lost its share: {} vs {expected}",
+                    rect.w
+                );
+            }
+        }
+        let equal = pane_rects(&three([1.0 / 3.0; 3]), 19.6, 400.0, gap);
+        assert!(equal.iter().all(|(_, rect)| rect.w >= 0.0), "{equal:?}");
     }
 
     #[test]
@@ -1492,6 +1642,7 @@ mod tests {
         let framed = focus_ring_corners(
             Rect::new(10.0, 10.0, 100.0, 100.0),
             [800.0, 600.0],
+            16.0,
             true,
             10.0,
             3.0,
@@ -1505,23 +1656,25 @@ mod tests {
             ),
             (13.0, 13.0, 13.0, 13.0)
         );
-        let flush = focus_ring_corners(
-            Rect::new(400.0, 0.0, 400.0, 600.0),
-            [800.0, 600.0],
-            false,
-            0.0,
-            0.0,
-        );
-        let r = crate::window::layout::WINDOW_CORNER_RADIUS;
-        assert_eq!(
-            (
-                flush.top_left,
-                flush.top_right,
-                flush.bottom_left,
-                flush.bottom_right
-            ),
-            (0.0, r, 0.0, r)
-        );
+        for r in [0.0, 16.0, 26.0] {
+            let flush = focus_ring_corners(
+                Rect::new(400.0, 0.0, 400.0, 600.0),
+                [800.0, 600.0],
+                r,
+                false,
+                0.0,
+                0.0,
+            );
+            assert_eq!(
+                (
+                    flush.top_left,
+                    flush.top_right,
+                    flush.bottom_left,
+                    flush.bottom_right
+                ),
+                (0.0, r, 0.0, r)
+            );
+        }
     }
 
     #[test]

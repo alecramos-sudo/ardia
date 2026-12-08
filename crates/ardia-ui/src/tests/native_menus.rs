@@ -629,6 +629,7 @@ fn a_top_apps_tile_matches_the_old_reference_dump(cx: &mut TestAppContext) {
         expected.push("  ---".into());
         expected.push("  Open in WebKit [globe]".into());
     }
+    expected.push("Unload [moon.zzz]".into());
     assert_eq!(lines, expected);
 }
 

@@ -53,3 +53,11 @@ test("Android's download notifications give the same reasons as the Downloads li
   assert.deepEqual(native, DOWNLOAD_FAILURE_WHY);
   assert.match(kotlin, new RegExp(`"${downloadFailedTitle("").replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}"`));
 });
+
+test("iPhone's download notifications give the same reasons as the Downloads list, word for word", () => {
+  const swift = readFileSync(fileURLToPath(new URL("../../../../../packages/phone/ios/ArdiaKit/Sources/ArdiaBrowser/Web/DownloadNotices.swift", import.meta.url)), "utf8");
+  const native = Object.fromEntries([...swift.matchAll(/^\s+\.(\w+): "([^"]+)",$/gm)].map(([, name, text]) => [name!, text]));
+  assert.deepEqual(Object.keys(native).sort(), ["network", "noSpace", "server", "storage", "tooManyRedirects", "unsupported"]);
+  for (const [name, text] of Object.entries(native)) assert.equal(text, DOWNLOAD_FAILURE_WHY[name as keyof typeof DOWNLOAD_FAILURE_WHY]);
+  assert.match(swift, new RegExp(`"${downloadFailedTitle("").replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}"`));
+});

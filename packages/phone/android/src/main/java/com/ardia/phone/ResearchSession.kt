@@ -27,20 +27,17 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 
-internal class ResearchSession(context: Context, val query: String, val forcesExcerpts: Boolean, private val chatGPT: ChatGPTAccount, filter: PageFilter?) {
+internal class ResearchSession(context: Context, val query: String, private val chatGPT: ChatGPTAccount, filter: PageFilter?) {
     sealed class Phase {
         data object Searching : Phase()
         data class Reading(val done: Int, val total: Int) : Phase()
         data object Writing : Phase()
         data object Done : Phase()
+        data class NeedsChatGPT(val note: String?) : Phase()
         data class Failed(val message: String) : Phase()
     }
 
-    sealed class Writer {
-        data class ChatGPT(val model: String) : Writer()
-        data class OnDevice(val fallback: String?) : Writer()
-        data class Excerpts(val reason: String) : Writer()
-    }
+    enum class Writer { ChatGPT, OnDevice }
 
     val id: String = UUID.randomUUID().toString()
     var phase: Phase by mutableStateOf<Phase>(Phase.Searching)
@@ -53,11 +50,11 @@ internal class ResearchSession(context: Context, val query: String, val forcesEx
         private set
     var writer: Writer? by mutableStateOf<Writer?>(null)
         private set
-    var chatGPTFellBack = false
+    var chatGPTFellBack by mutableStateOf(false)
+        private set
+    var stoppedEarly by mutableStateOf(false)
         private set
     var geminiNanoMissing: String? by mutableStateOf<String?>(null)
-        private set
-    var rewroteAfterGeminiNanoDownload = false
         private set
     var isWritingWithChatGPT = false
         private set
@@ -70,11 +67,11 @@ internal class ResearchSession(context: Context, val query: String, val forcesEx
     private var task: Job? = null
     private var settledOnce = false
 
-    val isFinished: Boolean get() = phase is Phase.Done || phase is Phase.Failed
+    val isFinished: Boolean get() = phase is Phase.Done || phase is Phase.NeedsChatGPT || phase is Phase.Failed
 
     fun start() {
         if (task != null) return
-        if (!forcesExcerpts && !chatGPT.isConnected) scope.launch { OnDeviceWriter.prepare() }
+        if (!chatGPT.isConnected) scope.launch { OnDeviceWriter.prepare() }
         task = scope.launch { research() }
     }
 
@@ -82,22 +79,24 @@ internal class ResearchSession(context: Context, val query: String, val forcesEx
         task?.cancel()
         task = null
         settledOnce = false
-        rewroteAfterGeminiNanoDownload = false
         phase = Phase.Searching
         links = emptyList()
         sources = emptyList()
         answer = ""
         writer = null
+        chatGPTFellBack = false
+        stoppedEarly = false
         start()
     }
 
-    fun rewrite(afterGeminiNanoDownload: Boolean = false) {
+    fun rewrite() {
         if (sources.isEmpty() || !isFinished && !isWritingWithChatGPT) return retry()
         task?.cancel()
-        rewroteAfterGeminiNanoDownload = afterGeminiNanoDownload
         refusedPrivateAddress = false
         answer = ""
         writer = null
+        chatGPTFellBack = false
+        stoppedEarly = false
         phase = Phase.Writing
         task = scope.launch {
             write()
@@ -108,6 +107,17 @@ internal class ResearchSession(context: Context, val query: String, val forcesEx
 
     fun chatGPTDisconnected() {
         if (isWritingWithChatGPT) rewrite()
+    }
+
+    fun stopEarly() {
+        if (phase !is Phase.Writing) return
+        task?.cancel()
+        task = null
+        isWritingWithChatGPT = false
+        loader.finish()
+        stoppedEarly = true
+        phase = Phase.Done
+        settle(includeRefusals = !settledOnce)
     }
 
     fun cancel() {
@@ -154,7 +164,7 @@ internal class ResearchSession(context: Context, val query: String, val forcesEx
     }
 
     private fun finish() {
-        if (phase !is Phase.Failed) phase = Phase.Done
+        if (phase == Phase.Writing) phase = Phase.Done
     }
 
     private suspend fun readSources(links: List<ResearchLink>): List<ResearchSource> {
@@ -193,22 +203,28 @@ internal class ResearchSession(context: Context, val query: String, val forcesEx
     private suspend fun write() {
         chatGPTFellBack = false
         geminiNanoMissing = null
-        if (forcesExcerpts) return quoteSources("Showing the most relevant lines from the pages.")
-        var fallback: String? = null
+        var problem: String? = null
         if (chatGPT.isConnected) {
             isWritingWithChatGPT = true
             try {
                 val prompt = ResearchDigest.prompt(query, sources, CHATGPT_CHARACTER_BUDGET)
-                val used = chatGPT.streamAnswer(ResearchDigest.INSTRUCTIONS, prompt) { answer = it }
-                writer = Writer.ChatGPT(used.displayName)
+                chatGPT.streamAnswer(ResearchDigest.INSTRUCTIONS, prompt) {
+                    if (stoppedEarly) return@streamAnswer
+                    if (it.isNotBlank()) writer = Writer.ChatGPT
+                    answer = it
+                }
+                if (stoppedEarly) return
+                writer = Writer.ChatGPT
                 return
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
                 currentCoroutineContext().ensureActive()
+                if (stoppedEarly) return
                 answer = ""
+                writer = null
                 chatGPTFellBack = true
-                fallback = (error as? ChatGPTFailure ?: ChatGPTFailure.Network).message
+                problem = (error as? ChatGPTFailure ?: ChatGPTFailure.Network).message
             } finally {
                 isWritingWithChatGPT = false
             }
@@ -216,33 +232,44 @@ internal class ResearchSession(context: Context, val query: String, val forcesEx
         val availability = OnDeviceWriter.availability()
         if (availability != OnDeviceWriter.Availability.Available) {
             geminiNanoMissing = availability.telemetry
-            return quoteSources(listOfNotNull(fallback, availability.excerptsNote).joinToString(" "))
+            return unanswered(problem, availability)
         }
         val budget = OnDeviceWriter.characterBudget()
         var failure: Exception? = null
         for (share in listOf(budget, budget / 2)) {
             try {
                 val prompt = OnDeviceWriter.fit(ResearchDigest.INSTRUCTIONS, share) { ResearchDigest.prompt(query, sources, it) }
-                OnDeviceWriter.stream(ResearchDigest.INSTRUCTIONS, prompt) { answer = it }
-                writer = Writer.OnDevice(fallback)
+                OnDeviceWriter.stream(ResearchDigest.INSTRUCTIONS, prompt) {
+                    if (stoppedEarly) return@stream
+                    if (it.isNotBlank()) writer = Writer.OnDevice
+                    answer = it
+                }
+                if (stoppedEarly) return
+                writer = Writer.OnDevice
                 return
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
                 currentCoroutineContext().ensureActive()
+                if (stoppedEarly) return
                 answer = ""
+                writer = null
                 failure = error
             }
         }
         val missed = OnDeviceWriter.Availability.ofWriting(failure)
         geminiNanoMissing = missed.telemetry
-        quoteSources(listOfNotNull(fallback, missed.excerptsNote).joinToString(" "))
+        unanswered(problem, missed)
     }
 
-    private fun quoteSources(reason: String) {
-        answer = ResearchDigest.extractiveAnswer(query, sources)
-        if (answer.isEmpty()) phase = Phase.Failed("Couldn’t read any of the pages for this search.")
-        writer = Writer.Excerpts(reason)
+    private fun unanswered(problem: String?, missing: OnDeviceWriter.Availability) {
+        if (stoppedEarly) return
+        val reason = if (missing == OnDeviceWriter.Availability.Downloading) "Gemini Nano is still downloading to this phone. Browse again when it’s ready." else missing.reason?.let { "$it." }
+        phase = when {
+            chatGPT.isConnected -> Phase.Failed(problem ?: listOfNotNull(reason, "Try again.").joinToString(" "))
+            missing.isMomentary -> Phase.Failed(listOfNotNull(problem, reason, "Try again.").joinToString(" "))
+            else -> Phase.NeedsChatGPT(listOfNotNull(problem, reason.takeIf { missing != OnDeviceWriter.Availability.NotOffered }).joinToString(" ").ifEmpty { null })
+        }
     }
 
     companion object {

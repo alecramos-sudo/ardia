@@ -21,6 +21,10 @@ impl<T> MainThread<T> {
         thread::current().id() == self.owner
     }
 
+    pub fn owner(&self) -> ThreadId {
+        self.owner
+    }
+
     pub fn get(&self) -> Option<&T> {
         self.is_owner().then(|| &*self.value)
     }
@@ -41,6 +45,25 @@ impl<T> std::fmt::Debug for MainThread<T> {
         f.debug_struct("MainThread")
             .field("owner", &self.owner)
             .finish()
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub mod mac {
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send};
+
+    pub fn on_main_thread() -> bool {
+        objc2::MainThreadMarker::new().is_some()
+    }
+
+    pub fn app() -> *mut AnyObject {
+        unsafe { msg_send![class!(NSApplication), sharedApplication] }
+    }
+
+    pub fn app_active() -> bool {
+        let app = app();
+        !app.is_null() && unsafe { msg_send![app, isActive] }
     }
 }
 

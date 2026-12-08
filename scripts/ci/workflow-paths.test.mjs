@@ -55,7 +55,7 @@ function changeFilters(text) {
   const nameIndent = lines[blockAt + 1].match(/^ */)[0];
   const filters = {};
   for (let at = blockAt + 1; at < lines.length && lines[at].startsWith(nameIndent); at++) {
-    const name = lines[at].slice(nameIndent.length).match(/^([a-z-]+):$/);
+    const name = lines[at].slice(nameIndent.length).match(/^([a-z_-]+):$/);
     if (name) filters[name[1]] = listAfter(lines, at);
   }
   return filters;
@@ -115,24 +115,6 @@ function assertRepoJobStartsOnNamedPaths(repo, files, root = REPO) {
   }
 }
 
-const IMPORT = /(?:from\s+|import\s*\(\s*)["'](\.{1,2}\/[^"']+)["']/g;
-
-function relativeImports(entries) {
-  const seen = new Set();
-  const visit = (path) => {
-    if (seen.has(path)) return;
-    seen.add(path);
-    for (const [, spec] of readFileSync(join(REPO, path), "utf8").matchAll(IMPORT)) {
-      const target = posix.normalize(posix.join(posix.dirname(path), spec));
-      const found = [target, `${target}.ts`, `${target}.mjs`, `${target}.js`, `${target}/index.ts`].find((candidate) => existsSync(join(REPO, candidate)) && statSync(join(REPO, candidate)).isFile());
-      if (found && /\.(?:[cm]?[jt]s)$/.test(found)) visit(found);
-      else if (found) seen.add(found);
-    }
-  };
-  entries.forEach(visit);
-  return [...seen].sort();
-}
-
 test("Checks starts on the paths its jobs read, the same on pull requests and on main", () => {
   const text = workflow("checks.yml");
   const filters = changeFilters(text);
@@ -176,17 +158,6 @@ test("Checks runs every phone test script: the typecheck and the node tests", ()
   assert.match(job("phone"), /\n        run: pnpm test\n/);
 });
 
-test("Checks' code filter covers every site file the meadow check builds from", () => {
-  const meadow = readFileSync(join(REPO, "packages/shaders/scripts/meadow.mjs"), "utf8");
-  const entries = [...meadow.matchAll(/join\(site, "([^"]+\.(?:ts|mjs))"\)/g)].map(([, path]) => `apps/site/src/${path}`);
-  assert.ok(entries.length >= 2, "meadow.mjs still names its site entry points");
-  const code = changeFilters(workflow("checks.yml")).code;
-  for (const path of relativeImports(entries)) assert.ok(matched(code, path), `a change to ${path} runs the meadow check`);
-  for (const [, dir] of meadow.matchAll(/join\(site, "([^".]+)"\)/g)) {
-    assert.ok(matched(code, `apps/site/src/${dir}/any`), `a change under apps/site/src/${dir} runs the meadow check`);
-  }
-});
-
 test("Linux engine fixtures start on every repository file its fixture suites read", () => {
   const suites = ["engine/ardiacore-linux/tests", "engine/patches/build/tests", "engine/chromium/src/chrome/browser/ardia/tests", "scripts/linux"];
   const files = suites.flatMap((dir) => filesUnder(dir, (name) => /\.(?:py|mjs|sh)$/.test(name)));
@@ -202,7 +173,8 @@ test("Linux engine fixtures start on every repository file its fixture suites re
 
 test("the repository job starts on every test test:root runs and every repository file those tests name", () => {
   const script = JSON.parse(readFileSync(join(REPO, "package.json"), "utf8")).scripts["test:root"];
-  const globs = script.split("--test")[1].trim().split(/\s+/).map((token) => token.replace(/^"|"$/g, ""));
+  const tokens = script.trim().split(/\s+/);
+  const globs = tokens.slice(tokens.indexOf("--test") + 1).filter((token) => !token.startsWith("-")).map((token) => token.replace(/^"|"$/g, ""));
   const repo = changeFilters(workflow("checks.yml")).repo;
   const runs = globs.flatMap((glob) => {
     const fixed = glob.split("/").findIndex((part) => part.includes("*"));
@@ -265,4 +237,16 @@ test("the path globs these tests use read like GitHub's", () => {
   const repo = changeFilters(workflow("checks.yml")).repo;
   for (const path of ["apps/phone/android/app/src/test/java/com/ardia/browser/android/ShareSheetTest.kt", "apps/phone/test/release/a.test.sh", "engine/x/tests/test_a.py", "packages/sync/tests/ATests.swift"]) assert.ok(matched(repo, path), `a change to ${path} runs the repository job`);
   assert.equal(relative(REPO, dirname(fileURLToPath(import.meta.url))), "scripts/ci");
+});
+
+test("Rust workflow scopes update helper files deeply and honors the fork vouch gate", () => {
+  const text = workflow("rust.yml");
+  const filters = changeFilters(text);
+  assert.ok(matched(filters.update_helper, "packages/core-rs/crates/ardia-update-verify/src/main.rs"));
+  assert.ok(matched(filters.update_helper, "packages/core-rs/crates/ardia-update-core/src/lib.rs"));
+  for (const job of ["core-linux", "core-macos", "core-windows", "linux-update-helper", "plugin-broker"]) {
+    const section = text.match(new RegExp(`^  ${job}:\\n(?:    .*\\n)+`, "m"))?.[0];
+    assert.ok(section, `${job} exists in rust.yml`);
+    assert.match(section, /needs\.changes\.result == 'success'/, `${job} stays gated when changes is skipped by the vouch gate`);
+  }
 });

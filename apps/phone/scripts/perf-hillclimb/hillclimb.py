@@ -1097,7 +1097,7 @@ class Android:
                 steps += [(i * 3400, "swipe", x, y, x, 1300, 260), (i * 3400 + 1700, "tap", "focused_card")]
             return [self.window(name, "main", lambda folder: self.touch(steps, folder))]
         if name == "mini-player":
-            return [{"part": "main", "skipped": "Android has no mini player at this commit; it is an iPhone feature (docs/phone.md, mini_player_* counts are iPhone only)"}]
+            return [{"part": "main", "skipped": "Android has no mini player at this commit; it is an iPhone feature (apps/phone/ARCHITECTURE.md, mini_player_* counts are iPhone only)"}]
         if name == "pinch-zoom":
             return [{"part": "main", "skipped": "two-finger input on the F4 is the agentos gesture runbook step (android-window pinch-zoom main)"}]
         raise SystemExit(f"unknown scenario {name}")
@@ -2475,10 +2475,13 @@ def android_apk(args):
         return built[-1]
     name = f"perf-hillclimb-{short}"
     log(f"building {name} in corex's bots container")
-    script = ("b=$HOME/Developer/ardia-android-build; mkdir -p $b; [ -d $b/src/.git ] || git clone -q --no-checkout "
-              "https://github.com/ardia-browser/ardia.git $b/src; git -C $b/src fetch -q origin main; "
-              f"git -C $b/src show FETCH_HEAD:apps/phone/scripts/corex-build > $b/corex-build.run; bash $b/corex-build.run {name} {args.commit}")
-    subprocess.run(["docker", "exec", "-i", "bots", "bash", "-lc", script], check=True, timeout=3600)
+    script = ('b=$HOME/Developer/ardia-android-build; mkdir -p "$b" || exit; '
+              '( flock -w "${ARDIA_BUILD_WAIT:-1800}" 9 || { echo "the build clone stayed busy" >&2; exit 75; }; '
+              '{ [ -d "$b/src/.git" ] || git clone -q --no-checkout https://github.com/ardia-browser/ardia.git "$b/src"; } '
+              '&& git -C "$b/src" fetch -q origin main ) 9> "$b/clone.lock" || exit; '
+              'r=$(mktemp "$b/corex-build.XXXXXX.run") || exit; '
+              'git -C "$b/src" show origin/main:apps/phone/scripts/corex-build > "$r" && bash "$r" "$1" "$2"; s=$?; rm -f "$r"; exit $s')
+    subprocess.run(["docker", "exec", "-i", "bots", "bash", "-lc", script, "corex-build", name, args.commit], check=True, timeout=3600)
     return APK_DIR / f"{name}.apk"
 
 

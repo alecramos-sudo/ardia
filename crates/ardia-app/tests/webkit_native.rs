@@ -20,11 +20,17 @@ mod macos {
     use ardia_app::webkit::{
         WebKitEvent, content_rules, downloads, file_panel, services, site_settings,
     };
-    use ardia_engine::ArmedPanel;
+    use ardia_engine::{ArmedPanel, Rgba};
     use ardia_state::TabId;
+    use objc2::rc::Retained;
     use objc2::runtime::{AnyClass, AnyObject, ClassBuilder, NSObjectProtocol};
-    use objc2::{ClassType, MainThreadOnly, class, define_class, msg_send};
+    use objc2::{ClassType, MainThreadMarker, MainThreadOnly, class, define_class, msg_send};
     use objc2_app_kit::NSView;
+    use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+    use objc2_web_kit::{
+        WKUserContentController, WKUserScript, WKUserScriptInjectionTime, WKWebView,
+        WKWebViewConfiguration, WKWebpagePreferences,
+    };
     use serde_json::Value;
 
     fn fake_native_view_container_class() -> &'static AnyClass {
@@ -48,6 +54,7 @@ mod macos {
 
     const UPLOAD: &str = r#"<!doctype html><title>upload</title><input id="one" type="file" accept="image/*,.txt"><input id="many" type="file" multiple>
 <script>for (const field of document.querySelectorAll("input")) field.addEventListener("change", () => { document.body.dataset[field.id] = [...field.files].map((f) => f.name).join(","); });</script>"#;
+    const THEME: &str = r##"<!doctype html><html><head><title>Theme removal</title><meta name="theme-color" content="#2E86DE"></head><body style="margin:0;background:#1E5A3C;min-height:1000px">Theme removal</body></html>"##;
     const PICKER: &str = include_str!("../assets/content_blocker/element_picker.js");
 
     fn picker_page() -> String {
@@ -62,6 +69,8 @@ mod macos {
             nested(40, "<span>too deep</span>"),
         )
     }
+
+    static HELD_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
     struct Server {
         port: u16,
@@ -93,8 +102,14 @@ mod macos {
         if let Ok(mut seen) = requests.lock() {
             seen.insert(path.clone());
         }
+        if path == "/held" {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while HELD_OPEN.load(std::sync::atomic::Ordering::SeqCst) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
         let (status, kind, extra, content): (&str, &str, &str, Vec<u8>) = match path.as_str() {
-            "/" | "/again" => ("200 OK", "text/html", "", INDEX.as_bytes().to_vec()),
+            "/" | "/again" | "/third" | "/held" => ("200 OK", "text/html", "", INDEX.as_bytes().to_vec()),
             "/hsts" => (
                 "200 OK",
                 "text/html",
@@ -114,7 +129,7 @@ mod macos {
                 b"<title>dialogs</title><script>alert('a'); confirm('b'); prompt('c', 'd');</script>"
                     .to_vec(),
             ),
-            "/media" => (
+            "/media" | "/media?reload" => (
                 "200 OK",
                 "text/html",
                 "",
@@ -134,6 +149,7 @@ mod macos {
                 b"<title>popper</title><script>window.open(\"/popup\");</script>".to_vec(),
             ),
             "/upload" | "/upload?again" => ("200 OK", "text/html", "", UPLOAD.as_bytes().to_vec()),
+            "/theme" => ("200 OK", "text/html", "", THEME.as_bytes().to_vec()),
             "/picker" => ("200 OK", "text/html", "", picker_page().into_bytes()),
             "/popup" | "/allowed-popup" => ("200 OK", "text/html", "", b"<title>popup</title>".to_vec()),
             "/cookie-popper" => (
@@ -248,6 +264,8 @@ mod macos {
             muted: false,
             inspectable: false,
             device: None,
+            hidden_until_painted: true,
+            backdrop: None,
             generation: page::next_generation(),
             sink: Arc::new(move |tab: TabId, event: WebKitEvent| {
                 if let Ok(mut events) = sink.lock() {
@@ -327,8 +345,9 @@ mod macos {
                 }
             }),
         );
-        let _ = wait(5, || answer.lock().is_ok_and(|a| a.is_some()));
-        answer.lock().ok().and_then(|a| a.clone()).flatten()
+        wait(5, || answer.lock().is_ok_and(|a| a.is_some()))
+            .then(|| answer.lock().ok().and_then(|a| a.clone()).flatten())
+            .flatten()
     }
 
     fn held_offer(seen: &Seen) -> Option<String> {
@@ -450,7 +469,9 @@ document.dispatchEvent(new MouseEvent("click", {{ bubbles: true, cancelable: tru
             let _: () = msg_send![&*window, setReleasedWhenClosed: objc2::runtime::Bool::NO];
             let content: *mut AnyObject = msg_send![&*window, contentView];
             let _: () = msg_send![content, addSubview: view];
-            let _: () = msg_send![view, setFrame: frame];
+            let view_frame =
+                objc2_foundation::NSRect::new(objc2_foundation::NSPoint::new(0.0, 0.0), frame.size);
+            let _: () = msg_send![view, setFrame: view_frame];
             let _: () = msg_send![&*window, orderBack: std::ptr::null::<AnyObject>()];
             Some(window)
         }
@@ -583,6 +604,272 @@ document.dispatchEvent(new MouseEvent("click", {{ bubbles: true, cancelable: tru
         }
     }
 
+    struct Backdrop {
+        color: Rgba,
+        size: [f64; 2],
+    }
+
+    fn backdrop_of(tab: &TabId) -> Option<Backdrop> {
+        backdrop_on(page::view(tab)?)
+    }
+
+    fn backdrop_on(view: ardia_engine::NativeViewHandle) -> Option<Backdrop> {
+        unsafe {
+            let web: *mut AnyObject = view.0.cast();
+            let layer: Option<Retained<AnyObject>> = msg_send![web, layer];
+            let sublayers: Option<Retained<AnyObject>> = msg_send![&*layer?, sublayers];
+            let sublayers = sublayers?;
+            let count: usize = msg_send![&*sublayers, count];
+            (0..count).find_map(|index| {
+                let sublayer: Retained<AnyObject> = msg_send![&*sublayers, objectAtIndex: index];
+                let name: Option<Retained<NSString>> = msg_send![&*sublayer, name];
+                if name?.to_string() != "ardia.unpaintedBackdrop" {
+                    return None;
+                }
+                let cg: *const objc2_core_graphics::CGColor =
+                    msg_send![&*sublayer, backgroundColor];
+                let color: Option<Retained<AnyObject>> =
+                    msg_send![class!(NSColor), colorWithCGColor: cg];
+                let srgb: Retained<AnyObject> = msg_send![class!(NSColorSpace), sRGBColorSpace];
+                let color: Option<Retained<AnyObject>> =
+                    msg_send![&*color?, colorUsingColorSpace: &*srgb];
+                let color = color?;
+                let frame: NSRect = msg_send![&*sublayer, frame];
+                Some(Backdrop {
+                    color: Rgba {
+                        r: msg_send![&*color, redComponent],
+                        g: msg_send![&*color, greenComponent],
+                        b: msg_send![&*color, blueComponent],
+                        a: msg_send![&*color, alphaComponent],
+                    },
+                    size: [frame.size.width, frame.size.height],
+                })
+            })
+        }
+    }
+
+    fn backdrop_is(tab: &TabId, color: Rgba, size: Option<[f64; 2]>) -> bool {
+        backdrop_matches(backdrop_of(tab), color, size)
+    }
+
+    fn backdrop_matches(shown: Option<Backdrop>, color: Rgba, size: Option<[f64; 2]>) -> bool {
+        shown.is_some_and(|shown| {
+            let close = |a: f64, b: f64, slack: f64| (a - b).abs() < slack;
+            let shown_color = shown.color;
+            [
+                (shown_color.r, color.r),
+                (shown_color.g, color.g),
+                (shown_color.b, color.b),
+                (shown_color.a, color.a),
+            ]
+            .into_iter()
+            .all(|(a, b)| close(a, b, 0.01))
+                && size.is_none_or(|[w, h]| {
+                    close(shown.size[0], w, 1.0) && close(shown.size[1], h, 1.0)
+                })
+        })
+    }
+
+    fn a_peek_page_waits_for_its_first_paint_on_ardias_backdrop(
+        run: &mut Run,
+        base: &str,
+        server: &Server,
+    ) {
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+        let tab = TabId::new("native-peek-backdrop");
+        let light = Rgba {
+            r: 0.95,
+            g: 0.94,
+            b: 0.93,
+            a: 1.0,
+        };
+        let dark = Rgba {
+            r: 0.14,
+            g: 0.15,
+            b: 0.16,
+            a: 1.0,
+        };
+        HELD_OPEN.store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut peek = spec(&tab, format!("{base}/held"), &seen);
+        peek.hidden_until_painted = false;
+        peek.backdrop = Some(light);
+        let opened = page::open(peek).is_some();
+        let alpha = page::view(&tab).map(|view| unsafe {
+            let alpha: f64 = msg_send![view.0.cast::<AnyObject>(), alphaValue];
+            alpha
+        });
+        run.check(
+            "a Peek's page shows before its first paint, over Ardia's backdrop color",
+            opened && alpha == Some(1.0) && backdrop_is(&tab, light, None),
+        );
+        let window = host_in_window(&tab);
+        if let Some(view) = page::view(&tab) {
+            unsafe {
+                let web: *mut AnyObject = view.0.cast();
+                let _: () = msg_send![web, _setWindowOcclusionDetectionEnabled: false];
+            }
+        }
+        let asked = wait(10, || {
+            server
+                .requests
+                .lock()
+                .is_ok_and(|requests| requests.contains("/held"))
+        });
+        pump(Duration::from_millis(500));
+        run.check(
+            "the backdrop stays and fills the page once it is in a window, while its navigation is pending",
+            window.is_some() && asked && backdrop_is(&tab, light, Some([800.0, 600.0])),
+        );
+        if let Some(view) = page::view(&tab) {
+            unsafe {
+                let web: *mut AnyObject = view.0.cast();
+                let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(640.0, 480.0));
+                let _: () = msg_send![web, setFrame: frame];
+            }
+        }
+        pump(Duration::from_millis(200));
+        run.check(
+            "the backdrop follows the page when it is resized",
+            backdrop_is(&tab, light, Some([640.0, 480.0])),
+        );
+        page::recolor_backdrop(&tab, dark);
+        pump(Duration::from_millis(200));
+        run.check(
+            "an appearance change recolors the backdrop of a page that hasn't painted",
+            backdrop_is(&tab, dark, Some([640.0, 480.0])),
+        );
+        HELD_OPEN.store(false, std::sync::atomic::Ordering::SeqCst);
+        run.check(
+            "the backdrop lifts once the page paints",
+            wait(20, || backdrop_of(&tab).is_none()),
+        );
+        unsafe {
+            let view: *mut AnyObject =
+                page::view(&tab).map_or(std::ptr::null_mut(), |v| v.0.cast());
+            if !view.is_null() {
+                let _: () = msg_send![view, removeFromSuperview];
+            }
+            if let Some(window) = &window {
+                let _: () = msg_send![&**window, close];
+            }
+        }
+        page::close(&tab);
+        a_held_old_webkit_page_takes_a_new_backdrop_color(run, base, light, dark);
+    }
+
+    fn a_held_old_webkit_page_takes_a_new_backdrop_color(
+        run: &mut Run,
+        base: &str,
+        light: Rgba,
+        dark: Rgba,
+    ) {
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+        let tab = TabId::new("native-held-backdrop");
+        HELD_OPEN.store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut peek = spec(&tab, format!("{base}/held"), &seen);
+        peek.hidden_until_painted = false;
+        peek.backdrop = Some(dark);
+        let opened = page::open(peek).is_some();
+        let held = page::hold_retiring(&tab).is_some();
+        let before = page::retiring_view(&tab).and_then(backdrop_on);
+        page::recolor_backdrop(&tab, light);
+        pump(Duration::from_millis(200));
+        let after = page::retiring_view(&tab).and_then(backdrop_on);
+        run.check(
+            "a WebKit page held over a swap takes its window's new backdrop color",
+            opened
+                && held
+                && page::view(&tab).is_none()
+                && backdrop_matches(before, dark, None)
+                && backdrop_matches(after, light, None),
+        );
+        page::release_retiring(&tab);
+        HELD_OPEN.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn theme_removals_resample_the_page(run: &mut Run, base: &str) {
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+        let tab = TabId::new("native-theme-removals");
+        let opened = page::open(spec(&tab, format!("{base}/theme"), &seen)).is_some();
+        let window = host_in_window(&tab);
+        if let Some(view) = page::view(&tab) {
+            unsafe {
+                let web: *mut AnyObject = view.0.cast();
+                let _: () = msg_send![web, _setWindowOcclusionDetectionEnabled: false];
+            }
+        }
+        let has_theme = |expected: &str| {
+            any(
+                &seen,
+                |event| matches!(event, WebKitEvent::Navigation(nav) if nav.theme_color.as_deref() == Some(expected)),
+            )
+        };
+        run.check(
+            "the theme fixture starts with its blue meta tint",
+            opened && window.is_some() && wait(20, || has_theme("#2E86DE")),
+        );
+        pump(Duration::from_millis(4000));
+        for (name, script, expected) in [
+            (
+                "removing the theme meta resamples the body tint",
+                "document.querySelector('meta[name=\"theme-color\"]').remove(); post('result', '1')",
+                "#1E5A3C",
+            ),
+            (
+                "adding the theme meta restores the meta tint",
+                "const meta = document.createElement('meta'); meta.name = 'theme-color'; meta.content = '#2E86DE'; document.head.append(meta); post('result', '1')",
+                "#2E86DE",
+            ),
+            (
+                "removing the head resamples the body tint",
+                "document.head.remove(); post('result', '1')",
+                "#1E5A3C",
+            ),
+            (
+                "adding a head resumes watching its theme meta",
+                "const head = document.createElement('head'); head.innerHTML = '<meta name=\"theme-color\" content=\"#D35400\">'; document.documentElement.prepend(head); post('result', '1')",
+                "#D35400",
+            ),
+            (
+                "removing meta from the new head resamples the body tint",
+                "document.querySelector('meta[name=\"theme-color\"]').remove(); post('result', '1')",
+                "#1E5A3C",
+            ),
+        ] {
+            if let Ok(mut events) = seen.lock() {
+                events.clear();
+            }
+            let evaluated = evaluated_on(&tab, script);
+            let matched = evaluated.as_deref() == Some("1") && wait(5, || has_theme(expected));
+            if !matched {
+                let themes: Vec<_> = seen
+                    .lock()
+                    .map(|events| {
+                        events
+                            .iter()
+                            .filter_map(|(_, event)| match event {
+                                WebKitEvent::Navigation(nav) => Some(nav.theme_color.clone()),
+                                _ => None,
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                eprintln!("{name}: evaluated {evaluated:?}, themes {themes:?}");
+            }
+            run.check(name, matched);
+        }
+        if let Some(window) = window {
+            unsafe {
+                if let Some(view) = page::view(&tab) {
+                    let view: *mut AnyObject = view.0.cast();
+                    let _: () = msg_send![view, removeFromSuperview];
+                }
+                let _: () = msg_send![&*window, close];
+            }
+        }
+        page::close(&tab);
+    }
+
     fn titled<'a>(seen: &'a Seen, title: &'static str) -> impl FnMut() -> bool + 'a {
         move || {
             any(
@@ -634,8 +921,14 @@ document.dispatchEvent(new MouseEvent("click", {{ bubbles: true, cancelable: tru
             return false;
         };
         let seen: Seen = Arc::new(Mutex::new(Vec::new()));
-        let _ = page::open(spec(&tab, format!("{base}/"), &seen));
-        let _ = wait(20, titled(&seen, "Native test"));
+        let opened = page::open(spec(&tab, format!("{base}/"), &seen)).is_some();
+        let mut loaded_index = titled(&seen, "Native test");
+        let loaded = opened
+            && wait(20, || {
+                app.pump();
+                app.poll_parked();
+                loaded_index()
+            });
         app.refresh_site_panel(tab.clone());
         for _ in 0..20 {
             app.pump();
@@ -666,9 +959,9 @@ document.dispatchEvent(new MouseEvent("click", {{ bubbles: true, cancelable: tru
             }
         }
         eprintln!(
-            "asked profile and origin {asked:?}, the view's own profile {view_profile:?}, live origin {leaked:?}"
+            "loaded {loaded}, asked profile and origin {asked:?}, the view's own profile {view_profile:?}, live origin {leaked:?}"
         );
-        asked == Some(true) && view_profile.is_none() && leaked.is_none()
+        loaded && asked == Some(true) && view_profile.is_none() && leaked.is_none()
     }
 
     fn poll_ready<T>(
@@ -816,6 +1109,114 @@ document.dispatchEvent(new MouseEvent("click", {{ bubbles: true, cancelable: tru
             after.is_some()
         );
         asked.get() >= 3 && after.is_some() && !landed
+    }
+
+    fn clipboard_guarded(web: &WKWebView) -> bool {
+        let guard = NSString::from_str(site_settings::CLIPBOARD_GUARD);
+        let controller = unsafe { web.configuration().userContentController() };
+        unsafe { controller.userScripts() }
+            .iter()
+            .any(|script| unsafe { script.source() }.isEqualToString(&guard))
+    }
+
+    fn page_on(mtm: MainThreadMarker, controller: &WKUserContentController) -> Retained<WKWebView> {
+        unsafe {
+            let config = WKWebViewConfiguration::new(mtm);
+            config.setUserContentController(controller);
+            let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(100.0, 100.0));
+            WKWebView::initWithFrame_configuration(WKWebView::alloc(mtm), frame, &config)
+        }
+    }
+
+    fn apply_settings(mtm: MainThreadMarker, web: &WKWebView, profile: &str, url: &str) -> bool {
+        let applied = Arc::new(Mutex::new(false));
+        let done = applied.clone();
+        let preferences = unsafe { WKWebpagePreferences::new(mtm) };
+        site_settings::apply(
+            web,
+            &preferences,
+            profile,
+            url,
+            Box::new(move || {
+                if let Ok(mut done) = done.lock() {
+                    *done = true;
+                }
+            }),
+        );
+        wait(5, || applied.lock().is_ok_and(|done| *done))
+    }
+
+    fn a_page_at_a_closed_pages_address_still_gets_the_clipboard_guard() -> Option<bool> {
+        let mtm = MainThreadMarker::new()?;
+        let profile = "clip@native-clipboard";
+        let url = "https://clipboard.example/";
+        site_settings::set_private_choice(profile, url.trim_end_matches('/'), "clipboard", "block");
+        let (first_guarded, freed) = objc2::rc::autoreleasepool(|_| {
+            let controller = unsafe { WKUserContentController::new(mtm) };
+            let web = page_on(mtm, &controller);
+            let guarded = apply_settings(mtm, &web, profile, url) && clipboard_guarded(&web);
+            let shown = unsafe { web.configuration().userContentController() };
+            (guarded, Retained::as_ptr(&shown) as usize)
+        });
+        if !first_guarded {
+            site_settings::end_private_session("native-clipboard");
+            return Some(false);
+        }
+        pump(Duration::from_millis(200));
+        let mut held = Vec::new();
+        let reused = (0..20_000).find_map(|_| {
+            let controller = unsafe { WKUserContentController::new(mtm) };
+            if Retained::as_ptr(&controller) as usize == freed {
+                return Some(controller);
+            }
+            held.push(controller);
+            None
+        });
+        let outcome = reused.map(|controller| {
+            let web = page_on(mtm, &controller);
+            let shown = unsafe { web.configuration().userContentController() };
+            Retained::as_ptr(&shown) as usize == freed
+                && apply_settings(mtm, &web, profile, url)
+                && clipboard_guarded(&web)
+        });
+        site_settings::end_private_session("native-clipboard");
+        outcome
+    }
+
+    fn turning_the_clipboard_guard_off_keeps_the_pages_other_scripts() -> Option<bool> {
+        let mtm = MainThreadMarker::new()?;
+        let profile = "clip@native-clipboard-off";
+        let url = "https://clipboard-off.example/";
+        let origin = url.trim_end_matches('/');
+        let controller = unsafe { WKUserContentController::new(mtm) };
+        let web = page_on(mtm, &controller);
+        let shown = unsafe { web.configuration().userContentController() };
+        let kept = |source: &str| unsafe {
+            WKUserScript::initWithSource_injectionTime_forMainFrameOnly(
+                WKUserScript::alloc(mtm),
+                &NSString::from_str(source),
+                WKUserScriptInjectionTime::AtDocumentEnd,
+                true,
+            )
+        };
+        let before = kept("window.ardiaKeptBefore = 1");
+        unsafe { shown.addUserScript(&before) };
+        site_settings::set_private_choice(profile, origin, "clipboard", "block");
+        let on = apply_settings(mtm, &web, profile, url) && clipboard_guarded(&web);
+        let after = kept("window.ardiaKeptAfter = 1");
+        unsafe { shown.addUserScript(&after) };
+        site_settings::set_private_choice(profile, origin, "clipboard", "ask");
+        let off = apply_settings(mtm, &web, profile, url) && !clipboard_guarded(&web);
+        let left: Vec<usize> = unsafe { shown.userScripts() }
+            .iter()
+            .map(|script| Retained::as_ptr(&script) as usize)
+            .collect();
+        let expected = vec![
+            Retained::as_ptr(&before) as usize,
+            Retained::as_ptr(&after) as usize,
+        ];
+        site_settings::end_private_session("native-clipboard-off");
+        Some(on && off && left == expected)
     }
 
     pub fn run() -> i32 {
@@ -1003,8 +1404,9 @@ document.dispatchEvent(new MouseEvent("click", {{ bubbles: true, cancelable: tru
                 }
             })),
         );
-        let _ = wait(3, || main.lock().is_ok_and(|a| a.is_some()));
-        let main_answer = main.lock().ok().and_then(|a| a.clone()).flatten();
+        let main_answer = wait(3, || main.lock().is_ok_and(|a| a.is_some()))
+            .then(|| main.lock().ok().and_then(|a| a.clone()).flatten())
+            .flatten();
         run.check(
             "a command for a frame Ardia let go of never runs in the main frame",
             lost_answer == Some(None) && main_answer == Some(Value::String("undefined".into())),
@@ -1023,8 +1425,9 @@ document.dispatchEvent(new MouseEvent("click", {{ bubbles: true, cancelable: tru
                     }
                 })),
             );
-            let _ = wait(3, || slot.lock().is_ok_and(|a| a.is_some()));
-            slot.lock().ok().and_then(|a| a.clone()).flatten()
+            wait(3, || slot.lock().is_ok_and(|a| a.is_some()))
+                .then(|| slot.lock().ok().and_then(|a| a.clone()).flatten())
+                .flatten()
         };
         let bool_true = run_js("true");
         let bool_false = run_js("false");
@@ -1188,6 +1591,7 @@ document.dispatchEvent(new MouseEvent("click", {{ bubbles: true, cancelable: tru
             }),
         );
 
+        let before_media = seen.lock().map(|e| e.len()).unwrap_or(0);
         page::load(&tab, &format!("{base}/media"));
         let media_ready = wait(10, titled(&seen, "media"));
         let call_actions = serde_json::json!(["togglemicrophone", "togglecamera", "hangup"]);
@@ -1214,30 +1618,71 @@ true"#,
                 }),
         );
 
-        for _ in 0..3 {
-            let before = seen.lock().map(|e| e.len()).unwrap_or(0);
-            page::load(&tab, &format!("{base}/media"));
-            let _ = wait(10, || {
-                seen.lock().is_ok_and(|events| {
-                    events
-                        .iter()
-                        .skip(before)
-                        .any(|(_, e)| matches!(e, WebKitEvent::Message(m) if m.kind == "media"))
+        let seen_since = |before: usize, test: &dyn Fn(&WebKitEvent) -> bool| {
+            seen.lock()
+                .is_ok_and(|events| events.iter().skip(before).any(|(_, e)| test(e)))
+        };
+        let main_frame_media_since = |before: usize, previous: Option<&str>| {
+            seen.lock().ok().and_then(|events| {
+                events.iter().skip(before).find_map(|(_, e)| match e {
+                    WebKitEvent::Message(m)
+                        if m.kind == "media"
+                            && m.main_frame
+                            && Some(m.frame.as_str()) != previous =>
+                    {
+                        Some(m.frame.clone())
+                    }
+                    _ => None,
                 })
+            })
+        };
+        let mut previous_frame = None;
+        let first_media_reported = wait(5, || {
+            previous_frame = main_frame_media_since(before_media, None);
+            previous_frame.is_some()
+        });
+        let mut every_load_reset_its_frames = first_media_reported;
+        for path in ["/media?reload", "/media", "/media?reload"] {
+            let before = seen.lock().map(|e| e.len()).unwrap_or(0);
+            page::load(&tab, &format!("{base}{path}"));
+            let committed = wait(10, || {
+                seen_since(
+                    before,
+                    &|e: &WebKitEvent| matches!(e, WebKitEvent::Navigation(n) if n.url.ends_with(path) && n.title == "media" && !n.loading),
+                )
             });
+            services::run(
+                &tab,
+                None,
+                "document.querySelector(\"audio\").dispatchEvent(new Event(\"play\")); true",
+                None,
+            );
+            let fresh_frame = committed
+                && wait(5, || {
+                    main_frame_media_since(before, previous_frame.as_deref()).is_some()
+                });
+            let reset = fresh_frame && services::frame_count(&tab) == 1;
+            if !reset {
+                eprintln!(
+                    "frame reset at {path}: committed {committed}, fresh frame {fresh_frame}, records {}",
+                    services::frame_count(&tab)
+                );
+            }
+            every_load_reset_its_frames &= reset;
+            previous_frame = main_frame_media_since(before, previous_frame.as_deref());
         }
         run.check(
             "frame records reset when a page commits",
-            services::frame_count(&tab) <= 1,
+            every_load_reset_its_frames,
         );
 
+        let before_again = seen.lock().map(|e| e.len()).unwrap_or(0);
         page::load(&tab, &format!("{base}/again"));
-        let _ = wait(10, || {
-            seen.lock().is_ok_and(|events| {
-                events.iter().rev().take(4).any(|(_, e)| {
-                    matches!(e, WebKitEvent::Navigation(n) if n.url.ends_with("/again") && !n.loading)
-                })
-            })
+        let again_loaded = wait(10, || {
+            seen_since(
+                before_again,
+                &|e: &WebKitEvent| matches!(e, WebKitEvent::Navigation(n) if n.url.ends_with("/again") && !n.loading),
+            )
         });
         page::go_back(&tab);
         pump(Duration::from_millis(500));
@@ -1283,7 +1728,8 @@ true"#,
         let restored: Seen = Arc::new(Mutex::new(Vec::new()));
         run.check(
             "reopening restores the page",
-            page::open(spec(&tab, format!("{base}/again"), &restored)).is_some()
+            again_loaded
+                && page::open(spec(&tab, format!("{base}/again"), &restored)).is_some()
                 && wait(15, || {
                     any(
                         &restored,
@@ -1299,11 +1745,58 @@ true"#,
         );
         page::close(&tab);
 
+        let source = TabId::new("native-copy-source");
+        let source_seen: Seen = Arc::new(Mutex::new(Vec::new()));
+        let landed = |seen: &Seen, path: &str, back: bool, forward: bool| {
+            let path = path.to_owned();
+            any(seen, move |e| {
+                matches!(e, WebKitEvent::Navigation(n)
+                    if n.url.ends_with(&path) && !n.loading
+                        && n.can_go_back == back && n.can_go_forward == forward)
+            })
+        };
+        let mut in_the_middle = page::open(spec(&source, format!("{base}/"), &source_seen))
+            .is_some()
+            && wait(10, || landed(&source_seen, "/", false, false));
+        page::load(&source, &format!("{base}/again"));
+        in_the_middle &= wait(10, || landed(&source_seen, "/again", true, false));
+        page::load(&source, &format!("{base}/third"));
+        in_the_middle &= wait(10, || landed(&source_seen, "/third", true, false));
+        page::go_back(&source);
+        in_the_middle &= wait(10, || landed(&source_seen, "/again", true, true));
+        let opens_in_the_middle = |copy: &TabId| {
+            let copied: Seen = Arc::new(Mutex::new(Vec::new()));
+            page::copy_history(copy, &source, "native-test");
+            let opened = page::open(spec(copy, format!("{base}/again"), &copied)).is_some()
+                && wait(15, || landed(&copied, "/again", true, true));
+            page::close(copy);
+            opened
+        };
+        let source_file = history
+            .join(format!(
+                "p{}",
+                ardia_app::webkit::page_text::hex_upper("native-test")
+            ))
+            .join(ardia_app::webkit::page_text::hex_upper(source.as_str()));
+        let _ = std::fs::remove_file(&source_file);
+        let only_live = !source_file.exists();
+        run.check(
+            "a copy of an open page starts with its back and forward history",
+            in_the_middle && only_live && opens_in_the_middle(&TabId::new("native-copy-of-open")),
+        );
+        page::flush_history();
+        page::close(&source);
+        run.check(
+            "a copy of a closed page starts with its saved back and forward history",
+            in_the_middle && opens_in_the_middle(&TabId::new("native-copy-of-closed")),
+        );
+
         let origin = format!("http://127.0.0.1:{}", server.port);
         let cookie_seen: Seen = Arc::new(Mutex::new(Vec::new()));
         let cookie_tab = TabId::new("native-cookie");
-        let _ = page::open(spec(&cookie_tab, format!("{base}/cookie"), &cookie_seen));
-        let _ = wait(10, titled(&cookie_seen, "cookie"));
+        let cookie_loaded = page::open(spec(&cookie_tab, format!("{base}/cookie"), &cookie_seen))
+            .is_some()
+            && wait(10, titled(&cookie_seen, "cookie"));
         let set = cookie_of(&cookie_tab);
         page::flush_history();
         let tab_history = history
@@ -1330,7 +1823,8 @@ true"#,
         let finished = wait(10, || cleared.lock().is_ok_and(|d| *d));
         run.check(
             "clearing browsing data removes WebKit cookies",
-            set.as_deref() == Some("\"native=1\"")
+            cookie_loaded
+                && set.as_deref() == Some("\"native=1\"")
                 && finished
                 && cookie_of(&cookie_tab).as_deref() == Some("\"\""),
         );
@@ -1361,11 +1855,12 @@ true"#,
         );
         let blocked_seen: Seen = Arc::new(Mutex::new(Vec::new()));
         let blocked_tab = TabId::new("native-cookie-blocked");
-        let _ = page::open(spec(&blocked_tab, format!("{base}/cookie"), &blocked_seen));
-        let _ = wait(10, titled(&blocked_seen, "cookie"));
+        let blocked_loaded =
+            page::open(spec(&blocked_tab, format!("{base}/cookie"), &blocked_seen)).is_some()
+                && wait(10, titled(&blocked_seen, "cookie"));
         run.check(
             "a site with cookies blocked gets none on its first load",
-            cookie_of(&blocked_tab).as_deref() == Some("\"\""),
+            blocked_loaded && cookie_of(&blocked_tab).as_deref() == Some("\"\""),
         );
         page::close(&blocked_tab);
 
@@ -1404,8 +1899,9 @@ true"#,
                 }
             }),
         );
-        let _ = wait(5, || answer.lock().is_ok_and(|a| a.is_some()));
-        let fetched = answer.lock().ok().and_then(|a| a.clone()).flatten();
+        let fetched = wait(5, || answer.lock().is_ok_and(|a| a.is_some()))
+            .then(|| answer.lock().ok().and_then(|a| a.clone()).flatten())
+            .flatten();
         run.check(
             "an allowed popup leaves its opener's cookie block in place",
             offered && allowed_loaded && fetched.as_deref() == Some("\"\""),
@@ -1415,8 +1911,20 @@ true"#,
         ardia_app::webkit::site_answers::note("native-test", &origin, "popups", None);
         site_settings::remember_policy("native-test", &origin, &serde_json::json!({}));
 
+        match a_page_at_a_closed_pages_address_still_gets_the_clipboard_guard() {
+            Some(ok) => run.check(
+                "a page at a closed page's address still gets the clipboard guard",
+                ok,
+            ),
+            None => eprintln!("skip the clipboard guard at a reused address (no address reuse)"),
+        }
+        run.check(
+            "turning the clipboard guard off keeps the page's other scripts",
+            turning_the_clipboard_guard_off_keeps_the_pages_other_scripts() == Some(true),
+        );
+
         content_rules::user_filters_text("||localhost^".into());
-        let _ = wait(5, || {
+        let strict_rules_ready = wait(5, || {
             content_rules::strict_blocks("http://localhost/", None, "native-test")
         });
         let strict_seen: Seen = Arc::new(Mutex::new(Vec::new()));
@@ -1425,7 +1933,7 @@ true"#,
         let _ = page::open(spec(&strict_tab, strict_url.clone(), &strict_seen));
         run.check(
             "a strictly blocked page shows the Page blocked interstitial",
-            wait(10, titled(&strict_seen, "Page blocked")),
+            strict_rules_ready && wait(10, titled(&strict_seen, "Page blocked")),
         );
         page::evaluate(
             &strict_tab,
@@ -1737,6 +2245,8 @@ true"#,
             );
         }
 
+        theme_removals_resample_the_page(&mut run, &base);
+        a_peek_page_waits_for_its_first_paint_on_ardias_backdrop(&mut run, &base, &server);
         let _ = std::fs::remove_dir_all(&scratch);
         eprintln!("{} passed, {} failed", run.passed, run.failures.len());
         if run.failures.is_empty() { 0 } else { 1 }

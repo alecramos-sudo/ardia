@@ -1,5 +1,4 @@
 use std::collections::{HashSet, VecDeque};
-use std::rc::Rc;
 
 use objc2::Message as _;
 use std::path::PathBuf;
@@ -23,9 +22,253 @@ struct DialogRequest {
 }
 
 struct ShownDialog {
-    settled: Rc<Cell<bool>>,
-    cancelled: Rc<RefCell<Option<Cancelled>>>,
-    sheet: Option<Retained<AnyObject>>,
+    answered: Answered,
+    cancelled: Cancelled,
+    offers_suppression: bool,
+    views: DialogViews,
+}
+
+struct DialogViews {
+    alert: Retained<AnyObject>,
+    shade: Retained<DialogShade>,
+    field: Option<Retained<AnyObject>>,
+}
+
+const DIALOG_FIRST_BUTTON: isize = 1000;
+const DIALOG_SUPPRESSION_TAG: isize = 999;
+const DIALOG_FIELD_TAG: isize = 998;
+const DIALOG_CARD_MARGIN: f64 = 12.0;
+
+define_class!(
+    #[unsafe(super(NSView, NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "ArdiaWebKitDialogShade"]
+    struct DialogShade;
+
+    unsafe impl NSObjectProtocol for DialogShade {}
+
+    impl DialogShade {
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> Bool {
+            Bool::YES
+        }
+
+        #[unsafe(method(acceptsFirstResponder))]
+        fn accepts_first_responder(&self) -> Bool {
+            Bool::YES
+        }
+
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, _event: &NSEvent) {}
+
+        #[unsafe(method(rightMouseDown:))]
+        fn right_mouse_down(&self, _event: &NSEvent) {}
+
+        #[unsafe(method(otherMouseDown:))]
+        fn other_mouse_down(&self, _event: &NSEvent) {}
+
+        #[unsafe(method(scrollWheel:))]
+        fn scroll_wheel(&self, _event: &NSEvent) {}
+
+        #[unsafe(method(keyDown:))]
+        fn key_down(&self, event: &NSEvent) {
+            self.answer_key(event);
+        }
+
+        #[unsafe(method(keyUp:))]
+        fn key_up(&self, _event: &NSEvent) {}
+
+        #[unsafe(method(flagsChanged:))]
+        fn flags_changed(&self, _event: &NSEvent) {}
+
+        #[unsafe(method(ardiaTakeFocus))]
+        fn take_focus_now(&self) {
+            self.take_focus();
+        }
+
+        #[unsafe(method(cancelOperation:))]
+        fn cancel_operation(&self, _sender: Option<&AnyObject>) {
+            self.press_cancel();
+        }
+
+        #[unsafe(method(resizeSubviewsWithOldSize:))]
+        fn resize_subviews(&self, _old: NSSize) {
+            self.place_card();
+        }
+
+        #[unsafe(method(viewDidHide))]
+        fn view_did_hide(&self) {
+            crate::webkit::telemetry::note_webkit_count("dialogHeldWhileHidden");
+        }
+    }
+);
+
+impl DialogShade {
+    fn button(&self, tag: isize) -> Option<Retained<AnyObject>> {
+        unsafe { msg_send![self, viewWithTag: tag] }
+    }
+
+    fn press(&self, tag: isize) {
+        if let Some(button) = self.button(tag) {
+            unsafe {
+                let _: () = msg_send![&*button, performClick: None::<&AnyObject>];
+            }
+        }
+    }
+
+    fn press_cancel(&self) {
+        let cancel = self
+            .button(DIALOG_FIRST_BUTTON + 1)
+            .or_else(|| self.button(DIALOG_FIRST_BUTTON));
+        if let Some(button) = cancel {
+            unsafe {
+                let _: () = msg_send![&*button, performClick: None::<&AnyObject>];
+            }
+        }
+    }
+
+    fn answer_key(&self, event: &NSEvent) {
+        match event.keyCode() {
+            36 | 76 => self.press(DIALOG_FIRST_BUTTON),
+            53 => self.press_cancel(),
+            48 => self.cycle_focus(!event.modifierFlags().contains(NSEventModifierFlags::Shift)),
+            _ => {}
+        }
+    }
+
+    fn cycle_focus(&self, forward: bool) {
+        let field = self.button(DIALOG_FIELD_TAG);
+        let buttons = (0..)
+            .map(|index| self.button(DIALOG_FIRST_BUTTON + index))
+            .take_while(Option::is_some)
+            .flatten();
+        let check = self.button(DIALOG_SUPPRESSION_TAG);
+        let stops: Vec<Retained<AnyObject>> = field
+            .into_iter()
+            .chain(buttons)
+            .chain(check)
+            .filter(|view| unsafe { msg_send![&**view, canBecomeKeyView] })
+            .collect();
+        if stops.is_empty() {
+            return;
+        }
+        let responder = self.first_responder();
+        let at = responder.as_ref().and_then(|responder| {
+            stops.iter().position(|stop| unsafe {
+                let view: bool = msg_send![&**responder, isKindOfClass: objc2::class!(NSView)];
+                view && msg_send![&**responder, isDescendantOf: &**stop]
+            })
+        });
+        let next = match (at, forward) {
+            (Some(at), true) => (at + 1) % stops.len(),
+            (Some(at), false) => (at + stops.len() - 1) % stops.len(),
+            (None, true) => 0,
+            (None, false) => stops.len() - 1,
+        };
+        if at != Some(next) {
+            self.make_first_responder(&stops[next]);
+        }
+    }
+
+    fn first_responder(&self) -> Option<Retained<AnyObject>> {
+        unsafe {
+            let window: Option<Retained<AnyObject>> = msg_send![self, window];
+            window.and_then(|window| msg_send![&*window, firstResponder])
+        }
+    }
+
+    fn has_focus(&self) -> bool {
+        self.first_responder().is_some_and(|responder| unsafe {
+            let view: bool = msg_send![&*responder, isKindOfClass: objc2::class!(NSView)];
+            view && msg_send![&*responder, isDescendantOf: self]
+        })
+    }
+
+    fn take_focus(&self) {
+        if self.has_focus() {
+            return;
+        }
+        match self.button(DIALOG_FIELD_TAG) {
+            Some(field) => self.make_first_responder(&field),
+            None => self.make_first_responder(self),
+        }
+    }
+
+    fn take_focus_later(&self) {
+        unsafe {
+            let _: () = msg_send![
+                self,
+                performSelector: sel!(ardiaTakeFocus),
+                withObject: None::<&AnyObject>,
+                afterDelay: 0.0f64
+            ];
+        }
+    }
+
+    fn make_first_responder(&self, view: &AnyObject) {
+        unsafe {
+            let hidden: bool = msg_send![self, isHiddenOrHasHiddenAncestor];
+            let window: Option<Retained<AnyObject>> = msg_send![self, window];
+            if let (Some(window), false) = (window, hidden) {
+                let _: bool = msg_send![&*window, makeFirstResponder: view];
+            }
+        }
+    }
+
+    fn holds(&self, control: &AnyObject) -> bool {
+        unsafe { msg_send![control, isDescendantOf: self] }
+    }
+
+    fn card(&self) -> Option<Retained<AnyObject>> {
+        unsafe {
+            let subviews: Retained<AnyObject> = msg_send![self, subviews];
+            let count: usize = msg_send![&*subviews, count];
+            if count == 0 {
+                return None;
+            }
+            Some(msg_send![&*subviews, objectAtIndex: 0usize])
+        }
+    }
+
+    fn dialog_element(&self) -> Option<Retained<AnyObject>> {
+        let holder = self.card()?;
+        unsafe {
+            let subviews: Retained<AnyObject> = msg_send![&*holder, subviews];
+            let count: usize = msg_send![&*subviews, count];
+            if count == 0 {
+                return None;
+            }
+            Some(msg_send![&*subviews, objectAtIndex: 0usize])
+        }
+    }
+
+    fn place_card(&self) {
+        let Some(card) = self.card() else {
+            return;
+        };
+        unsafe {
+            let natural: NSRect = msg_send![&*card, bounds];
+            let area: NSRect = msg_send![self, bounds];
+            let natural = natural.size;
+            if natural.width <= 0.0 || natural.height <= 0.0 {
+                return;
+            }
+            let room_x = (area.size.width - 2.0 * DIALOG_CARD_MARGIN).max(1.0);
+            let room_y = (area.size.height - 2.0 * DIALOG_CARD_MARGIN).max(1.0);
+            let scale = (room_x / natural.width)
+                .min(room_y / natural.height)
+                .min(1.0);
+            let size = NSSize::new(natural.width * scale, natural.height * scale);
+            let origin = NSPoint::new(
+                ((area.size.width - size.width) / 2.0).max(0.0),
+                DIALOG_CARD_MARGIN
+                    .min(area.size.height - size.height)
+                    .max(0.0),
+            );
+            let _: () = msg_send![&*card, setFrame: NSRect::new(origin, size)];
+            let _: () = msg_send![&*card, setBoundsSize: natural];
+        }
+    }
 }
 
 struct FilePanelSlot {
@@ -46,6 +289,9 @@ struct Safety {
     private: bool,
     waiting: VecDeque<DialogRequest>,
     shown: Option<ShownDialog>,
+    retired_dialog: Option<DialogViews>,
+    closing: bool,
+    retired: bool,
     file_panel: Option<FilePanelSlot>,
     script_dialogs: usize,
     suppressed: bool,
@@ -65,7 +311,13 @@ struct Safety {
 }
 
 type ExternalGrant = (String, String, String);
-type PendingExternal = (String, Option<ExternalGrant>, Option<TabId>);
+
+struct PendingExternal {
+    url: String,
+    rememberable: Option<ExternalGrant>,
+    from: Option<TabId>,
+    delegate: usize,
+}
 
 thread_local! {
     static SAFETY: RefCell<HashMap<usize, Safety>> = RefCell::new(HashMap::new());
@@ -352,7 +604,7 @@ fn frame_host(frame: &WKFrameInfo) -> String {
 }
 
 fn present_script(delegate: &PageDelegate, request: DialogRequest) {
-    let blocked = with_safety(delegate, |s| s.suppressed) || background();
+    let blocked = with_safety(delegate, |s| s.suppressed || s.closing || s.retired) || background();
     if blocked {
         (request.cancelled)();
         return;
@@ -400,24 +652,41 @@ fn show_next_dialog(delegate: &PageDelegate) {
     if busy {
         return;
     }
-    let Some(window) = foremost_window(delegate) else {
+    let (Some(_), Some(web)) = (foremost_window(delegate), delegate.web()) else {
         retry_dialogs_later(delegate);
         return;
     };
     let Some(request) = with_safety(delegate, |s| s.waiting.pop_front()) else {
         return;
     };
-    let offers = request.offers_suppression;
-    let settled = Rc::new(Cell::new(false));
-    let cancelled = Rc::new(RefCell::new(Some(request.cancelled)));
+    let Some(views) = (unsafe { build_dialog(delegate, &web, &request) }) else {
+        (request.cancelled)();
+        retry_dialogs_later(delegate);
+        return;
+    };
+    reveal_initial_page(&web);
     with_safety(delegate, |s| {
         s.shown = Some(ShownDialog {
-            settled: settled.clone(),
-            cancelled: cancelled.clone(),
-            sheet: None,
+            answered: request.answered,
+            cancelled: request.cancelled,
+            offers_suppression: request.offers_suppression,
+            views,
         })
     });
-    let me: Retained<PageDelegate> = delegate.retain();
+    focus_dialog(delegate);
+}
+
+fn show_next_dialog_later(delegate: &PageDelegate) {
+    let retired = with_safety(delegate, |s| s.retired_dialog.take());
+    drop(retired);
+    show_next_dialog(delegate);
+}
+
+unsafe fn build_dialog(
+    delegate: &PageDelegate,
+    web: &WKWebView,
+    request: &DialogRequest,
+) -> Option<DialogViews> {
     unsafe {
         let alert: Retained<AnyObject> = msg_send![objc2::class!(NSAlert), new];
         let _: () = msg_send![&*alert, setMessageText: &*ns(&request.title)];
@@ -432,59 +701,299 @@ fn show_next_dialog(delegate: &PageDelegate) {
                 setFrame: NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(260.0, 24.0))
             ];
             let _: () = msg_send![&*field, setStringValue: &*ns(value)];
+            let _: () = msg_send![&*field, setTag: DIALOG_FIELD_TAG];
+            let _: () = msg_send![&*field, setDelegate: delegate];
             let _: () = msg_send![&*alert, setAccessoryView: &*field];
-            let alert_window: Retained<AnyObject> = msg_send![&*alert, window];
-            let _: () = msg_send![&*alert_window, setInitialFirstResponder: &*field];
             field
         });
-        if offers {
+        if request.offers_suppression {
             let _: () = msg_send![&*alert, setShowsSuppressionButton: true];
             let button: Option<Retained<AnyObject>> = msg_send![&*alert, suppressionButton];
             if let Some(button) = button {
                 let _: () = msg_send![&*button, setTitle: &*ns(text::SUPPRESS_DIALOGS)];
+                let _: () = msg_send![&*button, setTag: DIALOG_SUPPRESSION_TAG];
             }
         }
-        let answered = RefCell::new(Some(request.answered));
-        let keep_alert = alert.clone();
-        let block = RcBlock::new(move |response: isize| {
-            if settled.replace(true) {
-                return;
+        let _: () = msg_send![&*alert, layout];
+        let buttons: Retained<AnyObject> = msg_send![&*alert, buttons];
+        let count: usize = msg_send![&*buttons, count];
+        for index in 0..count {
+            let button: Retained<AnyObject> = msg_send![&*buttons, objectAtIndex: index];
+            let _: () = msg_send![&*button, setTag: DIALOG_FIRST_BUTTON + index as isize];
+            let _: () = msg_send![&*button, setTarget: delegate];
+            let _: () = msg_send![&*button, setAction: sel!(ardiaAnswerDialog:)];
+            if index == 0 {
+                let accent: Retained<AnyObject> =
+                    msg_send![objc2::class!(NSColor), controlAccentColor];
+                let _: () = msg_send![&*button, setBezelColor: &*accent];
             }
-            with_safety(&me, |s| s.shown = None);
-            if offers {
-                let button: Option<Retained<AnyObject>> =
-                    msg_send![&*keep_alert, suppressionButton];
-                let on: isize = button.map(|b| msg_send![&*b, state]).unwrap_or(0);
-                if on == 1 {
-                    with_safety(&me, |s| s.suppressed = true);
-                }
-            }
-            let value = field.as_ref().map(|f| {
-                let value: Retained<NSString> = msg_send![&**f, stringValue];
-                value.to_string()
+        }
+        let alert_window: Retained<AnyObject> = msg_send![&*alert, window];
+        let body: Option<Retained<AnyObject>> = msg_send![&*alert_window, contentView];
+        let body = body?;
+        let size = {
+            let frame: NSRect = msg_send![&*body, frame];
+            frame.size
+        };
+        let placeholder: Retained<AnyObject> = msg_send![objc2::class!(NSView), new];
+        let _: () = msg_send![&*alert_window, setContentView: &*placeholder];
+
+        let bounds: NSRect = msg_send![web, bounds];
+        let shade: Retained<DialogShade> =
+            msg_send![DialogShade::alloc(delegate.mtm()), initWithFrame: bounds];
+        let _: () = msg_send![&*shade, setAutoresizingMask: 18usize];
+        let holder: Retained<AnyObject> = msg_send![objc2::class!(NSView), new];
+        let _: () = msg_send![
+            &*holder,
+            setFrame: NSRect::new(NSPoint::new(0.0, 0.0), size)
+        ];
+        let _: () = msg_send![&*holder, setWantsLayer: Bool::YES];
+        let shadow: Retained<AnyObject> = msg_send![objc2::class!(NSShadow), new];
+        let _: () = msg_send![&*shadow, setShadowBlurRadius: 18.0f64];
+        let _: () = msg_send![&*shadow, setShadowOffset: NSSize::new(0.0, -4.0)];
+        let black: Retained<AnyObject> = msg_send![objc2::class!(NSColor), blackColor];
+        let tint: Retained<AnyObject> = msg_send![&*black, colorWithAlphaComponent: 0.3f64];
+        let _: () = msg_send![&*shadow, setShadowColor: &*tint];
+        let _: () = msg_send![&*holder, setShadow: &*shadow];
+
+        let card: Retained<AnyObject> = msg_send![objc2::class!(NSVisualEffectView), new];
+        let _: () = msg_send![
+            &*card,
+            setFrame: NSRect::new(NSPoint::new(0.0, 0.0), size)
+        ];
+        let _: () = msg_send![&*card, setMaterial: 6isize];
+        let _: () = msg_send![&*card, setBlendingMode: 1isize];
+        let _: () = msg_send![&*card, setState: 1isize];
+        let _: () = msg_send![&*card, setWantsLayer: Bool::YES];
+        let layer: Option<Retained<AnyObject>> = msg_send![&*card, layer];
+        if let Some(layer) = layer {
+            let _: () = msg_send![&*layer, setCornerRadius: 12.0f64];
+            let _: () = msg_send![&*layer, setMasksToBounds: Bool::YES];
+        }
+        let _: () = msg_send![&*card, setAccessibilityElement: Bool::YES];
+        let _: () = msg_send![&*card, setAccessibilityRole: &*ns("AXGroup")];
+        let _: () = msg_send![&*card, setAccessibilitySubrole: &*ns("AXDialog")];
+        let _: () = msg_send![&*card, setAccessibilityLabel: &*ns(&request.title)];
+
+        let _: () = msg_send![&*body, setFrameOrigin: NSPoint::new(0.0, 0.0)];
+        let _: () = msg_send![&*card, addSubview: &*body];
+        let _: () = msg_send![&*holder, addSubview: &*card];
+        let _: () = msg_send![&*shade, addSubview: &*holder];
+        shade.place_card();
+        let _: () = msg_send![web, addSubview: &*shade];
+        Some(DialogViews {
+            alert,
+            shade,
+            field,
+        })
+    }
+}
+
+fn visible_dialog_shade(web: &NSView) -> Option<Retained<DialogShade>> {
+    let hidden: bool = unsafe { msg_send![web, isHiddenOrHasHiddenAncestor] };
+    if hidden {
+        return None;
+    }
+    let shade_class = DialogShade::class();
+    let subviews: Retained<objc2_foundation::NSArray<NSView>> = unsafe { msg_send![web, subviews] };
+    subviews
+        .iter()
+        .filter(|view| unsafe { msg_send![&**view, isKindOfClass: shade_class] })
+        .last()
+        .map(|view| unsafe { Retained::cast_unchecked::<DialogShade>(view) })
+}
+
+fn dialog_element_of(web: &NSView) -> Option<Retained<AnyObject>> {
+    visible_dialog_shade(web)?.dialog_element()
+}
+
+fn dialog_takes_focus_from(web: &NSView) {
+    if let Some(shade) = visible_dialog_shade(web) {
+        shade.take_focus_later();
+    }
+}
+
+fn dialog_takes_key(web: &NSView, event: &NSEvent) -> bool {
+    let Some(shade) = visible_dialog_shade(web) else {
+        return false;
+    };
+    shade.take_focus();
+    let inner = shade.first_responder().filter(|responder| {
+        shade.has_focus()
+            && Retained::as_ptr(responder).cast::<u8>() != Retained::as_ptr(&shade).cast::<u8>()
+    });
+    match inner {
+        Some(responder) => unsafe {
+            let _: () = msg_send![&*responder, keyDown: event];
+        },
+        None => shade.answer_key(event),
+    }
+    true
+}
+
+fn dialog_holds_keys(web: &NSView) -> bool {
+    let Some(shade) = visible_dialog_shade(web) else {
+        return false;
+    };
+    shade.take_focus();
+    true
+}
+
+fn dialog_accessibility_focus(web: &NSView) -> Option<Retained<AnyObject>> {
+    let shade = visible_dialog_shade(web)?;
+    let card = shade.dialog_element()?;
+    let inner = shade.first_responder().filter(|responder| {
+        shade.has_focus()
+            && Retained::as_ptr(responder).cast::<u8>() != Retained::as_ptr(&shade).cast::<u8>()
+    });
+    let focused: Option<Retained<AnyObject>> = inner
+        .and_then(|responder| unsafe { msg_send![&*responder, accessibilityFocusedUIElement] });
+    Some(focused.unwrap_or(card))
+}
+
+fn dialog_accessibility_children(
+    web: &NSView,
+    base: Option<Retained<AnyObject>>,
+) -> Option<Retained<AnyObject>> {
+    let Some(card) = dialog_element_of(web) else {
+        return base;
+    };
+    unsafe {
+        let list: Retained<AnyObject> = msg_send![objc2::class!(NSMutableArray), new];
+        let _: () = msg_send![&*list, addObject: &*card];
+        Some(list)
+    }
+}
+
+fn dialog_accessibility_hit(web: &NSView, point: NSPoint) -> Option<Retained<AnyObject>> {
+    let card = dialog_element_of(web)?;
+    unsafe {
+        let frame: NSRect = msg_send![&*card, accessibilityFrame];
+        let inside = point.x >= frame.origin.x
+            && point.y >= frame.origin.y
+            && point.x < frame.origin.x + frame.size.width
+            && point.y < frame.origin.y + frame.size.height;
+        if !inside {
+            return Some(card);
+        }
+        msg_send![&*card, accessibilityHitTest: point]
+    }
+}
+
+fn focus_dialog(delegate: &PageDelegate) -> bool {
+    let Some(shade) = known_safety(delegate, |s| {
+        s.shown.as_ref().map(|shown| shown.views.shade.clone())
+    })
+    .flatten() else {
+        return false;
+    };
+    shade.take_focus();
+    true
+}
+
+fn answer_dialog_from(delegate: &PageDelegate, control: &AnyObject, response: isize) {
+    let current = known_safety(delegate, |s| {
+        s.shown
+            .as_ref()
+            .is_some_and(|shown| shown.views.shade.holds(control))
+    })
+    .unwrap_or(false);
+    if current {
+        answer_dialog(delegate, response);
+    }
+}
+
+fn answer_dialog(delegate: &PageDelegate, response: isize) {
+    let Some(shown) = with_safety(delegate, |s| s.shown.take()) else {
+        return;
+    };
+    if shown.offers_suppression {
+        let button: Option<Retained<AnyObject>> =
+            unsafe { msg_send![&*shown.views.alert, suppressionButton] };
+        let on: isize = button
+            .map(|b| unsafe { msg_send![&*b, state] })
+            .unwrap_or(0);
+        if on == 1 {
+            let dropped = with_safety(delegate, |s| {
+                s.suppressed = true;
+                std::mem::take(&mut s.waiting)
             });
-            if let Some(answered) = answered.borrow_mut().take() {
-                answered(response, value);
+            for request in dropped {
+                (request.cancelled)();
             }
-            let _: () = msg_send![
-                &*me,
-                performSelector: sel!(ardiaShowNextDialog),
-                withObject: None::<&AnyObject>,
-                afterDelay: 0.0f64
-            ];
-        });
-        let _: () =
-            msg_send![&*alert, beginSheetModalForWindow: &*window, completionHandler: &*block];
-        let sheet: Retained<AnyObject> = msg_send![&*alert, window];
-        with_safety(delegate, |s| {
-            if let Some(shown) = s.shown.as_mut() {
-                shown.sheet = Some(sheet);
-            }
-        });
+        }
+    }
+    let value = shown.views.field.as_ref().map(|f| {
+        let value: Retained<NSString> = unsafe { msg_send![&**f, stringValue] };
+        value.to_string()
+    });
+    dismiss_shade(&shown.views.shade);
+    with_safety(delegate, |s| s.retired_dialog = Some(shown.views));
+    (shown.answered)(response, value);
+    unsafe {
+        let _: () = msg_send![
+            delegate,
+            performSelector: sel!(ardiaShowNextDialog),
+            withObject: None::<&AnyObject>,
+            afterDelay: 0.0f64
+        ];
+    }
+}
+
+fn dialog_field_command(delegate: &PageDelegate, control: &AnyObject, command: Sel) -> bool {
+    let has_cancel = known_safety(delegate, |s| {
+        s.shown
+            .as_ref()
+            .is_some_and(|shown| shown.views.shade.button(DIALOG_FIRST_BUTTON + 1).is_some())
+    })
+    .unwrap_or(false);
+    if command == sel!(insertTab:) || command == sel!(insertBacktab:) {
+        let shade = known_safety(delegate, |s| {
+            s.shown
+                .as_ref()
+                .filter(|shown| shown.views.shade.holds(control))
+                .map(|shown| shown.views.shade.clone())
+        })
+        .flatten();
+        if let Some(shade) = shade {
+            shade.cycle_focus(command == sel!(insertTab:));
+        }
+        true
+    } else if command == sel!(insertNewline:) {
+        answer_dialog_from(delegate, control, DIALOG_FIRST_BUTTON);
+        true
+    } else if command == sel!(cancelOperation:) {
+        let response = if has_cancel {
+            DIALOG_FIRST_BUTTON + 1
+        } else {
+            DIALOG_FIRST_BUTTON
+        };
+        answer_dialog_from(delegate, control, response);
+        true
+    } else {
+        false
+    }
+}
+
+fn dismiss_shade(shade: &DialogShade) {
+    unsafe {
+        let window: Option<Retained<AnyObject>> = msg_send![shade, window];
+        let web: Option<Retained<AnyObject>> = msg_send![shade, superview];
+        let _: () = msg_send![shade, removeFromSuperview];
+        let (Some(window), Some(web)) = (window, web) else {
+            return;
+        };
+        let responder: Option<Retained<AnyObject>> = msg_send![&*window, firstResponder];
+        let orphaned = responder.is_none_or(|r| std::ptr::eq(&*r, &*window));
+        let hidden: bool = msg_send![&*web, isHiddenOrHasHiddenAncestor];
+        if orphaned && !hidden {
+            let _: bool = msg_send![&*window, makeFirstResponder: &*web];
+        }
     }
 }
 
 fn cancel_dialogs(delegate: &PageDelegate) {
+    let was_closing = with_safety(delegate, |s| std::mem::replace(&mut s.closing, true));
     let (dropped, shown, file_panel) = with_safety(delegate, |s| {
         (
             std::mem::take(&mut s.waiting),
@@ -501,22 +1010,18 @@ fn cancel_dialogs(delegate: &PageDelegate) {
     for request in dropped {
         (request.cancelled)();
     }
-    let Some(shown) = shown else {
-        return;
-    };
-    if let Some(sheet) = &shown.sheet {
-        unsafe {
-            let parent: Option<Retained<AnyObject>> = msg_send![&**sheet, sheetParent];
-            if let Some(parent) = parent {
-                let _: () = msg_send![&*parent, endSheet: &**sheet, returnCode: -1001isize];
-            }
-        }
+    if let Some(shown) = shown {
+        dismiss_shade(&shown.views.shade);
+        (shown.cancelled)();
     }
-    if !shown.settled.replace(true)
-        && let Some(cancel) = shown.cancelled.borrow_mut().take()
-    {
-        cancel();
+    if !was_closing {
+        with_safety(delegate, |s| s.closing = false);
     }
+}
+
+fn retire_dialogs(delegate: &PageDelegate) {
+    with_safety(delegate, |s| s.retired = true);
+    cancel_dialogs(delegate);
 }
 
 fn page_changed(delegate: &PageDelegate) {
@@ -537,7 +1042,7 @@ fn script_alert(
     let message = text::elided_message(message);
     if foremost_window(delegate).is_none() {
         handler.call(());
-        if with_safety(delegate, |s| s.suppressed) || background() {
+        if with_safety(delegate, |s| s.suppressed || s.closing || s.retired) || background() {
             return;
         }
         present_script(
@@ -835,20 +1340,15 @@ fn external_request(delegate: &PageDelegate, url: &NSURL, text_url: &str, origin
         format!("wk-external-{next}")
     });
     if app.is_some() {
-        PENDING_EXTERNAL.with(|p| {
-            let mut p = p.borrow_mut();
-            if p.len() >= 50 {
-                p.clear();
-            }
-            p.insert(
-                id.clone(),
-                (
-                    text_url.to_owned(),
-                    rememberable.clone().map(|(s, o, k, _)| (s, o, k)),
-                    from,
-                ),
-            );
-        });
+        store_pending_external(
+            id.clone(),
+            PendingExternal {
+                url: text_url.to_owned(),
+                rememberable: rememberable.clone().map(|(s, o, k, _)| (s, o, k)),
+                from,
+                delegate: key(delegate),
+            },
+        );
     }
     let icon = app.as_ref().and_then(|(_, path)| icon_data_url(path));
     let request = text::external_app_request(&text::ExternalApp {
@@ -864,18 +1364,74 @@ fn external_request(delegate: &PageDelegate, url: &NSURL, text_url: &str, origin
     delegate.emit(WebKitEvent::Page(PageEvent::ExternalApp(request)));
 }
 
+fn store_pending_external(id: String, pending: PendingExternal) {
+    PENDING_EXTERNAL.with(|p| {
+        let mut p = p.borrow_mut();
+        if p.len() >= 50 {
+            p.clear();
+        }
+        p.insert(id, pending);
+    });
+}
+
+fn forget_external_asks_for_delegate_key(delegate_key: usize) {
+    PENDING_EXTERNAL.with(|p| {
+        p.borrow_mut()
+            .retain(|_, pending| pending.delegate != delegate_key);
+    });
+}
+
+fn forget_external_asks_for_delegate(delegate: &PageDelegate) {
+    forget_external_asks_for_delegate_key(key(delegate));
+}
+
+pub fn forget_external_asks(tab: &TabId) {
+    PENDING_EXTERNAL.with(|p| {
+        p.borrow_mut()
+            .retain(|_, pending| pending.from.as_ref() != Some(tab));
+    });
+}
+
 pub fn resolve_external(id: &str, open: bool, remember: bool) {
-    let Some((url, rememberable, from)) = PENDING_EXTERNAL.with(|p| p.borrow_mut().remove(id))
-    else {
+    let Some(pending) = PENDING_EXTERNAL.with(|p| p.borrow_mut().remove(id)) else {
         return;
     };
     if !open {
         return;
     }
-    if remember && let Some(grant) = rememberable {
+    if remember && let Some(grant) = pending.rememberable {
         EXTERNAL_GRANTS.with(|g| g.borrow_mut().insert(grant));
     }
-    open_external(&url, from);
+    open_external(&pending.url, pending.from);
+}
+
+#[cfg(test)]
+pub(crate) fn seed_external_ask_for_test(
+    id: &str,
+    url: &str,
+    grant: ExternalGrant,
+    from: Option<TabId>,
+    delegate: usize,
+) {
+    store_pending_external(
+        id.to_owned(),
+        PendingExternal {
+            url: url.to_owned(),
+            rememberable: Some(grant),
+            from,
+            delegate,
+        },
+    );
+}
+
+#[cfg(test)]
+pub(crate) fn has_external_grant_for_test(grant: &ExternalGrant) -> bool {
+    EXTERNAL_GRANTS.with(|g| g.borrow().contains(grant))
+}
+
+#[cfg(test)]
+pub(crate) fn has_pending_external_for_test(id: &str) -> bool {
+    PENDING_EXTERNAL.with(|p| p.borrow().contains_key(id))
 }
 
 fn current_item(web: &WKWebView) -> usize {
@@ -1715,7 +2271,36 @@ enum HistoryJob {
     Remove(PathBuf),
     RemoveSince(PathBuf, std::time::SystemTime),
     EmptyTrash(PathBuf),
+    Answer(PathBuf, ClearAnswer),
     Flush(std::sync::mpsc::Sender<()>),
+}
+
+struct ClearReply(Option<Box<dyn FnOnce(bool) + Send>>);
+
+impl Drop for ClearReply {
+    fn drop(&mut self) {
+        if let Some(reply) = self.0.take() {
+            reply(false);
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ClearAnswer(std::sync::Arc<SafetyMutex<ClearReply>>);
+
+impl ClearAnswer {
+    fn new(reply: Box<dyn FnOnce(bool) + Send>) -> Self {
+        Self(std::sync::Arc::new(SafetyMutex::new(ClearReply(Some(
+            reply,
+        )))))
+    }
+
+    fn give(&self, ok: bool) {
+        let reply = self.0.lock().ok().and_then(|mut held| held.0.take());
+        if let Some(reply) = reply {
+            reply(ok);
+        }
+    }
 }
 
 enum HistoryOutcome {
@@ -1725,6 +2310,9 @@ enum HistoryOutcome {
     StillOnDisk(PathBuf),
     StillInTrash(PathBuf),
     TrashEmptied(PathBuf),
+    RangeCleared(PathBuf),
+    RangeInTrash(PathBuf),
+    Answer(PathBuf, ClearAnswer),
 }
 
 fn run_history_job(job: HistoryJob) -> HistoryOutcome {
@@ -1750,12 +2338,16 @@ fn run_history_job(job: HistoryJob) -> HistoryOutcome {
             }
         },
         HistoryJob::RemoveSince(folder, cutoff) => match remove_history(&folder, Some(cutoff)) {
-            Ok(()) => HistoryOutcome::Done,
-            Err(problem) => {
+            Ok(()) => HistoryOutcome::RangeCleared(folder),
+            Err(not_removed) => {
                 log::warn!(
-                    "[webkit] tab history inside a cleared range is still on disk: {problem}"
+                    "[webkit] tab history inside a cleared range is still on disk: {not_removed}"
                 );
-                HistoryOutcome::StillOnDisk(folder)
+                if not_removed.moved {
+                    HistoryOutcome::RangeInTrash(folder)
+                } else {
+                    HistoryOutcome::StillOnDisk(folder)
+                }
             }
         },
         HistoryJob::EmptyTrash(tabs) => match empty_history_trash(&tabs) {
@@ -1765,6 +2357,7 @@ fn run_history_job(job: HistoryJob) -> HistoryOutcome {
                 HistoryOutcome::StillOnDisk(tabs)
             }
         },
+        HistoryJob::Answer(folder, answer) => HistoryOutcome::Answer(folder, answer),
         HistoryJob::Flush(done) => {
             let _ = done.send(());
             HistoryOutcome::Done
@@ -1858,6 +2451,7 @@ struct HistoryBacklog {
     snapshot_failed: bool,
     uncleared: HashSet<PathBuf>,
     in_trash: HashSet<PathBuf>,
+    last_removal: HashMap<PathBuf, bool>,
 }
 
 #[derive(Default)]
@@ -1887,12 +2481,13 @@ impl HistoryQueue {
         self.backlog().snapshot_failed = false;
     }
 
-    fn push(self: &std::sync::Arc<Self>, job: HistoryJob) {
+    fn push(self: &std::sync::Arc<Self>, job: HistoryJob) -> bool {
         let mut backlog = self.backlog();
         backlog.jobs.push_back(crate::counted::Counted::new(job));
-        self.keep_serviced(&mut backlog);
+        let serviced = self.keep_serviced(&mut backlog);
         drop(backlog);
         self.arrived.notify_one();
+        serviced
     }
 
     fn keep_serviced(self: &std::sync::Arc<Self>, backlog: &mut HistoryBacklog) -> bool {
@@ -1932,7 +2527,6 @@ impl HistoryQueue {
                 loop {
                     #[cfg(test)]
                     if self.refuse_start.load(std::sync::atomic::Ordering::Acquire) {
-                        backlog.serviced = false;
                         return;
                     }
                     if let Some(job) = backlog.jobs.pop_front() {
@@ -1962,17 +2556,34 @@ impl HistoryQueue {
     fn record(&self, outcome: HistoryOutcome) {
         let mut backlog = self.backlog();
         match outcome {
+            HistoryOutcome::Answer(folder, answer) => {
+                let ok = backlog.last_removal.remove(&folder).unwrap_or(false);
+                drop(backlog);
+                answer.give(ok);
+            }
             HistoryOutcome::Done => {}
             HistoryOutcome::SnapshotFailed => backlog.snapshot_failed = true,
             HistoryOutcome::Cleared(folder) => {
                 backlog.uncleared.remove(&folder);
+                backlog.in_trash.remove(&folder);
+                backlog.last_removal.insert(folder, true);
             }
             HistoryOutcome::StillOnDisk(folder) => {
-                backlog.uncleared.insert(folder);
+                backlog.uncleared.insert(folder.clone());
+                backlog.last_removal.insert(folder, false);
             }
             HistoryOutcome::StillInTrash(folder) => {
                 backlog.uncleared.remove(&folder);
-                backlog.in_trash.insert(folder);
+                backlog.in_trash.insert(folder.clone());
+                backlog.last_removal.insert(folder, true);
+            }
+            HistoryOutcome::RangeCleared(folder) => {
+                backlog.in_trash.remove(&folder);
+                backlog.last_removal.insert(folder, true);
+            }
+            HistoryOutcome::RangeInTrash(folder) => {
+                backlog.in_trash.insert(folder.clone());
+                backlog.last_removal.insert(folder, true);
             }
             HistoryOutcome::TrashEmptied(tabs) => {
                 backlog.uncleared.remove(&tabs);
@@ -2017,13 +2628,23 @@ impl HistoryQueue {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static OWN_HISTORY_QUEUE: std::cell::Cell<Option<&'static std::sync::Arc<HistoryQueue>>> =
+        const { std::cell::Cell::new(None) };
+}
+
 fn history_queue() -> &'static std::sync::Arc<HistoryQueue> {
+    #[cfg(test)]
+    if let Some(own) = OWN_HISTORY_QUEUE.with(std::cell::Cell::get) {
+        return own;
+    }
     static QUEUE: SafetyOnce<std::sync::Arc<HistoryQueue>> = SafetyOnce::new();
     QUEUE.get_or_init(Default::default)
 }
 
-fn queue_history(job: HistoryJob) {
-    history_queue().push(job);
+fn queue_history(job: HistoryJob) -> bool {
+    history_queue().push(job)
 }
 
 #[cfg(test)]
@@ -2049,6 +2670,7 @@ fn refuse_history_worker(refuse: bool) {
 enum HistoryHookPoint {
     MarkerRead,
     Checked,
+    Trashed,
 }
 
 #[cfg(test)]
@@ -2155,42 +2777,33 @@ impl std::fmt::Display for NotRemoved {
     }
 }
 
-fn remove_history(
-    folder: &std::path::Path,
+fn trash_name(name: &str) -> String {
+    format!(
+        "{name}{TRASH_MARK}{}",
+        objc2_foundation::NSUUID::new().UUIDString()
+    )
+}
+
+fn trash_live_history(parent: &crate::plugins::beneath::Folder, name: &str) -> bool {
+    parent
+        .entry(name)
+        .ok()
+        .flatten()
+        .is_some_and(|entry| entry.st_mode & libc::S_IFMT == libc::S_IFDIR)
+        && parent.rename(name, &trash_name(name)).is_ok()
+}
+
+fn clear_files(
+    own: &crate::plugins::beneath::Folder,
     since: Option<std::time::SystemTime>,
-) -> Result<(), NotRemoved> {
-    let Some((parent, name)) = history_parent(folder, false)? else {
-        return Ok(());
-    };
-    let Some(entry) = parent.entry(&name)? else {
-        return Ok(());
-    };
-    if entry.st_mode & libc::S_IFMT != libc::S_IFDIR {
-        parent.remove(&name);
-        return match parent.entry(&name)? {
-            Some(_) => Err(std::io::Error::other("a link in place of tab history stayed").into()),
-            None => Ok(()),
-        };
-    }
-    if since.is_none() {
-        let trash = format!(
-            "{name}{TRASH_MARK}{}",
-            objc2_foundation::NSUUID::new().UUIDString()
-        );
-        if parent.rename(&name, &trash).is_ok() {
-            return remove_trash(&parent, &trash).map_err(|problem| NotRemoved {
-                problem,
-                moved: true,
-            });
-        }
-    }
-    let own = parent.folder_at(&name)?;
+    trash: Option<&crate::plugins::beneath::Folder>,
+) -> std::io::Result<()> {
     for file in own.all_names()? {
         let Some(info) = own.entry(&file)? else {
             continue;
         };
         if info.st_mode & libc::S_IFMT == libc::S_IFDIR {
-            return Err(std::io::Error::other("a folder inside tab history").into());
+            return Err(std::io::Error::other("a folder inside tab history"));
         }
         let saved_before = own
             .regular_modified(&file)?
@@ -2199,15 +2812,65 @@ fn remove_history(
         if saved_before {
             continue;
         }
-        own.remove(&file);
+        if !trash.is_some_and(|trash| own.move_into(&file, trash).is_ok()) {
+            own.remove(&file);
+        }
         if own.entry(&file)?.is_some() {
-            return Err(std::io::Error::other("a tab history file stayed").into());
+            return Err(std::io::Error::other("a tab history file stayed"));
         }
     }
-    if since.is_none() {
-        parent.remove_folder(&name)?;
-    }
     Ok(())
+}
+
+fn empty_own_trash(parent: &crate::plugins::beneath::Folder, name: &str) -> Result<(), NotRemoved> {
+    let own = format!("{name}{TRASH_MARK}");
+    let mut left = Ok(());
+    for trash in parent.all_names()? {
+        if !trash.starts_with(&own) || !is_trash_name(&trash) {
+            continue;
+        }
+        if let Err(problem) = remove_trash(parent, &trash) {
+            left = Err(NotRemoved {
+                problem,
+                moved: true,
+            });
+        }
+    }
+    left
+}
+
+fn remove_history(
+    folder: &std::path::Path,
+    since: Option<std::time::SystemTime>,
+) -> Result<(), NotRemoved> {
+    let Some((parent, name)) = history_parent(folder, false)? else {
+        return Ok(());
+    };
+    match parent.entry(&name)? {
+        Some(entry) if entry.st_mode & libc::S_IFMT != libc::S_IFDIR => {
+            parent.remove(&name);
+            if parent.entry(&name)?.is_some() {
+                return Err(std::io::Error::other("a link in place of tab history stayed").into());
+            }
+        }
+        Some(_) if since.is_none() && trash_live_history(&parent, &name) => {}
+        Some(_) if since.is_none() => {
+            clear_files(&parent.folder_at(&name)?, None, None)?;
+            parent.remove_folder(&name)?;
+        }
+        Some(_) => {
+            let trash = trash_name(&name);
+            let into = parent
+                .create_folder(&trash)
+                .and_then(|()| parent.folder_at(&trash))
+                .ok();
+            clear_files(&parent.folder_at(&name)?, since, into.as_ref())?;
+        }
+        None => {}
+    }
+    #[cfg(test)]
+    run_history_hook(folder, HistoryHookPoint::Trashed);
+    empty_own_trash(&parent, &name)
 }
 
 fn history_marker(folder: &std::path::Path, kind: &str) -> PathBuf {
@@ -2226,42 +2889,126 @@ fn restorable_snapshot(folder: &std::path::Path, saved: &serde_json::Value) -> b
         })
 }
 
+const MAX_COPIED_HISTORY_BYTES: usize = 32 * 1024 * 1024;
+const COPIED_HISTORY_WAITS: std::time::Duration = std::time::Duration::from_secs(60);
+
+struct CopiedHistory {
+    taken: std::time::Instant,
+    profile: String,
+    generation: u64,
+    url: String,
+    state: Vec<u8>,
+}
+
+thread_local! {
+    static COPIED_HISTORY: RefCell<HashMap<TabId, CopiedHistory>> = RefCell::new(HashMap::new());
+}
+
+pub fn copy_history(copy: &TabId, source: &TabId, profile: &str) {
+    let Some(folder) = history_folder(profile) else {
+        return;
+    };
+    let generation = history_generation(&folder);
+    let live = with_page(source, |page| {
+        let current = *page.delegate.ivars().profile.borrow() == profile
+            && known_safety(&page.delegate, |s| {
+                !s.private && s.history_generation == generation
+            })
+            .unwrap_or(false);
+        current
+            .then(|| page.delegate.web())
+            .flatten()
+            .and_then(|web| live_history(&web))
+    })
+    .flatten();
+    let Some((url, state)) = live.or_else(|| saved_history(&folder, source)) else {
+        return;
+    };
+    if state.len() > MAX_COPIED_HISTORY_BYTES {
+        return;
+    }
+    let copied = CopiedHistory {
+        taken: std::time::Instant::now(),
+        profile: profile.to_owned(),
+        generation,
+        url,
+        state,
+    };
+    COPIED_HISTORY.with(|copies| copies.borrow_mut().insert(copy.clone(), copied));
+}
+
+pub fn keep_copied_history(waiting: impl Fn(&TabId) -> bool) {
+    COPIED_HISTORY.with(|copies| {
+        copies
+            .borrow_mut()
+            .retain(|tab, copied| copied.taken.elapsed() < COPIED_HISTORY_WAITS && waiting(tab))
+    });
+}
+
+fn take_copied_history(spec: &PageSpec) -> Option<(String, Vec<u8>)> {
+    let copied = COPIED_HISTORY.with(|copies| copies.borrow_mut().remove(&spec.tab))?;
+    let folder = history_folder(&spec.profile)?;
+    let current = copied.profile == spec.profile
+        && copied.generation == history_generation(&folder)
+        && !history_marker(&folder, "forgotten").exists();
+    current.then_some((copied.url, copied.state))
+}
+
+fn saved_in_a_cleared_range(folder: &std::path::Path, saved: std::time::SystemTime) -> bool {
+    history_writes().lock().map_or(true, |writes| {
+        writes.cleared_ranges.get(folder).is_some_and(|ranges| {
+            ranges
+                .iter()
+                .any(|(from, cleared_at)| saved >= *from && saved < *cleared_at)
+        })
+    })
+}
+
+fn saved_history(folder: &std::path::Path, tab: &TabId) -> Option<(String, Vec<u8>)> {
+    if history_marker(folder, "forgotten").exists() {
+        return None;
+    }
+    let file = folder.join(text::hex_upper(tab.as_str()));
+    let crate::opened_file::Opened::File(handle, info) =
+        crate::opened_file::open(&file, crate::opened_file::Links::Follow)
+    else {
+        return None;
+    };
+    if !info.is_file()
+        || info
+            .modified()
+            .is_ok_and(|saved| saved_in_a_cleared_range(folder, saved))
+    {
+        return None;
+    }
+    let data = crate::opened_file::read_limited(handle, 32 * 1024 * 1024)?;
+    let saved = serde_json::from_slice::<serde_json::Value>(&data).ok()?;
+    if !restorable_snapshot(folder, &saved) {
+        return None;
+    }
+    let url = saved.get("url").and_then(serde_json::Value::as_str)?;
+    let state = saved.get("state").and_then(serde_json::Value::as_str)?;
+    use base64::Engine as _;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(state)
+        .ok()?;
+    Some((url.to_owned(), bytes))
+}
+
 fn restore_history(web: &WKWebView, delegate: &PageDelegate, spec: &PageSpec) -> bool {
+    let copied = take_copied_history(spec);
     if spec.private || spec.url.is_empty() {
         return false;
     }
     let Some(folder) = history_folder(&spec.profile) else {
         return false;
     };
-    if history_marker(&folder, "forgotten").exists() {
-        return false;
-    }
-    let file = folder.join(text::hex_upper(spec.tab.as_str()));
-    let Ok(data) = std::fs::read(&file) else {
+    let Some((url, bytes)) = copied.or_else(|| saved_history(&folder, &spec.tab)) else {
         return false;
     };
-    if data.len() > 32 * 1024 * 1024 {
+    if !text::same_page(&url, &spec.url) {
         return false;
     }
-    let Ok(saved) = serde_json::from_slice::<serde_json::Value>(&data) else {
-        return false;
-    };
-    if !restorable_snapshot(&folder, &saved) {
-        return false;
-    }
-    let (Some(url), Some(state)) = (
-        saved.get("url").and_then(serde_json::Value::as_str),
-        saved.get("state").and_then(serde_json::Value::as_str),
-    ) else {
-        return false;
-    };
-    if !text::same_page(url, &spec.url) {
-        return false;
-    }
-    use base64::Engine as _;
-    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(state) else {
-        return false;
-    };
     let responds: bool = unsafe { msg_send![web, respondsToSelector: sel!(setInteractionState:)] };
     if !responds {
         return false;
@@ -2275,11 +3022,41 @@ fn restore_history(web: &WKWebView, delegate: &PageDelegate, spec: &PageSpec) ->
         let _: () = msg_send![web, setInteractionState: &*data];
     }
     let restored = unsafe { web.backForwardList().currentItem() }.is_some();
-    if !restored {
+    if restored {
+        crate::webkit::telemetry::note_webkit_count("historyRestored");
+    } else {
         start_loading(web, &spec.url);
     }
     let _ = delegate;
     true
+}
+
+fn live_history(web: &WKWebView) -> Option<(String, Vec<u8>)> {
+    let item = (unsafe { web.backForwardList().currentItem() })?;
+    let url = unsafe { item.URL() }
+        .absoluteString()
+        .map(|s| s.to_string())
+        .unwrap_or_default();
+    let responds: bool = unsafe { msg_send![web, respondsToSelector: sel!(interactionState)] };
+    if !responds {
+        return None;
+    }
+    let state: Option<Retained<AnyObject>> = unsafe { msg_send![web, interactionState] };
+    let state = state?;
+    let is_data: bool = unsafe { msg_send![&*state, isKindOfClass: objc2::class!(NSData)] };
+    if !is_data {
+        return None;
+    }
+    let bytes = unsafe {
+        let pointer: *const c_void = msg_send![&*state, bytes];
+        let pointer = pointer.cast::<u8>();
+        let length: usize = msg_send![&*state, length];
+        if pointer.is_null() {
+            return None;
+        }
+        std::slice::from_raw_parts(pointer, length).to_vec()
+    };
+    Some((url, bytes))
 }
 
 fn schedule_history_save(delegate: &PageDelegate) {
@@ -2304,6 +3081,7 @@ fn schedule_history_save(delegate: &PageDelegate) {
 
 #[derive(Default)]
 struct HistoryWrites {
+    cleared_ranges: HashMap<PathBuf, Vec<(std::time::SystemTime, std::time::SystemTime)>>,
     generations: HashMap<PathBuf, u64>,
     written: HashMap<PathBuf, u64>,
     epochs: HashMap<PathBuf, Option<String>>,
@@ -2352,9 +3130,24 @@ fn cancel_history_save(delegate: &PageDelegate) {
     }
 }
 
-fn clear_history(profile: &str, since_ms: Option<f64>) {
+fn clear_history(profile: &str, since_ms: Option<f64>, done: Box<dyn FnOnce(bool) + Send>) {
+    let answer = ClearAnswer::new(done);
     let Some(folder) = history_folder(profile) else {
+        answer.give(true);
         return;
+    };
+    let cutoff = match since_ms.filter(|ms| ms.is_finite() && *ms > 0.0) {
+        None => None,
+        Some(ms) => match std::time::Duration::try_from_secs_f64(ms / 1000.0)
+            .ok()
+            .and_then(|since| std::time::UNIX_EPOCH.checked_add(since))
+        {
+            Some(cutoff) => Some(cutoff),
+            None => {
+                answer.give(true);
+                return;
+            }
+        },
     };
     let delegates: Vec<Retained<PageDelegate>> = PAGES.with(|pages| {
         pages
@@ -2368,30 +3161,62 @@ fn clear_history(profile: &str, since_ms: Option<f64>) {
         cancel_history_save(delegate);
     }
     {
+        let _publishing = history_publishing();
         let Ok(mut writes) = history_writes().lock() else {
             return;
         };
         *writes.generations.entry(folder.clone()).or_insert(0) += 1;
         writes.written.retain(|file, _| !file.starts_with(&folder));
     }
-    let cutoff = since_ms
-        .filter(|ms| ms.is_finite() && *ms > 0.0)
-        .map(|ms| std::time::UNIX_EPOCH + std::time::Duration::from_secs_f64(ms / 1000.0));
     if let Some(cutoff) = cutoff {
-        queue_history(HistoryJob::RemoveSince(folder, cutoff));
+        if let Ok(mut writes) = history_writes().lock() {
+            writes
+                .cleared_ranges
+                .entry(folder.clone())
+                .or_default()
+                .push((cutoff, std::time::SystemTime::now()));
+        }
+        queue_history(HistoryJob::RemoveSince(folder.clone(), cutoff));
+    } else {
+        mark_history_cleared(&folder);
+        queue_history(HistoryJob::Remove(folder.clone()));
+    }
+    if !queue_history(HistoryJob::Answer(folder, answer.clone())) {
+        answer.give(false);
         return;
     }
+    let late = answer.clone();
+    if !crate::counted::schedule_under(
+        "webkit-history-clear-deadline",
+        HISTORY_CLEAR_ANSWER_DEADLINE,
+        move || late.give(false),
+    ) {
+        answer.give(false);
+    }
+}
+
+fn history_publishing() -> std::sync::MutexGuard<'static, ()> {
+    static PUBLISHING: SafetyMutex<()> = SafetyMutex::new(());
+    PUBLISHING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+const HISTORY_CLEAR_ANSWER_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn mark_history_cleared(folder: &std::path::Path) {
     let epoch = objc2_foundation::NSUUID::new().UUIDString().to_string();
-    let marked = history_parent(&folder, true).and_then(|place| {
+    let marked = history_parent(folder, true).and_then(|place| {
         let (parent, name) =
             place.ok_or_else(|| std::io::Error::other("no tab history folder to mark"))?;
+        trash_live_history(&parent, &name);
         parent.replace(&format!("{name}.cleared"), epoch.as_bytes())
     });
     if let Ok(mut writes) = history_writes().lock() {
         if marked.is_err() {
-            writes.unmarked.insert(folder.clone());
+            writes.unmarked.insert(folder.to_path_buf());
         }
-        writes.epochs.insert(folder.clone(), Some(epoch));
+        writes.epochs.insert(folder.to_path_buf(), Some(epoch));
     }
     if marked.is_err() {
         ardia_telemetry::counts::count(HISTORY_CLEAR_MARKERS_FAILED);
@@ -2399,7 +3224,6 @@ fn clear_history(profile: &str, since_ms: Option<f64>) {
             "[webkit] the tab history marker for a cleared profile couldn't be written, so its tab history isn't saved again this session"
         );
     }
-    queue_history(HistoryJob::Remove(folder));
 }
 
 fn save_history_now(delegate: &PageDelegate) {
@@ -2468,7 +3292,20 @@ fn write_history(save: HistorySave) -> std::io::Result<()> {
     }
     let _ = std::fs::create_dir_all(folder);
     let partial = file.with_extension("partial");
-    std::fs::write(&partial, data).and_then(|()| std::fs::rename(&partial, file))
+    let written = std::fs::write(&partial, data);
+    let publishing = history_publishing();
+    let current = history_writes()
+        .lock()
+        .is_ok_and(|w| w.generations.get(folder).copied().unwrap_or(0) == generation);
+    if !current {
+        drop(publishing);
+        let _ = std::fs::remove_file(&partial);
+        return Ok(());
+    }
+    written?;
+    let published = std::fs::rename(&partial, file);
+    drop(publishing);
+    published
 }
 
 fn history_snapshot(delegate: &PageDelegate) -> Option<HistorySave> {
@@ -2483,30 +3320,7 @@ fn history_snapshot(delegate: &PageDelegate) -> Option<HistorySave> {
     if generation != history_generation(&folder) {
         return None;
     }
-    let item = (unsafe { web.backForwardList().currentItem() })?;
-    let url = unsafe { item.URL() }
-        .absoluteString()
-        .map(|s| s.to_string())
-        .unwrap_or_default();
-    let responds: bool = unsafe { msg_send![&*web, respondsToSelector: sel!(interactionState)] };
-    if !responds {
-        return None;
-    }
-    let state: Option<Retained<AnyObject>> = unsafe { msg_send![&*web, interactionState] };
-    let state = state?;
-    let is_data: bool = unsafe { msg_send![&*state, isKindOfClass: objc2::class!(NSData)] };
-    if !is_data {
-        return None;
-    }
-    let bytes = unsafe {
-        let pointer: *const c_void = msg_send![&*state, bytes];
-        let pointer = pointer.cast::<u8>();
-        let length: usize = msg_send![&*state, length];
-        if pointer.is_null() {
-            return None;
-        }
-        std::slice::from_raw_parts(pointer, length).to_vec()
-    };
+    let (url, bytes) = live_history(&web)?;
     let file = folder.join(text::hex_upper(tab.as_str()));
     let body = serde_json::json!({
         "version": 1,
@@ -2813,6 +3627,8 @@ mod history_tests {
 
     #[test]
     fn a_history_write_leaves_the_bookkeeping_lock_free_while_it_writes() {
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path().join("pSLOW");
         std::fs::create_dir_all(&folder).unwrap();
@@ -2820,27 +3636,56 @@ mod history_tests {
         let partial = file.with_extension("partial");
         let fifo = std::ffi::CString::new(partial.as_os_str().as_encoded_bytes()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let mut reader = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&partial)
+            .unwrap();
         let save = HistorySave {
             file,
             folder: folder.clone(),
             body: serde_json::json!({ "version": 1, "url": "https://slow.example" }),
-            state: Vec::new(),
+            state: vec![7; 4 * 1024 * 1024],
             ticket: 1,
             generation: history_generation(&folder),
             epoch: None,
         };
         let writer = std::thread::spawn(move || write_history(save).is_ok());
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        let free = history_writes().try_lock().is_ok();
+        let waiting = || {
+            let mut waiting: libc::c_int = 0;
+            unsafe { libc::ioctl(reader.as_raw_fd(), libc::FIONREAD, &mut waiting) };
+            waiting
+        };
+        let mid_write = (0..2000).any(|_| {
+            let arrived = waiting() > 0;
+            if !arrived {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            arrived
+        });
+        let free = mid_write
+            && (0..100).any(|_| {
+                let free = history_writes().try_lock().is_ok();
+                if !free {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                free
+            });
+        let flags = unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_GETFL) };
+        assert!(flags >= 0);
+        assert_eq!(
+            unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_SETFL, flags & !libc::O_NONBLOCK) },
+            0
+        );
         let mut written = Vec::new();
-        let _ =
-            std::io::Read::read_to_end(&mut std::fs::File::open(&partial).unwrap(), &mut written);
+        std::io::Read::read_to_end(&mut reader, &mut written).unwrap();
+        assert!(mid_write, "the history write never reached the file");
         assert!(writer.join().unwrap());
         assert!(
             free,
             "navigation and tab close don't wait on a history write"
         );
-        assert!(!written.is_empty());
+        assert!(written.len() > 4 * 1024 * 1024);
     }
 
     #[test]
@@ -2862,9 +3707,11 @@ mod history_tests {
         };
         let clearing = folder.clone();
         hook_history(&folder, HistoryHookPoint::MarkerRead, move || {
-            let mut writes = history_writes().lock().unwrap();
-            *writes.generations.entry(clearing.clone()).or_insert(0) += 1;
-            writes.epochs.insert(clearing.clone(), Some("after".into()));
+            {
+                let mut writes = history_writes().lock().unwrap();
+                *writes.generations.entry(clearing.clone()).or_insert(0) += 1;
+                writes.epochs.insert(clearing.clone(), Some("after".into()));
+            }
             std::fs::write(history_marker(&clearing, "cleared"), "after").unwrap();
         });
         write_history(save).unwrap();
@@ -2916,7 +3763,7 @@ mod history_tests {
 
     #[test]
     fn a_clear_removes_history_written_before_it_once_the_queue_drains() {
-        let _alone = drain_alone();
+        own_history_queue();
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path().join("pQUEUED");
         let file = folder.join("TAB");
@@ -2978,12 +3825,8 @@ mod history_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    static DRAINING: SafetyMutex<()> = SafetyMutex::new(());
-
-    fn drain_alone() -> std::sync::MutexGuard<'static, ()> {
-        DRAINING
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    fn own_history_queue() {
+        OWN_HISTORY_QUEUE.with(|own| own.set(Some(Box::leak(Box::default()))));
     }
 
     fn snapshot(folder: &std::path::Path, url: &str) -> HistorySave {
@@ -2996,6 +3839,18 @@ mod history_tests {
             generation: history_generation(folder),
             epoch: None,
         }
+    }
+
+    fn clear_default(since_ms: Option<f64>) -> std::sync::mpsc::Receiver<bool> {
+        let (answered, answer) = std::sync::mpsc::channel();
+        clear_history(
+            "Default",
+            since_ms,
+            Box::new(move |ok| {
+                let _ = answered.send(ok);
+            }),
+        );
+        answer
     }
 
     struct Writable(PathBuf);
@@ -3015,7 +3870,7 @@ mod history_tests {
 
     #[test]
     fn a_pending_write_never_outlives_a_clear_while_the_history_worker_is_down() {
-        let _alone = drain_alone();
+        own_history_queue();
         let dir = tempfile::tempdir().unwrap();
         set_history_dir(Some(dir.path().to_path_buf()));
         let folder = history_folder("Default").unwrap();
@@ -3039,7 +3894,7 @@ mod history_tests {
         let wrote_early = at_write
             .recv_timeout(std::time::Duration::from_millis(500))
             .is_ok();
-        clear_history("Default", None);
+        clear_default(None);
         let saved_while_down =
             history_saved_by(std::time::Instant::now() + std::time::Duration::from_millis(100));
         refuse_history_worker(false);
@@ -3070,7 +3925,7 @@ mod history_tests {
 
     #[test]
     fn a_failed_clear_is_reported_by_every_drain_until_that_folder_is_removed() {
-        let _alone = drain_alone();
+        own_history_queue();
         let dir = tempfile::tempdir().unwrap();
         let parent = dir.path().join("WebKit Tab History");
         let folder = parent.join("pSTUCK");
@@ -3099,7 +3954,7 @@ mod history_tests {
 
     #[test]
     fn a_failed_snapshot_write_fails_only_the_drain_it_belongs_to() {
-        let _alone = drain_alone();
+        own_history_queue();
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path().join("pBLOCKED");
         std::fs::create_dir_all(folder.join("TAB.partial")).unwrap();
@@ -3123,7 +3978,7 @@ mod history_tests {
 
     #[test]
     fn a_clear_whose_removal_fails_still_keeps_pre_clear_history_from_coming_back() {
-        let _alone = drain_alone();
+        own_history_queue();
         let dir = tempfile::tempdir().unwrap();
         set_history_dir(Some(dir.path().to_path_buf()));
         let folder = history_folder("Default").unwrap();
@@ -3137,7 +3992,7 @@ mod history_tests {
         let soon = || std::time::Instant::now() + std::time::Duration::from_secs(5);
         let settled = {
             let _locked = lock_down(&folder);
-            clear_history("Default", None);
+            clear_default(None);
             history_saved_by(soon())
         };
         set_history_dir(None);
@@ -3228,7 +4083,7 @@ mod history_tests {
 
     #[test]
     fn a_clear_that_cant_empty_its_history_moves_it_out_of_reach_and_launch_empties_it() {
-        let _alone = drain_alone();
+        own_history_queue();
         let dir = tempfile::tempdir().unwrap();
         set_history_dir(Some(dir.path().to_path_buf()));
         let folder = history_folder("Default").unwrap();
@@ -3238,7 +4093,7 @@ mod history_tests {
         let soon = || std::time::Instant::now() + std::time::Duration::from_secs(5);
         let settled = {
             let _locked = lock_down(&folder);
-            clear_history("Default", None);
+            clear_default(None);
             history_saved_by(soon())
         };
         assert!(!settled.succeeded, "history still on disk is reported");
@@ -3294,17 +4149,32 @@ mod history_tests {
 
     #[test]
     fn a_clear_whose_marker_cant_be_written_saves_no_more_history_this_session() {
-        let _alone = drain_alone();
+        own_history_queue();
         let dir = tempfile::tempdir().unwrap();
         set_history_dir(Some(dir.path().to_path_buf()));
         let folder = history_folder("Default").unwrap();
         std::fs::create_dir_all(&folder).unwrap();
+        saved(&folder, "BEFORE", None);
         let soon = || std::time::Instant::now() + std::time::Duration::from_secs(5);
-        {
-            let _locked = lock_down(folder.parent().unwrap());
-            clear_history("Default", None);
-            let _ = history_saved_by(soon());
-        }
+        let (drained, answered) = {
+            let _tabs = lock_down(folder.parent().unwrap());
+            let _own = lock_down(&folder);
+            let answer = clear_default(None);
+            let drained = history_saved_by(soon());
+            (
+                drained,
+                answer.recv_timeout(std::time::Duration::from_secs(5)),
+            )
+        };
+        assert!(
+            drained.finished && !drained.succeeded,
+            "the history left on disk wasn't reported"
+        );
+        assert_eq!(
+            answered,
+            Ok(false),
+            "a clear that couldn't move, remove or mark its history reported success"
+        );
         assert!(!history_marker(&folder, "cleared").exists());
         std::fs::create_dir_all(&folder).unwrap();
         queue_history(HistoryJob::Write(snapshot(
@@ -3361,7 +4231,7 @@ mod history_tests {
 
     #[test]
     fn a_time_limited_clear_keeps_tab_history_saved_before_its_cutoff() {
-        let _alone = drain_alone();
+        own_history_queue();
         let dir = tempfile::tempdir().unwrap();
         set_history_dir(Some(dir.path().to_path_buf()));
         let folder = history_folder("Default").unwrap();
@@ -3378,7 +4248,7 @@ mod history_tests {
             .unwrap()
             .as_secs_f64()
             * 1000.0;
-        clear_history("Default", Some(cutoff_ms));
+        clear_default(Some(cutoff_ms));
         let drained =
             history_saved_by(std::time::Instant::now() + std::time::Duration::from_secs(5));
         set_history_dir(None);
@@ -3397,8 +4267,175 @@ mod history_tests {
     }
 
     #[test]
+    fn a_time_limited_clear_that_cant_empty_its_trash_is_finished_at_launch() {
+        own_history_queue();
+        let dir = tempfile::tempdir().unwrap();
+        set_history_dir(Some(dir.path().to_path_buf()));
+        let folder = history_folder("Default").unwrap();
+        let tabs = folder.parent().unwrap().to_path_buf();
+        std::fs::create_dir_all(&folder).unwrap();
+        let now = std::time::SystemTime::now();
+        let older = folder.join("OLDER");
+        snapshot_file(&older, "https://older.example", None);
+        written_at(&older, now - std::time::Duration::from_secs(2 * 3600));
+        let newer = folder.join("NEWER");
+        snapshot_file(&newer, "https://newer.example", None);
+        let cutoff_ms = (now - std::time::Duration::from_secs(3600))
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64()
+            * 1000.0;
+        let locking = tabs.clone();
+        hook_history(&folder, HistoryHookPoint::Trashed, move || {
+            use std::os::unix::fs::PermissionsExt as _;
+            for trash in trash_in(&locking) {
+                let _ = std::fs::set_permissions(&trash, std::fs::Permissions::from_mode(0o555));
+            }
+        });
+        let soon = || std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let answer = clear_default(Some(cutoff_ms));
+        let drained = history_saved_by(soon());
+        unhook_history(&folder);
+        let answered = answer.recv_timeout(std::time::Duration::from_secs(5));
+        let trash = trash_in(&tabs);
+        let waiting = trash.len() == 1 && trash[0].join("NEWER").exists();
+        let newer_live = newer.exists();
+        unlock_trash(&tabs);
+        set_history_dir(Some(dir.path().to_path_buf()));
+        let relaunched = history_saved_by(soon());
+        let trash_left = trash_in(&tabs);
+        set_history_dir(None);
+        assert!(!drained.succeeded, "history still in trash is reported");
+        assert_eq!(
+            answered,
+            Ok(true),
+            "history moved out of reach counts as cleared"
+        );
+        assert!(
+            !newer_live,
+            "a snapshot inside the cleared range stayed where restore reads"
+        );
+        assert!(waiting, "the cleared snapshot waits in one trash folder");
+        assert!(relaunched.succeeded, "launch didn't finish the clear");
+        assert!(trash_left.is_empty(), "the cleared range was left on disk");
+        assert!(older.exists(), "a snapshot saved before the cutoff is kept");
+    }
+
+    #[test]
+    fn a_clear_cut_off_before_its_removal_runs_leaves_nothing_where_restore_reads() {
+        own_history_queue();
+        let dir = tempfile::tempdir().unwrap();
+        let soon = || std::time::Instant::now() + std::time::Duration::from_secs(5);
+        set_history_dir(Some(dir.path().to_path_buf()));
+        assert!(history_saved_by(soon()).succeeded);
+        let folder = history_folder("Default").unwrap();
+        let tabs = folder.parent().unwrap().to_path_buf();
+        std::fs::create_dir_all(&folder).unwrap();
+        saved(&folder, "BEFORE", None);
+        refuse_history_worker(true);
+        let answer = clear_default(None);
+        let answered_while_down = answer.recv_timeout(std::time::Duration::from_millis(500));
+        let live_left = folder.join("BEFORE").exists();
+        let trashed = trash_in(&tabs).len();
+        refuse_history_worker(false);
+        set_history_dir(Some(dir.path().to_path_buf()));
+        let relaunched = history_saved_by(soon());
+        let trash_left = trash_in(&tabs);
+        set_history_dir(None);
+        assert_eq!(
+            answered_while_down,
+            Ok(false),
+            "a clear the history worker couldn't take never answered, or answered success"
+        );
+        assert!(
+            !live_left,
+            "history from before the clear stayed where restore reads until its removal ran"
+        );
+        assert_eq!(trashed, 1, "the cleared history waits in one trash folder");
+        assert!(relaunched.succeeded);
+        assert!(
+            trash_left.is_empty(),
+            "launch left the cleared history on disk"
+        );
+    }
+
+    #[test]
+    fn a_write_checked_before_a_clear_never_lands_in_the_live_folder_after_it() {
+        own_history_queue();
+        let dir = tempfile::tempdir().unwrap();
+        let soon = || std::time::Instant::now() + std::time::Duration::from_secs(5);
+        set_history_dir(Some(dir.path().to_path_buf()));
+        assert!(history_saved_by(soon()).succeeded);
+        let folder = history_folder("Default").unwrap();
+        std::fs::create_dir_all(&folder).unwrap();
+        refuse_history_worker(true);
+        hook_history(&folder, HistoryHookPoint::Checked, || {
+            clear_default(None);
+        });
+        let wrote = write_history(snapshot(&folder, "https://before-the-clear.example"));
+        unhook_history(&folder);
+        let landed = folder.join("TAB").exists() || folder.join("TAB.partial").exists();
+        refuse_history_worker(false);
+        set_history_dir(Some(dir.path().to_path_buf()));
+        let relaunched = history_saved_by(soon());
+        set_history_dir(None);
+        assert!(wrote.is_ok());
+        assert!(
+            !landed,
+            "a write that passed its check before the clear recreated the live history after it"
+        );
+        assert!(relaunched.succeeded);
+    }
+
+    #[test]
+    fn tab_history_a_waiting_clear_will_remove_is_never_read() {
+        own_history_queue();
+        let dir = tempfile::tempdir().unwrap();
+        set_history_dir(Some(dir.path().to_path_buf()));
+        let folder = history_folder("Default").unwrap();
+        std::fs::create_dir_all(&folder).unwrap();
+        let now = std::time::SystemTime::now();
+        let (older, newer) = (TabId::new("older"), TabId::new("newer"));
+        let file = |tab: &TabId| folder.join(text::hex_upper(tab.as_str()));
+        snapshot_file(&file(&older), "https://older.example", None);
+        written_at(
+            &file(&older),
+            now - std::time::Duration::from_secs(2 * 3600),
+        );
+        snapshot_file(&file(&newer), "https://newer.example", None);
+        let cutoff_ms = (now - std::time::Duration::from_secs(3600))
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64()
+            * 1000.0;
+        refuse_history_worker(true);
+        clear_default(Some(cutoff_ms));
+        let inside_while_waiting = saved_history(&folder, &newer);
+        let before_while_waiting = saved_history(&folder, &older);
+        refuse_history_worker(false);
+        let drained =
+            history_saved_by(std::time::Instant::now() + std::time::Duration::from_secs(5));
+        snapshot_file(&file(&newer), "https://after-the-clear.example", None);
+        let saved_after = saved_history(&folder, &newer);
+        set_history_dir(None);
+        assert!(drained.succeeded);
+        assert!(
+            inside_while_waiting.is_none(),
+            "history the waiting clear will remove isn't read"
+        );
+        assert!(
+            before_while_waiting.is_some(),
+            "history saved before the cutoff still is"
+        );
+        assert!(
+            saved_after.is_some(),
+            "history saved after the clear is read again"
+        );
+    }
+
+    #[test]
     fn a_clear_never_follows_a_linked_history_folder() {
-        let _alone = drain_alone();
+        own_history_queue();
         let dir = tempfile::tempdir().unwrap();
         let elsewhere = tempfile::tempdir().unwrap();
         let soon = || std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -3410,7 +4447,7 @@ mod history_tests {
         std::fs::create_dir_all(&target).unwrap();
         std::fs::write(target.join("VICTIM"), "not Ardia's").unwrap();
         std::os::unix::fs::symlink(elsewhere.path(), folder.parent().unwrap()).unwrap();
-        clear_history("Default", None);
+        clear_default(None);
         history_saved_by(soon());
         let linked_root_kept = target.join("VICTIM").exists();
         let marker_outside = std::fs::read_dir(elsewhere.path())
@@ -3420,7 +4457,7 @@ mod history_tests {
         std::fs::remove_file(folder.parent().unwrap()).unwrap();
         std::fs::create_dir_all(folder.parent().unwrap()).unwrap();
         std::os::unix::fs::symlink(&target, &folder).unwrap();
-        clear_history("Default", None);
+        clear_default(None);
         assert!(history_saved_by(soon()).succeeded);
         let linked_folder_kept = target.join("VICTIM").exists();
         set_history_dir(None);
@@ -3439,6 +4476,7 @@ mod history_tests {
 #[cfg(test)]
 mod challenge_tests {
     use super::*;
+    use std::rc::Rc;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -3600,5 +4638,30 @@ mod challenge_tests {
         }));
         assert_eq!(ran.load(Ordering::SeqCst), 0);
         assert_eq!(watched.extra_holds(), 0);
+    }
+
+    #[test]
+    fn a_page_forgets_only_its_own_app_link_asks() {
+        let tab = TabId::new("wk-replacement-delegate-tab");
+        let ask = |id: &str, from: Option<TabId>, delegate: usize| {
+            store_pending_external(
+                id.to_owned(),
+                PendingExternal {
+                    url: "zoommtg://zoom.us/join".to_owned(),
+                    rememberable: None,
+                    from,
+                    delegate,
+                },
+            );
+        };
+        ask("wk-external-test-left", Some(tab.clone()), 0x7001);
+        ask("wk-external-test-unbound", None, 0x7001);
+        ask("wk-external-test-replacement", Some(tab), 0x7002);
+        forget_external_asks_for_delegate_key(0x7001);
+        let pending = |id: &str| PENDING_EXTERNAL.with(|p| p.borrow().contains_key(id));
+        assert!(!pending("wk-external-test-left"));
+        assert!(!pending("wk-external-test-unbound"));
+        assert!(pending("wk-external-test-replacement"));
+        PENDING_EXTERNAL.with(|p| p.borrow_mut().remove("wk-external-test-replacement"));
     }
 }

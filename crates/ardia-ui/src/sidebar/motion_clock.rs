@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
 
 thread_local! {
     static STEPPED: Cell<Option<(Instant, Duration)>> = const { Cell::new(None) };
+    static STEPPED_FROM_MS: Cell<i64> = const { Cell::new(0) };
     static STILL: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -22,11 +23,22 @@ pub fn now() -> Instant {
     })
 }
 
+pub fn now_ms() -> i64 {
+    STEPPED.with(|stepped| {
+        stepped
+            .get()
+            .map_or_else(ardia_state::store::now_ms, |(_, ahead)| {
+                STEPPED_FROM_MS.with(Cell::get) + ahead.as_millis() as i64
+            })
+    })
+}
+
 pub fn since(at: Instant) -> Duration {
     now().saturating_duration_since(at)
 }
 
 pub fn step_by_hand() {
+    STEPPED_FROM_MS.with(|from| from.set(ardia_state::store::now_ms()));
     STEPPED.with(|stepped| stepped.set(Some((Instant::now(), Duration::ZERO))));
 }
 
@@ -117,11 +129,20 @@ mod tests {
             "sidebar/selected_pill.rs",
             "primitives/hover_fill.rs",
             "sidebar/scroll_hold.rs",
+            "sidebar/dock_drag.rs",
+            "sidebar/strip_motion.rs",
+            "window/backdrop.rs",
+            "window/swipe_overlay.rs",
+            "window/page_overlays.rs",
+            "popovers/downloads.rs",
+            "onboarding/anon.rs",
+            "media/sidebar_player.rs",
+            "content/auto_hide.rs",
         ] {
             let text = std::fs::read_to_string(src.join(file)).expect("the motion source");
             let product = production_code(&text);
             assert!(
-                !product.contains("Instant::now()"),
+                !product.contains("Instant::now"),
                 "{file} reads the wall clock; use motion_clock::now() so a film that steps the clock sees the same time"
             );
             assert!(

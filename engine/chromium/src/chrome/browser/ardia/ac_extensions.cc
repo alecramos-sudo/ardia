@@ -48,6 +48,7 @@
 #include "extensions/browser/user_script_manager.h"
 #include "extensions/browser/disable_reason.h"
 #include "extensions/common/extension.h"
+#include "extensions/common/manifest.h"
 
 namespace ardia {
 namespace {
@@ -343,7 +344,7 @@ AC_PROFILE_CALL(ac_extensions_list) {
 
 AC_PROFILE_CALL(ac_extensions_install) {
   const std::string path = call.String("path");
-  if (path.empty() || path[0] != '/') {
+  if (!ardia::PathFromUTF8(path).IsAbsolute()) {
     return call.TakeReply().Error("an absolute path required");
   }
   Profile* profile = call.profile();
@@ -352,7 +353,7 @@ AC_PROFILE_CALL(ac_extensions_install) {
     return call.TakeReply().Error(
         "Extension installation is blocked by policy.");
   }
-  base::FilePath load_path(path);
+  base::FilePath load_path = ardia::PathFromUTF8(path);
   const bool scripts = ardia::NamesScriptsFolder(load_path);
   base::ScopedClosureRunner scripts_install;
   if (scripts) {
@@ -453,16 +454,6 @@ AC_PROFILE_CALL(ac_extensions_uninstall) {
     return call.TakeReply().Error(error.empty() ? std::string("Not removed")
                                                 : base::UTF16ToUTF8(error));
   }
-  call.TakeReply().Ok();
-}
-
-AC_PROFILE_CALL(ac_extensions_reload) {
-  const std::string id = call.String("id");
-  if (!ardia::Find(call.profile(), id)) {
-    return call.TakeReply().Error("No such extension");
-  }
-  extensions::ExtensionRegistrar::Get(call.profile())
-      ->ReloadExtensionWithQuietFailure(id);
   call.TakeReply().Ok();
 }
 

@@ -117,7 +117,7 @@ impl ImportWindowView {
             cx,
             Self::on_progress,
         );
-        host.refresh_import_browsers();
+        host.import_command(crate::host::ImportCommand::RefreshBrowsers);
         let target = Some(state.last_active_profile());
         let mut view = ImportWindowView {
             emit: Emit::new(cx.weak_entity(), Self::handle),
@@ -152,15 +152,17 @@ impl ImportWindowView {
             let running = matches!(view.stage, Stage::Started { .. })
                 && !view.progress.as_ref().is_some_and(|p| p.finished);
             if running {
-                view.host.cancel_import();
+                view.host.import_command(crate::host::ImportCommand::Cancel);
             }
-            view.host.forget_import_keys();
+            view.host
+                .import_command(crate::host::ImportCommand::ForgetKeys);
             cx.set_global(ImportWindowOpen(false));
         })
         .detach();
         cx.observe_window_activation(window, |view, window, cx| {
             if window.is_window_active() && view.waits_for_access() {
-                view.host.refresh_import_browsers();
+                view.host
+                    .import_command(crate::host::ImportCommand::RefreshBrowsers);
                 cx.notify();
             }
         })
@@ -419,7 +421,8 @@ impl ImportWindowView {
             after_run,
         };
         self.target_menu = false;
-        self.host.run_import(plan);
+        self.host
+            .import_command(crate::host::ImportCommand::Run(Box::new(plan)));
         self.refresh_progress();
     }
 
@@ -657,8 +660,12 @@ impl ImportWindowView {
                 "import:skipEncrypted" => self.skip_encrypted(),
                 "import:safariDirect" => self.import_safari_direct(),
                 "import:safariZip" => self.choose_safari_zip(window, cx),
-                "import:openAccess" => self.host.open_full_disk_access_settings(),
-                "import:recheck" => self.host.refresh_import_browsers(),
+                "import:openAccess" => self
+                    .host
+                    .import_command(crate::host::ImportCommand::OpenFullDiskAccess),
+                "import:recheck" => self
+                    .host
+                    .import_command(crate::host::ImportCommand::RefreshBrowsers),
                 "import:useEngine" => self.use_offered_engine(cx),
                 "import:targetMenu" => self.target_menu = !self.target_menu,
                 "import:again" => {
@@ -669,7 +676,7 @@ impl ImportWindowView {
                 }
                 "import:cancel" => {
                     if matches!(self.stage, Stage::Started { .. }) && !self.done_ready {
-                        self.host.cancel_import();
+                        self.host.import_command(crate::host::ImportCommand::Cancel);
                     }
                     window.remove_window()
                 }
@@ -1349,7 +1356,7 @@ fn target_picker(view: &ImportWindowView) -> gpui::AnyElement {
         .when(view.target_menu, |this| {
             this.child(
                 gpui::deferred(
-                    popover("import-target-menu", false, 180., &p)
+                    popover("import-target-menu", p.glass, 180., &p)
                         .absolute()
                         .bottom(px(26.))
                         .right_0()
@@ -1953,6 +1960,7 @@ impl Render for ImportWindowView {
         };
         div()
             .id("import-window")
+            .children(self.backdrop.fallback(window))
             .key_context("ArdiaWindow ImportWindow")
             .track_focus(&self.focus)
             .size_full()

@@ -2,6 +2,7 @@ package com.ardia.browser.android
 
 import android.app.Application
 import android.content.res.Configuration
+import com.ardia.phone.AppForeground
 import com.ardia.phone.PhoneLab
 import com.ardia.phone.PhoneSync
 import com.ardia.phone.SyncOffer
@@ -30,6 +31,7 @@ class MainApplication : Application(), ReactApplication, SyncControllerOwner {
 
     override fun onCreate() {
         super.onCreate()
+        AppForeground.install(this)
         DefaultNewArchitectureEntryPoint.releaseLevel = runCatching {
             ReleaseLevel.valueOf(BuildConfig.REACT_NATIVE_RELEASE_LEVEL.uppercase())
         }.getOrDefault(ReleaseLevel.STABLE)

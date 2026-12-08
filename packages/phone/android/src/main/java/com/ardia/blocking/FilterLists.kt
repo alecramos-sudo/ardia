@@ -116,7 +116,7 @@ class FilterLists(
     val catalog: FilterListCatalog = FilterListCatalog.bundled,
     private val clock: () -> Long = System::currentTimeMillis,
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
-    private val workDispatcher: CoroutineDispatcher = Dispatchers.Default,
+    private val workDispatcher: CoroutineDispatcher = BlockingWorker.dispatcher,
     val budget: ListBudget = ListBudget(),
 ) {
     private val serial = Dispatchers.Default.limitedParallelism(1)

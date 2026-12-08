@@ -20,6 +20,8 @@ internal class RuleSet(val block: RuleIndex, val important: RuleIndex, val excep
             else -> block.add(filter, categoryBit)
         }
 
+        val regexOverBudget: Set<String> get() = block.regexOverBudget + important.regexOverBudget + exception.regexOverBudget
+
         fun build() = RuleSet(block.build(), important.build(), exception.build())
     }
 }
@@ -32,6 +34,7 @@ data class EngineStats(
     val genericSelectors: Int,
     val scopedSelectors: Int,
     val regexRulesOverCap: Int = 0,
+    val regexRulesOverBudget: Int = 0,
 )
 
 class FilterEngine internal constructor(
@@ -43,6 +46,7 @@ class FilterEngine internal constructor(
     private val cosmetic: CosmeticIndex,
     private val regexRulesOverCap: Int = 0,
     private val scriptletSources: List<Pair<Int, ScriptletTable>> = emptyList(),
+    private val regexRulesOverBudget: Int = 0,
 ) {
     private val scriptletsByMask = AtomicReferenceArray<Scriptlets>(32)
 
@@ -55,6 +59,7 @@ class FilterEngine internal constructor(
             genericSelectors = cosmetic.genericCount,
             scopedSelectors = cosmetic.scopedCount,
             regexRulesOverCap = regexRulesOverCap,
+            regexRulesOverBudget = regexRulesOverBudget,
         )
 
     internal fun blocks(context: RequestContext): Boolean {
@@ -120,7 +125,8 @@ class FilterEngine internal constructor(
                 source.list.genericHideAllows.forEach { genericHideAllows.add(HostHash.of(it)) }
                 for (filter in source.list.cosmetic) cosmetic.add(filter, bit, source.isOwner)
             }
-            return FilterEngine(lists.build(), owner.build(), documentAllows, elemhideAllows, genericHideAllows, cosmetic.build(), overCap, scriptlets)
+            val overBudget = (lists.regexOverBudget + owner.regexOverBudget + sources.flatMap { it.list.regexOverBudget }).size
+            return FilterEngine(lists.build(), owner.build(), documentAllows, elemhideAllows, genericHideAllows, cosmetic.build(), overCap, scriptlets, overBudget)
         }
     }
 }

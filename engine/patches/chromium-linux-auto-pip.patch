@@ -8,7 +8,7 @@
  #include "base/command_line.h"
  #include "base/compiler_specific.h"
  #include "base/cpu.h"
-@@ -1192,6 +1193,14 @@
+@@ -1194,6 +1195,14 @@
  }
 
  std::optional<int> ChromeMainDelegate::BasicStartupComplete() {
@@ -92,7 +92,7 @@
        base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
            FROM_HERE,
            base::BindOnce(
-@@ -626,6 +630,9 @@
+@@ -638,6 +642,9 @@
    auto_picture_in_picture_activation_time_ =
        clock_->NowTicks() + blink::kActivationLifespan;
    auto_pip_trigger_reason_ = GetAutoPipReason();

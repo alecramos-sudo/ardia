@@ -32,16 +32,21 @@ mod fake {
     type Sink = (AcEngineEvent, usize);
     type Task = (Instant, EngineTaskFn, usize);
     type HeldReply = (AcEngineReply, usize);
+    type RejectedSlot = (u64, String, [f64; 4]);
 
     static STOPPING: AtomicBool = AtomicBool::new(false);
     static STOPPED: AtomicBool = AtomicBool::new(false);
     static AFTER_STOP: Mutex<Vec<String>> = Mutex::new(Vec::new());
     static CALLS: Mutex<Vec<HostCall>> = Mutex::new(Vec::new());
+    static REJECT_SLOT_ONCE: Mutex<Option<RejectedSlot>> = Mutex::new(None);
     static ATTACHED: Mutex<Vec<(u32, u64)>> = Mutex::new(Vec::new());
     static DETACHED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
     static TASKS: Mutex<Vec<Task>> = Mutex::new(Vec::new());
     static HELD_SERVICES: Mutex<Vec<HeldReply>> = Mutex::new(Vec::new());
     static SINK: Mutex<Option<Sink>> = Mutex::new(None);
+    static ASK: Mutex<Option<(AskFn, usize)>> = Mutex::new(None);
+    static ASKING: AtomicBool = AtomicBool::new(false);
+    static DURING_ASK: Mutex<Vec<String>> = Mutex::new(Vec::new());
     static NEXT_TAB: AtomicU64 = AtomicU64::new(100);
     static UI_THREAD: Mutex<Option<std::thread::ThreadId>> = Mutex::new(None);
     static OFF_THREAD: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -54,6 +59,9 @@ mod fake {
     static NEXT_WATCH: AtomicU64 = AtomicU64::new(1);
 
     fn note(what: &str) {
+        if ASKING.load(Ordering::Acquire) {
+            DURING_ASK.lock().unwrap().push(what.to_owned());
+        }
         if STOPPED.load(Ordering::Acquire) {
             AFTER_STOP.lock().unwrap().push(what.to_owned());
         }
@@ -87,14 +95,36 @@ mod fake {
         let verb = text(verb);
         note(&format!("hostCall {verb}"));
         let args: Value = serde_json::from_str(&text(args)).unwrap_or(Value::Null);
-        CALLS.lock().unwrap().push(HostCall {
+        let call = HostCall {
             verb: verb.clone(),
             args,
             window,
-        });
+        };
+        let reject_slot = {
+            let mut reject = REJECT_SLOT_ONCE.lock().unwrap();
+            let matches = verb == "tab.show"
+                && reject.as_ref().is_some_and(|(window, key, before)| {
+                    visible_slot(&call, *window, key).is_some_and(|slot| {
+                        slot[0] == before[0]
+                            && slot[1] == before[1]
+                            && slot[2] != before[2]
+                            && slot[3] != before[3]
+                    })
+                });
+            if matches {
+                reject.take();
+            }
+            matches
+        };
+        CALLS.lock().unwrap().push(call);
         let answer = match verb.as_str() {
+            "tab.show" if reject_slot => json!({ "error": "temporary placement failure" }),
             "tab.create" => json!({ "tab": NEXT_TAB.fetch_add(1, Ordering::Relaxed) }),
-            "host.info" => json!({ "chromium": "149.0.0.0", "chromiumVersion": "149.0.0.0" }),
+            "host.info" => json!({
+                "chromium": "149.0.0.0",
+                "chromiumVersion": "149.0.0.0",
+                "launchArgs": ["fake_engine", "https://fake-engine.test/launched"],
+            }),
             "tab.op" | "window.op" | "profile.op" | "engine.op" => {
                 json!({ "error": "unsupported" })
             }
@@ -200,8 +230,35 @@ mod fake {
         DETACHED.lock().unwrap().push(window);
     }
 
-    unsafe extern "C" fn set_question_handler(_ask: Option<AskFn>, _context: *mut c_void) {
+    unsafe extern "C" fn set_question_handler(ask: Option<AskFn>, context: *mut c_void) {
         note("setQuestionHandler");
+        *ASK.lock().unwrap() = ask.map(|ask| (ask, context as usize));
+    }
+
+    unsafe extern "C" fn take_answer(answers: *mut c_void, json: *const c_char) {
+        let answers = unsafe { &mut *answers.cast::<Vec<Value>>() };
+        answers.push(serde_json::from_str(&text(json)).unwrap_or(Value::Null));
+    }
+
+    fn ask(question: Value) -> Option<Value> {
+        let (ask, context) = ASK
+            .lock()
+            .unwrap()
+            .expect("the app installed its question handler");
+        let question = CString::new(question.to_string()).unwrap();
+        let mut answers: Vec<Value> = Vec::new();
+        ASKING.store(true, Ordering::Release);
+        unsafe {
+            ask(
+                context as *mut c_void,
+                question.as_ptr(),
+                take_answer,
+                (&raw mut answers).cast(),
+            )
+        };
+        ASKING.store(false, Ordering::Release);
+        assert!(answers.len() <= 1, "a question got {answers:?}");
+        answers.pop()
     }
 
     unsafe extern "C" fn set_display_dispatch(
@@ -353,6 +410,65 @@ mod fake {
     #[cfg(target_os = "windows")]
     thread_local! {
         static PRE_TRANSLATE: RefCell<Option<ArdiaAppPreTranslateMessageFn>> = const { RefCell::new(None) };
+    }
+
+    #[cfg(target_os = "windows")]
+    fn resize_natively(window: u64, width: u32, height: u32) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetWindowPos,
+        };
+        let resized = unsafe {
+            SetWindowPos(
+                window as usize as _,
+                std::ptr::null_mut(),
+                0,
+                0,
+                width as i32,
+                height as i32,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOZORDER,
+            )
+        };
+        assert_ne!(resized, 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn resize_natively(window: u64, width: u32, height: u32) {
+        use x11rb::connection::Connection;
+        use x11rb::protocol::xproto::{ConfigureWindowAux, ConnectionExt};
+        let (connection, _) = x11rb::connect(None).expect("an X connection for the resize");
+        connection
+            .configure_window(
+                window.try_into().unwrap(),
+                &ConfigureWindowAux::new().width(width).height(height),
+            )
+            .expect("send the resize")
+            .check()
+            .expect("resize succeeded");
+        connection.flush().expect("flush the resize");
+    }
+
+    #[cfg(target_os = "windows")]
+    fn client_size(window: u64) -> [f64; 2] {
+        use windows_sys::Win32::Foundation::RECT;
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect;
+        let mut rect = RECT::default();
+        assert_ne!(unsafe { GetClientRect(window as usize as _, &mut rect) }, 0);
+        [
+            f64::from(rect.right - rect.left),
+            f64::from(rect.bottom - rect.top),
+        ]
+    }
+
+    #[cfg(target_os = "linux")]
+    fn client_size(window: u64) -> [f64; 2] {
+        use x11rb::protocol::xproto::ConnectionExt;
+        let (connection, _) = x11rb::connect(None).expect("an X connection for the client size");
+        let geometry = connection
+            .get_geometry(window.try_into().unwrap())
+            .expect("request the client size")
+            .reply()
+            .expect("read the client size");
+        [f64::from(geometry.width), f64::from(geometry.height)]
     }
 
     #[cfg(target_os = "windows")]
@@ -522,6 +638,22 @@ mod fake {
         unsafe { sink(context as *mut c_void, topic.as_ptr(), payload.as_ptr()) };
     }
 
+    fn visible_slot(call: &HostCall, window: u64, key: &str) -> Option<[f64; 4]> {
+        if call.window != window
+            || call.args["key"] != key
+            || call.args["unit"] != "px"
+            || call.args["visible"] != true
+        {
+            return None;
+        }
+        Some([
+            call.args["x"].as_f64()?,
+            call.args["y"].as_f64()?,
+            call.args["width"].as_f64()?,
+            call.args["height"].as_f64()?,
+        ])
+    }
+
     fn calls(verb: &str) -> Vec<HostCall> {
         CALLS
             .lock()
@@ -608,6 +740,12 @@ mod fake {
         assert_ne!(handle, 0, "the surface names a real window");
         eprintln!("fake_engine: window {handle} attached");
 
+        pump_until("tab.create for the engine's launch arguments", 30, || {
+            calls("tab.create").iter().any(|call| {
+                call.args.get("url").and_then(Value::as_str)
+                    == Some("https://fake-engine.test/launched")
+            })
+        });
         pump_until("the event sink", 10, || SINK.lock().unwrap().is_some());
         send_event(
             "bridge",
@@ -646,23 +784,109 @@ mod fake {
         pump_until("tab.show for the opened tab", 30, || {
             calls("tab.show")
                 .iter()
-                .any(|call| call.args["key"] == key && call.args["visible"] == json!(true))
+                .any(|call| visible_slot(call, tab_window, &key).is_some())
         });
-        let shown = calls("tab.show")
-            .into_iter()
-            .find(|call| call.args["key"] == key && call.args["visible"] == json!(true))
-            .unwrap();
-        assert_eq!(
-            shown.window, tab_window,
-            "tab.show goes out in the tab's GPUI window"
-        );
-        assert!(
-            shown.args["width"].as_f64().is_some_and(|w| w > 0.0)
-                && shown.args["height"].as_f64().is_some_and(|h| h > 0.0),
-            "tab.show places the page in a real frame: {}",
-            shown.args
-        );
+        let settled = Instant::now() + Duration::from_millis(200);
+        pump_until("the initial layout to settle", 5, || {
+            Instant::now() >= settled
+        });
+        let history = calls("tab.show");
+        let [x, y, width, height] = history
+            .iter()
+            .rev()
+            .find_map(|call| visible_slot(call, tab_window, &key))
+            .expect("the tab was shown with a physical frame in its GPUI window");
+        assert!(width > 0.0 && height > 0.0);
+        assert!(x > 0.0 || y > 0.0);
+        let [before_width, before_height] = client_size(tab_window);
+        assert!(width < before_width && height < before_height);
+        assert!(x + width <= before_width && y + height <= before_height);
+        *REJECT_SLOT_ONCE.lock().unwrap() = Some((tab_window, key.clone(), [x, y, width, height]));
+        resize_natively(tab_window, 937, 657);
+        let mut after_size = [before_width, before_height];
+        pump_until("the resized client bounds to apply", 15, || {
+            after_size = client_size(tab_window);
+            after_size[0] != before_width && after_size[1] != before_height
+        });
+        let [after_width, after_height] = after_size;
+        let expected = [
+            x,
+            y,
+            width + (after_width - before_width),
+            height + (after_height - before_height),
+        ];
+        pump_until("tab.show retries the exact resized web slot", 15, || {
+            calls("tab.show")[history.len()..]
+                .iter()
+                .filter(|call| visible_slot(call, tab_window, &key) == Some(expected))
+                .count()
+                >= 2
+        });
+        assert!(REJECT_SLOT_ONCE.lock().unwrap().is_none());
         eprintln!("fake_engine: tab.show {key} in {tab_window}");
+
+        let menu = |tab: &str| {
+            ask(
+                json!({ "question": "contextMenuItems", "tab": tab, "on": "selection", "value": "fake" }),
+            )
+        };
+        assert_eq!(
+            menu(&key).and_then(|items| items[0]["id"].as_str().map(str::to_owned)),
+            Some("search".to_owned()),
+            "a question naming the tab's key reaches the app's policy"
+        );
+        assert_eq!(
+            menu("t-unknown"),
+            None,
+            "an unknown key gets the engine's default"
+        );
+        let key_a = |window: String| {
+            ask(
+                json!({ "question": "handleKey", "window": window, "event": {
+                "kind": "down", "keyCode": 0, "characters": "a", "charactersIgnoringModifiers": "a",
+                "modifiers": 0, "isRepeat": false
+            } }),
+            )
+        };
+        assert_eq!(
+            key_a(tab_window.to_string()),
+            Some(json!(false)),
+            "a question naming a hosted window's handle reaches the app's policy"
+        );
+        assert_eq!(
+            key_a("1".into()),
+            None,
+            "a window handle the app doesn't host gets the engine's default"
+        );
+        let shortcut = |tab: Option<&str>| {
+            let mut question = json!({ "question": "extensionActionShortcut", "payload": {} });
+            if let Some(tab) = tab {
+                question["tab"] = json!(tab);
+            }
+            ask(question)
+        };
+        assert_eq!(
+            shortcut(None),
+            Some(json!(false)),
+            "a question without a tab still reaches the app's policy"
+        );
+        assert_eq!(
+            shortcut(Some("t-unknown")),
+            None,
+            "a question naming an unknown tab gets the engine's default"
+        );
+        ask(json!({ "question": "runContextMenu", "tab": key, "menu": { "items": [] } }));
+        assert_eq!(
+            DURING_ASK.lock().unwrap().clone(),
+            Vec::<String>::new(),
+            "the app called the engine while answering a question"
+        );
+        assert_eq!(
+            ask(json!({ "question": "holdsTerminate" })),
+            None,
+            "holdsTerminate stays with the quit flow"
+        );
+        eprintln!("fake_engine: questions answered by the app's policy");
 
         send_event(
             "tab",
@@ -716,6 +940,10 @@ mod fake {
         assert!(
             SINK.lock().unwrap().is_none(),
             "stop removes the event sink"
+        );
+        assert!(
+            ASK.lock().unwrap().is_none(),
+            "stop removes the question handler"
         );
         let held = std::mem::take(&mut *HELD_SERVICES.lock().unwrap());
         eprintln!(

@@ -1,5 +1,26 @@
 pub const BAR_KEYWORDS: &[(&str, &[&str])] = &[
     ("newTab", &["open tab"]),
+    (
+        "capture",
+        &["screenshot", "capture area", "screen grab", "snip"],
+    ),
+    (
+        "captureVisiblePage",
+        &[
+            "screenshot",
+            "copy screenshot",
+            "screenshot visible page",
+            "screen grab",
+        ],
+    ),
+    (
+        "captureFullPage",
+        &[
+            "full page screenshot",
+            "long screenshot",
+            "screenshot whole page",
+        ],
+    ),
     ("newIncognitoWindow", &["private window", "incognito"]),
     (
         "closeAllTabs",

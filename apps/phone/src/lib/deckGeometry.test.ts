@@ -23,6 +23,12 @@ import {
   redesignedBarCenterFromBottom,
   floatingBarCenter,
   deckCardAt,
+  deckCloseAt,
+  deckCloseCenter,
+  deckCloseHit,
+  deckCloseReserve,
+  deckCloseReveal,
+  DECK_HEADER,
   deckCurtain,
   deckCurtainOpacity,
   DECK_STRIP_CURTAIN,
@@ -505,4 +511,79 @@ test("with no strip there is no curtain, so a plain iPhone keeps its deck", () =
     assert.equal(deckCurtain(g), null);
     assert.deepEqual([g.cardsLeft, g.cardsRight], [0, g.width]);
   }
+});
+
+test("stacked deck cards expose a tappable close button when their header is wide enough", () => {
+  const g = deckGeometry(402, 874, 62, 34, 0, "ios", "redesigned", 48, 55, "arc");
+  const ids = ["a", "b", "c"];
+  const focused = deckCloseCenter(g, 0, false, 8, 20);
+  assert.equal(deckCloseReveal(focused.available), 1);
+  assert.equal(deckCloseAt(g, 3, ids, {}, 0, 1, 1, 8, 20, focused.x, focused.y), 1);
+  assert.equal(deckCloseAt(g, 3, ids, {}, 0, 1, 1, 8, 20, focused.x, g.cardCenterY), -1);
+  const narrow = DECK_HEADER.closeShownFrom - DECK_HEADER.iconFade - 1;
+  assert.equal(deckCloseReveal(narrow), 0);
+  const behind = deckCloseCenter(g, -1, false, 8, 20);
+  assert.ok(behind.available < DECK_HEADER.closeShownFrom);
+  assert.equal(deckCloseAt(g, 3, ids, {}, 0, 1, 1, 8, 20, behind.x, behind.y), -1);
+});
+
+test("close button hit test stays active throughout its fade and follows animated gap slots", () => {
+  const g = deckGeometry(402, 874, 62, 34, 0, "ios", "redesigned", 48, 55, "arc");
+  const fadeStart = DECK_HEADER.closeShownFrom - DECK_HEADER.iconFade;
+  assert.equal(deckCloseReserve(28), 0);
+  assert.equal(deckCloseReserve(fadeStart), 0);
+  assert.equal(deckCloseReserve(DECK_HEADER.closeShownFrom), DECK_HEADER.closeSize + DECK_HEADER.closeGap);
+  assert.equal(deckCloseReserve(fadeStart + DECK_HEADER.iconFade / 2), (DECK_HEADER.closeSize + DECK_HEADER.closeGap) / 2);
+
+  let fadingRelative = 0;
+  for (let r = 0; r < 2; r += 0.01) {
+    const c = deckCloseCenter(g, r, true, 8, 20);
+    if (c.available > fadeStart && c.available < DECK_HEADER.closeShownFrom) {
+      fadingRelative = r;
+      break;
+    }
+  }
+  const fading = deckCloseCenter(g, fadingRelative, true, 8, 20);
+  assert.ok(deckCloseReveal(fading.available) > 0 && deckCloseReveal(fading.available) < 1);
+  assert.equal(deckCloseHit(g, fadingRelative, true, 8, 20, fading.x, fading.y), true);
+
+  const ids = ["a", "b"];
+  const from = { a: 0, b: 2 };
+  const shiftedCenter = deckCloseCenter(g, 1.5 - 1, true, 8, 20);
+  assert.equal(deckCloseAt(g, 2, ids, from, 0, 0.5, 1, 8, 20, shiftedCenter.x, shiftedCenter.y), 1);
+});
+
+test("deckCardAt hit-tests animated lifted card bounds in paint order so an exposed rear card wins", () => {
+  const g = deckGeometry(393, 852, 59, 34, 0, "ios");
+  assert.equal(deckCardAt(g, 2, 0, 310, 650, 0, Infinity, -1, 0), 1);
+  assert.equal(deckCardAt(g, 2, 0, 310, 650, 0, Infinity, 1, -130), 0);
+  assert.equal(deckCardAt(g, 2, 0, 310, g.cardCenterY - 130, 0, Infinity, 1, -130), 1);
+});
+
+test("deckCloseAt follows the lifted header and disables close hits once the header fades out", () => {
+  const g = deckGeometry(402, 874, 62, 34, 0, "ios", "redesigned", 48, 55, "arc");
+  const ids = ["a", "b"];
+  const resting = deckCloseCenter(g, 0, true, 8, 20, 0);
+  const lifted = deckCloseCenter(g, 0, true, 8, 20, -48);
+  assert.equal(deckCloseAt(g, 2, ids, {}, 0, 1, 1, 8, 20, resting.x, resting.y, 1, -48), -1);
+  assert.equal(deckCloseAt(g, 2, ids, {}, 0, 1, 1, 8, 20, lifted.x, lifted.y, 1, -48), 1);
+  const faded = deckCloseCenter(g, 0, true, 8, 20, -120);
+  assert.equal(deckCloseAt(g, 2, ids, {}, 0, 1, 1, 8, 20, faded.x, faded.y, 1, -120), -1);
+});
+
+test("deckCardAt uses the same animated gap slots as deckCloseAt so a visible close button is not occluded during rearrange", () => {
+  const g = deckGeometry(402, 874, 62, 34, 0, "ios", "redesigned", 48, 55, "arc");
+  const remaining = ["b", "c"];
+  const from = { a: 0, b: 1, c: 2 };
+  const scroll = 0;
+  const shift = 0;
+  const gap = 0.5;
+  const bSlot = deckSlot("b", 0, from, shift, gap);
+  const bClose = deckCloseCenter(g, bSlot - scroll, false, 8, 20, 0);
+  const cLift = -56;
+  const closing = deckCloseAt(g, 2, remaining, from, shift, gap, scroll, 8, 20, bClose.x, bClose.y, 1, cLift);
+  const card = deckCardAt(g, 2, scroll, bClose.x, bClose.y, 0, Infinity, 1, cLift, remaining, from, shift, gap);
+  assert.equal(closing, 0);
+  assert.equal(card, -1);
+  assert.ok(closing >= card, `expected closing ${closing} >= card ${card}`);
 });

@@ -40,14 +40,30 @@ object UsageConsent {
 }
 
 object PendingCounts {
+    const val SYNC_DRIVE_CONNECTED = "sync_drive_connected"
+    const val SYNC_DRIVE_ACCESS_LOST = "sync_drive_access_lost"
+    const val SYNC_DRIVE_OVERSIZED_RECORDS = "sync_drive_oversized_records"
     const val TABS_SENT = "tabs_sent"
     const val GLASS_SHADERS_FAILED = "glass_shaders_failed"
     const val GLASS_UNSOURCED = "glass_unsourced"
     const val BLOCKER_ENGINES_INSTALLED = "blocker_engines_installed"
+    const val BLOCKER_REGEX_RULES_OVER_BUDGET = "blocker_regex_rules_over_budget"
     const val GLASS_PLATES_PULLED = "glass_plates_pulled"
     const val NIGHT_SHADE_VERDICTS_REUSED = "night_shade_verdicts_reused"
     const val NIGHT_SHADE_VERDICTS_LEARNED = "night_shade_verdicts_learned"
     const val NIGHT_SHADE_VERDICTS_CORRECTED = "night_shade_verdicts_corrected"
+    const val AUTOFILL_FILLS_SUGGESTION = "autofill_fills_suggestion"
+    const val AUTOFILL_FILLS_LIST = "autofill_fills_list"
+    const val AUTOFILL_AUTH_CANCELLED = "autofill_auth_cancelled"
+    const val AUTOFILL_AUTH_FAILED = "autofill_auth_failed"
+    const val PASSWORDS_OPEN_FAILED = "passwords_open_failed"
+    const val PASSWORDS_STORE_FAILED = "passwords_store_failed"
+    const val PASSWORDS_SAVE_OFFERED = "passwords_save_offered"
+    const val PASSWORDS_SAVED = "passwords_saved"
+    const val PASSWORDS_UPDATED = "passwords_updated"
+    const val PASSWORDS_SAVE_NEVER = "passwords_save_never"
+    const val PASSWORDS_SAVE_FAILED = "passwords_save_failed"
+    const val MEDIA_KEPT_PLAYING_BACKGROUND = "media_kept_playing_background"
 
     fun nightShadeField(use: NightShadeVerdictUse): String = when (use) {
         NightShadeVerdictUse.Reused -> NIGHT_SHADE_VERDICTS_REUSED
@@ -94,7 +110,16 @@ object PendingCounts {
     fun glassUnsourced(app: Context, write: (() -> Unit) -> Unit = offMain): () -> Unit = counter(app, GLASS_UNSOURCED, write)
 
     fun blockerEnginesInstalled(app: Context, write: (() -> Unit) -> Unit = offMain): () -> Unit = counter(app, BLOCKER_ENGINES_INSTALLED, write)
+
+    fun blockerRegexRulesOverBudget(app: Context, write: (() -> Unit) -> Unit = offMain): (Int) -> Unit = { rules ->
+        val window = UsageConsent.window(app)
+        if (window != null && rules > 0) write { add(app, BLOCKER_REGEX_RULES_OVER_BUDGET, window, rules) }
+    }
     fun glassPlatesPulled(app: Context, write: (() -> Unit) -> Unit = offMain): () -> Unit = counter(app, GLASS_PLATES_PULLED, write)
+
+    fun mediaKeptPlaying(app: Context, write: (() -> Unit) -> Unit = offMain): () -> Unit = counter(app, MEDIA_KEPT_PLAYING_BACKGROUND, write)
+
+    fun nightShadeVerdicts(app: Context, write: (() -> Unit) -> Unit = offMain): (NightShadeVerdictUse) -> Unit = { use -> counter(app, nightShadeField(use), write)() }
 
     fun peek(context: Context): Map<String, Int> = synchronized(this) { store(context).all() }
 

@@ -466,8 +466,11 @@ fn icon_button(
 ) -> AnyElement {
     let (hover, pressed) = (c.p.toolbar_hover, c.p.toolbar_pressed);
     let selector = id.clone();
+    let optical_x = if name == "play.fill" { 1.0 } else { 0.0 };
     div()
         .id(gpui::SharedString::from(id))
+        .a11y_button(tip)
+        .aria_disabled(!enabled)
         .debug_selector(move || selector)
         .flex_none()
         .size(px(side))
@@ -485,14 +488,14 @@ fn icon_button(
                 })
         })
         .tooltip(tooltip(tip.into(), c.p))
-        .child(symbol(
+        .child(div().relative().left(px(optical_x)).child(symbol(
             c.host.as_ref(),
             name,
             glyph,
             side,
             SymbolWeight::Regular,
             c.p.icon,
-        ))
+        )))
         .into_any_element()
 }
 
@@ -826,7 +829,7 @@ pub fn sidebar_player(
     if current {
         note_shown_profile(c.window.id.as_str(), profile, stationary.is_some());
     }
-    let now = Instant::now();
+    let now = crate::sidebar::motion_clock::now();
     let seeking = seek_dragging(&format!("{key}:seek"));
     let (p, pin, expanded, slot_expanded, pinned, moving, want) = with_motion(&motion_key, |m| {
         let want = m.hovered || seeking;

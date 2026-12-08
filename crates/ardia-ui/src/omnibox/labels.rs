@@ -21,14 +21,14 @@ pub fn suggestion_labels(s: &Suggestion) -> (String, Option<String>) {
             tab_id: Some(_),
             ..
         } => {
-            let shown = if title.is_empty() {
+            let shown = if title.trim().is_empty() {
                 display_url(url)
             } else {
                 title.clone()
             };
             (clip_row_text(&shown), Some("Switch to Tab".to_owned()))
         }
-        Suggestion::Page { url, title, .. } if title.is_empty() => {
+        Suggestion::Page { url, title, .. } if title.trim().is_empty() => {
             (clip_row_text(&display_url(url)), None)
         }
         Suggestion::Page { url, title, .. } => {
@@ -142,6 +142,14 @@ mod tests {
         assert_eq!(
             suggestion_labels(&page("", None, true)),
             ("github.com/ardia".into(), None)
+        );
+        assert_eq!(
+            suggestion_labels(&page(" \t ", None, false)),
+            ("github.com/ardia".into(), None)
+        );
+        assert_eq!(
+            suggestion_labels(&page("   ", Some("t1"), false)),
+            ("github.com/ardia".into(), Some("Switch to Tab".into()))
         );
         let bang = Suggestion::Search {
             query: "cats".into(),

@@ -6,6 +6,7 @@ import { dismissSearch } from "../search/store";
 import { useTabs } from "../tabs/store";
 import { countUsage } from "../telemetry/telemetry";
 import { browseForMeOffered } from "./offer";
+import { noteTalkToMeState } from "./talkToMe";
 
 export { browseForMeOffered };
 
@@ -28,7 +29,8 @@ export function startBrowseForMe(query: string): boolean {
 
 export function noteBrowseForMe(event: BrowseForMeEvent) {
   if (event.name === "account") useBrowseForMe.setState(event.account ? { connected: event.connected, account: event.account } : { connected: event.connected });
-  if (event.name === "settled" && counting()) for (const field of [...browseForMeCounts(event.outcome, event.chatGPTFellBack, event.refusedPrivateAddress), ...geminiNanoMissingCount(event.geminiNanoMissing), ...(event.rewroteAfterGeminiNanoDownload ? (["gemini_nano_download_rewrites"] as const) : [])]) countUsage(field);
+  if (event.name === "settled" && counting()) for (const field of [...browseForMeCounts(event.outcome, event.chatGPTFellBack, event.refusedPrivateAddress), ...geminiNanoMissingCount(event.geminiNanoMissing)]) countUsage(field);
+  if (event.name === "talkToMeState") noteTalkToMeState(event.state);
   if (event.name === "talkToMe" && counting()) {
     const field = talkToMeCount(event.count);
     if (field) countUsage(field);

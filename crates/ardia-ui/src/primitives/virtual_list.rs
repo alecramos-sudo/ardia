@@ -247,6 +247,8 @@ struct Memory {
     viewport_hint: Option<f32>,
     scope: Option<SharedString>,
     rendered_at: Option<std::time::Instant>,
+    #[cfg(test)]
+    sync_builds: usize,
 }
 
 thread_local! {
@@ -254,6 +256,15 @@ thread_local! {
     static HANDLES: RefCell<HashMap<SharedString, ScrollHandle>> = RefCell::new(HashMap::new());
     static OWNERS: RefCell<HashMap<SharedString, SharedString>> = RefCell::new(HashMap::new());
     static SETTLE_GENERATION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static REVISION: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
+}
+
+pub fn next_revision() -> u64 {
+    REVISION.with(|r| {
+        let next = r.get();
+        r.set(next.wrapping_add(1));
+        next
+    })
 }
 
 pub fn settle_generation() -> u64 {
@@ -278,6 +289,19 @@ pub fn owned_scroll_handle(key: impl Into<SharedString>, owner: &str) -> ScrollH
         }
     });
     scroll_handle(key)
+}
+
+pub fn remembered_with_prefix(prefix: &str) -> Vec<SharedString> {
+    let mut keys: Vec<SharedString> = HANDLES.with(|handles| {
+        handles
+            .borrow()
+            .keys()
+            .filter(|key| key.starts_with(prefix))
+            .cloned()
+            .collect()
+    });
+    keys.sort();
+    keys
 }
 
 pub fn forget(key: &str) {
@@ -329,6 +353,33 @@ pub(crate) fn forget_window(window: &str) {
 pub(crate) fn keeps_key(matches: impl Fn(&str) -> bool) -> bool {
     LISTS.with(|lists| lists.borrow().keys().any(|key| matches(key)))
         || HANDLES.with(|handles| handles.borrow().keys().any(|key| matches(key)))
+}
+
+#[cfg(test)]
+pub(crate) fn sync_builds(key: &str) -> usize {
+    LISTS.with(|lists| lists.borrow().get(key).map_or(0, |m| m.sync_builds))
+}
+
+#[cfg(test)]
+pub(crate) fn item_keys(key: &str) -> Vec<SharedString> {
+    LISTS.with(|lists| {
+        lists
+            .borrow()
+            .get(key)
+            .map(|m| m.items.iter().map(|i| i.key.clone()).collect())
+            .unwrap_or_default()
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn item_heights(key: &str) -> Vec<f32> {
+    LISTS.with(|lists| {
+        lists
+            .borrow()
+            .get(key)
+            .map(|m| m.items.iter().map(|i| i.height).collect())
+            .unwrap_or_default()
+    })
 }
 
 #[cfg(test)]
@@ -839,6 +890,10 @@ fn sync_items(
 ) {
     let fresh = match (items, items_with) {
         (Some(items), _) => {
+            #[cfg(test)]
+            {
+                m.sync_builds += 1;
+            }
             m.revision = None;
             (items != m.items).then_some(items)
         }
@@ -846,6 +901,10 @@ fn sync_items(
             if m.revision == Some(revision) && m.items.len() == count {
                 None
             } else {
+                #[cfg(test)]
+                {
+                    m.sync_builds += 1;
+                }
                 m.revision = Some(revision);
                 let items: Vec<VirtualItem> = (0..count).map(item).collect();
                 (items != m.items).then_some(items)

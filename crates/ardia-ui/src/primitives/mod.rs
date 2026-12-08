@@ -2,6 +2,7 @@ pub mod a11y;
 pub mod appear;
 pub mod cap_letter;
 pub mod controls;
+pub mod cover_probe;
 pub mod edge_fade;
 pub mod fade_label;
 pub mod favicon;

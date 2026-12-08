@@ -513,7 +513,14 @@ pub fn listing_body(view: &ImportWindowView, listing: &ExtensionListing) -> gpui
                                     .text_size(px(TypeSize::Small.points()))
                                     .text_color(p.accent)
                                     .cursor_pointer()
-                                    .on_click(move |_, _, _| host.open_extension_store_pages(profile.clone(), vec![url.clone()]))
+                                    .on_click(move |_, _, _| {
+                                        host.import_command(
+                                            crate::host::ImportCommand::OpenExtensionStorePages {
+                                                profile: profile.clone(),
+                                                urls: vec![url.clone()],
+                                            },
+                                        );
+                                    })
                                     .child("Store Page"),
                             )
                     }))
@@ -543,9 +550,16 @@ pub fn listing_body(view: &ImportWindowView, listing: &ExtensionListing) -> gpui
                             )
                             .on_click(move |_, _, _| {
                                 for (target, urls) in &targets {
-                                    host.open_extension_store_pages(target.profile_id.clone(), urls.clone());
+                                    host.import_command(
+                                        crate::host::ImportCommand::OpenExtensionStorePages {
+                                            profile: target.profile_id.clone(),
+                                            urls: urls.clone(),
+                                        },
+                                    );
                                 }
-                                host.note_store_pages_opened();
+                                host.import_command(
+                                    crate::host::ImportCommand::NoteStorePagesOpened,
+                                );
                             }),
                         ),
                     )

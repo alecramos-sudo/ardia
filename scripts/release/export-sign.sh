@@ -9,6 +9,7 @@ provisioning_profile="${4:-}"
 bundle_id="${5:-com.ardia.browser}"
 [[ "$bundle_id" =~ ^[A-Za-z0-9.-]+$ ]] || { echo "error: the bundle id must be letters, digits, dots and hyphens" >&2; exit 1; }
 . "$(dirname "$0")/lib.sh"
+arch="$(mac_arch)" || exit 1
 app="$dist/export/Ardia.app"
 [ -n "$provisioning_profile" ] || die "the GPUI app has no Xcode archive to export: set RELEASE_PROVISIONING_PROFILE to the Developer ID profile"
 
@@ -17,7 +18,7 @@ grants_browser_passkeys "$provisioning_profile" && app_entitlements="$root/crate
 echo "==> Export (Developer ID, $(basename "$provisioning_profile"), $(basename "$app_entitlements"))"
 "$root/scripts/lib/export-developer-id.sh" "$archive/Products/Applications/Ardia.app" "$app" "$provisioning_profile" \
   "$app_entitlements" "$identity" "$bundle_id" > "$dist/export.log" 2>&1 || { cat "$dist/export.log" >&2; exit 1; }
-[ "$(lipo -archs "$app/Contents/MacOS/Ardia")" = arm64 ] || die "the app's executable is $(lipo -archs "$app/Contents/MacOS/Ardia"), not arm64"
+[ "$(lipo -archs "$app/Contents/MacOS/Ardia")" = "$arch" ] || die "the app's executable is $(lipo -archs "$app/Contents/MacOS/Ardia"), not $arch"
 
 echo "==> Official plugins (fetched on Install; the app carries only the pin and the program registry)"
 plist="$app/Contents/Info.plist"

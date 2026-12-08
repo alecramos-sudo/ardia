@@ -6,6 +6,7 @@ export type IncomingLink = (
   | { kind: "tab"; id: string }
   | { kind: "macTabs" }
   | { kind: "inbox" }
+  | { kind: "downloadFile"; id: string }
 ) & { replayed?: boolean };
 
 export const replayed = (link: IncomingLink): IncomingLink => ({ ...link, replayed: true });
@@ -25,6 +26,7 @@ export type LinkAction =
   | { kind: "spaces" }
   | { kind: "syncSettings" }
   | { kind: "inbox" }
+  | { kind: "previewFile"; id: string }
   | { kind: "none" };
 
 const WEB = /^https?:\/\//i;
@@ -63,12 +65,14 @@ export function linkAction(link: IncomingLink, state: LinkState): LinkAction {
       return state.syncEnabled ? { kind: "spaces" } : { kind: "syncSettings" };
     case "inbox":
       return { kind: "inbox" };
+    case "downloadFile":
+      return { kind: "previewFile", id: link.id };
   }
 }
 
-export type Cover = "tray" | "voice" | "sheet" | "settings" | "pageMenu" | "reader" | "find";
+export type Cover = "tray" | "voice" | "sheet" | "settings" | "library" | "pageMenu" | "reader" | "find";
 
-export const ALL_COVERS: readonly Cover[] = ["tray", "voice", "sheet", "settings", "pageMenu", "reader", "find"];
+export const ALL_COVERS: readonly Cover[] = ["tray", "voice", "sheet", "settings", "library", "pageMenu", "reader", "find"];
 
 export function coversToClose(action: LinkAction): readonly Cover[] {
   switch (action.kind) {
@@ -106,7 +110,8 @@ function keptLink(value: unknown): IncomingLink | null {
     case "search":
       return link.query === null || isText(link.query) ? ({ kind: "search", query: link.query, ...source } as IncomingLink) : null;
     case "tab":
-      return isText(link.id) ? ({ kind: "tab", id: link.id, ...source } as IncomingLink) : null;
+    case "downloadFile":
+      return isText(link.id) ? ({ kind: link.kind, id: link.id, ...source } as IncomingLink) : null;
     case "voiceSearch":
     case "incognito":
     case "macTabs":

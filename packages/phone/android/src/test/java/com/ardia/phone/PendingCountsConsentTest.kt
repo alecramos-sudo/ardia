@@ -1,5 +1,6 @@
 package com.ardia.phone
 
+import com.ardia.browser.NightShadeVerdictUse
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Test
@@ -81,6 +82,25 @@ class PendingCountsConsentTest {
         assertEquals("a failure while sharing is off starts no write", 0, waiting.size)
         UsageConsent.set(app, true)
         assertEquals(emptyMap<String, Int>(), PendingCounts.take(app))
+    }
+
+    @Test
+    fun pageCountsWrittenLaterKeepTheConsentTheyHappenedIn() {
+        val waiting = mutableListOf<() -> Unit>()
+        val keptPlaying = PendingCounts.mediaKeptPlaying(app) { waiting += it }
+        val verdict = PendingCounts.nightShadeVerdicts(app) { waiting += it }
+        UsageConsent.set(app, true)
+        keptPlaying()
+        verdict(NightShadeVerdictUse.Learned)
+        waiting.forEach { it() }
+        waiting.clear()
+        assertEquals(mapOf("media_kept_playing_background" to 1, "night_shade_verdicts_learned" to 1), PendingCounts.take(app))
+        keptPlaying()
+        verdict(NightShadeVerdictUse.Reused)
+        UsageConsent.set(app, false)
+        UsageConsent.set(app, true)
+        waiting.forEach { it() }
+        assertEquals("sharing went off and on again before the counts were written", emptyMap<String, Int>(), PendingCounts.take(app))
     }
 
     @Test

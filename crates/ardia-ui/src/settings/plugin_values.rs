@@ -22,7 +22,7 @@ pub const NUMBER_WIDTH: f32 = 120.0;
 pub const SECRET_WIDTH: f32 = 180.0;
 pub const CHOICE_MIN_WIDTH: f32 = 120.0;
 pub const SECRET_DOTS: &str = "••••••••";
-pub const SECRET_STORE: &str = "your Keychain";
+pub use crate::platform_copy::SECRET_STORE;
 pub const VERBS: &[&str] = &[
     "value",
     "saveField",
@@ -294,7 +294,7 @@ fn new_field(
     let style = text_field_style(&view.look);
     let initial = shown.to_owned();
     let input = cx.new(|cx| {
-        let mut input = TextInput::new("", cx);
+        let mut input = TextInput::new("", cx).tab_to_next();
         input.set_label(row.title.clone());
         input.set_style(style, cx);
         input.set_secure(kind == FieldKind::Secret, cx);
@@ -918,8 +918,11 @@ mod tests {
                 ..SecretStatus::default()
             })
             .as_deref(),
-            Some("Saved in your Keychain")
+            Some(format!("Saved in {SECRET_STORE}").as_str())
         );
+        if !cfg!(target_os = "macos") {
+            assert!(!SECRET_STORE.contains("Keychain"));
+        }
         assert_eq!(
             secret_status_text(&SecretStatus {
                 saved: Some(false),

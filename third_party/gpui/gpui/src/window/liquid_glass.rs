@@ -18,6 +18,9 @@ pub struct PaintLiquidGlass {
     pub group_id: Option<u64>,
     /// The native glass view's alpha, from 0 to 1. Non-finite values mean 1.
     pub alpha: f32,
+    /// The corners of a triangle, in the unit space of the bounds, outside
+    /// which the glass is hidden. The corner radius is ignored when it is set.
+    pub triangle: Option<[[f32; 2]; 3]>,
 }
 
 #[allow(missing_docs)]
@@ -38,15 +41,24 @@ impl Window {
         if opacity.is_nan() || opacity <= 0. || alpha <= 0. || glass.bounds.is_empty() {
             return;
         }
-        let corner_radius = glass
-            .corner_radius
-            .max(Pixels::ZERO)
-            .min(glass.bounds.size.width.min(glass.bounds.size.height) / 2.);
+        let triangle = glass.triangle.and_then(crate::unit_triangle);
+        if glass.triangle.is_some() && triangle.is_none() {
+            return;
+        }
+        let corner_radius = if triangle.is_some() {
+            Pixels::ZERO
+        } else {
+            glass
+                .corner_radius
+                .max(Pixels::ZERO)
+                .min(glass.bounds.size.width.min(glass.bounds.size.height) / 2.)
+        };
         let frost = Frost {
             bounds: glass.bounds,
             corners: Corners::all(corner_radius),
             tint: glass.tint,
             style: glass.style,
+            triangle,
         };
         if !self.composites_liquid_glass() {
             self.with_element_opacity(Some(alpha), |window| window.paint_frosted_glass(&frost));
@@ -55,7 +67,7 @@ impl Window {
         let id = match glass.id {
             Some(id) => id & !IMPLICIT_ID,
             None => {
-                let index = self.next_frame.scene.liquid_glass_count() as u64 + 1;
+                let index = self.next_frame.scene.liquid_glass_paints() as u64 + 1;
                 let scope = self.element_id_stack.hash().as_u64();
                 IMPLICIT_ID | (scope ^ index.wrapping_mul(0x9e37_79b9_7f4a_7c15))
             }
@@ -69,20 +81,45 @@ impl Window {
             corner_radius: corner_radius.scale(self.scale_factor() * length_scale),
             tint: glass.tint,
             style: glass.style,
-            group_id: glass.group_id,
+            group_id: if triangle.is_some() {
+                None
+            } else {
+                glass.group_id
+            },
             alpha: alpha * opacity.min(1.),
+            triangle,
         };
+        let rotates = self
+            .next_frame
+            .scene
+            .paint_transform()
+            .is_some_and(|transform| transform.map_axis_aligned(bounds).is_none());
         if alpha < 1. {
-            let fallback = self.capture_fallback(|window| {
-                window
-                    .with_element_opacity(Some(alpha), |window| window.paint_frosted_glass(&frost))
-            });
+            let fallback = self.capture_frost(&frost, alpha, false);
+            let group_frost = if rotates {
+                self.capture_frost(&frost, alpha, true)
+            } else {
+                fallback.clone()
+            };
             self.next_frame
                 .scene
-                .insert_liquid_glass_with_fallback(region, fallback);
+                .insert_liquid_glass_with_frosts(region, fallback, group_frost);
         } else {
-            self.next_frame.scene.insert_liquid_glass(region);
+            let group_frost = self.capture_frost(&frost, alpha, rotates);
+            self.next_frame
+                .scene
+                .insert_liquid_glass_with_group_frost(region, group_frost);
         }
+    }
+
+    fn capture_frost(&mut self, frost: &Frost, alpha: f32, unrotated: bool) -> Vec<Primitive> {
+        self.capture_fallback(|window| {
+            let rotation = unrotated.then(|| window.next_frame.scene.set_paint_transform(None));
+            window.with_element_opacity(Some(alpha), |window| window.paint_frosted_glass(frost));
+            if let Some(rotation) = rotation {
+                window.next_frame.scene.set_paint_transform(rotation);
+            }
+        })
     }
 
     pub(super) fn capture_fallback(&mut self, paint: impl FnOnce(&mut Self)) -> Vec<Primitive> {
@@ -121,6 +158,38 @@ impl Window {
         let look = FrostedLook::new(dark, glass.style);
         let bounds = glass.bounds;
         let corners = glass.corners;
+        if let Some(triangle) = glass.triangle {
+            let at = |[x, y]: [f32; 2]| {
+                point(
+                    bounds.origin.x + bounds.size.width * x,
+                    bounds.origin.y + bounds.size.height * y,
+                )
+            };
+            let shape = || {
+                let mut shape = PathBuilder::fill();
+                shape.move_to(at(triangle[0]));
+                shape.line_to(at(triangle[1]));
+                shape.line_to(at(triangle[2]));
+                shape.close();
+                shape.build()
+            };
+            if let Ok(path) = shape() {
+                self.paint_path(
+                    path,
+                    linear_gradient(
+                        180.,
+                        linear_color_stop(look.top, 0.),
+                        linear_color_stop(look.bottom, 1.),
+                    ),
+                );
+            }
+            if let Some(tint) = glass.tint
+                && let Ok(path) = shape()
+            {
+                self.paint_path(path, Hsla::from(tint));
+            }
+            return;
+        }
         self.paint_quad(quad(
             bounds,
             corners,
@@ -203,6 +272,7 @@ pub(super) struct Frost {
     pub(super) corners: Corners<Pixels>,
     pub(super) tint: Option<Rgba>,
     pub(super) style: LiquidGlassStyle,
+    pub(super) triangle: Option<[[f32; 2]; 3]>,
 }
 
 struct FrostedLook {

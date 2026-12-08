@@ -33,6 +33,7 @@ enum class SkipReason {
     NEVER_APPLIES,
     UNSUPPORTED_REGEX,
     UNINDEXED_REGEX,
+    REGEX_OVER_BUDGET,
 }
 
 internal object Party {
@@ -86,6 +87,7 @@ class ParsedFilterList internal constructor(
     internal val ruleUnits: Int = 0,
     internal val textChars: Long = 0,
     internal val scriptlets: ScriptletTable = ScriptletTable(),
+    internal val regexOverBudget: Set<String> = emptySet(),
 ) {
     val networkRuleCount: Int get() = network.size
     val cosmeticRuleCount: Int get() = cosmetic.size
@@ -113,7 +115,6 @@ object FilterParser {
     private const val HOST_STOPS = "^/*|?:$"
 
     internal const val MAX_LINE_LENGTH = 16_384
-    private const val MAX_DIRECTIVE_INDENT = 256
     private const val MAX_PATTERN_LENGTH = 2_048
     private val defaultBudget = ListBudget()
 
@@ -124,7 +125,7 @@ object FilterParser {
         while (start <= length) {
             var end = text.indexOf('\n', start)
             if (end < 0) end = length
-            builder.line(text, start, end)
+            builder.line(text, start, if (end > start && text[end - 1] == '\r') end - 1 else end)
             start = end + 1
         }
         return builder.build()
@@ -153,6 +154,7 @@ object FilterParser {
         val genericHideAllows = ArrayList<String>()
         val reasons = HashMap<SkipReason, Int>()
         val seenNetwork = HashSet<String>()
+        val regexOverBudget = HashSet<String>()
         val seenGeneric = HashSet<String>()
         val scriptlets = ScriptletTable()
         val trustsScriptlets = ScriptletTable.trusts(id)
@@ -177,9 +179,8 @@ object FilterParser {
 
         fun line(text: String, start: Int, end: Int) {
             var first = start
-            val indentLimit = minOf(end, start + MAX_DIRECTIVE_INDENT)
-            while (first < indentLimit && (text[first] == ' ' || text[first] == '\t')) first++
-            if (text.startsWith("!#", first) && blocks.directive(text.substring(first, minOf(end, first + MAX_LINE_LENGTH)).trim(), isWhole = end - first <= MAX_LINE_LENGTH)) return
+            while (first < end && text[first].isWhitespace()) first++
+            if (text.startsWith("!#", first) && blocks.directive(text.substring(first, minOf(end, first + MAX_LINE_LENGTH)).trim(), isWhole = end - start <= MAX_LINE_LENGTH)) return
             if (end - start > MAX_LINE_LENGTH) {
                 if (text.substring(start, minOf(end, start + 64)).trim().let { it.isNotEmpty() && !it.startsWith("!") }) skip(SkipReason.UNSUPPORTED_PATTERN)
                 return
@@ -220,7 +221,10 @@ object FilterParser {
                 }
             }
             when (val result = parseNetwork(line)) {
-                is NetworkParse.Skip -> skip(result.reason)
+                is NetworkParse.Skip -> {
+                    skip(result.reason)
+                    if (result.reason == SkipReason.REGEX_OVER_BUDGET && result.key != null && regexOverBudget.add(result.key)) spend(result.key.length)
+                }
                 is NetworkParse.Badfilter -> {
                     converted++
                     if (badfilters.add(result.key)) spend(result.key.length)
@@ -275,7 +279,7 @@ object FilterParser {
         }
 
         fun build() = ParsedFilterList(
-            id, converted, skipped, network, cosmetic, badfilters, documentAllows, elemhideAllows, genericHideAllows, reasons, units, chars, scriptlets,
+            id, converted, skipped, network, cosmetic, badfilters, documentAllows, elemhideAllows, genericHideAllows, reasons, units, chars, scriptlets, regexOverBudget,
         )
     }
 
@@ -336,7 +340,7 @@ object FilterParser {
 
         class Badfilter(val key: String) : NetworkParse()
 
-        class Skip(val reason: SkipReason) : NetworkParse()
+        class Skip(val reason: SkipReason, val key: String? = null) : NetworkParse()
     }
 
     private fun skip(reason: SkipReason) = NetworkParse.Skip(reason)
@@ -427,8 +431,12 @@ object FilterParser {
         if (typeMask == 0) return skip(SkipReason.NEVER_APPLIES)
         if (typeMask and RequestType.POPUP.bit.inv() == 0) return skip(SkipReason.NEVER_APPLIES)
 
-        if (isRegexBody && ListRegex.compile(body.substring(1, body.length - 1), matchCase) == null) {
-            return skip(SkipReason.UNSUPPORTED_REGEX)
+        if (isRegexBody) {
+            when (ListRegex.check(body.substring(1, body.length - 1), matchCase)) {
+                is ListRegex.Checked.Ready -> Unit
+                ListRegex.Checked.Unsupported -> return skip(SkipReason.UNSUPPORTED_REGEX)
+                ListRegex.Checked.OverBudget -> return NetworkParse.Skip(SkipReason.REGEX_OVER_BUDGET, key)
+            }
         }
         val shape = patternShape(body, matchCase) ?: return skip(SkipReason.UNSUPPORTED_PATTERN)
         val unrestricted = shape.anchor == Anchor.NONE && !shape.isRegex && shape.pattern.isEmpty() && !shape.anchorEnd &&

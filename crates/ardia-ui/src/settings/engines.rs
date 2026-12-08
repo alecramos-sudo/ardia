@@ -314,7 +314,7 @@ fn engine_popup(
                 gpui::deferred(
                     popover(
                         SharedString::from(format!("popup-menu:{id}")),
-                        false,
+                        p.glass,
                         width,
                         &p,
                     )
@@ -596,7 +596,8 @@ pub fn run(
     if let Some(mode) = rest.strip_prefix("mode:").and_then(parse_mode) {
         if !view.host.engine_mode_switching() && mode != view.state.settings.engine_mode {
             view.sub.engine_pending = Some(mode);
-            view.host.set_engine_mode(mode);
+            view.host
+                .page_engine_command(crate::host::PageEngineCommand::SetMode(mode));
         }
     } else if rest == "passkeysAllow" {
         view.host.request_webkit_passkey_access();
@@ -1125,6 +1126,6 @@ mod tests {
         );
         assert_eq!(passkey_button(access(PasskeyStatus::Authorized)), None);
         assert_eq!(passkey_button(PasskeyAccess::default()), None);
-        assert_eq!(protected_video_sites().len(), 31);
+        assert_eq!(protected_video_sites().len(), 32);
     }
 }

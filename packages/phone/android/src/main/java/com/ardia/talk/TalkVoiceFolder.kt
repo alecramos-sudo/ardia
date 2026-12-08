@@ -41,12 +41,18 @@ object TalkVoiceFolder {
         hex(MessageDigest.getInstance("SHA-256").digest(files.joinToString("\n") { "${it.path}\t${it.bytes}\t${it.sha256}" }.toByteArray())).take(16)
 
     fun staged(store: File, files: List<Pinned> = FILES): File? {
-        val ready = File(store, READY_PREFIX + key(files))
-        val marker = File(ready, MARKER)
-        if (!Files.isRegularFile(marker.toPath(), LinkOption.NOFOLLOW_LINKS)) return null
-        if (runCatching { marker.readText() }.getOrNull() != key(files)) return null
-        if (layoutProblem(ready, files, extra = setOf(MARKER)) != null) return null
-        return ready
+        val key = key(files)
+        return store.listFiles()
+            ?.filter { it.name.startsWith("$READY_PREFIX$key-") }
+            ?.sortedBy { it.name }
+            ?.firstOrNull { isStaged(it, key, files) }
+    }
+
+    private fun isStaged(folder: File, key: String, files: List<Pinned>): Boolean {
+        val marker = File(folder, MARKER)
+        if (!Files.isRegularFile(marker.toPath(), LinkOption.NOFOLLOW_LINKS)) return false
+        if (runCatching { marker.readText() }.getOrNull() != key) return false
+        return layoutProblem(folder, files, extra = setOf(MARKER)) == null
     }
 
     class Lease internal constructor(val folder: File, val copied: Boolean, private val release: () -> Unit) : AutoCloseable {
@@ -61,49 +67,73 @@ object TalkVoiceFolder {
         }
     }
 
-    private class StoreState {
-        private val leases = mutableMapOf<String, Int>()
+    private class Leases {
+        private val counts = mutableMapOf<String, Int>()
 
         fun take(name: String) {
-            synchronized(leases) { leases[name] = (leases[name] ?: 0) + 1 }
+            synchronized(counts) { counts[name] = (counts[name] ?: 0) + 1 }
         }
 
-        fun give(name: String) {
-            synchronized(leases) {
-                val left = (leases[name] ?: 1) - 1
-                if (left <= 0) {
-                    leases.remove(name)
-                } else {
-                    leases[name] = left
-                }
+        fun give(name: String): Boolean =
+            synchronized(counts) {
+                val left = (counts[name] ?: 1) - 1
+                if (left <= 0) counts.remove(name) else counts[name] = left
+                left <= 0
             }
-        }
 
-        fun held(name: String): Boolean = synchronized(leases) { name in leases }
+        fun held(name: String): Boolean = synchronized(counts) { name in counts }
     }
 
-    private val stores = mutableMapOf<String, StoreState>()
+    @Volatile
+    internal var beforeLeaseCheck: (File) -> Unit = {}
 
-    private fun stateOf(store: File): StoreState = synchronized(stores) { stores.getOrPut(store.absoluteFile.normalize().path) { StoreState() } }
+    private val stores = mutableMapOf<String, Leases>()
+
+    private fun leasesOf(store: File): Leases = synchronized(stores) { stores.getOrPut(store.absoluteFile.normalize().path) { Leases() } }
 
     internal fun makeStore(store: File, makeDirectories: (File) -> Boolean = { it.mkdirs() }) {
         if (store.isDirectory) return
         if (!makeDirectories(store) && !store.isDirectory) throw IllegalStateException("the voice store can't be made")
     }
 
-    private fun <T> exclusive(store: File, work: (StoreState) -> T): T {
+    private fun <T> exclusive(store: File, work: (Leases) -> T): T {
         makeStore(store)
-        val state = stateOf(store)
-        synchronized(state) {
+        val leases = leasesOf(store)
+        synchronized(leases) {
             RandomAccessFile(File(store, LOCK), "rw").use { file ->
-                file.channel.lock().use { return work(state) }
+                file.channel.lock().use { return work(leases) }
             }
         }
     }
 
-    private fun lease(state: StoreState, folder: File, copied: Boolean = false): Lease {
-        state.take(folder.name)
-        return Lease(folder, copied) { state.give(folder.name) }
+    private fun lease(leases: Leases, folder: File, copied: Boolean = false): Lease {
+        leases.take(folder.name)
+        return Lease(folder, copied) {
+            if (leases.give(folder.name)) {
+                val store = folder.parentFile ?: return@Lease
+                Thread({ runCatching { exclusive(store) { deleteRetired(store, it) } } }, "talk-voice-cleanup").start()
+            }
+        }
+    }
+
+    private fun readyFolders(store: File): List<File> = store.listFiles()?.filter { it.name.startsWith(READY_PREFIX) }.orEmpty()
+
+    private fun retire(folder: File, leases: Leases) {
+        val marker = File(folder, MARKER)
+        if (Files.exists(marker.toPath(), LinkOption.NOFOLLOW_LINKS) && !marker.delete()) throw IllegalStateException("the voice copy can't be retired")
+        beforeLeaseCheck(folder)
+        if (!leases.held(folder.name)) folder.deleteRecursively()
+    }
+
+    private fun retireAllBut(store: File, leases: Leases, keep: File?) {
+        reclaimAbandoned(store)
+        for (folder in readyFolders(store)) if (folder != keep) retire(folder, leases)
+    }
+
+    private fun deleteRetired(store: File, leases: Leases) {
+        for (folder in readyFolders(store)) {
+            if (!Files.exists(File(folder, MARKER).toPath(), LinkOption.NOFOLLOW_LINKS) && !leases.held(folder.name)) folder.deleteRecursively()
+        }
     }
 
     private fun reclaimAbandoned(store: File) {
@@ -111,28 +141,38 @@ object TalkVoiceFolder {
     }
 
     fun use(store: File, files: List<Pinned> = FILES): Lease? =
-        if (!store.isDirectory) null else exclusive(store) { state ->
+        if (!store.isDirectory) null else exclusive(store) { leases ->
             reclaimAbandoned(store)
-            staged(store, files)?.let { lease(state, it) }
+            staged(store, files)?.let { lease(leases, it) }
         }
+
+    fun reclaim(store: File, files: List<Pinned> = FILES) {
+        if (!store.isDirectory) return
+        exclusive(store) { leases -> retireAllBut(store, leases, staged(store, files)) }
+    }
+
+    fun remove(store: File) {
+        if (!store.isDirectory) return
+        exclusive(store) { leases -> retireAllBut(store, leases, keep = null) }
+    }
 
     fun install(
         store: File,
         files: List<Pinned> = FILES,
         freeBytes: (File) -> Long = { it.usableSpace },
         open: (Pinned) -> InputStream,
-    ): Lease = exclusive(store) { state ->
-        reclaimAbandoned(store)
-        staged(store, files)?.let { return@exclusive lease(state, it) }
-        val key = key(files)
-        val ready = File(store, READY_PREFIX + key)
-        if (ready.exists() && !state.held(ready.name) && !ready.deleteRecursively()) {
-            throw IllegalStateException("a broken voice copy can't be removed")
+    ): Lease = exclusive(store) { leases ->
+        staged(store, files)?.let { current ->
+            retireAllBut(store, leases, keep = current)
+            return@exclusive lease(leases, current)
         }
+        retireAllBut(store, leases, keep = null)
+        val key = key(files)
         val needed = files.sumOf { it.bytes } + SPACE_MARGIN
         val free = freeBytes(store)
         if (free < needed) throw IllegalStateException("not enough free space for the voice: $needed bytes needed, $free free")
         val incoming = File(store, INCOMING_PREFIX + UUID.randomUUID())
+        val ready = File(store, "$READY_PREFIX$key-${UUID.randomUUID()}")
         try {
             for (pinned in files) copyChecked(pinned, File(incoming, pinned.path), open)
             File(incoming, MARKER).writeText(key)
@@ -140,10 +180,7 @@ object TalkVoiceFolder {
         } finally {
             if (incoming.exists()) incoming.deleteRecursively()
         }
-        store.listFiles()
-            ?.filter { it.name != ready.name && it.name.startsWith(READY_PREFIX) && !state.held(it.name) }
-            ?.forEach { it.deleteRecursively() }
-        lease(state, ready, copied = true)
+        lease(leases, ready, copied = true)
     }
 
     fun installFrom(source: File, allowedRoots: List<File>, store: File, files: List<Pinned> = FILES): Lease {

@@ -14,6 +14,7 @@ use crate::pages::bookmarks::{edits, model, resolved_url, tree_row};
 use crate::primitives::controls::{ButtonKind, PushButton};
 use crate::primitives::text_input::{InputEvent, InputStyle, TextInput, focus_input};
 use crate::window::chrome::Chrome;
+use crate::window::layout::ARC_FIELD_GAP;
 
 pub const EDITOR_WIDTH: f32 = 420.0;
 pub const ADDED_WIDTH: f32 = 320.0;
@@ -38,17 +39,30 @@ pub struct Place {
 impl Place {
     pub fn of(c: &Chrome, bookmarks_bar: f32) -> Place {
         let layout = c.layout;
-        let address_in_sidebar = layout.sidebar_field && layout.sidebar.is_some();
-        let anchor = match (address_in_sidebar, layout.sidebar) {
-            (true, Some(sidebar)) if layout.trailing => Anchor::Right {
-                top: layout.header + BELOW_FIELD,
-                right: (layout.width - (sidebar.x + sidebar.w)) + SIDEBAR_INSET,
-            },
-            (true, Some(sidebar)) => Anchor::Left {
-                top: layout.header + BELOW_FIELD,
-                left: sidebar.x + SIDEBAR_INSET,
-            },
-            _ => Anchor::Right {
+        let field_sidebar = layout
+            .sidebar_field
+            .then(|| {
+                layout
+                    .sidebar
+                    .or_else(|| c.window.kind.shows_sidebar().then(|| layout.resting_peek()))
+            })
+            .flatten();
+        let anchor = match field_sidebar {
+            Some(sidebar) => {
+                let top = sidebar.y + layout.first_row_top - ARC_FIELD_GAP + BELOW_FIELD;
+                if layout.trailing {
+                    Anchor::Right {
+                        top,
+                        right: (layout.width - sidebar.right()) + SIDEBAR_INSET,
+                    }
+                } else {
+                    Anchor::Left {
+                        top,
+                        left: sidebar.x + SIDEBAR_INSET,
+                    }
+                }
+            }
+            None => Anchor::Right {
                 top: layout.card.y + layout.toolbar - bookmarks_bar - BELOW_TOOLBAR,
                 right: (layout.width - (layout.card.x + layout.card.w)) + RIGHT_INSET,
             },
@@ -72,6 +86,7 @@ pub struct Fields {
 pub enum Dialog {
     Added {
         bookmark: BookmarkId,
+        editing: bool,
         fields: Fields,
     },
     AllTabs {
@@ -227,7 +242,13 @@ pub fn open_editor(
     set_dialog(ctx, dialog, &name, window, cx);
 }
 
-pub fn open_added(ctx: &BarCtx, bookmark: BookmarkId, window: &mut Window, cx: &mut App) {
+pub fn open_added(
+    ctx: &BarCtx,
+    bookmark: BookmarkId,
+    editing: bool,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let tree = ctx.tree();
     let node = tree
         .as_deref()
@@ -239,6 +260,7 @@ pub fn open_added(ctx: &BarCtx, bookmark: BookmarkId, window: &mut Window, cx: &
     let subscriptions = vec![listen(ctx, &name, done, done, cx)];
     let dialog = Dialog::Added {
         bookmark,
+        editing,
         fields: Fields {
             expanded: expanded_for(tree.as_deref(), folder.as_ref()),
             name: name.clone(),
@@ -322,29 +344,26 @@ pub fn save(ctx: &BarCtx, cx: &mut App) {
                 }
             }
         }
-        None => {
-            let shown = if title.is_empty() {
-                url.clone()
-            } else {
-                title.clone()
-            };
-            match (parent.as_ref(), folder) {
-                (Some(into), true) => {
-                    edits::add_folder(store, profile, into, index, &title);
-                }
-                (None, true) => {
-                    edits::add_folder_to_bar(store, profile, &title);
-                }
-                (Some(into), false) => {
-                    edits::add_url(store, profile, into, index, &shown, &url);
-                }
-                (None, false) => {
-                    edits::add_url_to_bar(store, profile, &shown, &url);
-                }
+        None => match (parent.as_ref(), folder) {
+            (Some(into), true) => {
+                edits::add_folder(store, profile, into, index, &title);
             }
-        }
+            (None, true) => {
+                edits::add_folder_to_bar(store, profile, &title);
+            }
+            (Some(into), false) => {
+                edits::add_url(store, profile, into, index, &title, &url);
+            }
+            (None, false) => {
+                edits::add_url_to_bar(store, profile, &title, &url);
+            }
+        },
     }
     close(ctx, cx);
+}
+
+pub fn renames(node: &BookmarkNode, name: &str) -> bool {
+    name != node.title() && !(name.is_empty() && matches!(node, BookmarkNode::Folder { .. }))
 }
 
 pub fn done(ctx: &BarCtx, cx: &mut App) {
@@ -353,14 +372,16 @@ pub fn done(ctx: &BarCtx, cx: &mut App) {
         ui.dialog.take()
     });
     match taken {
-        Some(Dialog::Added { bookmark, fields }) => {
+        Some(Dialog::Added {
+            bookmark, fields, ..
+        }) => {
             let name = fields.name.read(cx).text().trim().to_owned();
             let folder = fields.folder;
             let node = ctx
                 .tree()
                 .and_then(|tree| tree.get(bookmark.as_str()).cloned());
             if let Some(node) = node {
-                if !name.is_empty() && name != node.title() {
+                if renames(&node, &name) {
                     edits::rename(ctx.host.store(), &ctx.profile, &bookmark, &name);
                 }
                 if let Some(folder) = folder.filter(|f| Some(f) != node.parent()) {
@@ -597,81 +618,94 @@ pub fn render_prompt(
     let p = ctx.p;
     let ink = sheet_ink(&p);
     let (cancel, create) = (ctx.clone(), ctx.clone());
-    let panel = gpui::visual_effect(gpui::VisualEffectMaterial::Sheet)
-        .blending(gpui::VisualEffectBlending::WithinWindow)
-        .appearance(crate::primitives::theme_bridge::backdrop_appearance(
-            p.surface_dark,
-        ))
-        .id("bookmark-prompt")
-        .debug_selector(|| "bookmark-prompt".into())
-        .occlude()
-        .relative()
-        .w(px(PROMPT_WIDTH))
-        .h(px(PROMPT_HEIGHT))
-        .rounded(px(PROMPT_RADIUS))
-        .bg(ink.panel)
-        .border(px(0.5))
-        .border_color(p.panel_border)
-        .shadow(crate::primitives::tokens::shadows(
-            &crate::primitives::tokens::shadow::DIALOG,
-            p.dark,
-        ))
-        .on_click(|_, _, cx| cx.stop_propagation())
-        .child(
-            div()
-                .absolute()
-                .inset_0()
-                .rounded(px(PROMPT_RADIUS))
-                .bg(ink.panel.opacity(PROMPT_TINT)),
-        )
-        .child(
-            div()
-                .absolute()
-                .left(px(PROMPT_TITLE_LEFT))
-                .top(px(PROMPT_TITLE_TOP))
-                .text_size(px(crate::primitives::tokens::type_size::body()))
-                .line_height(px(crate::primitives::tokens::line_height::body()))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(ink.text)
-                .child("New Folder"),
-        )
-        .child(
-            div()
-                .absolute()
-                .left(px(PROMPT_FIELD_LEFT - PROMPT_RING))
-                .top(px(PROMPT_FIELD_TOP - PROMPT_RING))
-                .w(px(PROMPT_FIELD_WIDTH + PROMPT_RING * 2.))
-                .h(px(PROMPT_FIELD_HEIGHT + PROMPT_RING * 2.))
-                .rounded(px(radius::control() + PROMPT_RING))
-                .border(px(PROMPT_RING))
-                .border_color(ink.ring)
-                .child(
-                    div()
-                        .size_full()
-                        .rounded(px(radius::control()))
-                        .bg(ink.field)
-                        .px(px(PROMPT_FIELD_INSET))
-                        .flex()
-                        .items_center()
-                        .child(div().flex_1().min_w_0().child(field)),
-                ),
-        )
-        .child(prompt_button(
+    let contents: [AnyElement; 4] = [
+        div()
+            .absolute()
+            .left(px(PROMPT_TITLE_LEFT))
+            .top(px(PROMPT_TITLE_TOP))
+            .text_size(px(crate::primitives::tokens::type_size::body()))
+            .line_height(px(crate::primitives::tokens::line_height::body()))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(ink.text)
+            .child("New Folder")
+            .into_any_element(),
+        div()
+            .absolute()
+            .left(px(PROMPT_FIELD_LEFT - PROMPT_RING))
+            .top(px(PROMPT_FIELD_TOP - PROMPT_RING))
+            .w(px(PROMPT_FIELD_WIDTH + PROMPT_RING * 2.))
+            .h(px(PROMPT_FIELD_HEIGHT + PROMPT_RING * 2.))
+            .rounded(px(radius::control() + PROMPT_RING))
+            .border(px(PROMPT_RING))
+            .border_color(ink.ring)
+            .child(
+                div()
+                    .size_full()
+                    .rounded(px(radius::control()))
+                    .bg(ink.field)
+                    .px(px(PROMPT_FIELD_INSET))
+                    .flex()
+                    .items_center()
+                    .child(div().flex_1().min_w_0().child(field)),
+            )
+            .into_any_element(),
+        prompt_button(
             "bookmark-prompt-cancel",
             "Cancel",
             PROMPT_BUTTON_LEFT,
             ink.button,
             ink.text,
             move |cx| cancel_prompt(&cancel, cx),
-        ))
-        .child(prompt_button(
+        ),
+        prompt_button(
             "bookmark-prompt-create",
             "Create",
             PROMPT_BUTTON_LEFT + PROMPT_BUTTON_WIDTH + PROMPT_BUTTON_GAP,
             ink.default_button,
             gpui::white(),
             move |cx| submit_prompt(&create, cx),
-        ));
+        ),
+    ];
+    let panel = if p.glass {
+        crate::primitives::controls::glass_panel("bookmark-prompt", true, PROMPT_RADIUS, &p)
+            .debug_selector(|| "bookmark-prompt".into())
+            .occlude()
+            .w(px(PROMPT_WIDTH))
+            .h(px(PROMPT_HEIGHT))
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .children(contents)
+            .into_any_element()
+    } else {
+        gpui::visual_effect(gpui::VisualEffectMaterial::Sheet)
+            .blending(gpui::VisualEffectBlending::WithinWindow)
+            .appearance(crate::primitives::theme_bridge::backdrop_appearance(
+                p.surface_dark,
+            ))
+            .id("bookmark-prompt")
+            .debug_selector(|| "bookmark-prompt".into())
+            .occlude()
+            .relative()
+            .w(px(PROMPT_WIDTH))
+            .h(px(PROMPT_HEIGHT))
+            .rounded(px(PROMPT_RADIUS))
+            .bg(ink.panel)
+            .border(px(0.5))
+            .border_color(p.panel_border)
+            .shadow(crate::primitives::tokens::shadows(
+                &crate::primitives::tokens::shadow::DIALOG,
+                p.dark,
+            ))
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(px(PROMPT_RADIUS))
+                    .bg(ink.panel.opacity(PROMPT_TINT)),
+            )
+            .children(contents)
+            .into_any_element()
+    };
     Some(
         deferred(
             anchored().position(point(px(0.), px(0.))).child(
@@ -702,8 +736,9 @@ fn label(text: &'static str, ctx: &BarCtx) -> AnyElement {
         .into_any_element()
 }
 
-fn field_box(field: &Entity<TextInput>, ctx: &BarCtx) -> AnyElement {
+fn field_box(field: &Entity<TextInput>, name: &'static str, ctx: &BarCtx) -> AnyElement {
     crate::primitives::controls::text_field_box(&ctx.p, false)
+        .debug_selector(move || format!("bookmark-dialog-field:{name}"))
         .child(div().flex_1().min_w_0().child(field.clone()))
         .into_any_element()
 }
@@ -808,7 +843,16 @@ pub fn render(
     let template = template(ctx);
     let mut body: Vec<AnyElement> = Vec::new();
     let (title, width, placed): (SharedString, f32, bool) = match dialog {
-        Dialog::Added { .. } => ("Bookmark Added".into(), ADDED_WIDTH, true),
+        Dialog::Added { editing, .. } => (
+            if *editing {
+                "Edit Bookmark"
+            } else {
+                "Bookmark Added"
+            }
+            .into(),
+            ADDED_WIDTH,
+            true,
+        ),
         Dialog::AllTabs { tabs, .. } => (
             format!("Bookmark {} Tabs", tabs.len()).into(),
             ADDED_WIDTH,
@@ -838,7 +882,7 @@ pub fn render(
         div()
             .mt(px(space::L))
             .child(label(name_label, ctx))
-            .child(field_box(&fields.name, ctx))
+            .child(field_box(&fields.name, "Name", ctx))
             .into_any_element(),
     );
     let show_url = matches!(
@@ -853,7 +897,7 @@ pub fn render(
             div()
                 .mt(px(space::L))
                 .child(label("URL", ctx))
-                .child(field_box(&fields.url, ctx))
+                .child(field_box(&fields.url, "URL", ctx))
                 .into_any_element(),
         );
     }
@@ -975,14 +1019,16 @@ pub fn render(
     .w(px(width))
     .p(px(space::XL))
     .on_click(|_, _, cx| cx.stop_propagation())
-    .child(
+    .child({
+        let named = title.clone();
         div()
+            .debug_selector(move || format!("bookmark-dialog-title:{named}"))
             .text_size(px(title_size))
             .line_height(px(if title_size > 13. { 20. } else { 16. }))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(p.text)
-            .child(title),
-    )
+            .child(title)
+    })
     .children(body);
     let escape = ctx.clone();
     let panel = crate::primitives::sheets::SheetFocus::new("bookmark-dialog", panel).on_dismiss(
@@ -1009,20 +1055,16 @@ pub fn render(
             }
         });
     let backdrop = if placed {
-        let mut holder = div().size_full().relative();
-        holder = match place.anchor {
-            Anchor::Right { top, right } => holder.child(
-                div()
-                    .absolute()
-                    .top(px(top))
-                    .left(px(place.width - right - width))
-                    .child(panel),
-            ),
-            Anchor::Left { top, left } => {
-                holder.child(div().absolute().top(px(top)).left(px(left)).child(panel))
-            }
+        let (left, top) = match place.anchor {
+            Anchor::Right { top, right } => (place.width - right - width, top),
+            Anchor::Left { top, left } => (left, top),
         };
-        backdrop.child(holder)
+        backdrop.child(
+            anchored()
+                .position(point(px(left), px(top)))
+                .snap_to_window_with_margin(px(SIDEBAR_INSET))
+                .child(panel),
+        )
     } else {
         backdrop.flex().items_center().justify_center().child(panel)
     };

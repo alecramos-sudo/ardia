@@ -13,7 +13,7 @@ use ardia_state::engines::{
 use ardia_state::model::PageEngine;
 use ardia_state::settings::{EngineMode, SettingsPatch};
 use ardia_state::tabs::FindState;
-use ardia_state::windows::{Toast, ToastKind};
+use ardia_state::windows::ToastKind;
 use ardia_state::{Action, BrowserState, ProfileId, TabId, WindowId};
 use ardia_telemetry::Consent;
 use ardia_ui::host::HostTabView;
@@ -151,7 +151,7 @@ pub struct WebKitBook {
     confirms: HashMap<u64, oneshot::Sender<bool>>,
     next_confirm: u64,
     visited: HashMap<TabId, String>,
-    applied_zoom: HashMap<TabId, f64>,
+    pub(crate) applied_zoom: HashMap<TabId, f64>,
     applied_muted: HashMap<TabId, bool>,
     stores: HashMap<TabId, (String, bool)>,
     finding: HashMap<TabId, String>,
@@ -305,9 +305,46 @@ impl AppCoordinator {
             muted: listed.muted,
             inspectable: true,
             device: self.little_iphone_look(tab),
+            hidden_until_painted: super::retiring::hides_until_painted(
+                listed.live.peek,
+                super::retiring::retired_of(tab).is_some(),
+            ),
+            backdrop: Some(crate::reconcile::contents_background(
+                state,
+                &listed.window_id,
+                self.system_dark(),
+            )),
             generation,
             sink: self.webkit_sink(generation),
         })
+    }
+
+    pub(crate) fn backdrop_targets(
+        &self,
+        state: &BrowserState,
+        live: &[TabId],
+    ) -> Vec<(TabId, ardia_engine::Rgba)> {
+        let system_dark = self.system_dark();
+        let mut colors = HashMap::new();
+        let held = super::retiring::retired_webkit_tabs_of(self.retiring_owner);
+        let mut seen = HashSet::new();
+        live.iter()
+            .chain(held.iter())
+            .filter(|tab| seen.insert((*tab).clone()))
+            .filter_map(|tab| {
+                let listed = state.tab(tab.as_str())?;
+                let color = *colors.entry(listed.window_id.clone()).or_insert_with(|| {
+                    crate::reconcile::contents_background(state, &listed.window_id, system_dark)
+                });
+                Some((tab.clone(), color))
+            })
+            .collect()
+    }
+
+    fn recolor_backdrops(&self, state: &BrowserState, live: &[TabId]) {
+        for (tab, color) in self.backdrop_targets(state, live) {
+            page::recolor_backdrop(&tab, color);
+        }
     }
 
     pub(crate) fn materialize_webkit(&self, state: &BrowserState, tab: &TabId) -> bool {
@@ -354,6 +391,8 @@ impl AppCoordinator {
     }
 
     pub(crate) fn forget_webkit_page(&self, tab: &TabId) {
+        self.drop_page_requests(tab, true);
+        page::forget_external_asks(tab);
         self.end_upload_arms_for_unbound_tab(tab);
         self.leave_webkit_site(tab);
         self.webkit_services_closed(tab);
@@ -407,6 +446,7 @@ impl AppCoordinator {
             .collect();
         self.webkit_reconsider_sight();
         self.settle_retiring();
+        self.recolor_backdrops(state, &live);
         self.sync_site_data_watch();
         let gone: Vec<TabId> = {
             let bridge = self.bridge.lock();
@@ -436,6 +476,10 @@ impl AppCoordinator {
             book.pending_moves.retain(|tab, _| open(tab));
             book.last_moved.retain(|tab, _| open(tab));
         }
+        page::keep_copied_history(|tab| {
+            state.tab(tab.as_str()).is_some()
+                && tab_engine(state, tab.as_str()) == PageEngine::Webkit
+        });
         self.end_closed_private_sessions(state);
         let shown = webkit_shown_tabs(state);
         for tab in live {
@@ -667,7 +711,10 @@ impl AppCoordinator {
                     ),
                     ..PageUpdate::default()
                 };
-                let moved = !nav.url.is_empty() && nav.url != listed.url;
+                let moved = !nav.url.is_empty()
+                    && nav.url != listed.url
+                    && !(nav.url != nav.committed_url
+                        && crate::live::oauth::is_google_callback_address(&nav.url));
                 let blank = nav.url == "about:blank" && listed.url.is_empty();
                 let restored = listed.page.kind == ardia_state::model::PageKind::Idle
                     && !nav.committed_url.is_empty()
@@ -736,6 +783,7 @@ impl AppCoordinator {
                 if finished_pending {
                     self.finish_webkit_load(&tab);
                 }
+                self.drop_app_link_asks_of_left_document(Some(&tab), None);
                 self.note_document(&tab, PageEngine::Webkit);
                 self.note_document_committed_for_file_arms();
                 crate::control_events::note_webkit_commit(&tab);
@@ -790,6 +838,7 @@ impl AppCoordinator {
                             ..PageUpdate::default()
                         },
                     });
+                    self.wake_lifecycle();
                 }
             }
             WebKitEvent::Fullscreen(on) => {
@@ -1269,7 +1318,9 @@ impl AppCoordinator {
                 if Instant::now() + OPENER_RETRY > until {
                     return OpenerState::Unknown;
                 }
-                let _ = pause(OPENER_RETRY).await;
+                if pause(OPENER_RETRY).await.is_err() {
+                    return OpenerState::Unknown;
+                }
             }
         }
         .boxed_local()
@@ -1653,17 +1704,16 @@ impl AppCoordinator {
             return;
         }
         telemetry::note_engine_mode_video_notice(false);
+        let mut toast = ardia_ui::popovers::toast::toast(
+            chromium_mode_toast(site),
+            ToastKind::Info,
+            Some(OPEN_SETTINGS),
+            ardia_state::store::now_ms(),
+        );
+        toast.icon = Some("play.rectangle".into());
         self.dispatch_quietly(Action::PushToast {
             window: listed.window_id.clone(),
-            toast: Toast {
-                id: 0,
-                kind: ToastKind::Info,
-                message: chromium_mode_toast(site),
-                action: Some(OPEN_SETTINGS.into()),
-                icon: Some("play.rectangle".into()),
-                created_at: ardia_state::Millis::default(),
-                expires_at: None,
-            },
+            toast,
         });
     }
 
@@ -1965,7 +2015,7 @@ impl AppCoordinator {
         self.ask_confirm_with(window, title, message, confirm, "Stay on Page")
     }
 
-    fn ask_confirm_with(
+    pub(crate) fn ask_confirm_with(
         &self,
         window: Option<WindowId>,
         title: String,
@@ -2410,114 +2460,78 @@ mod tests {
     use ardia_state::BrowserStore;
     use ardia_state::ids::IdGen;
     use ardia_state::persistence::session::{LoadOptions, SessionData};
+    use ardia_state::windows::WindowKind;
 
-    fn coordinator() -> (Arc<AppCoordinator>, TabId) {
+    #[test]
+    fn private_sessions_and_engine_back_entries() {
+        let session = SessionData::fresh(LoadOptions::default());
         let store = Arc::new(BrowserStore::in_memory(
-            BrowserState::from_session(
-                SessionData::fresh(LoadOptions::default()),
-                1_795_000_000_000,
-            ),
+            BrowserState::from_session(session, 1_795_000_000_000),
             IdGen::with_launch("w10r"),
         ));
         let engine: Arc<dyn BrowserEngine> = Arc::new(MockBrowserEngine::started());
         let app = AppCoordinator::new(store, engine, crate::CoordinatorConfig::default());
-        app.dispatch_quietly(Action::OpenLastWindowOrNew);
-        let state = app.store().snapshot();
-        let window = state.window_order[0].clone();
-        app.dispatch_quietly(Action::NewTab {
-            window,
-            tab: NewTab {
-                url: Some("https://a.example/".into()),
-                ..NewTab::default()
-            },
-        });
-        let tab = app
-            .store()
-            .snapshot()
-            .tabs
-            .values()
-            .find(|t| t.url == "https://a.example/")
-            .map(|t| t.id.clone())
-            .unwrap();
-        (app, tab)
-    }
-
-    #[test]
-    fn a_private_session_ends_with_its_last_private_window() {
-        let (app, _) = coordinator();
-        let open = |app: &AppCoordinator| {
+        let open = |kind, url: Option<&str>| {
             app.dispatch_quietly(Action::OpenWindow {
-                kind: ardia_state::windows::WindowKind::Incognito,
+                kind,
                 profile: None,
-                url: None,
+                url: url.map(str::to_owned),
                 frame: None,
             });
             app.store().snapshot().window_order.last().cloned().unwrap()
         };
-        let first = open(&app);
-        let second = open(&app);
-        assert_eq!(private_sessions(&app.store().snapshot()).len(), 1);
-        assert!(
-            app.end_closed_private_sessions(&app.store().snapshot())
-                .is_empty()
-        );
-        app.dispatch_quietly(Action::CloseWindow { window: first });
-        assert!(
-            app.end_closed_private_sessions(&app.store().snapshot())
-                .is_empty()
-        );
-        app.dispatch_quietly(Action::CloseWindow { window: second });
-        assert_eq!(
-            app.end_closed_private_sessions(&app.store().snapshot()),
-            vec![String::new()]
-        );
-    }
+        let win = open(WindowKind::Main, Some("https://a.example/"));
+        let snap = app.store().snapshot();
+        let tab = snap.active_tab(win.as_str()).unwrap().id.clone();
 
-    #[test]
-    fn the_engine_back_entry_keeps_back_enabled_until_the_page_has_its_own_history() {
-        let (app, tab) = coordinator();
-        let mut update = PageUpdate {
-            can_go_back: Some(false),
-            ..PageUpdate::default()
+        let ended = || app.end_closed_private_sessions(&app.store().snapshot());
+        let first = open(WindowKind::Incognito, None);
+        let second = open(WindowKind::Incognito, None);
+        assert_eq!(private_sessions(&app.store().snapshot()).len(), 1);
+        assert!(ended().is_empty());
+        app.dispatch_quietly(Action::CloseWindow { window: first });
+        assert!(ended().is_empty());
+        app.dispatch_quietly(Action::CloseWindow { window: second });
+        assert_eq!(ended(), vec![String::new()]);
+
+        let adjust = || {
+            let mut u = PageUpdate {
+                can_go_back: Some(false),
+                ..Default::default()
+            };
+            app.adjust_page_update(&tab, &mut u);
+            u.can_go_back
         };
-        app.adjust_page_update(&tab, &mut update);
-        assert_eq!(update.can_go_back, Some(false));
-        app.bridge.lock().webkit.engine_back.insert(
-            tab.clone(),
-            (PageEngine::Webkit, "https://b.example/".into()),
-        );
-        let mut update = PageUpdate {
-            can_go_back: Some(false),
-            ..PageUpdate::default()
-        };
-        app.adjust_page_update(&tab, &mut update);
-        assert_eq!(update.can_go_back, Some(true));
+        assert_eq!(adjust(), Some(false));
+        let back = (PageEngine::Webkit, "https://b.example/".into());
+        let mut bridge = app.bridge.lock();
+        bridge.webkit.engine_back.insert(tab.clone(), back);
+        drop(bridge);
+        assert_eq!(adjust(), Some(true));
         app.dispatch_quietly(Action::UpdateSettings {
             patch: SettingsPatch::new().set("engineMode", EngineMode::Chromium),
             from_sync: false,
         });
-        assert!(!app.go_back_across_engines(&tab));
-        assert!(app.engine_back_of(&tab).is_none());
-        assert_eq!(
-            confirm_for_back(PageEngine::Webkit).1,
-            "It opens in WebKit, so changes you made on this page may not be saved."
-        );
-        assert!(
-            chromium_mode_toast("https://www.netflix.com").starts_with(
-                "Protected video won't play in Chromium\nnetflix.com plays in WebKit."
-            )
-        );
+        assert!(!app.go_back_across_engines(&tab) && app.engine_back_of(&tab).is_none());
     }
 
     #[test]
     fn copy_matches_the_old_app() {
+        fn strs((a, b, c): &(String, String, String)) -> (&str, &str, &str) {
+            (a.as_str(), b.as_str(), c.as_str())
+        }
         assert_eq!(
-            confirm_for_switch(PageEngine::Webkit),
+            confirm_for_back(PageEngine::Webkit).1,
+            "It opens in WebKit, so changes you made on this page may not be saved."
+        );
+        let msg = "Protected video won't play in Chromium\nnetflix.com plays in WebKit.";
+        assert!(chromium_mode_toast("https://www.netflix.com").starts_with(msg));
+        assert_eq!(
+            strs(&confirm_for_switch(PageEngine::Webkit)),
             (
-                "Open this page in WebKit?".to_owned(),
-                "The page reloads in WebKit, so changes you made on it may not be saved."
-                    .to_owned(),
-                "Open in WebKit".to_owned()
+                "Open this page in WebKit?",
+                "The page reloads in WebKit, so changes you made on it may not be saved.",
+                "Open in WebKit"
             )
         );
         assert_eq!(
@@ -2525,15 +2539,16 @@ mod tests {
             "A page with unsaved changes reloads, so the changes may be lost."
         );
         assert_eq!(
-            confirm_for_mode(EngineMode::Chromium, 3),
+            strs(&confirm_for_mode(EngineMode::Chromium, 3)),
             (
-                "Switch to Chromium?".to_owned(),
-                "3 pages with unsaved changes reload, so the changes may be lost.".to_owned(),
-                "Switch to Chromium".to_owned()
+                "Switch to Chromium?",
+                "3 pages with unsaved changes reload, so the changes may be lost.",
+                "Switch to Chromium"
             )
         );
+        let widevine = r#"{"keySystem":"com.widevine.alpha","stage":"access"}"#;
         assert_eq!(
-            key_system_of(r#"{"keySystem":"com.widevine.alpha","stage":"access"}"#).as_deref(),
+            key_system_of(widevine).as_deref(),
             Some("com.widevine.alpha")
         );
         assert_eq!(key_system_of("nope"), None);

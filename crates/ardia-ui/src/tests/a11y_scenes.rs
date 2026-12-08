@@ -248,7 +248,6 @@ pub fn engine(cx: &mut TestAppContext) -> Vec<Node> {
 pub fn new_tab_page(cx: &mut TestAppContext, personalize: bool) -> Vec<Node> {
     let browser = Browser::open(cx);
     browser.keys(cx, "cmd-t");
-    browser.keys(cx, "escape");
     browser.redraw(cx);
     if personalize {
         click(cx, browser.handle.into(), "ntp-customize");
@@ -622,7 +621,6 @@ pub fn ntp_extras(cx: &mut TestAppContext, notes_open: bool) -> Vec<Node> {
         })
     });
     browser.keys(cx, "cmd-t");
-    browser.keys(cx, "escape");
     frames(&browser, cx, 600);
     if notes_open && browser.bounds(cx, "ntp-postcard-card").is_some() {
         click(cx, browser.handle.into(), "ntp-postcard-card");
@@ -647,7 +645,6 @@ pub fn control_pill(cx: &mut TestAppContext) -> Vec<Node> {
 
 pub fn new_tab_notice(cx: &mut TestAppContext) -> Vec<Node> {
     let browser = Browser::open(cx);
-    let source = browser.active();
     let opened = browser
         .host
         .store()
@@ -663,13 +660,13 @@ pub fn new_tab_notice(cx: &mut TestAppContext) -> Vec<Node> {
         .tab
         .expect("a tab id");
     cx.run_until_parked();
-    browser.host.stage(|staged| {
-        staged.new_tab_notice = Some(crate::window::page_overlays::NewTabNotice {
-            id: 1,
-            tab: opened,
-            source,
-        })
-    });
+    browser.act(
+        cx,
+        Action::PushToast {
+            window: browser.window.clone(),
+            toast: crate::popovers::toast::new_tab_toast(&opened, ardia_state::store::now_ms()),
+        },
+    );
     frames(&browser, cx, 400);
     tree(cx, browser.handle.into())
 }

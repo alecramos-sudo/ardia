@@ -264,14 +264,12 @@ fn little_to_main(
 ) -> Result<Value, ControlError> {
     let state = c.store().snapshot();
     let w = window_of(&state, params.get("window"), LITTLE)?;
-    let tab = state.active_tab(w.as_str()).map(|t| t.id.clone());
-    c.dispatch_action(Action::PromoteLittleArdia { window: w })
+    let outcome = c
+        .dispatch_action(Action::PromoteLittleArdia { window: w })
         .map_err(failed)?;
-    let after = c.store().snapshot();
-    let moved = tab.as_ref().and_then(|t| after.tab(t.as_str()));
     Ok(json!({
-        "tab": moved.map(|t| t.id.as_str().to_owned()),
-        "window": moved.map(|t| t.window_id.as_str().to_owned()),
+        "tab": outcome.tab,
+        "window": outcome.window,
     }))
 }
 
@@ -347,10 +345,12 @@ fn close_in(
     c.spawn(async move {
         let mut taken_away = false;
         let answer = loop {
-            match futures::future::select(&mut reply, timer(POLL)).await {
+            match futures::future::select(&mut reply, question_poll()).await {
                 futures::future::Either::Left((answer, _)) => break answer.unwrap_or_default(),
                 futures::future::Either::Right((Err(_), _)) => {
-                    let _ = ask.take_away();
+                    if !taken_away && !serving.serving() {
+                        taken_away = ask.take_away();
+                    }
                     break (&mut reply).await.unwrap_or_default();
                 }
                 futures::future::Either::Right((Ok(()), _)) => {
@@ -367,11 +367,20 @@ fn close_in(
             )));
         }
         let Ok(coordinator) = serving.still() else {
+            let why =
+                if crate::request_ticket::current().is_some_and(|ticket| ticket.left().is_zero()) {
+                    "the close request ran out of time"
+                } else {
+                    "the client left or control was turned off before anyone answered"
+                };
+            let took = if taken_away {
+                ", so Ardia took the question away"
+            } else {
+                ""
+            };
             return finish(Err(ControlError::new(
                 "refused",
-                format!(
-                    "Window {w} stayed open: the client left or control was turned off before anyone answered, so Ardia took the question away."
-                ),
+                format!("Window {w} stayed open: {why}{took}."),
             )));
         };
         if answer.suppressed {
@@ -391,6 +400,20 @@ fn close_in(
         });
         watch_close(&coordinator, w, serving, Box::new(finish));
     });
+}
+
+#[cfg(target_os = "macos")]
+fn question_poll() -> futures::channel::oneshot::Receiver<()> {
+    let (done, wait) = futures::channel::oneshot::channel();
+    crate::counted::main_queue::later_under(crate::counted::token(), POLL, move || {
+        let _ = done.send(());
+    });
+    wait
+}
+
+#[cfg(not(target_os = "macos"))]
+fn question_poll() -> futures::channel::oneshot::Receiver<()> {
+    timer(POLL)
 }
 
 fn closing_tabs(c: &AppCoordinator, window: &WindowId) -> bool {
@@ -707,7 +730,7 @@ pub const METHODS: &[SocketMethod] = &[
         params: window_schema,
         result: "{ok}",
         run: Run::Later(close_window),
-        wait: Some(Duration::from_secs(110)),
+        wait: Some(super::table::A_PERSON_ANSWERS),
     },
     SocketMethod {
         name: "windows.focus",

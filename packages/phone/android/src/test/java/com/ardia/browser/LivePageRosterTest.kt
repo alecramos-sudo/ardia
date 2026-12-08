@@ -58,8 +58,8 @@ class LivePageRosterTest {
         val keeper = PageMediaKeeper()
         val roster = LivePageRoster<FakePage>(2) { keeper.kept(now) }
         val pages = List(3) { FakePage().also { page -> roster.register(page, "t$it") } }
-        keeper.claim("t0", PageMediaKeeper.Claim(playing = false, hasVideo = true, startedAt = 0, pausedAt = 0), now)
-        keeper.claim("t1", PageMediaKeeper.Claim(playing = false, hasVideo = true, startedAt = 0, pausedAt = 10), now)
+        keeper.claim("t0", PageMediaKeeper.Claim(playing = false, hasVideo = false, startedAt = 0, pausedAt = 0), now)
+        keeper.claim("t1", PageMediaKeeper.Claim(playing = false, hasVideo = false, startedAt = 0, pausedAt = 10), now)
         for (index in 0 until 3) roster.activate("t$index")
         assertEquals(listOf("t0", "t1", "t2"), roster.liveIds)
         now = keeper.nextCheckAt(now)!!

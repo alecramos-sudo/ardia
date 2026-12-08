@@ -14,5 +14,8 @@ serde_json.workspace = true
 log.workspace = true
 parking_lot.workspace = true
 
+[dev-dependencies]
+proptest = "1"
+
 [lints]
 workspace = true

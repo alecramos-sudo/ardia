@@ -1,5 +1,6 @@
 pub mod abi;
 pub mod bridge_event;
+pub mod capture;
 pub mod commands;
 pub mod desktop;
 pub mod engine_api;
@@ -28,6 +29,7 @@ use std::time::Duration;
 use serde_json::Value;
 use zeroize::Zeroizing;
 
+pub use capture::{CaptureArea, CaptureFrame, CapturedImage};
 pub use commands::{
     EngineQuery, GlobalCommand, ProfileCommand, TabAction, TabCommand, WindowCommand,
 };
@@ -101,7 +103,7 @@ pub trait BrowserEngine {
         &self,
         profile: EngineProfileId,
         path: &str,
-    ) -> EngineResult<Option<String>>;
+    ) -> Reply<Option<String>>;
     fn sleep_idle_profile(
         &self,
         profile: EngineProfileId,
@@ -164,6 +166,17 @@ pub trait BrowserEngine {
     fn detach_app_window(&self, window: EngineWindowId) {
         let _ = window;
     }
+    fn set_tab_slot(
+        &self,
+        _window: EngineWindowId,
+        _tab: EngineTabId,
+        _frame: Option<Rect>,
+        _holes: &[PageHole],
+    ) -> EngineResult<()> {
+        Err(EngineError::Unsupported(
+            "placing tabs in app-owned windows",
+        ))
+    }
     fn window_info(&self, window: EngineWindowId) -> EngineResult<WindowInfo>;
     fn native_window_handle(&self, window: EngineWindowId) -> EngineResult<NativeWindow>;
     fn window_host_view(&self, window: EngineWindowId) -> EngineResult<NativeView>;
@@ -218,6 +231,14 @@ pub trait BrowserEngine {
     fn autofill_prompt(&self, tab: EngineTabId) -> EngineResult<Option<AutofillPrompt>>;
     fn tab_command(&self, tab: EngineTabId, command: TabCommand) -> EngineResult<()>;
     fn tab_action(&self, tab: EngineTabId, action: TabAction) -> EngineResult<bool>;
+    fn adopt_offer(&self, window: EngineWindowId, offer: &str) -> EngineResult<EngineTabId> {
+        let _ = (window, offer);
+        Err(EngineError::Unsupported("adopt engine tabs"))
+    }
+    fn refuse_offer(&self, offer: &str) -> EngineResult<()> {
+        let _ = offer;
+        Err(EngineError::Unsupported("refuse engine tabs"))
+    }
     fn sleep_if_hidden(&self, tab: EngineTabId, seconds: f64) -> EngineResult<Vec<i32>>;
     fn sleep_if_unused(&self, tab: EngineTabId, seconds: f64) -> EngineResult<Vec<i32>> {
         self.sleep_if_hidden(tab, seconds)
@@ -262,6 +283,37 @@ pub trait BrowserEngine {
     fn uncover_page(&self, tab: EngineTabId, cover: u64, fade: bool) -> EngineResult<()> {
         let _ = (tab, cover, fade);
         Err(EngineError::Unsupported("cover pages on this platform"))
+    }
+    fn capture_frame(&self, tab: EngineTabId) -> Reply<Option<CaptureFrame>> {
+        let _ = tab;
+        Reply::err(EngineError::Unsupported("capture pages on this platform"))
+    }
+    fn copy_capture(&self, frame: u64, area: CaptureArea) -> Reply<CapturedImage> {
+        let _ = (frame, area);
+        Reply::err(EngineError::Unsupported("capture pages on this platform"))
+    }
+    fn copy_capture_image(
+        &self,
+        png: Vec<u8>,
+        points: (f64, f64),
+        job: u64,
+    ) -> Reply<CapturedImage> {
+        let _ = (png, points, job);
+        Reply::err(EngineError::Unsupported("capture pages on this platform"))
+    }
+    fn begin_capture_copy(&self, tab: EngineTabId, job: u64) -> bool {
+        let _ = (tab, job);
+        false
+    }
+    fn cancel_capture_copy(&self, job: u64) {
+        let _ = job;
+    }
+    fn capture_copy_is_live(&self, job: u64) -> bool {
+        let _ = job;
+        false
+    }
+    fn release_capture(&self, frame: u64) {
+        let _ = frame;
     }
     fn devtools_call(
         &self,
@@ -311,12 +363,21 @@ pub trait BrowserEngine {
         self.global(GlobalCommand::SetAutoPictureInPicture { enabled })
     }
 
+    fn set_pip_close_pauses_video(&self, pauses: bool) -> EngineResult<()> {
+        self.global(GlobalCommand::SetPictureInPictureClosePausesVideo { pauses })
+    }
+
     fn set_video_upscaling(&self, enabled: bool) -> EngineResult<()> {
         self.global(GlobalCommand::SetVideoUpscaling { enabled })
     }
 
     fn set_blocks_autoplay_everywhere(&self, enabled: bool) -> EngineResult<()> {
         self.global(GlobalCommand::SetBlocksAutoplayEverywhere { enabled })
+    }
+
+    fn set_link_keys(&self, peek: &str, split: &str) -> EngineResult<()> {
+        let _ = (peek, split);
+        Err(EngineError::Unsupported("set the link peek keys"))
     }
 
     fn resolve_permission(
@@ -896,6 +957,23 @@ assert.equal(otherSiteFrom("a.example")("https://b.example/"), true);
         assert!(
             output.status.success(),
             "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn page_script_resists_url_href_and_regexp_exec_overrides() {
+        let test_path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/page_script.test.mjs");
+        let output = std::process::Command::new("node")
+            .args(["--test"])
+            .arg(&test_path)
+            .output()
+            .expect("node runs page_script override regression tests");
+        assert!(
+            output.status.success(),
+            "stdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
     }

@@ -16,7 +16,7 @@ pub fn child_index(tree: &BookmarkTree, id: &str) -> Option<usize> {
 pub fn ancestor_titles(tree: &BookmarkTree, id: &str) -> Vec<String> {
     tree.ancestors(id)
         .iter()
-        .filter_map(|a| tree.get(a.as_str()).map(|n| n.title().to_owned()))
+        .filter_map(|a| tree.get(a.as_str()).map(|n| n.label().to_owned()))
         .collect()
 }
 
@@ -211,10 +211,11 @@ pub fn remove_many(
     profile: &ProfileId,
     ids: &[BookmarkId],
 ) -> Option<RemovedBookmarks> {
-    let removed = store
-        .snapshot()
+    let state = store.snapshot();
+    let mut removed = state
         .bookmarks_of(profile)
         .map(|tree| tree.removal_of(ids))?;
+    removed.looks = state.folder_looks_of(removed.nodes.iter().map(|node| node.id()));
     if removed.places.is_empty() {
         return None;
     }
@@ -282,6 +283,20 @@ mod tests {
             .iter()
             .map(|id| tree.get(id.as_str()).unwrap().title().to_owned())
             .collect()
+    }
+
+    #[test]
+    fn search_paths_name_untitled_folders() {
+        let (store, profile, ids) = store();
+        let bar = bar(&store, &profile);
+        let folder = add_folder(&store, &profile, &bar, None, "").unwrap();
+        assert!(move_many(&store, &profile, &ids[..1], &folder, None));
+        let state = store.snapshot();
+        let tree = state.bookmarks_of(&profile).unwrap();
+        assert_eq!(
+            ancestor_titles(tree, ids[0].as_str())[0],
+            ardia_state::bookmarks::UNTITLED_FOLDER
+        );
     }
 
     #[test]
@@ -364,7 +379,7 @@ mod tests {
                 assert_eq!(title, "Renamed");
                 assert_eq!(url, "https://new.example/");
             }
-            other => panic!("{other:?}"),
+            other @ BookmarkNode::Folder { .. } => panic!("{other:?}"),
         }
     }
 

@@ -131,7 +131,7 @@ fn the_hide_tabs_field_in_tabs_records_clears_and_counts_like_the_old_row(cx: &m
 
     click(cx, handle, "tabs-shortcut:toggleSidebar");
     assert_eq!(recording(cx, handle).as_deref(), Some("toggleSidebar"));
-    cx.simulate_keystrokes(handle.into(), "cmd-shift-y");
+    cx.simulate_keystrokes(handle.into(), &crate::tests::support::chord("cmd-shift-y"));
     cx.run_until_parked();
     assert_eq!(
         hide_tabs_keys(&host),
@@ -142,7 +142,7 @@ fn the_hide_tabs_field_in_tabs_records_clears_and_counts_like_the_old_row(cx: &m
     assert_eq!(taken(&sharing), (1, 0), "a new shortcut counts as changed");
 
     click(cx, handle, "tabs-shortcut:toggleSidebar");
-    cx.simulate_keystrokes(handle.into(), "cmd-shift-y");
+    cx.simulate_keystrokes(handle.into(), &crate::tests::support::chord("cmd-shift-y"));
     cx.run_until_parked();
     assert_eq!(
         taken(&sharing),
@@ -167,7 +167,7 @@ fn the_hide_tabs_field_in_tabs_records_clears_and_counts_like_the_old_row(cx: &m
         .expect("open");
     cx.run_until_parked();
     assert_eq!(recording(cx, handle).as_deref(), Some("toggleSidebar"));
-    cx.simulate_keystrokes(handle.into(), "cmd-shift-u");
+    cx.simulate_keystrokes(handle.into(), &crate::tests::support::chord("cmd-shift-u"));
     cx.run_until_parked();
     assert_eq!(hide_tabs_keys(&host), Shortcut::parse_glyphs("⇧⌘U"));
     assert_eq!(

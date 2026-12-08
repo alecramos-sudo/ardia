@@ -54,7 +54,7 @@ export const TEST_KEYS = [
   "loginsDelay", "loginsReleaseAfter", "cdpTabsVisible", "nativeDragRefused",
   "pipSelfTest", "pipHover", "fakeFullScreenMs", "shadersKeyWindow", "peekStrict", "peekMesh", "peekReady", "peekReduceMotion", "peekSlow", "importSecret", "importDiaBundleId", "importDiaWindows",
   "cliInstallScript", "legacySource", "legacyCrashAfter", "bangsUrl", "onboarding", "whatsNew", "telemetry",
-  "liveMock", "calendarFixture", "appMenu", "appDialog", "loginsTimeout", "screenRecording", "systemLocationPermission", "officialPin",
+  "liveMock", "calendarFixture", "appMenu", "appDialog", "loginsTimeout", "screenRecording", "systemLocationPermission", "lowPowerMode", "officialPin",
   "applePasswordsPanel", "systemPanelRace", "controlDoorbell", "crawlerRulesFail",
 ];
 export const COMMA_KEYS = [

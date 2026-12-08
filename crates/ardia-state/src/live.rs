@@ -5,6 +5,7 @@ use serde_json::Value;
 
 pub mod documents;
 pub mod github;
+pub mod github_session;
 
 pub const MAX_KNOWN: usize = 600;
 pub const MAX_COMPLETED: usize = 20;
@@ -245,6 +246,13 @@ pub struct StackInfo {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct PullRequestLabel {
+    pub name: String,
+    pub color: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PullRequestInfo {
     pub number: u64,
     pub repo: String,
@@ -265,6 +273,8 @@ pub struct PullRequestInfo {
     pub checks: Vec<PullRequestCheck>,
     #[serde(default)]
     pub comments: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub comments_unknown: bool,
     #[serde(default)]
     pub unresolved_threads: u64,
     #[serde(default)]
@@ -273,6 +283,8 @@ pub struct PullRequestInfo {
     pub deletions: u64,
     #[serde(default)]
     pub changed_files: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<PullRequestLabel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stack: Option<StackInfo>,
 }

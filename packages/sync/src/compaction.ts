@@ -1,7 +1,7 @@
 import { covered } from "./applied.ts";
-import type { ScopeOptions, ScopeState, Transport } from "./scopeState.ts";
+import { own, type ScopeOptions, type ScopeState, type Transport } from "./scopeState.ts";
 
-export const DEFAULTS: Required<Omit<ScopeOptions, "persist" | "holdApply" | "persistApplying" | "launch" | "nativeSaveMs" | "monotonic">> = {
+export const DEFAULTS: Required<Omit<ScopeOptions, "persist" | "holdApply" | "persistApplying" | "launch" | "nativeSaveMs" | "monotonic" | "maxPayloadBytes" | "checkpointOutgoing" | "countOversized">> = {
   expired: () => false,
   tombstoneTTL: 45 * 86_400_000,
   compactAfterFiles: 40,
@@ -14,7 +14,7 @@ export const DEFAULTS: Required<Omit<ScopeOptions, "persist" | "holdApply" | "pe
 
 type FileEntry = [string, ScopeState["files"][string]];
 
-const dominates = (vv: Record<string, number>, other: Record<string, number>) => Object.entries(other).every(([d, s]) => (vv[d] ?? 0) >= s);
+const dominates = (vv: Record<string, number>, other: Record<string, number>) => Object.entries(other).every(([d, s]) => (own(vv, d) ?? 0) >= s);
 
 export function newestSnapshot(entries: FileEntry[], device?: string) {
   let newest: FileEntry | undefined;

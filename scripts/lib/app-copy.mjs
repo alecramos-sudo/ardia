@@ -69,7 +69,7 @@ export function adhocEntitlements(plist) {
   return plist.replace(/<key>([^<]+)<\/key>\s*(<array>[\s\S]*?<\/array>|<true\/>|<false\/>|<string>[^<]*<\/string>)/g, (whole, key) => (RESTRICTED_ENTITLEMENT.test(key) ? "" : whole));
 }
 
-const installed = (path) => path.startsWith("/Applications/");
+const installed = (path) => path.toLowerCase().startsWith("/applications/");
 const infoValue = (app, key) =>
   spawnSync("plutil", ["-extract", key, "raw", "-o", "-", join(app, "Contents/Info.plist")], { encoding: "utf8" }).stdout?.trim() || null;
 const setInfo = (app, key, value) => execFileSync("plutil", ["-replace", key, "-string", value, join(app, "Contents/Info.plist")]);
@@ -103,14 +103,14 @@ export function signTestCopy(copy, entitlementsPlist) {
   return copy;
 }
 
-export function prepareApp(app, dir, { bundle = null, entitlements: extra = [], keep = false } = {}) {
+export function prepareApp(app, dir, { bundle = null, entitlements: extra = [], keep = false, adhoc = false } = {}) {
   if (installed(resolve(app))) throw new Error(`${app} is installed in /Applications: pass a build or a copy`);
   const source = realpathSync(resolve(app));
   if (installed(source)) throw new Error(`${app} is installed in /Applications: pass a build or a copy`);
   const copy = join(dir, "Ardia.app");
   const granted = execFileSync("codesign", ["-d", "--entitlements", "-", "--xml", source], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: CODESIGN_TIMEOUT_MS });
   const missing = extra.filter((key) => !granted.includes(`<key>${key}</key>`));
-  if (untouchedCopy({ source, bundle, granted, missing })) return reuseOrClone(source, dir, copy, bundle);
+  if (!adhoc && untouchedCopy({ source, bundle, granted, missing })) return reuseOrClone(source, dir, copy, bundle);
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(dir, { recursive: true });
   if (!keep) removeAtExit(dir);

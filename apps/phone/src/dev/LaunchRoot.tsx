@@ -1,7 +1,8 @@
 import { pages } from "@ardia/phone-native";
 import { useEffect, useState } from "react";
-import { AppState } from "react-native";
+import { AppState, Platform } from "react-native";
 import App from "../App";
+import { markInterfaceDrawn } from "../platform/launch";
 import { PageLab } from "./PageLab";
 
 const LAUNCH_POLL_MILLIS = 50;
@@ -33,6 +34,11 @@ export function LaunchRoot() {
       if (state === "active" && pages.launchOptions()?.pageLab) setMode("lab");
     });
     return () => resumed.remove();
+  }, [mode]);
+  useEffect(() => {
+    if (Platform.OS !== "android" || mode !== "lab") return;
+    const frame = requestAnimationFrame(markInterfaceDrawn);
+    return () => cancelAnimationFrame(frame);
   }, [mode]);
   return mode === "lab" ? <PageLab /> : <App />;
 }

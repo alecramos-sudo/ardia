@@ -14,19 +14,19 @@ import java.util.zip.CheckedInputStream
 import java.util.zip.CheckedOutputStream
 
 internal object CompiledListFile {
-    const val FORMAT = 7
+    const val FORMAT = 9
     private const val MAGIC = 0x41524442
     private const val MAX_FILE_BYTES = 96L * 1024 * 1024
     private const val MAX_TEXT_BYTES = 1 shl 20
     private const val MAX_TEXTS_PER_RULE = FilterParser.MAX_LINE_LENGTH + 1
 
-    fun write(file: File, list: ParsedFilterList, sourceSize: Long, sourceModified: Long) {
+    fun write(file: File, list: ParsedFilterList, sourceSize: Long, sourceModified: Long, regexPolicy: Int = ListRegex.POLICY) {
         file.parentFile?.mkdirs()
         val temporary = File(file.parentFile, file.name + ".tmp")
         FileOutputStream(temporary).use { raw ->
             val checked = CheckedOutputStream(raw, CRC32())
             val out = DataOutputStream(BufferedOutputStream(checked, 64 * 1024))
-            writeBody(out, list, sourceSize, sourceModified)
+            writeBody(out, list, sourceSize, sourceModified, regexPolicy)
             out.flush()
             val crc = checked.checksum.value
             val trailer = DataOutputStream(raw)
@@ -40,14 +40,14 @@ internal object CompiledListFile {
         }
     }
 
-    fun read(file: File, expectedId: String, sourceSize: Long, sourceModified: Long, budget: ListBudget = ListBudget()): ParsedFilterList? {
+    fun read(file: File, expectedId: String, sourceSize: Long, sourceModified: Long, budget: ListBudget = ListBudget(), regexPolicy: Int = ListRegex.POLICY): ParsedFilterList? {
         if (!file.isFile) return null
         val length = file.length()
         if (length < 40 || length > MAX_FILE_BYTES) return null
         return try {
             if (!checksumMatches(file, length)) return null
             DataInputStream(BufferedInputStream(FileInputStream(file), 64 * 1024)).use { input ->
-                Reader(input, length - 8, budget).list(expectedId, sourceSize, sourceModified)
+                Reader(input, length - 8, budget).list(expectedId, sourceSize, sourceModified, regexPolicy)
             }
         } catch (error: IOException) {
             null
@@ -75,9 +75,10 @@ internal object CompiledListFile {
         }
     }
 
-    private fun writeBody(out: DataOutputStream, list: ParsedFilterList, sourceSize: Long, sourceModified: Long) {
+    private fun writeBody(out: DataOutputStream, list: ParsedFilterList, sourceSize: Long, sourceModified: Long, regexPolicy: Int) {
         out.writeInt(MAGIC)
         out.writeInt(FORMAT)
+        out.writeInt(regexPolicy)
         out.writeLong(sourceSize)
         out.writeLong(sourceModified)
         out.writeText(list.id)
@@ -123,6 +124,7 @@ internal object CompiledListFile {
         scriptlets.bodies.forEach { out.writeTexts(it) }
         out.writeIndices(scriptlets.hosts)
         out.writeIndices(scriptlets.exceptions)
+        out.writeTexts(list.regexOverBudget.toList())
     }
 
     private fun DataOutputStream.writeIndices(map: Map<String, List<Int>>) {
@@ -151,8 +153,8 @@ internal object CompiledListFile {
         private var units = 0
         private var chars = 0L
 
-        fun list(expectedId: String, sourceSize: Long, sourceModified: Long): ParsedFilterList? {
-            if (int() != MAGIC || int() != FORMAT) return null
+        fun list(expectedId: String, sourceSize: Long, sourceModified: Long, regexPolicy: Int): ParsedFilterList? {
+            if (int() != MAGIC || int() != FORMAT || int() != regexPolicy) return null
             if (long() != sourceSize || long() != sourceModified) return null
             val id = text(counted = false)
             if (id != expectedId) return null
@@ -214,9 +216,11 @@ internal object CompiledListFile {
             val bodies = List(count(budget.maxRulesPerList)) { texts(MAX_TEXTS_PER_RULE).also { spend() } }
             val scriptlets = ScriptletTable.restore(bodies, indices(), indices()) ?: return null
             if (!ScriptletTable.trusts(id) && !scriptlets.isEmpty) return null
+            val regexOverBudget = texts().toSet()
+            repeat(regexOverBudget.size) { spend() }
             if (consumed != payloadBytes) return null
             return ParsedFilterList(
-                id, converted, skippedLines, network, cosmetic, badfilters, documentAllows, elemhideAllows, genericHideAllows, skipped, units, chars, scriptlets,
+                id, converted, skippedLines, network, cosmetic, badfilters, documentAllows, elemhideAllows, genericHideAllows, skipped, units, chars, scriptlets, regexOverBudget,
             )
         }
 

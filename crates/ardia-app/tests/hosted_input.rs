@@ -425,12 +425,33 @@ mod macos {
         key_code: u16,
         modifiers: usize,
     ) -> Retained<AnyObject> {
+        key_event_held(window, key, key_code, modifiers, false)
+    }
+
+    fn key_event_held(
+        window: &AnyObject,
+        key: &CStr,
+        key_code: u16,
+        modifiers: usize,
+        held: bool,
+    ) -> Retained<AnyObject> {
+        key_event_of_type(10, window, key, key_code, modifiers, held)
+    }
+
+    fn key_event_of_type(
+        event_type: usize,
+        window: &AnyObject,
+        key: &CStr,
+        key_code: u16,
+        modifiers: usize,
+        held: bool,
+    ) -> Retained<AnyObject> {
         let characters = ns_string(key);
         unsafe {
             let window_number: isize = msg_send![window, windowNumber];
             let event: *mut AnyObject = msg_send![
                 class!(NSEvent),
-                keyEventWithType: 10usize,
+                keyEventWithType: event_type,
                 location: Point { x: 0., y: 0. },
                 modifierFlags: modifiers,
                 timestamp: 0f64,
@@ -438,7 +459,7 @@ mod macos {
                 context: ptr::null_mut::<AnyObject>(),
                 characters: &*characters,
                 charactersIgnoringModifiers: &*characters,
-                isARepeat: Bool::NO,
+                isARepeat: Bool::new(held),
                 keyCode: key_code
             ];
             Retained::retain(event).expect("a key event")
@@ -577,6 +598,11 @@ mod macos {
             (123, cmd, "back"),
             (124, cmd, "forward"),
             (24, cmd, "zoomIn"),
+            (24, shift_cmd, "zoomIn"),
+            (69, Modifiers::NUMERIC_PAD | cmd, "zoomIn"),
+            (27, cmd, "zoomOut"),
+            (33, shift_cmd, "previousTab"),
+            (30, shift_cmd, "nextTab"),
             (37, shift_cmd, "toggleSidebar"),
         ] {
             let (performed, commands) = press(code, mods);
@@ -629,6 +655,106 @@ mod macos {
                     "{label} should be unbound, got performed={performed} commands={commands:?}"
                 ),
             )?;
+        }
+        Ok(())
+    }
+
+    fn a_held_close_stops_with_the_window_it_was_pressed_in() -> Result<(), String> {
+        use ardia_app::menu_bridge::native;
+        use ardia_state::shortcuts::{Platform, ShortcutMap, default_sources};
+
+        let mut bar = native::menu_bar(&Default::default());
+        let sources = default_sources(Platform::Mac, &[]);
+        native::apply_shortcuts(
+            &mut bar,
+            &ShortcutMap::resolve(&sources, &Default::default()),
+        );
+        bar.install().map_err(|e| e.to_string())?;
+        let capture = MenuCommandCapture::install()?;
+        ardia_app::held_keys::install();
+
+        let app: *mut AnyObject = unsafe { msg_send![class!(NSApplication), sharedApplication] };
+        let shown_window = || {
+            let window = host_window(class!(NSWindow));
+            unsafe {
+                let _: () = msg_send![&*window, setAlphaValue: 0f64];
+                let _: () = msg_send![&*window, orderBack: ptr::null_mut::<AnyObject>()];
+            }
+            window
+        };
+        let command = ardia_engine::Modifiers::COMMAND.0 as usize;
+        let deliver = |event: &AnyObject| -> Vec<String> {
+            let _ = capture.take();
+            unsafe {
+                let _: () = msg_send![app, postEvent: event, atStart: Bool::YES];
+                let next: Option<Retained<AnyObject>> = msg_send![
+                    app,
+                    nextEventMatchingMask: (1u64 << 10) | (1u64 << 11),
+                    untilDate: ptr::null_mut::<AnyObject>(),
+                    inMode: &*ns_string(c"kCFRunLoopDefaultMode"),
+                    dequeue: Bool::YES
+                ];
+                if let Some(next) = next {
+                    let _: () = msg_send![app, sendEvent: &*next];
+                }
+            }
+            capture.take()
+        };
+        let press = |window: &AnyObject, key: &CStr, key_code: u16, held: bool| {
+            deliver(&key_event_held(window, key, key_code, command, held))
+        };
+        let close_tab = |window: &AnyObject, held: bool| press(window, c"w", 13, held);
+        let release_w =
+            |window: &AnyObject| deliver(&key_event_of_type(11, window, c"w", 13, command, false));
+        let closes = |what: &str, commands: Vec<String>| {
+            ensure(
+                commands == ["closeTab"],
+                format!("{what} should close once, got {commands:?}"),
+            )
+        };
+
+        let little = shown_window();
+        let behind = shown_window();
+        closes("a press", close_tab(&little, false))?;
+        closes("holding it in the same window", close_tab(&little, true))?;
+        closes(
+            "holding it into another window while the first is open",
+            close_tab(&behind, true),
+        )?;
+        let queued_in_little = key_event_held(&little, c"w", 13, command, true);
+        unsafe {
+            let _: () = msg_send![&*little, close];
+        }
+        let queued = deliver(&queued_in_little);
+        ensure(
+            queued.is_empty(),
+            format!("a repeat queued for the closed window still ran {queued:?}"),
+        )?;
+        let other_key = press(&behind, c"t", 17, false);
+        ensure(
+            !other_key.is_empty(),
+            "a fresh press of another key in the window behind runs its shortcut",
+        )?;
+        let carried_on = close_tab(&behind, true);
+        ensure(
+            carried_on.is_empty(),
+            format!("a held key outlived its window and ran {carried_on:?} in the one behind"),
+        )?;
+        closes("a new press behind", close_tab(&behind, false))?;
+        closes("holding that one", close_tab(&behind, true))?;
+
+        let released = shown_window();
+        closes("a press in a third window", close_tab(&released, false))?;
+        release_w(&released);
+        unsafe {
+            let _: () = msg_send![&*released, close];
+        }
+        closes(
+            "a repeat after the key was let go, judged by no earlier press",
+            close_tab(&behind, true),
+        )?;
+        unsafe {
+            let _: () = msg_send![&*behind, close];
         }
         Ok(())
     }
@@ -1146,7 +1272,7 @@ mod macos {
 
     pub fn run() -> i32 {
         let _app: *mut AnyObject = unsafe { msg_send![class!(NSApplication), sharedApplication] };
-        let checks: [(&str, Check); 9] = [
+        let checks: [(&str, Check); 10] = [
             (
                 "hooks install once and track windows",
                 hooks_install_once_and_track_windows,
@@ -1182,6 +1308,10 @@ mod macos {
             (
                 "AppKit dispatches hidden shortcuts and replaces them on rebind",
                 appkit_dispatches_hidden_shortcuts_and_replaces_them_on_rebind,
+            ),
+            (
+                "a held close stops with the window it was pressed in",
+                a_held_close_stops_with_the_window_it_was_pressed_in,
             ),
         ];
         let mut failed = 0;

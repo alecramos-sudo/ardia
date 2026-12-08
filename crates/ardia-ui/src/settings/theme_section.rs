@@ -440,6 +440,7 @@ pub fn editor(
     let shown = target.shown();
     ThemeEditor {
         id: "settings-theme".into(),
+        subject: SharedString::from(target.profile.as_str().to_owned()),
         theme: editing.clone(),
         start: Some(target.original.clone()),
         selected,

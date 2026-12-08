@@ -149,7 +149,7 @@ struct ResearchView: View {
   private var moreMenu: some View {
     Menu {
       Button("Search the Web", systemImage: "magnifyingglass") { host.searchWeb(session.query) }
-      if session.phase == .done {
+      if session.phase == .done && !session.answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
         Button("Copy Answer", systemImage: "doc.on.doc") {
           UIPasteboard.general.string = ResearchAnswer.spoken(session.answer)
           copiedAnswer += 1
@@ -169,10 +169,17 @@ struct ResearchView: View {
       ProgressView()
       Text(statusText)
         .font(.subheadline.weight(.medium))
+        .monospacedDigit()
         .foregroundStyle(.secondary)
         .contentTransition(.numericText())
+      Spacer(minLength: 0)
+      if session.phase == .writing {
+        Button("Stop") { session.stopEarly() }
+          .font(.subheadline.weight(.semibold))
+          .chromeButtonStyle(prominent: false)
+      }
     }
-    .accessibilityElement(children: .combine)
+    .accessibilityElement(children: .contain)
   }
 
   private var statusText: String {
@@ -180,7 +187,7 @@ struct ResearchView: View {
     case .searching: String(localized: "Searching the web")
     case .reading(let done, let total): String(localized: "Reading \(min(done + 1, total)) of \(total) pages")
     case .writing: String(localized: "Writing your answer")
-    case .done, .failed: ""
+    case .done, .needsChatGPT, .failed: ""
     }
   }
 
@@ -264,16 +271,52 @@ struct ResearchView: View {
             .chromeButtonStyle(prominent: false)
         }
       }
+    case .needsChatGPT(let note):
+      needsChatGPT(note: note)
     default:
       VStack(alignment: .leading, spacing: Spacing.small) {
-        ForEach(Array(ResearchAnswer.blocks(session.answer).enumerated()), id: \.offset) { _, block in
-          blockView(block)
+        VStack(alignment: .leading, spacing: Spacing.small) {
+          ForEach(Array(ResearchAnswer.blocks(session.answer).enumerated()), id: \.offset) { _, block in
+            blockView(block)
+          }
         }
-        if session.phase == .done, let writer = session.writer {
-          writerNote(writer)
+        .textSelection(.enabled)
+        .environment(\.openURL, OpenURLAction { url in
+          guard url.scheme == "ardia-cite" else { return .systemAction }
+          guard let hostPart = url.host(), let number = Int(hostPart), let source = session.source(number) else {
+            return .discarded
+          }
+          host.openSource(source.url)
+          return .handled
+        })
+        if session.phase == .done, let note = provenanceNote {
+          HStack(alignment: .top, spacing: Spacing.tight) {
+            Image(systemName: "sparkles")
+              .font(.footnote)
+              .foregroundStyle(.secondary)
+              .accessibilityHidden(true)
+            Text(note)
+              .font(.footnote)
+              .foregroundStyle(.secondary)
+          }
+          .padding(.top, Spacing.small)
         }
       }
-      .textSelection(.enabled)
+    }
+  }
+
+  private var provenanceNote: String? {
+    let prefix = session.stoppedEarly ? String(localized: "Stopped early. ") : ""
+    switch session.writer {
+    case .onDevice:
+      if session.chatGPTFellBack {
+        return prefix + String(localized: "ChatGPT couldn’t answer, so Apple Intelligence wrote this on your iPhone.")
+      }
+      return prefix + String(localized: "Written on this iPhone by Apple Intelligence.")
+    case .chatGPT:
+      return prefix + String(localized: "Written by ChatGPT on your plan from these pages.")
+    case nil:
+      return session.stoppedEarly ? String(localized: "Stopped early.") : nil
     }
   }
 
@@ -305,44 +348,52 @@ struct ResearchView: View {
     var cursor = text.startIndex
     for run in ResearchAnswer.citationRuns(in: text) {
       result += AttributedString(String(text[cursor..<run.range.lowerBound]))
-      var numbers = AttributedString("\u{2009}" + run.numbers.map(String.init).joined(separator: ","))
-      numbers.font = .caption.weight(.semibold).monospacedDigit()
-      numbers.foregroundColor = .secondary
-      numbers.baselineOffset = 4
-      result += numbers
+      var lead = AttributedString("\u{2009}")
+      lead.font = .caption.weight(.semibold).monospacedDigit()
+      lead.baselineOffset = 4
+      result += lead
+      for (idx, number) in run.numbers.enumerated() {
+        if idx > 0 {
+          var sep = AttributedString(",")
+          sep.font = .caption.weight(.semibold).monospacedDigit()
+          sep.foregroundColor = .secondary
+          sep.baselineOffset = 4
+          result += sep
+        }
+        var token = AttributedString(String(number))
+        token.font = .caption.weight(.semibold).monospacedDigit()
+        token.baselineOffset = 4
+        if session.source(number) != nil, let link = URL(string: "ardia-cite://\(number)") {
+          token.foregroundColor = .accentColor
+          token.link = link
+        } else {
+          token.foregroundColor = .secondary
+        }
+        result += token
+      }
       cursor = run.range.upperBound
     }
     result += AttributedString(String(text[cursor...]))
     return result
   }
 
-  @ViewBuilder
-  private func writerNote(_ writer: ResearchSession.Writer) -> some View {
-    let note: String = switch writer {
-    case .chatGPT(let model): String(localized: "Written by ChatGPT (\(model)) on your plan from the pages above. Check them for anything important.")
-    case .onDevice(nil): String(localized: "Written on this iPhone by Apple Intelligence from the pages above. Check them for anything important.")
-    case .onDevice(let fallback?): String(localized: "\(fallback) Apple Intelligence wrote this on your iPhone instead.")
-    case .excerpts(let reason): reason
-    }
-    let symbol = switch writer {
-    case .chatGPT: "sparkles"
-    case .onDevice: "apple.intelligence"
-    case .excerpts: "text.quote"
-    }
-    VStack(alignment: .leading, spacing: Spacing.medium) {
-      Label(note, systemImage: symbol)
-        .font(.footnote)
-        .foregroundStyle(.secondary)
-      if !host.chatGPT.isConnected, !session.forcesExcerpts {
-        VStack(alignment: .leading, spacing: Spacing.tight) {
-          ContinueWithChatGPTButton { session.rewrite() }
-          Text(host.chatGPT.problem ?? String(localized: "Better answers from your ChatGPT Plus or Pro plan. Nothing goes through a server of ours."))
-            .font(.footnote)
-            .foregroundStyle(host.chatGPT.problem == nil ? Color.secondary : Color.red)
-        }
+  private func needsChatGPT(note: String?) -> some View {
+    let shownNote = host.chatGPT.problem.map { note?.replacingOccurrences(of: $0, with: "").trimmingCharacters(in: .whitespaces) } ?? note
+    return VStack(alignment: .leading, spacing: Spacing.medium) {
+      if let shownNote, !shownNote.isEmpty {
+        Text(shownNote)
+          .font(.body)
+          .foregroundStyle(.secondary)
+      }
+      Text("Continue with ChatGPT to use Browse for Me on this iPhone. It takes ChatGPT Plus or Pro.")
+        .font(.body)
+      VStack(alignment: .leading, spacing: Spacing.tight) {
+        ContinueWithChatGPTButton { session.rewrite() }
+        Text(host.chatGPT.problem ?? String(localized: "Your search and the text of the pages go straight from this iPhone to OpenAI, never through a server of ours."))
+          .font(.footnote)
+          .foregroundStyle(host.chatGPT.problem == nil ? Color.secondary : Color.red)
       }
     }
-    .padding(.top, Spacing.small)
   }
 
   @ViewBuilder

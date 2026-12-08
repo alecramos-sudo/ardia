@@ -42,7 +42,10 @@ enum DownloadedFiles {
 
   static func delete(_ uri: String) -> Bool {
     guard let url = file(uri) else { return false }
-    return (try? FileManager.default.removeItem(at: url)) != nil
+    let id = DownloadNotifications.idOfFile(url)
+    guard (try? FileManager.default.removeItem(at: url)) != nil else { return false }
+    if let id { DownloadNotifications.shared.dismiss([id]) }
+    return true
   }
 
   static func deleteAll() -> Int {
@@ -50,21 +53,67 @@ enum DownloadedFiles {
   }
 
   static func preview(_ uri: String) -> Bool {
-    guard let url = file(uri) else { return false }
+    guard let controller = previewController(uri) else { return false }
+    return PhonePages.present(controller)
+  }
+
+  static func previewShown(_ uri: String, within deadline: Duration) async -> Bool {
+    guard let controller = previewController(uri) else { return false }
+    let answer = PreviewAnswer()
+    return await withCheckedContinuation { continuation in
+      answer.continuation = continuation
+      let presenting = PhonePages.present(controller) {
+        if answer.isWaiting {
+          answer.give(true)
+        } else {
+          controller.dismiss(animated: true)
+        }
+      }
+      guard presenting else { return answer.give(false) }
+      Task { @MainActor in
+        try? await Task.sleep(for: deadline)
+        answer.give(false)
+      }
+    }
+  }
+
+  private static func previewController(_ uri: String) -> DownloadPreviewController? {
+    guard let url = file(uri) else { return nil }
     let urls = list().compactMap { ($0["uri"] as? String).flatMap(file) }
-    let source = DownloadPreviewSource(urls: urls.isEmpty ? [url] : urls)
-    let controller = QLPreviewController()
-    controller.dataSource = source
-    controller.delegate = source
-    controller.currentPreviewItemIndex = source.urls.firstIndex(of: url) ?? 0
-    DownloadPreviewSource.showing = source
-    PhonePages.present(controller)
-    return true
+    let controller = DownloadPreviewController(source: DownloadPreviewSource(urls: urls.isEmpty ? [url] : urls))
+    controller.currentPreviewItemIndex = controller.source.urls.firstIndex(of: url) ?? 0
+    return controller
   }
 }
 
-final class DownloadPreviewSource: NSObject, QLPreviewControllerDataSource, QLPreviewControllerDelegate {
-  @MainActor static var showing: DownloadPreviewSource?
+@MainActor
+private final class PreviewAnswer {
+  var continuation: CheckedContinuation<Bool, Never>?
+
+  var isWaiting: Bool { continuation != nil }
+
+  func give(_ shown: Bool) {
+    continuation?.resume(returning: shown)
+    continuation = nil
+  }
+}
+
+final class DownloadPreviewController: QLPreviewController {
+  let source: DownloadPreviewSource
+
+  init(source: DownloadPreviewSource) {
+    self.source = source
+    super.init(nibName: nil, bundle: nil)
+    dataSource = source
+  }
+
+  @available(*, unavailable)
+  required init?(coder: NSCoder) {
+    nil
+  }
+}
+
+final class DownloadPreviewSource: NSObject, QLPreviewControllerDataSource {
   let urls: [URL]
 
   init(urls: [URL]) {
@@ -74,10 +123,6 @@ final class DownloadPreviewSource: NSObject, QLPreviewControllerDataSource, QLPr
   func numberOfPreviewItems(in controller: QLPreviewController) -> Int { urls.count }
 
   func previewController(_ controller: QLPreviewController, previewItemAt index: Int) -> QLPreviewItem { urls[index] as NSURL }
-
-  func previewControllerDidDismiss(_ controller: QLPreviewController) {
-    MainActor.assumeIsolated { if Self.showing === self { Self.showing = nil } }
-  }
 }
 
 public final class DownloadsModule: Module {
@@ -103,9 +148,21 @@ public final class DownloadsModule: Module {
     AsyncFunction("cancel") { (id: String) in
       MainActor.assumeIsolated {
         guard let uuid = UUID(uuidString: id) else { return }
-        PhonePages.shared.engine.downloads.cancel(uuid)
+        DownloadNotifications.shared.cancel(uuid)
       }
     }.runOnQueue(.main)
+
+    AsyncFunction("openNotified") { (id: String) async -> Bool in
+      await DownloadNotifications.openNotified(id)
+    }
+
+    AsyncFunction("dismissNotices") { (ids: [String]) in
+      MainActor.assumeIsolated { DownloadNotifications.shared.dismiss(ids.compactMap(UUID.init(uuidString:))) }
+    }.runOnQueue(.main)
+
+    AsyncFunction("askForDownloadNotifications") { () async -> Bool in
+      await DownloadNotifications.askOnce()
+    }
 
     AsyncFunction("open") { (uri: String) -> Bool in
       MainActor.assumeIsolated {

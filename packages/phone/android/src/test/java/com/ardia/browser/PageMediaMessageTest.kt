@@ -4,6 +4,7 @@ import java.net.URI
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -86,5 +87,65 @@ class PageMediaMessageTest {
         assertNull(PageMediaMessage.artwork("http://img.example/a.jpg"))
         assertNull(PageMediaMessage.artwork("https://user:pw@img.example/a.jpg"))
         assertNull(PageMediaMessage.artwork("javascript:alert(1)"))
+    }
+
+    private fun assertSettledMessage(id: String, message: PageMediaMessage?) {
+        message ?: return
+        assertTrue(id, PageMediaMessage.token(message.token) == message.token)
+        when (message) {
+            is PageMediaMessage.Left -> assertTrue(id, message.outcome in PageMediaLeaveOutcome.entries && message.departure >= 0)
+            is PageMediaMessage.Report -> {
+                assertTrue(id, !message.report.ended || message.report.state == PageMediaState.Paused)
+                assertTrue("$id aspect", message.report.aspect == 0.0 || message.report.aspect in PageMediaMessage.NARROWEST_ASPECT..PageMediaMessage.WIDEST_ASPECT)
+                val (width, height) = PageMediaFloat.aspect(message.report.aspect)
+                assertTrue("$id window", width.toDouble() / height in (1 / 2.39)..2.39)
+            }
+            is PageMediaMessage.Undone -> {
+                assertTrue("$id generation", message.generation in 1..Int.MAX_VALUE)
+                assertTrue("$id counts", message.resumed in 0..PageMediaMessage.MOST_COUNTED && message.refused in 0..PageMediaMessage.MOST_COUNTED && message.resumed + message.refused > 0)
+            }
+            is PageMediaMessage.Answer -> {
+                assertTrue("$id asked", message.asked >= 1)
+                assertTrue("$id value", message.value in 0..PageMediaMessage.MOST_COUNTED)
+            }
+            is PageMediaMessage.Hello -> assertTrue(id, message.keepsPlaying == null || message.keepsPlaying is Boolean)
+            else -> Unit
+        }
+    }
+
+    @Test
+    fun everySharedHostileValueInTheLeaveAndDepartureMessagesSettlesCleanOrNotAtAll() {
+        val shapes = mapOf(
+            "left" to JSONObject().put("type", "left").put("token", "abcdef0123").put("outcome", "refused").put("departure", 2),
+            "media" to JSONObject().put("type", "media").put("token", "abcdef0123").put("state", "paused").put("plays", 1).put("ended", true).put("aspect", 1.5).put("isFullscreen", true),
+            "undone" to JSONObject().put("type", "undone").put("token", "abcdef0123").put("generation", 3).put("resumed", 1).put("refused", 0),
+            "answer" to JSONObject().put("type", "answer").put("token", "abcdef0123").put("answer", 4).put("value", 2),
+            "hello" to JSONObject().put("type", "hello").put("token", "abcdef0123").put("keepsPlaying", true),
+        )
+        for ((shape, good) in shapes) assertNotNull(shape, PageMediaMessage.parse(PageMediaScript.PREFIX + good))
+        val values = SharedHostileInputs.jsonValues() + SharedHostileInputs.strings().map { (id, text) -> id to JSONObject.quote(text) }
+        var checked = 0
+        for ((shape, good) in shapes) {
+            for (key in good.keys().asSequence().toList()) {
+                for ((id, value) in values) {
+                    val text = PageMediaScript.PREFIX + good.toString().replace(Regex("\"" + key + "\":(\"[^\"]*\"|[^,}]+)"), "\"" + key + "\":" + Regex.escapeReplacement(value))
+                    assertSettledMessage("$shape.$key $id", PageMediaMessage.parse(text))
+                    checked += 1
+                }
+            }
+        }
+        assertTrue(checked > 100)
+        assertEquals(PageMediaMessage.Undone("abcdef0123", 3, 1000, 0), PageMediaMessage.parse(PageMediaScript.PREFIX + """{"type":"undone","token":"abcdef0123","generation":3.9,"resumed":5000,"refused":-1}"""))
+        assertNull(PageMediaMessage.parse(PageMediaScript.PREFIX + """{"type":"undone","token":"abcdef0123","generation":0,"resumed":1,"refused":0}"""))
+        assertNull(PageMediaMessage.parse(PageMediaScript.PREFIX + """{"type":"undone","token":"abcdef0123","generation":1,"resumed":true,"refused":0}"""))
+        assertNull(PageMediaMessage.parse(PageMediaScript.PREFIX + """{"type":"left","token":"abcdef0123","outcome":"Refused"}"""))
+        assertEquals(PageMediaMessage.Left("abcdef0123", PageMediaLeaveOutcome.Refused, 0), PageMediaMessage.parse(PageMediaScript.PREFIX + """{"type":"left","token":"abcdef0123","outcome":"refused","departure":2.5}"""))
+        assertEquals(PageMediaMessage.Left("abcdef0123", PageMediaLeaveOutcome.Refused, 7), PageMediaMessage.parse(PageMediaScript.PREFIX + """{"type":"left","token":"abcdef0123","outcome":"refused","departure":7}"""))
+        for ((state, raw, expected) in listOf(Triple("paused", "\"true\"", false), Triple("paused", "1", false), Triple("playing", "true", false), Triple("paused", "true", true))) {
+            val parsed = PageMediaMessage.parse(PageMediaScript.PREFIX + """{"type":"media","token":"abcdef0123","state":"$state","plays":1,"ended":$raw}""") as PageMediaMessage.Report
+            assertEquals("$state $raw", expected, parsed.report.ended)
+        }
+        assertNull(PageMediaMessage.parse(PageMediaScript.PREFIX + """{"type":"answer","token":"abcdef0123","answer":0,"value":1}"""))
+        assertEquals(PageMediaMessage.Hello("abcdef0123", null), PageMediaMessage.parse(PageMediaScript.PREFIX + """{"type":"hello","token":"abcdef0123","keepsPlaying":"yes"}"""))
     }
 }

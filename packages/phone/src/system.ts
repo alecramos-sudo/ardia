@@ -1,7 +1,7 @@
 import { requireOptionalNativeModule } from "expo-modules-core";
 import type { Subscription } from "./pageTypes";
 
-export type SystemLinkSource = "web" | "system" | "shortcut" | "share" | "handoff" | "intent" | "held";
+export type SystemLinkSource = "web" | "system" | "shortcut" | "share" | "handoff" | "intent" | "held" | "notification";
 
 export type SystemLink = (
   | { kind: "open"; url: string }
@@ -11,6 +11,7 @@ export type SystemLink = (
   | { kind: "tab"; id: string }
   | { kind: "macTabs" }
   | { kind: "inbox" }
+  | { kind: "downloadFile"; id: string }
 ) & { source: SystemLinkSource };
 
 type NativeLink = Omit<SystemLink, "query"> & { query?: string };
@@ -23,6 +24,7 @@ type SystemNative = {
   labSlice?: (label: string) => void;
   hardwareKeyboardShown?: () => boolean;
   addListener(eventName: "onSystemLink", listener: (link: NativeLink) => void): Subscription;
+  addListener(eventName: "onHardwareKeyboardChange", listener: () => void): Subscription;
   initialLink(): Promise<NativeLink | null>;
   setHidesFromRecents?(hidden: boolean): Promise<boolean>;
   processStartedAt?(): number;
@@ -114,6 +116,12 @@ export function labSlice(label: string) {
 }
 
 export const hardwareKeyboardShown = () => native?.hardwareKeyboardShown?.() ?? false;
+
+export function subscribeHardwareKeyboard(onChange: () => void): () => void {
+  if (!native?.hardwareKeyboardShown) return () => undefined;
+  const subscription = native.addListener("onHardwareKeyboardChange", onChange);
+  return () => subscription.remove();
+}
 
 export function labFrameMark(label: string) {
   native?.labFrameMark?.(label);

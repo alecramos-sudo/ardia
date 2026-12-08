@@ -5,6 +5,7 @@ use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
+use super::os_fs::{EntryKind, EntryStamp};
 use crate::posix::clear_errno;
 
 pub struct Folder {
@@ -23,6 +24,45 @@ fn checked(fd: libc::c_int) -> Result<OwnedFd> {
         return Err(Error::last_os_error());
     }
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+#[cfg(target_os = "linux")]
+fn open_relative(
+    dir: &OwnedFd,
+    name: &std::ffi::CStr,
+    flags: libc::c_int,
+    mode: libc::mode_t,
+) -> Result<OwnedFd> {
+    let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+    how.flags = flags as u64;
+    how.mode = u64::from(mode);
+    how.resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_SYMLINKS | libc::RESOLVE_NO_XDEV;
+    checked(unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            &how,
+            std::mem::size_of_val(&how),
+        ) as libc::c_int
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn open_relative(
+    dir: &OwnedFd,
+    name: &std::ffi::CStr,
+    flags: libc::c_int,
+    mode: libc::mode_t,
+) -> Result<OwnedFd> {
+    checked(unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            flags,
+            libc::c_uint::from(mode),
+        )
+    })
 }
 
 fn kind_of(fd: &OwnedFd) -> Result<libc::stat> {
@@ -119,6 +159,10 @@ impl Folder {
         Ok(Folder { fd })
     }
 
+    pub fn pinned(&self) -> Result<File> {
+        Ok(File::from(self.fd.try_clone()?))
+    }
+
     pub fn info(&self) -> Result<libc::stat> {
         kind_of(&self.fd)
     }
@@ -187,13 +231,12 @@ impl Folder {
 
     pub fn folder_at(&self, name: &str) -> Result<Folder> {
         let name = c_name(name)?;
-        let fd = checked(unsafe {
-            libc::openat(
-                self.fd.as_raw_fd(),
-                name.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        })?;
+        let fd = open_relative(
+            &self.fd,
+            &name,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0,
+        )?;
         if kind_of(&fd)?.st_mode & libc::S_IFMT != libc::S_IFDIR {
             return Err(Error::new(ErrorKind::InvalidData, "not a folder"));
         }
@@ -253,6 +296,15 @@ impl Folder {
         Ok(())
     }
 
+    pub fn move_into(&self, name: &str, into: &Folder) -> Result<()> {
+        let name = c_name(name)?;
+        let (from, to) = (self.fd.as_raw_fd(), into.fd.as_raw_fd());
+        if unsafe { libc::renameat(from, name.as_ptr(), to, name.as_ptr()) } != 0 {
+            return Err(Error::last_os_error());
+        }
+        Ok(())
+    }
+
     pub fn create_folder(&self, name: &str) -> Result<()> {
         let name = c_name(name)?;
         if unsafe { libc::mkdirat(self.fd.as_raw_fd(), name.as_ptr(), 0o700) } != 0 {
@@ -283,14 +335,12 @@ impl Folder {
 
     fn open_at(&self, name: &str, flags: libc::c_int) -> Result<File> {
         let name = c_name(name)?;
-        let fd = checked(unsafe {
-            libc::openat(
-                self.fd.as_raw_fd(),
-                name.as_ptr(),
-                flags | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
-                0o600 as libc::c_uint,
-            )
-        })?;
+        let fd = open_relative(
+            &self.fd,
+            &name,
+            flags | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+            if flags & libc::O_CREAT != 0 { 0o600 } else { 0 },
+        )?;
         if !is_regular(&kind_of(&fd)?) {
             return Err(not_a_file());
         }
@@ -340,6 +390,56 @@ impl Folder {
             self.remove(&staged);
         }
         written
+    }
+
+    pub fn path(&self) -> Result<std::path::PathBuf> {
+        file_path(&self.pinned()?)
+    }
+
+    pub fn stamp(&self) -> Result<EntryStamp> {
+        Ok(stamp_of(&kind_of(&self.fd)?))
+    }
+
+    pub fn entry_stamp(&self, name: &str) -> Result<Option<EntryStamp>> {
+        Ok(self.entry(name)?.as_ref().map(stamp_of))
+    }
+}
+
+pub fn file_path(file: &File) -> Result<std::path::PathBuf> {
+    crate::opened_file::opened_path(file)
+        .ok_or_else(|| Error::new(ErrorKind::NotFound, "no path for this handle"))
+}
+
+pub fn file_stamp(file: &File) -> Result<EntryStamp> {
+    let mut info: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(file.as_raw_fd(), &mut info) } != 0 {
+        return Err(Error::last_os_error());
+    }
+    Ok(stamp_of(&info))
+}
+
+#[allow(clippy::unnecessary_cast)]
+fn stamp_of(info: &libc::stat) -> EntryStamp {
+    let kind = match info.st_mode & libc::S_IFMT {
+        libc::S_IFDIR => EntryKind::Folder,
+        libc::S_IFREG => EntryKind::File,
+        _ => EntryKind::Other,
+    };
+    EntryStamp {
+        kind,
+        writable: info.st_mode & 0o222 != 0,
+        executable: Some(info.st_mode & 0o111 != 0),
+        stamp: [
+            info.st_dev as u64,
+            info.st_ino as u64,
+            0,
+            info.st_size as u64,
+            info.st_mtime as u64,
+            info.st_mtime_nsec as u64,
+            info.st_ctime as u64,
+            info.st_ctime_nsec as u64,
+            u64::from(info.st_mode),
+        ],
     }
 }
 
@@ -404,4 +504,39 @@ mod tests {
             "readdir failing part way through surfaces its error, not a listing {read} names short"
         );
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn desktop_folder_handles_refuse_linked_and_malformed_entries() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("parent");
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(outside.join("data"), b"private").unwrap();
+    std::os::unix::fs::symlink(&outside, root.join("linked")).unwrap();
+    std::os::unix::fs::symlink(outside.join("data"), root.join("file")).unwrap();
+    let folder = Folder::open(&root).unwrap();
+    for path in [
+        "linked/data",
+        "../outside/data",
+        "file",
+        "/file",
+        "a\0/file",
+    ] {
+        assert!(folder.read_path_bounded(path, 20).is_err(), "{path:?}");
+    }
+    assert!(folder.append("file").is_err());
+    assert_eq!(std::fs::read(outside.join("data")).unwrap(), b"private");
+    folder.create_folder("kept").unwrap();
+    folder
+        .folder_at("kept")
+        .unwrap()
+        .replace("data", b"public")
+        .unwrap();
+    assert_eq!(
+        folder.read_path_bounded("kept/data", 6).unwrap().as_deref(),
+        Some(b"public".as_slice())
+    );
 }
