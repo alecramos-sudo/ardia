@@ -437,6 +437,10 @@ fn a_retired_copy_whose_plugin_json_cant_be_read_stops_running_but_keeps_user_al
         "not json".to_owned(),
         r#"{"manifest":2,"name":"old","contributes":{"programs":[{"name":"old"}]}}"#.to_owned(),
         r#"{"manifest":2,"name":"old","contributes":{"programs":{"name":"old"}}}"#.to_owned(),
+        r#"{"manifest":2,"name":"old","contributes":{"programs":[{"name":"old","path":""}]}}"#
+            .to_owned(),
+        r#"{"manifest":2,"name":"old","contributes":{"programs":[{"name":"old","path":"/bin/old"}]}}"#
+            .to_owned(),
     ];
     for text in broken {
         let bench = bench();
@@ -539,4 +543,38 @@ fn a_folder_signature_follows_every_change_a_digest_would_see() {
     assert_ne!(chmodded, first, "a permission change shows");
     std::fs::write(dir.join("notes.txt"), "NOTES").unwrap();
     assert_ne!(sign(), chmodded, "a same-size rewrite shows");
+}
+
+#[test]
+fn a_malformed_declaration_beside_a_handoff_still_sweeps_the_valid_dropped_one() {
+    let bench = bench();
+    let cli = legacy_v2(&bench, "cli", &["ardia", "gone"]);
+    let copy = bench.scratch.places.store.join("cli").join("1.0.0-legacy");
+    std::fs::write(
+        copy.join("plugin.json"),
+        format!(
+            r#"{{"manifest":2,"name":"cli","contributes":{{"programs":[{{"name":"ardia"}},{}]}}}}"#,
+            tool("gone")
+        ),
+    )
+    .unwrap();
+    let dir = bench.config.join("plugins").join("cli");
+    let text = programs_manifest("cli", "1.0.0", &tool("ardia"), r#","official":true"#);
+    write_plugin(&dir, &text, &["ardia"]);
+    trust(&bench, "cli", &dir);
+    let eligible: BTreeSet<String> = ["cli".to_owned()].into();
+    let handoffs: BTreeMap<String, BTreeSet<String>> =
+        [("cli".to_owned(), ["ardia".to_owned()].into())].into();
+    bench
+        .manager
+        .programs()
+        .reconcile(&eligible, &eligible, &handoffs);
+    assert!(
+        std::fs::metadata(&cli[0]).is_ok(),
+        "the command the official takes over keeps running until its handoff"
+    );
+    assert!(
+        !linked(&cli[1]),
+        "a dropped command with a valid declaration is swept"
+    );
 }

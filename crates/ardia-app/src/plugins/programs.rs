@@ -1610,32 +1610,57 @@ pub fn current_holds(plugin: &str, places: &Places, files: Option<&str>) -> bool
             .is_some_and(|copy| check_tree(&copy, true) && approved_files::held(&copy, files))
 }
 
-type Launchers = BTreeSet<(String, Vec<u8>)>;
+#[derive(Default)]
+struct Declared {
+    proven: BTreeSet<(String, Vec<u8>)>,
+    complete: bool,
+}
 
-fn declared_launchers(store: &Path, owner: &str) -> Option<Launchers> {
+fn relative_program(path: &str) -> bool {
+    !path.is_empty()
+        && Path::new(path)
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)))
+}
+
+fn declared_launchers(store: &Path, owner: &str) -> Declared {
     let plugin_store = store.join(owner);
-    let text = linked_version(&plugin_store).and_then(|copy| read_manifest(&copy))?;
-    let doc = serde_json::from_str::<serde_json::Value>(&text).ok()?;
-    if !doc.is_object() {
-        return None;
-    }
-    let declared = match doc
+    let Some(doc) = linked_version(&plugin_store)
+        .and_then(|copy| read_manifest(&copy))
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .filter(serde_json::Value::is_object)
+    else {
+        return Declared::default();
+    };
+    let Some(declared) = doc
         .get("contributes")
         .and_then(|contributes| contributes.get("programs"))
         .or_else(|| doc.get("programs"))
-    {
-        None => return Some(BTreeSet::new()),
-        Some(declared) => declared.as_array()?,
+    else {
+        return Declared {
+            proven: BTreeSet::new(),
+            complete: true,
+        };
+    };
+    let Some(declared) = declared.as_array() else {
+        return Declared::default();
     };
     let current = plugin_store.join(CURRENT);
-    declared
+    let proven: BTreeSet<(String, Vec<u8>)> = declared
         .iter()
-        .map(|program| {
+        .filter_map(|program| {
             let name = program.get("name")?.as_str().filter(|name| is_name(name))?;
-            let path = program.get("path")?.as_str()?;
+            let path = program
+                .get("path")?
+                .as_str()
+                .filter(|path| relative_program(path))?;
             Some((name.to_owned(), os::path_bytes(&current.join(path))))
         })
-        .collect()
+        .collect();
+    Declared {
+        complete: proven.len() == declared.len(),
+        proven,
+    }
 }
 
 pub fn withdraw_retired(places: &Places, sweep: impl Fn(&str, &str) -> bool) {
@@ -1651,7 +1676,7 @@ pub fn withdraw_retired(places: &Places, sweep: impl Fn(&str, &str) -> bool) {
     let Ok(bin) = Bin::open(&old, false) else {
         return;
     };
-    let mut evidence: BTreeMap<String, Option<Launchers>> = BTreeMap::new();
+    let mut evidence: BTreeMap<String, Declared> = BTreeMap::new();
     let mut unproven: BTreeMap<String, bool> = BTreeMap::new();
     let mut stale: Vec<(String, Vec<u8>)> = Vec::new();
     for (name, target) in bin.links_into_store(&old) {
@@ -1662,13 +1687,12 @@ pub fn withdraw_retired(places: &Places, sweep: impl Fn(&str, &str) -> bool) {
         let known = evidence
             .entry(owner.clone())
             .or_insert_with(|| declared_launchers(retired, &owner));
-        match known {
-            Some(declared) => {
-                if swept && declared.contains(&(name.clone(), target.clone())) {
-                    stale.push((name, target));
-                }
+        if known.proven.contains(&(name.clone(), target.clone())) {
+            if swept {
+                stale.push((name, target));
             }
-            None => *unproven.entry(owner).or_insert(true) &= swept,
+        } else if !known.complete {
+            *unproven.entry(owner).or_insert(true) &= swept;
         }
     }
     remove_still_held(&bin, &stale);
