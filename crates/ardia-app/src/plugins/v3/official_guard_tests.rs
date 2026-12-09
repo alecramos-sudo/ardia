@@ -587,3 +587,32 @@ fn extension_permissions_come_only_from_bytes_that_match_the_verified_copy() {
         "permissions read after the copy was verified never stand in for the verified ones"
     );
 }
+
+#[test]
+fn an_official_extension_folder_spelled_with_other_case_still_verifies() {
+    let bench = bench();
+    let dir = bench.config.join("plugins").join("kit");
+    std::fs::create_dir_all(dir.join("Ext")).unwrap();
+    if !dir.join("ext").exists() {
+        return;
+    }
+    let text = r#"{"manifest":3,"id":"kit","name":"kit","version":"1.0.0","capabilities":{"extensions":true},"contributes":{"extensions":[{"name":"companion","path":"ext"}]}}"#;
+    std::fs::write(dir.join("plugin.json"), text).unwrap();
+    std::fs::write(
+        dir.join("Ext").join("manifest.json"),
+        r#"{"manifest_version":3,"name":"companion","version":"1.0","permissions":["storage"]}"#,
+    )
+    .unwrap();
+    super::programs_tests::trust(&bench, "kit", &dir);
+    let verified = super::official::verified_manifest(
+        &bench.manager.official_catalog(),
+        &read_receipts(&bench.data),
+        "kit",
+        &dir,
+    )
+    .expect("an intact copy verifies whatever case its folder was saved in");
+    assert_eq!(
+        verified.contributions.extensions[0].permissions,
+        vec!["permissions: storage".to_owned()]
+    );
+}

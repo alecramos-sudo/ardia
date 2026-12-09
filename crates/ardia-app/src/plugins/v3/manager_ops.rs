@@ -102,12 +102,12 @@ impl Manager {
         let weak = Arc::downgrade(self);
         let telemetry = ardia_telemetry::scope::Carried::here();
         let watcher = Arc::new(crate::folder_watch::FolderWatcher::new(Box::new(
-            move |changed| {
+            move |_changed| {
                 if let Some(manager) = weak.upgrade()
                     && !manager.closing()
                 {
                     telemetry.run(|| {
-                        manager.rediscover(&changed);
+                        manager.rediscover();
                         manager.env.changed();
                         let current = manager.folder_watch.lock().clone();
                         if let Some(watcher) = current {
@@ -132,7 +132,7 @@ impl Manager {
         }
     }
 
-    pub fn rediscover(self: &Arc<Self>, changed: &[String]) {
+    pub fn rediscover(self: &Arc<Self>) {
         let _serial = self.lifecycle.lock();
         let broken: Vec<String> = self
             .plugins
@@ -141,7 +141,7 @@ impl Manager {
             .filter(|(_, entry)| entry.found.manifest.is_err() && entry.running.is_none())
             .map(|(id, _)| id.clone())
             .collect();
-        self.discover_locked(Some(changed));
+        self.discover_locked();
         for id in broken {
             let fixed = self
                 .effective(&id)
@@ -174,7 +174,7 @@ impl Manager {
         })?;
         let _ = std::fs::remove_dir_all(&target);
         std::fs::rename(&staged, &target).map_err(|error| error.to_string())?;
-        self.discover_locked(None);
+        self.discover_locked();
         self.retire_leftovers(&manifest.id);
         self.env.changed();
         Ok(manifest.id)
@@ -193,7 +193,7 @@ impl Manager {
         }
         let forgotten = self.book.lock().forget(id);
         self.plugins.lock().remove(id);
-        self.discover_locked(None);
+        self.discover_locked();
         self.env.changed();
         forgotten
     }
@@ -345,7 +345,7 @@ impl Manager {
                                 manifest,
                                 manifest.official || receipts.contains_key(&manifest.id),
                             ))
-                        .then(|| entry.review_files.clone())
+                        .then(|| entry.review.as_ref().map(|review| review.files.clone()))
                         .flatten(),
                         toggles: grants::toggles(manifest, book.get(&manifest.id)),
                         running: entry.running.is_some(),
@@ -497,32 +497,19 @@ impl Manager {
     pub(super) fn review_snapshots(
         &self,
         found: &[super::super::discovery::Found],
-        touched: Option<&[String]>,
-    ) -> BTreeMap<String, String> {
+    ) -> BTreeMap<String, super::Review> {
         if !self.programs.pins_here() {
             return BTreeMap::new();
         }
         let receipts = super::super::official::read_receipts(&self.config.data_dir);
-        let kept: BTreeMap<String, (PathBuf, String)> = match touched {
-            Some(_) => self
-                .plugins
-                .lock()
-                .iter()
-                .filter_map(|(id, entry)| {
-                    let files = entry.review_files.clone()?;
-                    Some((id.clone(), (entry.found.dir.clone(), files)))
-                })
-                .collect(),
-            None => BTreeMap::new(),
-        };
-        let untouched = |dir: &Path| {
-            let shown = crate::folder_watch::resolved(&dir.to_string_lossy());
-            touched.is_some_and(|roots| {
-                !roots
-                    .iter()
-                    .any(|root| crate::folder_watch::touches(root, &shown))
+        let kept: BTreeMap<String, (PathBuf, super::Review)> = self
+            .plugins
+            .lock()
+            .iter()
+            .filter_map(|(id, entry)| {
+                Some((id.clone(), (entry.found.dir.clone(), entry.review.clone()?)))
             })
-        };
+            .collect();
         found
             .iter()
             .filter_map(|found| {
@@ -531,11 +518,15 @@ impl Manager {
                 if !programs::pins_files(manifest, official) {
                     return None;
                 }
-                let files = match kept.get(&found.id) {
-                    Some((dir, files)) if *dir == found.dir && untouched(dir) => files.clone(),
-                    _ => programs::files_now(&found.dir).ok()?,
+                let signature = programs::files_signature(&found.dir);
+                let unchanged = kept.get(&found.id).filter(|(dir, review)| {
+                    *dir == found.dir && signature.is_some() && review.signature == signature
+                });
+                let files = match unchanged {
+                    Some((_, review)) => review.files.clone(),
+                    None => programs::files_now(&found.dir).ok()?,
                 };
-                Some((found.id.clone(), files))
+                Some((found.id.clone(), super::Review { signature, files }))
             })
             .collect()
     }

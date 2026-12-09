@@ -115,6 +115,16 @@ pub fn files_now(dir: &Path) -> Result<String, String> {
     crate::plugins::payload::path_digest(dir)
 }
 
+#[cfg(unix)]
+pub fn files_signature(dir: &Path) -> Option<String> {
+    crate::plugins::payload::path_signature(dir)
+}
+
+#[cfg(not(unix))]
+pub fn files_signature(_: &Path) -> Option<String> {
+    None
+}
+
 #[cfg(not(unix))]
 pub fn files_now(_: &Path) -> Result<String, String> {
     Err("its files can't be checked against your approval here".to_owned())

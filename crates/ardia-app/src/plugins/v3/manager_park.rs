@@ -54,7 +54,7 @@ impl Manager {
                         running: None,
                         problems,
                         announced: false,
-                        review_files: None,
+                        review: None,
                     },
                 );
                 recovered.push(id);
@@ -145,7 +145,7 @@ impl Manager {
             return Err(super::super::safe_mode::SAFE_MODE_ON.into());
         }
         self.stop_locked(id, false);
-        self.discover_locked(None);
+        self.discover_locked();
         telemetry::note(Event::Reloaded);
         self.start_or_retire(id)
     }

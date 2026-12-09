@@ -141,6 +141,9 @@ pub fn verified_manifest(
     let mut parsed = manifest::parse(&text).ok()?;
     super::extension_access::load_matching(dir, &mut parsed, |relative, bytes| {
         pinned.matches(relative, bytes)
+            || pinned
+                .files()
+                .any(|(key, _)| key.eq_ignore_ascii_case(relative) && pinned.matches(key, bytes))
     })
     .ok()?;
     (parsed.id == id).then_some(parsed)

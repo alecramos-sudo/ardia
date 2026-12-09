@@ -28,6 +28,63 @@ pub fn folder_digest(folder: &Folder) -> Result<String, String> {
     Ok(super::official::digest_lines(lines))
 }
 
+pub fn path_signature(path: &std::path::Path) -> Option<String> {
+    let mut hasher = Sha256::new();
+    let mut seen = 0;
+    sign(path, "", &mut hasher, &mut seen)?;
+    Some(
+        hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect(),
+    )
+}
+
+fn sign(
+    path: &std::path::Path,
+    relative: &str,
+    hasher: &mut Sha256,
+    seen: &mut usize,
+) -> Option<()> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    *seen += 1;
+    if *seen > MAX_ENTRIES {
+        return None;
+    }
+    hasher.update(
+        format!(
+            "{relative}\0{} {} {} {} {}.{} {}.{}\n",
+            meta.mode(),
+            meta.dev(),
+            meta.ino(),
+            meta.len(),
+            meta.mtime(),
+            meta.mtime_nsec(),
+            meta.ctime(),
+            meta.ctime_nsec()
+        )
+        .as_bytes(),
+    );
+    if !meta.is_dir() {
+        return Some(());
+    }
+    let mut names = std::fs::read_dir(path)
+        .ok()?
+        .map(|entry| entry.ok()?.file_name().into_string().ok())
+        .collect::<Option<Vec<String>>>()?;
+    names.sort();
+    for name in names {
+        let child = if relative.is_empty() {
+            name.clone()
+        } else {
+            format!("{relative}/{name}")
+        };
+        sign(&path.join(&name), &child, hasher, seen)?;
+    }
+    Some(())
+}
+
 pub fn path_digest(path: &std::path::Path) -> Result<String, String> {
     let folder =
         Folder::open_read_only(path).map_err(|_| "its folder couldn't be read".to_owned())?;

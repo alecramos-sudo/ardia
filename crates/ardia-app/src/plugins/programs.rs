@@ -1589,7 +1589,7 @@ pub fn remove(plugin: &str, places: &Places) -> bool {
     true
 }
 
-fn version_folder(store: &Path, plugin_store: &Path, name: &str) -> Option<PathBuf> {
+fn version_folder(plugin_store: &Path, name: &str) -> Option<PathBuf> {
     let mut parts = Path::new(name).components();
     let single = match (parts.next(), parts.next()) {
         (Some(std::path::Component::Normal(part)), None) => part == std::ffi::OsStr::new(name),
@@ -1597,48 +1597,45 @@ fn version_folder(store: &Path, plugin_store: &Path, name: &str) -> Option<PathB
     };
     let named = single && !name.starts_with('.') && name != CURRENT && name != PREVIOUS;
     let copy = plugin_store.join(name);
-    (named
-        && [store, plugin_store, copy.as_path()]
-            .into_iter()
-            .all(is_real_folder))
-    .then_some(copy)
+    (named && is_real_folder(plugin_store) && is_real_folder(&copy)).then_some(copy)
 }
 
-fn current_copy(store: &Path, plugin: &str) -> Option<PathBuf> {
-    let plugin_store = store.join(plugin);
-    link_target(&plugin_store.join(CURRENT))
-        .and_then(|name| version_folder(store, &plugin_store, &name))
+fn linked_version(plugin_store: &Path) -> Option<PathBuf> {
+    link_target(&plugin_store.join(CURRENT)).and_then(|name| version_folder(plugin_store, &name))
 }
 
 pub fn current_holds(plugin: &str, places: &Places, files: Option<&str>) -> bool {
-    current_copy(&places.store, plugin)
-        .is_some_and(|copy| check_tree(&copy, true) && approved_files::held(&copy, files))
+    is_real_folder(&places.store)
+        && linked_version(&places.plugin_store(plugin))
+            .is_some_and(|copy| check_tree(&copy, true) && approved_files::held(&copy, files))
 }
 
 type Launchers = BTreeSet<(String, Vec<u8>)>;
 
 fn declared_launchers(store: &Path, owner: &str) -> Option<Launchers> {
-    let text = current_copy(store, owner).and_then(|copy| read_manifest(&copy))?;
+    let plugin_store = store.join(owner);
+    let text = linked_version(&plugin_store).and_then(|copy| read_manifest(&copy))?;
     let doc = serde_json::from_str::<serde_json::Value>(&text).ok()?;
-    let contributes = doc.get("contributes");
-    let declared = match contributes
+    if !doc.is_object() {
+        return None;
+    }
+    let declared = match doc
+        .get("contributes")
         .and_then(|contributes| contributes.get("programs"))
         .or_else(|| doc.get("programs"))
     {
         None => return Some(BTreeSet::new()),
         Some(declared) => declared.as_array()?,
     };
-    let current = store.join(owner).join(CURRENT);
-    Some(
-        declared
-            .iter()
-            .filter_map(|program| {
-                let name = program.get("name")?.as_str()?;
-                let path = program.get("path")?.as_str()?;
-                is_name(name).then(|| (name.to_owned(), os::path_bytes(&current.join(path))))
-            })
-            .collect(),
-    )
+    let current = plugin_store.join(CURRENT);
+    declared
+        .iter()
+        .map(|program| {
+            let name = program.get("name")?.as_str().filter(|name| is_name(name))?;
+            let path = program.get("path")?.as_str()?;
+            Some((name.to_owned(), os::path_bytes(&current.join(path))))
+        })
+        .collect()
 }
 
 pub fn withdraw_retired(places: &Places, sweep: impl Fn(&str, &str) -> bool) {

@@ -433,53 +433,110 @@ fn the_access_card_shows_the_files_discovery_saw_until_the_next_discovery() {
 
 #[test]
 fn a_retired_copy_whose_plugin_json_cant_be_read_stops_running_but_keeps_user_aliases() {
+    let broken = [
+        "not json".to_owned(),
+        r#"{"manifest":2,"name":"old","contributes":{"programs":[{"name":"old"}]}}"#.to_owned(),
+        r#"{"manifest":2,"name":"old","contributes":{"programs":{"name":"old"}}}"#.to_owned(),
+    ];
+    for text in broken {
+        let bench = bench();
+        let installed = legacy_v2(&bench, "old", &["old"]);
+        let target = std::fs::read_link(&installed[0]).unwrap();
+        let alias = launcher(&bench.scratch, "mine");
+        std::os::unix::fs::symlink(&target, &alias).unwrap();
+        let copy = bench.scratch.places.store.join("old").join("1.0.0-legacy");
+        std::fs::write(copy.join("plugin.json"), &text).unwrap();
+        assert!(
+            std::fs::metadata(&installed[0]).is_ok(),
+            "{text}: it still runs"
+        );
+        bench
+            .manager
+            .programs()
+            .reconcile(&BTreeSet::new(), &BTreeSet::new(), &BTreeMap::new());
+        assert!(
+            std::fs::metadata(&installed[0]).is_err(),
+            "{text}: a launcher whose owner can't be proven no longer reaches the retired copy"
+        );
+        assert!(
+            linked(&alias),
+            "{text}: the user's own entry stays where they put it"
+        );
+    }
+}
+
+#[test]
+fn a_retired_store_reached_through_a_link_still_sweeps_its_declared_launchers() {
     let bench = bench();
+    let real = bench.scratch.root.join("moved-programs");
+    std::fs::create_dir_all(&real).unwrap();
+    std::os::unix::fs::symlink(&real, &bench.scratch.places.store).unwrap();
     let installed = legacy_v2(&bench, "old", &["old"]);
-    let target = std::fs::read_link(&installed[0]).unwrap();
-    let alias = launcher(&bench.scratch, "mine");
-    std::os::unix::fs::symlink(&target, &alias).unwrap();
-    let copy = bench.scratch.places.store.join("old").join("1.0.0-legacy");
-    std::fs::write(copy.join("plugin.json"), "not json").unwrap();
-    assert!(std::fs::metadata(&installed[0]).is_ok(), "it still runs");
     bench
         .manager
         .programs()
         .reconcile(&BTreeSet::new(), &BTreeSet::new(), &BTreeMap::new());
-    assert!(
-        std::fs::metadata(&installed[0]).is_err(),
-        "a launcher whose owner can't be proven no longer reaches the retired copy"
-    );
-    assert!(
-        linked(&alias),
-        "the user's own entry stays where they put it"
-    );
+    assert!(!linked(&installed[0]), "the declared launcher is swept");
 }
 
 #[test]
-fn a_folder_notice_rehashes_only_the_plugins_it_touched() {
+fn a_plugin_folder_swapped_for_a_link_or_a_permission_change_refreshes_the_card() {
+    use std::os::unix::fs::PermissionsExt;
+    type Change = fn(&Bench, &Path);
+    let cases: [(&str, Change); 2] = [
+        ("a folder swapped for a link", |bench, dir| {
+            let moved = bench.scratch.root.join("moved-tool");
+            std::fs::rename(dir, &moved).unwrap();
+            std::os::unix::fs::symlink(&moved, dir).unwrap();
+        }),
+        ("a permission-only change", |_, dir| {
+            std::fs::set_permissions(
+                dir.join("notes.txt"),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .unwrap()
+        }),
+    ];
+    for (case, change) in cases {
+        let bench = bench();
+        let dir = tool_plugin(&bench);
+        std::fs::write(dir.join("notes.txt"), "notes").unwrap();
+        bench.manager.discover();
+        let seen = card(&bench, "tool")
+            .files
+            .expect("discovery took the digest");
+        bench.manager.rediscover();
+        assert_eq!(
+            card(&bench, "tool").files.as_deref(),
+            Some(seen.as_str()),
+            "{case}: an unchanged folder keeps its digest"
+        );
+        change(&bench, &dir);
+        bench.manager.rediscover();
+        assert_ne!(
+            card(&bench, "tool").files.as_deref(),
+            Some(seen.as_str()),
+            "{case}: the card no longer shows the digest of files that changed"
+        );
+    }
+}
+
+#[test]
+fn a_folder_signature_follows_every_change_a_digest_would_see() {
+    use std::os::unix::fs::PermissionsExt;
     let bench = bench();
     let dir = tool_plugin(&bench);
-    bench.manager.discover();
-    let seen = card(&bench, "tool")
-        .files
-        .expect("discovery took the digest");
-    write_script(&dir.join("bin").join(program_file("tool")), "edited");
-    let elsewhere = bench.data.join("Plugins").join("other");
-    std::fs::create_dir_all(&elsewhere).unwrap();
-    bench
-        .manager
-        .rediscover(&[crate::folder_watch::resolved(&elsewhere.to_string_lossy())]);
-    assert_eq!(
-        card(&bench, "tool").files.as_deref(),
-        Some(seen.as_str()),
-        "a change elsewhere keeps the snapshot it had"
-    );
-    bench
-        .manager
-        .rediscover(&[crate::folder_watch::resolved(&dir.to_string_lossy())]);
-    assert_ne!(
-        card(&bench, "tool").files.as_deref(),
-        Some(seen.as_str()),
-        "a change in its own folder takes a fresh one"
-    );
+    std::fs::write(dir.join("notes.txt"), "notes").unwrap();
+    let sign = || crate::plugins::payload::path_signature(&dir).expect("it signs");
+    let first = sign();
+    assert_eq!(sign(), first, "an untouched folder signs the same");
+    std::fs::set_permissions(
+        dir.join("notes.txt"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let chmodded = sign();
+    assert_ne!(chmodded, first, "a permission change shows");
+    std::fs::write(dir.join("notes.txt"), "NOTES").unwrap();
+    assert_ne!(sign(), chmodded, "a same-size rewrite shows");
 }
