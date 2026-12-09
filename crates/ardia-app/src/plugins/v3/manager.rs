@@ -214,12 +214,12 @@ impl Manager {
 
     pub fn discover(&self) {
         let _serial = self.lifecycle.lock();
-        self.discover_locked();
+        self.discover_locked(None);
     }
 
-    fn discover_locked(&self) {
+    fn discover_locked(&self, touched: Option<&[String]>) {
         let found = self.discovered();
-        let mut review_files = self.review_snapshots(&found);
+        let mut review_files = self.review_snapshots(&found, touched);
         let listed: BTreeSet<String> = found.iter().map(|found| found.id.clone()).collect();
         let mut fresh = Vec::new();
         let mut stale = Vec::new();

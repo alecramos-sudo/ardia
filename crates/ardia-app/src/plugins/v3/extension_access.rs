@@ -7,39 +7,54 @@ use serde_json::Value;
 
 use super::manifest::{MAX_MANIFEST_BYTES, ManifestV3};
 
+fn source(path: &Path, crx: bool) -> Result<Vec<u8>, String> {
+    if !crx {
+        return super::staging::read_plugin_file(path, "manifest.json", MAX_MANIFEST_BYTES)
+            .map(String::into_bytes);
+    }
+    let mut bytes = Vec::new();
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .open_flags(crate::fs_modes::NO_WAIT | crate::fs_modes::NO_FOLLOW)
+        .open(path)
+        .map_err(|error| error.to_string())?;
+    let metadata = file.metadata().map_err(|error| error.to_string())?;
+    if !metadata.is_file() || metadata.len() > super::staging::MAX_STAGE_BYTES {
+        return Err("the extension package must be a bounded regular file".into());
+    }
+    file.take(super::staging::MAX_STAGE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    if bytes.len() as u64 > super::staging::MAX_STAGE_BYTES {
+        return Err("the extension package is too large".into());
+    }
+    Ok(bytes)
+}
+
+fn manifest_text(bytes: &[u8], crx: bool) -> Result<String, String> {
+    if !crx {
+        return String::from_utf8(bytes.to_vec()).map_err(|error| error.to_string());
+    }
+    super::crx::id_from_bytes(bytes)?;
+    let length = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+    let archive = crate::import_readers::zip::Archive::open(&bytes[12 + length..])?;
+    let entries: Vec<_> = archive
+        .entries
+        .iter()
+        .filter(|entry| entry.name == "manifest.json")
+        .collect();
+    if entries.len() != 1 || entries[0].size as u64 > MAX_MANIFEST_BYTES {
+        return Err("the package needs one bounded manifest.json".into());
+    }
+    String::from_utf8(archive.extract(entries[0])?).map_err(|error| error.to_string())
+}
+
 pub fn permissions(path: &Path, crx: bool) -> Result<Vec<String>, String> {
-    let text = if crx {
-        let mut bytes = Vec::new();
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .open_flags(crate::fs_modes::NO_WAIT | crate::fs_modes::NO_FOLLOW)
-            .open(path)
-            .map_err(|error| error.to_string())?;
-        let metadata = file.metadata().map_err(|error| error.to_string())?;
-        if !metadata.is_file() || metadata.len() > super::staging::MAX_STAGE_BYTES {
-            return Err("the extension package must be a bounded regular file".into());
-        }
-        file.take(super::staging::MAX_STAGE_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|error| error.to_string())?;
-        if bytes.len() as u64 > super::staging::MAX_STAGE_BYTES {
-            return Err("the extension package is too large".into());
-        }
-        super::crx::id_from_bytes(&bytes)?;
-        let length = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
-        let archive = crate::import_readers::zip::Archive::open(&bytes[12 + length..])?;
-        let entries: Vec<_> = archive
-            .entries
-            .iter()
-            .filter(|entry| entry.name == "manifest.json")
-            .collect();
-        if entries.len() != 1 || entries[0].size as u64 > MAX_MANIFEST_BYTES {
-            return Err("the package needs one bounded manifest.json".into());
-        }
-        String::from_utf8(archive.extract(entries[0])?).map_err(|error| error.to_string())?
-    } else {
-        super::staging::read_plugin_file(path, "manifest.json", MAX_MANIFEST_BYTES)?
-    };
+    permissions_from(&source(path, crx)?, crx)
+}
+
+pub fn permissions_from(bytes: &[u8], crx: bool) -> Result<Vec<String>, String> {
+    let text = manifest_text(bytes, crx)?;
     let doc: Value = serde_json::from_str(&text).map_err(|error| error.to_string())?;
     if !doc.is_object() {
         return Err("extension manifest.json must be an object".into());
@@ -79,10 +94,27 @@ pub fn permissions(path: &Path, crx: bool) -> Result<Vec<String>, String> {
 }
 
 pub fn load(dir: &Path, manifest: &mut ManifestV3) -> Result<(), String> {
+    load_matching(dir, manifest, |_, _| true)
+}
+
+pub fn load_matching(
+    dir: &Path,
+    manifest: &mut ManifestV3,
+    matches: impl Fn(&str, &[u8]) -> bool,
+) -> Result<(), String> {
     for extension in &mut manifest.contributions.extensions {
+        let named = |problem: String| format!("{}: {problem}", extension.name);
         let path = super::staging::plugin_file(dir, &extension.path)?;
-        extension.permissions = permissions(&path, extension.crx)
-            .map_err(|problem| format!("{}: {problem}", extension.name))?;
+        let bytes = source(&path, extension.crx).map_err(named)?;
+        let relative = if extension.crx {
+            extension.path.clone()
+        } else {
+            format!("{}/manifest.json", extension.path)
+        };
+        if !matches(&relative, &bytes) {
+            return Err(named(format!("{relative} isn't the copy Ardia verified")));
+        }
+        extension.permissions = permissions_from(&bytes, extension.crx).map_err(named)?;
     }
     Ok(())
 }

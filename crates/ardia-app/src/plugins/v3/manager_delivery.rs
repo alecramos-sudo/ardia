@@ -94,7 +94,7 @@ impl Manager {
         if installed.as_ref().err().map(String::as_str) == Some(CANCELLED) {
             ardia_telemetry::counts::count("plugin_v3_official_cancelled");
         }
-        self.discover_locked();
+        self.discover_locked(None);
         let wanted = self
             .effective(name)
             .is_some_and(|effective| effective.enabled);
@@ -319,7 +319,7 @@ impl Manager {
             }
         }
         self.plugins.lock().remove(name);
-        self.discover_locked();
+        self.discover_locked(None);
         self.env.changed();
         Ok((!warnings.is_empty()).then(|| warnings.join(" ")))
     }

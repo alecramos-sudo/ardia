@@ -145,7 +145,7 @@ impl Manager {
             return Err(super::super::safe_mode::SAFE_MODE_ON.into());
         }
         self.stop_locked(id, false);
-        self.discover_locked();
+        self.discover_locked(None);
         telemetry::note(Event::Reloaded);
         self.start_or_retire(id)
     }

@@ -134,6 +134,13 @@ fn point_current_at_the_source(bench: &Bench, dir: &Path) {
     std::os::unix::fs::symlink(dir, &current).unwrap();
 }
 
+fn reach_the_source_through_a_version_link(bench: &Bench, dir: &Path) {
+    let store = bench.scratch.root.join("ProgramsV3").join("tool");
+    std::os::unix::fs::symlink(dir, store.join("linked")).unwrap();
+    std::fs::remove_file(store.join("current")).unwrap();
+    std::os::unix::fs::symlink("linked/", store.join("current")).unwrap();
+}
+
 fn plant_in_store_copy(bench: &Bench) {
     use std::os::unix::fs::PermissionsExt;
     let program = std::fs::canonicalize(launcher(&bench.scratch, "tool")).unwrap();
@@ -145,11 +152,15 @@ fn plant_in_store_copy(bench: &Bench) {
 #[test]
 fn startup_in_safe_mode_withdraws_a_third_party_launcher_whose_files_dont_verify() {
     type Tamper = fn(&Bench, &Path);
-    let cases: [(&str, Option<Tamper>); 5] = [
+    let cases: [(&str, Option<Tamper>); 6] = [
         ("unchanged", None),
         (
             "a current link out of the store",
             Some(point_current_at_the_source),
+        ),
+        (
+            "a current link through a linked version folder",
+            Some(reach_the_source_through_a_version_link),
         ),
         (
             "an edited program",
@@ -418,4 +429,57 @@ fn the_access_card_shows_the_files_discovery_saw_until_the_next_discovery() {
     bench.manager.discover();
     let fresh = card(&bench, "tool").files.expect("discovery took it again");
     assert_ne!(fresh, seen, "the next discovery sees the edit");
+}
+
+#[test]
+fn a_retired_copy_whose_plugin_json_cant_be_read_stops_running_but_keeps_user_aliases() {
+    let bench = bench();
+    let installed = legacy_v2(&bench, "old", &["old"]);
+    let target = std::fs::read_link(&installed[0]).unwrap();
+    let alias = launcher(&bench.scratch, "mine");
+    std::os::unix::fs::symlink(&target, &alias).unwrap();
+    let copy = bench.scratch.places.store.join("old").join("1.0.0-legacy");
+    std::fs::write(copy.join("plugin.json"), "not json").unwrap();
+    assert!(std::fs::metadata(&installed[0]).is_ok(), "it still runs");
+    bench
+        .manager
+        .programs()
+        .reconcile(&BTreeSet::new(), &BTreeSet::new(), &BTreeMap::new());
+    assert!(
+        std::fs::metadata(&installed[0]).is_err(),
+        "a launcher whose owner can't be proven no longer reaches the retired copy"
+    );
+    assert!(
+        linked(&alias),
+        "the user's own entry stays where they put it"
+    );
+}
+
+#[test]
+fn a_folder_notice_rehashes_only_the_plugins_it_touched() {
+    let bench = bench();
+    let dir = tool_plugin(&bench);
+    bench.manager.discover();
+    let seen = card(&bench, "tool")
+        .files
+        .expect("discovery took the digest");
+    write_script(&dir.join("bin").join(program_file("tool")), "edited");
+    let elsewhere = bench.data.join("Plugins").join("other");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    bench
+        .manager
+        .rediscover(&[crate::folder_watch::resolved(&elsewhere.to_string_lossy())]);
+    assert_eq!(
+        card(&bench, "tool").files.as_deref(),
+        Some(seen.as_str()),
+        "a change elsewhere keeps the snapshot it had"
+    );
+    bench
+        .manager
+        .rediscover(&[crate::folder_watch::resolved(&dir.to_string_lossy())]);
+    assert_ne!(
+        card(&bench, "tool").files.as_deref(),
+        Some(seen.as_str()),
+        "a change in its own folder takes a fresh one"
+    );
 }

@@ -550,3 +550,40 @@ fn settings_route_exposes_v3_programs_and_relinks_through_v3() {
     assert!(route.relink_programs("cli").is_ok());
     bench.manager.shutdown();
 }
+
+#[test]
+fn extension_permissions_come_only_from_bytes_that_match_the_verified_copy() {
+    let bench = bench();
+    let dir = bench.config.join("plugins").join("kit");
+    let text = r#"{"manifest":3,"id":"kit","name":"kit","version":"1.0.0","capabilities":{"extensions":true},"contributes":{"extensions":[{"name":"companion","path":"ext"}]}}"#;
+    std::fs::create_dir_all(dir.join("ext")).unwrap();
+    std::fs::write(dir.join("plugin.json"), text).unwrap();
+    std::fs::write(
+        dir.join("ext").join("manifest.json"),
+        r#"{"manifest_version":3,"name":"companion","version":"1.0","permissions":["storage"]}"#,
+    )
+    .unwrap();
+    let pinned = crate::plugins::official::tree_pinned(&dir).unwrap();
+    let mut manifest = parse(text).unwrap();
+    super::extension_access::load_matching(&dir, &mut manifest, |relative, bytes| {
+        pinned.matches(relative, bytes)
+    })
+    .unwrap();
+    assert_eq!(
+        manifest.contributions.extensions[0].permissions,
+        vec!["permissions: storage".to_owned()]
+    );
+    std::fs::write(
+        dir.join("ext").join("manifest.json"),
+        r#"{"manifest_version":3,"name":"companion","version":"1.0","permissions":["tabs"]}"#,
+    )
+    .unwrap();
+    let mut swapped = parse(text).unwrap();
+    assert!(
+        super::extension_access::load_matching(&dir, &mut swapped, |relative, bytes| {
+            pinned.matches(relative, bytes)
+        })
+        .is_err(),
+        "permissions read after the copy was verified never stand in for the verified ones"
+    );
+}

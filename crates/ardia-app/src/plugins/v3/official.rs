@@ -139,7 +139,10 @@ pub fn verified_manifest(
         return None;
     }
     let mut parsed = manifest::parse(&text).ok()?;
-    super::extension_access::load(dir, &mut parsed).ok()?;
+    super::extension_access::load_matching(dir, &mut parsed, |relative, bytes| {
+        pinned.matches(relative, bytes)
+    })
+    .ok()?;
     (parsed.id == id).then_some(parsed)
 }
 
