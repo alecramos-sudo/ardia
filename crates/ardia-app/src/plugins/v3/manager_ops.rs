@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -344,7 +345,7 @@ impl Manager {
                                 manifest,
                                 manifest.official || receipts.contains_key(&manifest.id),
                             ))
-                        .then(|| programs::files_now(&entry.found.dir).ok())
+                        .then(|| entry.review_files.clone())
                         .flatten(),
                         toggles: grants::toggles(manifest, book.get(&manifest.id)),
                         running: entry.running.is_some(),
@@ -491,6 +492,27 @@ impl Manager {
             .get(id)
             .and_then(|entry| entry.running.as_ref())
             .and_then(|running| running.pillars.clone())
+    }
+
+    pub(super) fn review_snapshots(
+        &self,
+        found: &[super::super::discovery::Found],
+    ) -> BTreeMap<String, String> {
+        if !self.programs.pins_here() {
+            return BTreeMap::new();
+        }
+        let receipts = super::super::official::read_receipts(&self.config.data_dir);
+        found
+            .iter()
+            .filter_map(|found| {
+                let manifest = found.manifest.as_ref().ok()?;
+                let official = manifest.official || receipts.contains_key(&manifest.id);
+                programs::pins_files(manifest, official)
+                    .then(|| programs::files_now(&found.dir).ok())
+                    .flatten()
+                    .map(|files| (found.id.clone(), files))
+            })
+            .collect()
     }
 
     pub(super) fn discovered(&self) -> Vec<super::super::discovery::Found> {

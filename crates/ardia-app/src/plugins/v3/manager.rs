@@ -59,6 +59,7 @@ struct Entry {
     running: Option<Running>,
     problems: Vec<String>,
     announced: bool,
+    review_files: Option<String>,
 }
 
 #[derive(Clone, Default)]
@@ -218,6 +219,7 @@ impl Manager {
 
     fn discover_locked(&self) {
         let found = self.discovered();
+        let mut review_files = self.review_snapshots(&found);
         let listed: BTreeSet<String> = found.iter().map(|found| found.id.clone()).collect();
         let mut fresh = Vec::new();
         let mut stale = Vec::new();
@@ -240,6 +242,7 @@ impl Manager {
             });
             for found in found {
                 let problems = found.manifest.as_ref().err().cloned().unwrap_or_default();
+                let files = review_files.remove(&found.id);
                 if !problems.is_empty() {
                     telemetry::failed(Failure::Manifest);
                 }
@@ -251,6 +254,7 @@ impl Manager {
                             stale.push(found.id.clone());
                         }
                         entry.problems = problems;
+                        entry.review_files = files;
                         entry.found = found;
                     }
                     None => {
@@ -273,6 +277,7 @@ impl Manager {
                                 running: None,
                                 problems,
                                 announced: awaiting,
+                                review_files: files,
                             },
                         );
                     }

@@ -9,7 +9,9 @@ use super::env::{DevtoolsOp, Done, Guard, V3Env, Watcher};
 use super::manager::{Manager, ManagerConfig};
 use super::manifest::parse;
 use super::official::receipts_path;
-use super::programs::{FILES_UNAPPROVED, LinkState, Linker, Request, SPOOFED_OFFICIAL, v3_places};
+use super::programs::{
+    FILES_UNAPPROVED, LinkState, Linker, PROGRAMS_UNPINNABLE, Request, SPOOFED_OFFICIAL, v3_places,
+};
 use super::ui::{UiOp, UiSink};
 use crate::plugins::folders::{PinEntry, folder_id};
 use crate::plugins::official::tree_pinned;
@@ -128,6 +130,20 @@ pub fn trust(bench: &Bench, id: &str, dir: &Path) {
 
 pub fn tool(name: &str) -> String {
     format!(r#"{{"name":"{name}","path":"bin/{}"}}"#, program_file(name))
+}
+
+pub fn pin_modes() -> Vec<bool> {
+    if cfg!(unix) {
+        vec![true, false]
+    } else {
+        vec![false]
+    }
+}
+
+pub fn pinned_bench(here: bool) -> Bench {
+    let bench = bench();
+    bench.manager.programs().pin_files_here(here);
+    bench
 }
 
 pub fn enable(manager: &Arc<Manager>, id: &str) {
@@ -266,84 +282,117 @@ fn a_manifest_without_programs_keeps_its_capability_hash() {
 
 #[test]
 fn enabling_links_disabling_unlinks_and_uninstalling_removes_the_copy() {
-    let bench = bench();
-    let dir = bench.data.join("Plugins").join("tool");
-    write_plugin(
-        &dir,
-        &programs_manifest("tool", "1.0.0", &tool("tool"), ""),
-        &["tool"],
-    );
-    enable(&bench.manager, "tool");
-    let entry = launcher(&bench.scratch, "tool");
-    assert!(
-        std::fs::symlink_metadata(&entry).is_ok(),
-        "linked on enable"
-    );
-    let status = bench.manager.program_status("tool").unwrap();
-    assert_eq!(status["state"], "linked");
-    assert_eq!(status["linked"], json!(["tool"]));
-    assert_eq!(status["failed"], json!([]));
-    assert_eq!(
-        status["binDir"],
-        json!(bench.scratch.places.bin_dir.display().to_string())
-    );
-    let store = bench.scratch.root.join("ProgramsV3").join("tool");
-    assert!(store.join("current").exists(), "copied into the v3 store");
-    assert!(!bench.scratch.root.join("Programs").join("tool").exists());
-    assert!(bench.manager.disable("tool"));
-    assert!(
-        std::fs::symlink_metadata(&entry).is_err(),
-        "unlinked on disable"
-    );
-    enable(&bench.manager, "tool");
-    assert!(std::fs::symlink_metadata(&entry).is_ok(), "linked again");
-    bench.manager.uninstall("tool").unwrap();
-    assert!(
-        std::fs::symlink_metadata(&entry).is_err(),
-        "unlinked on uninstall"
-    );
-    assert!(!store.exists(), "its copy is gone");
+    for here in pin_modes() {
+        let bench = pinned_bench(here);
+        let dir = bench.data.join("Plugins").join("tool");
+        write_plugin(
+            &dir,
+            &programs_manifest("tool", "1.0.0", &tool("tool"), ""),
+            &["tool"],
+        );
+        enable(&bench.manager, "tool");
+        let entry = launcher(&bench.scratch, "tool");
+        assert_eq!(
+            std::fs::symlink_metadata(&entry).is_ok(),
+            here,
+            "linked on enable only where its files can be pinned ({here})"
+        );
+        let status = bench.manager.program_status("tool").unwrap();
+        let store = bench.scratch.root.join("ProgramsV3").join("tool");
+        if here {
+            assert_eq!(status["state"], "linked");
+            assert_eq!(status["linked"], json!(["tool"]));
+            assert_eq!(status["failed"], json!([]));
+            assert_eq!(
+                status["binDir"],
+                json!(bench.scratch.places.bin_dir.display().to_string())
+            );
+            assert!(store.join("current").exists(), "copied into the v3 store");
+        } else {
+            assert_eq!(status["state"], "failed");
+            assert_eq!(
+                status["failed"],
+                json!([{ "name": "tool", "reason": PROGRAMS_UNPINNABLE }])
+            );
+            assert!(!store.join("current").exists(), "nothing is staged");
+        }
+        assert!(!bench.scratch.root.join("Programs").join("tool").exists());
+        assert!(bench.manager.disable("tool"));
+        assert!(
+            std::fs::symlink_metadata(&entry).is_err(),
+            "unlinked on disable"
+        );
+        enable(&bench.manager, "tool");
+        assert_eq!(
+            std::fs::symlink_metadata(&entry).is_ok(),
+            here,
+            "linked again"
+        );
+        bench.manager.uninstall("tool").unwrap();
+        assert!(
+            std::fs::symlink_metadata(&entry).is_err(),
+            "unlinked on uninstall"
+        );
+        assert!(!store.exists(), "its copy is gone");
+    }
 }
 
 #[test]
 fn the_programs_module_sees_and_relinks_only_its_own_programs() {
-    let bench = bench();
-    for id in ["alpha", "beta"] {
-        let dir = bench.data.join("Plugins").join(id);
-        write_plugin(&dir, &programs_manifest(id, "1.0.0", &tool(id), ""), &[id]);
-        enable(&bench.manager, id);
+    for here in pin_modes() {
+        let bench = pinned_bench(here);
+        for id in ["alpha", "beta"] {
+            let dir = bench.data.join("Plugins").join(id);
+            write_plugin(&dir, &programs_manifest(id, "1.0.0", &tool(id), ""), &[id]);
+            enable(&bench.manager, id);
+        }
+        let ctx = bench.manager.running("alpha").unwrap();
+        assert!(super::host::programs::wanted(&ctx));
+        let module = super::host::programs::module(&ctx, bench.manager.programs());
+        let exports: Vec<&str> = module.exports.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(exports, vec!["status", "relink"]);
+        for id in ["alpha", "beta"] {
+            let entry = launcher(&bench.scratch, id);
+            assert_eq!(std::fs::symlink_metadata(&entry).is_ok(), here, "{id}");
+            if here {
+                std::fs::remove_file(entry).unwrap();
+            }
+        }
+        let relinked = bench.manager.programs().relink("alpha").unwrap();
+        if here {
+            assert!(
+                matches!(relinked, LinkState::Linked { ref linked, .. } if linked == &vec!["alpha".to_owned()])
+            );
+        } else {
+            assert_eq!(relinked, LinkState::Failed(PROGRAMS_UNPINNABLE.into()));
+        }
+        assert_eq!(
+            std::fs::symlink_metadata(launcher(&bench.scratch, "alpha")).is_ok(),
+            here
+        );
+        assert!(std::fs::symlink_metadata(launcher(&bench.scratch, "beta")).is_err());
+        let status = bench.manager.programs().status("alpha", &ctx.manifest);
+        if here {
+            assert_eq!(status["linked"], json!(["alpha"]));
+        } else {
+            assert_eq!(status["state"], "failed");
+        }
+        bench.manager.disable("alpha");
+        assert!(bench.manager.programs().relink("alpha").is_err());
+        let plain = r#"{"manifest":3,"id":"plain","name":"Plain","main":"m.js"}"#;
+        let dir = bench.data.join("Plugins").join("plain");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("plugin.json"), plain).unwrap();
+        std::fs::write(dir.join("m.js"), "").unwrap();
+        enable(&bench.manager, "plain");
+        assert!(!super::host::programs::wanted(
+            &bench.manager.running("plain").unwrap()
+        ));
+        assert_eq!(
+            bench.manager.program_status("plain").unwrap()["state"],
+            "none"
+        );
     }
-    let ctx = bench.manager.running("alpha").unwrap();
-    assert!(super::host::programs::wanted(&ctx));
-    let module = super::host::programs::module(&ctx, bench.manager.programs());
-    let exports: Vec<&str> = module.exports.iter().map(|e| e.name.as_str()).collect();
-    assert_eq!(exports, vec!["status", "relink"]);
-    for id in ["alpha", "beta"] {
-        std::fs::remove_file(launcher(&bench.scratch, id)).unwrap();
-    }
-    let relinked = bench.manager.programs().relink("alpha").unwrap();
-    assert!(
-        matches!(relinked, LinkState::Linked { ref linked, .. } if linked == &vec!["alpha".to_owned()])
-    );
-    assert!(std::fs::symlink_metadata(launcher(&bench.scratch, "alpha")).is_ok());
-    assert!(std::fs::symlink_metadata(launcher(&bench.scratch, "beta")).is_err());
-    let status = bench.manager.programs().status("alpha", &ctx.manifest);
-    assert_eq!(status["linked"], json!(["alpha"]));
-    bench.manager.disable("alpha");
-    assert!(bench.manager.programs().relink("alpha").is_err());
-    let plain = r#"{"manifest":3,"id":"plain","name":"Plain","main":"m.js"}"#;
-    let dir = bench.data.join("Plugins").join("plain");
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("plugin.json"), plain).unwrap();
-    std::fs::write(dir.join("m.js"), "").unwrap();
-    enable(&bench.manager, "plain");
-    assert!(!super::host::programs::wanted(
-        &bench.manager.running("plain").unwrap()
-    ));
-    assert_eq!(
-        bench.manager.program_status("plain").unwrap()["state"],
-        "none"
-    );
 }
 
 pub fn marking_plugin(dir: &Path, version: &str, marks: &Path) -> String {
@@ -373,51 +422,60 @@ pub fn runs(marks: &Path) -> usize {
 
 #[test]
 fn after_update_runs_once_per_version_and_only_for_official_copies() {
-    let bench = bench();
-    let linker: &Arc<Linker> = bench.manager.programs();
-    let dir = bench.config.join("plugins").join("kit");
-    let marks = bench.scratch.root.join("marks.txt");
-    let link = |text: &str, official: bool| {
-        linker.link(Request {
-            id: "kit".into(),
-            dir: dir.clone(),
-            manifest: parse(text).unwrap(),
-            official,
-            approved_hash: parse(text).unwrap().capability_hash(),
-            approved_files: super::programs::files_now(&dir).ok(),
-        })
-    };
-    let first = marking_plugin(&dir, "1.0.0", &marks);
-    assert!(matches!(
-        link(&first, false),
-        Some(LinkState::Linked { .. })
-    ));
-    linker.join_after_updates();
-    assert_eq!(runs(&marks), 0, "third-party plugins never run afterUpdate");
-    assert!(matches!(link(&first, true), Some(LinkState::Linked { .. })));
-    linker.join_after_updates();
-    assert_eq!(runs(&marks), 0, "a copy without a receipt isn't official");
-    trust(&bench, "kit", &dir);
-    assert!(matches!(link(&first, true), Some(LinkState::Linked { .. })));
-    linker.join_after_updates();
-    assert_eq!(runs(&marks), 1, "runs for the first official copy");
-    link(&first, true);
-    linker.join_after_updates();
-    assert_eq!(runs(&marks), 1, "not again for the same version");
-    let bumped = marking_plugin(&dir, "1.1.0", &marks);
-    link(&bumped, true);
-    linker.join_after_updates();
-    assert_eq!(
-        runs(&marks),
-        1,
-        "a copy that no longer matches its receipt runs nothing"
-    );
-    trust(&bench, "kit", &dir);
-    assert!(
-        matches!(link(&bumped, true), Some(LinkState::Linked { ref version, .. }) if version.starts_with("1.1.0-"))
-    );
-    linker.join_after_updates();
-    assert_eq!(runs(&marks), 2, "runs again on a version bump");
+    for here in pin_modes() {
+        let bench = pinned_bench(here);
+        let linker: &Arc<Linker> = bench.manager.programs();
+        let dir = bench.config.join("plugins").join("kit");
+        let marks = bench.scratch.root.join("marks.txt");
+        let link = |text: &str, official: bool| {
+            linker.link(Request {
+                id: "kit".into(),
+                dir: dir.clone(),
+                manifest: parse(text).unwrap(),
+                official,
+                approved_hash: parse(text).unwrap().capability_hash(),
+                approved_files: super::programs::files_now(&dir).ok(),
+            })
+        };
+        let third_party = |state: Option<LinkState>| {
+            if here {
+                assert!(matches!(state, Some(LinkState::Linked { .. })), "{state:?}");
+            } else {
+                assert_eq!(state, Some(LinkState::Failed(PROGRAMS_UNPINNABLE.into())));
+            }
+        };
+        let first = marking_plugin(&dir, "1.0.0", &marks);
+        third_party(link(&first, false));
+        linker.join_after_updates();
+        assert_eq!(runs(&marks), 0, "third-party plugins never run afterUpdate");
+        third_party(link(&first, true));
+        linker.join_after_updates();
+        assert_eq!(runs(&marks), 0, "a copy without a receipt isn't official");
+        trust(&bench, "kit", &dir);
+        assert!(
+            matches!(link(&first, true), Some(LinkState::Linked { .. })),
+            "a signed official links wherever it runs ({here})"
+        );
+        linker.join_after_updates();
+        assert_eq!(runs(&marks), 1, "runs for the first official copy");
+        link(&first, true);
+        linker.join_after_updates();
+        assert_eq!(runs(&marks), 1, "not again for the same version");
+        let bumped = marking_plugin(&dir, "1.1.0", &marks);
+        link(&bumped, true);
+        linker.join_after_updates();
+        assert_eq!(
+            runs(&marks),
+            1,
+            "a copy that no longer matches its receipt runs nothing"
+        );
+        trust(&bench, "kit", &dir);
+        assert!(
+            matches!(link(&bumped, true), Some(LinkState::Linked { ref version, .. }) if version.starts_with("1.1.0-"))
+        );
+        linker.join_after_updates();
+        assert_eq!(runs(&marks), 2, "runs again on a version bump");
+    }
 }
 
 #[cfg(unix)]

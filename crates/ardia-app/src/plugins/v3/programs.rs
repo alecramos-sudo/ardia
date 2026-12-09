@@ -294,6 +294,7 @@ impl Linker {
                 if [
                     TAMPERED_OFFICIAL,
                     SPOOFED_OFFICIAL,
+                    UNREVIEWED,
                     FILES_UNAPPROVED,
                     PROGRAMS_UNPINNABLE,
                 ]
@@ -543,14 +544,23 @@ impl Linker {
         }
     }
 
-    pub fn reconcile(&self, eligible: &BTreeSet<String>, installed: &BTreeSet<String>) {
+    pub fn reconcile(
+        &self,
+        eligible: &BTreeSet<String>,
+        installed: &BTreeSet<String>,
+        handoffs: &BTreeMap<String, BTreeSet<String>>,
+    ) {
         let _serial = self.serial.lock();
         let Ok(places) = self.places() else {
             return;
         };
         let receipts = read_receipts(&self.data_dir);
-        programs::withdraw_retired(&places, |owner, _| {
-            !(eligible.contains(owner) && receipts.contains_key(owner))
+        programs::withdraw_retired(&places, |owner, name| {
+            !(eligible.contains(owner)
+                && receipts.contains_key(owner)
+                && handoffs
+                    .get(owner)
+                    .is_some_and(|names| names.contains(name)))
         });
         if !places.store.exists() {
             return;

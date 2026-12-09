@@ -97,7 +97,7 @@ pub fn classify(manifest: &ManifestV3, relative: &str) -> Change {
 
 pub fn plan(manifest: &ManifestV3, changed: &[String]) -> Plan {
     let mut plan = Plan {
-        programs: !manifest.contributions.programs.is_empty() && !changed.is_empty(),
+        programs: !manifest.contributions.programs.is_empty(),
         ..Plan::default()
     };
     for relative in changed {
@@ -207,15 +207,19 @@ mod tests {
             r#"{"manifest":3,"id":"tool","name":"tool","capabilities":{"programs":true},"contributes":{"programs":[{"name":"tool","path":"bin/tool"}]}}"#,
         )
         .expect("it parses");
-        for edited in ["bin/tool", "bin/.hidden", "README.md"] {
-            let plan = plan(&manifest, &[edited.to_owned()]);
-            assert!(plan.programs && !plan.is_empty(), "{edited}");
+        for edited in [
+            vec!["bin/tool".to_owned()],
+            vec!["bin/.hidden".to_owned()],
+            vec!["README.md".to_owned()],
+            Vec::new(),
+        ] {
+            let plan = plan(&manifest, &edited);
+            assert!(plan.programs && !plan.is_empty(), "{edited:?}");
             assert!(
                 !plan.restarts_runtime() && !plan.reloads_pillars(),
-                "{edited}"
+                "{edited:?}"
             );
         }
-        assert!(plan(&manifest, &[]).is_empty());
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -123,6 +123,17 @@ fn forget_files_digest(bench: &Bench) {
     std::fs::write(&path, stored.to_string()).unwrap();
 }
 
+fn point_current_at_the_source(bench: &Bench, dir: &Path) {
+    let current = bench
+        .scratch
+        .root
+        .join("ProgramsV3")
+        .join("tool")
+        .join("current");
+    std::fs::remove_file(&current).unwrap();
+    std::os::unix::fs::symlink(dir, &current).unwrap();
+}
+
 fn plant_in_store_copy(bench: &Bench) {
     use std::os::unix::fs::PermissionsExt;
     let program = std::fs::canonicalize(launcher(&bench.scratch, "tool")).unwrap();
@@ -134,8 +145,12 @@ fn plant_in_store_copy(bench: &Bench) {
 #[test]
 fn startup_in_safe_mode_withdraws_a_third_party_launcher_whose_files_dont_verify() {
     type Tamper = fn(&Bench, &Path);
-    let cases: [(&str, Option<Tamper>); 4] = [
+    let cases: [(&str, Option<Tamper>); 5] = [
         ("unchanged", None),
+        (
+            "a current link out of the store",
+            Some(point_current_at_the_source),
+        ),
         (
             "an edited program",
             Some(|_, dir| write_script(&dir.join("bin").join(program_file("tool")), "edited")),
@@ -199,46 +214,92 @@ fn a_live_edit_to_an_extensionless_program_takes_it_off_path() {
     hot.stop();
 }
 
-fn legacy_launcher(bench: &Bench, plugin: &str, program: &str) -> std::path::PathBuf {
-    let target = bench
-        .scratch
-        .places
-        .store
-        .join(plugin)
-        .join("current")
-        .join("bin")
-        .join(program_file(program));
-    std::fs::create_dir_all(target.parent().unwrap()).unwrap();
-    write_script(&target, "v2");
+pub fn legacy_v2(bench: &Bench, plugin: &str, programs: &[&str]) -> Vec<std::path::PathBuf> {
+    let store = bench.scratch.places.store.join(plugin);
+    let version = store.join("1.0.0-legacy");
+    std::fs::create_dir_all(version.join("bin")).unwrap();
+    let declared: Vec<String> = programs.iter().map(|program| tool(program)).collect();
+    std::fs::write(
+        version.join("plugin.json"),
+        format!(
+            r#"{{"manifest":2,"name":"{plugin}","version":"1.0.0","contributes":{{"programs":[{}]}}}}"#,
+            declared.join(",")
+        ),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink("1.0.0-legacy", store.join("current")).unwrap();
     std::fs::create_dir_all(&bench.scratch.places.bin_dir).unwrap();
-    let entry = launcher(&bench.scratch, program);
-    std::os::unix::fs::symlink(&target, &entry).unwrap();
-    entry
+    programs
+        .iter()
+        .map(|program| {
+            write_script(&version.join("bin").join(program_file(program)), "v2");
+            let target = store
+                .join("current")
+                .join("bin")
+                .join(program_file(program));
+            let entry = launcher(&bench.scratch, program);
+            std::os::unix::fs::symlink(&target, &entry).unwrap();
+            entry
+        })
+        .collect()
 }
 
 #[test]
 fn launchers_left_in_the_retired_store_are_swept_unless_an_official_takes_them_over() {
     let bench = bench();
-    let stray = legacy_launcher(&bench, "old", "old");
-    let handed = legacy_launcher(&bench, "cli", "ardia");
+    let stray = legacy_v2(&bench, "old", &["old"]);
+    let cli = legacy_v2(&bench, "cli", &["ardia", "gone"]);
     let dir = bench.config.join("plugins").join("cli");
     let text = programs_manifest("cli", "1.0.0", &tool("ardia"), r#","official":true"#);
     write_plugin(&dir, &text, &["ardia"]);
     trust(&bench, "cli", &dir);
     let eligible: BTreeSet<String> = ["cli".to_owned()].into();
-    bench.manager.programs().reconcile(&eligible, &eligible);
-    assert!(!linked(&stray), "a retired third-party launcher is swept");
+    let handoffs: BTreeMap<String, BTreeSet<String>> =
+        [("cli".to_owned(), ["ardia".to_owned()].into())].into();
+    bench
+        .manager
+        .programs()
+        .reconcile(&eligible, &eligible, &handoffs);
     assert!(
-        linked(&handed),
-        "an official keeps its v2 launcher for the handoff"
+        !linked(&stray[0]),
+        "a retired third-party launcher is swept"
+    );
+    assert!(
+        linked(&cli[0]),
+        "an official keeps the v2 launcher its verified manifest takes over"
+    );
+    assert!(
+        !linked(&cli[1]),
+        "a v2 command the verified manifest no longer declares is swept"
+    );
+}
+
+#[test]
+fn the_retired_store_sweep_keeps_an_alias_the_user_made() {
+    let bench = bench();
+    let installed = legacy_v2(&bench, "old", &["old"]);
+    let target = std::fs::read_link(&installed[0]).unwrap();
+    let alias = launcher(&bench.scratch, "mine");
+    std::os::unix::fs::symlink(&target, &alias).unwrap();
+    bench
+        .manager
+        .programs()
+        .reconcile(&BTreeSet::new(), &BTreeSet::new(), &BTreeMap::new());
+    assert!(
+        !linked(&installed[0]),
+        "the launcher the old store installed is swept"
+    );
+    assert!(
+        linked(&alias),
+        "a launcher under another name than the old plugin declared is the user's own"
     );
 }
 
 #[test]
 fn an_official_handoff_sweeps_the_v2_launchers_it_no_longer_declares() {
     let bench = bench();
-    let handed = legacy_launcher(&bench, "cli", "ardia");
-    let dropped = legacy_launcher(&bench, "cli", "gone");
+    let v2 = legacy_v2(&bench, "cli", &["ardia", "gone"]);
+    let (handed, dropped) = (&v2[0], &v2[1]);
     let dir = bench.config.join("plugins").join("cli");
     let text = programs_manifest("cli", "1.0.0", &tool("ardia"), r#","official":true"#);
     write_plugin(&dir, &text, &["ardia"]);
@@ -255,13 +316,13 @@ fn an_official_handoff_sweeps_the_v2_launchers_it_no_longer_declares() {
         matches!(linked_now, Some(LinkState::Linked { .. })),
         "{linked_now:?}"
     );
-    let now = std::fs::read_link(&handed).unwrap();
+    let now = std::fs::read_link(handed).unwrap();
     assert!(
         now.starts_with(bench.scratch.root.join("ProgramsV3")),
         "{now:?}"
     );
     assert!(
-        !linked(&dropped),
+        !linked(dropped),
         "a v2 launcher it no longer declares is swept"
     );
 }
@@ -293,4 +354,68 @@ fn a_program_beside_an_extension_with_permissions_links() {
     });
     assert!(matches!(state, Some(LinkState::Linked { .. })), "{state:?}");
     assert!(linked(&launcher(&bench.scratch, "kit")));
+}
+
+#[test]
+fn a_change_the_reload_fingerprint_skips_still_takes_the_program_off_path() {
+    use std::os::unix::fs::PermissionsExt;
+    type Change = fn(&Path);
+    let cases: [(&str, Change); 2] = [
+        ("an edit under node_modules", |dir| {
+            std::fs::write(dir.join("node_modules").join("dep.js"), "edited").unwrap()
+        }),
+        ("an executable bit", |dir| {
+            std::fs::set_permissions(
+                dir.join("notes.txt"),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .unwrap()
+        }),
+    ];
+    for (case, change) in cases {
+        let bench = bench();
+        let dir = tool_plugin(&bench);
+        std::fs::create_dir_all(dir.join("node_modules")).unwrap();
+        std::fs::write(dir.join("node_modules").join("dep.js"), "original").unwrap();
+        std::fs::write(dir.join("notes.txt"), "notes").unwrap();
+        enable(&bench.manager, "tool");
+        let entry = launcher(&bench.scratch, "tool");
+        assert!(linked(&entry), "{case}: approved and linked");
+        let hot = HotReloader::new(&bench.manager);
+        hot.track(vec![Tracked {
+            id: "tool".into(),
+            dir: dir.clone(),
+            manifest: Some(parse(&programs_manifest("tool", "1.0.0", &tool("tool"), "")).unwrap()),
+        }]);
+        assert!(hot.idle(WAIT), "{case}");
+        change(&dir);
+        let plan = hot
+            .rescan("tool")
+            .unwrap_or_else(|| panic!("{case}: a notice for a folder with programs rechecks them"));
+        assert_eq!(hot_reload::apply(&bench.manager, "tool", &plan), Ok(()));
+        assert!(
+            !linked(&entry),
+            "{case}: the change takes its program off PATH"
+        );
+        hot.stop();
+    }
+}
+
+#[test]
+fn the_access_card_shows_the_files_discovery_saw_until_the_next_discovery() {
+    let bench = bench();
+    let dir = tool_plugin(&bench);
+    bench.manager.discover();
+    let seen = card(&bench, "tool")
+        .files
+        .expect("discovery took the files digest");
+    write_script(&dir.join("bin").join(program_file("tool")), "edited");
+    assert_eq!(
+        card(&bench, "tool").files.as_deref(),
+        Some(seen.as_str()),
+        "showing the card reads the snapshot instead of hashing the folder"
+    );
+    bench.manager.discover();
+    let fresh = card(&bench, "tool").files.expect("discovery took it again");
+    assert_ne!(fresh, seen, "the next discovery sees the edit");
 }

@@ -149,7 +149,29 @@ impl Manager {
             })
             .cloned()
             .collect();
-        self.programs.reconcile(&eligible, &installed);
+        let handoffs = self.official_handoffs(&eligible);
+        self.programs.reconcile(&eligible, &installed, &handoffs);
+    }
+
+    fn official_handoffs(&self, eligible: &BTreeSet<String>) -> BTreeMap<String, BTreeSet<String>> {
+        let catalog = self.official_catalog();
+        let receipts = official::read_receipts(&self.config.data_dir);
+        eligible
+            .iter()
+            .filter_map(|id| {
+                let dir = self
+                    .folder(id)
+                    .filter(|dir| *dir == self.official_root().join(id))?;
+                let verified = official::verified_manifest(&catalog, &receipts, id, &dir)?;
+                let names = verified
+                    .contributions
+                    .programs
+                    .iter()
+                    .map(|program| program.name.clone())
+                    .collect();
+                Some((id.clone(), names))
+            })
+            .collect()
     }
 
     fn files_verified_at_start(&self, id: &str, manifest: &ManifestV3) -> bool {
