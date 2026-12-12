@@ -169,10 +169,22 @@ pub fn plan_link(
     });
     let profile = decision.profile_id;
     match decision.open {
-        OpenAs::Window => LinkPlan::NewWindow {
-            kind: WindowKind::Main,
-            profile,
-        },
+        OpenAs::Window => {
+            if state.settings.single_main_window
+                && let Some(window) = state.main_window_for(Some(&profile))
+            {
+                LinkPlan::NewTab {
+                    window: window.clone(),
+                    profile,
+                    group: None,
+                }
+            } else {
+                LinkPlan::NewWindow {
+                    kind: WindowKind::Main,
+                    profile,
+                }
+            }
+        }
         OpenAs::LittleArdia => LinkPlan::NewWindow {
             kind: WindowKind::LittleArdia,
             profile,
@@ -302,10 +314,21 @@ pub fn revalidated(state: &BrowserState, plan: LinkPlan, opened: &BatchOpened) -
                 kind: WindowKind::Incognito,
                 profile,
             }),
-        LinkPlan::NewWindow { kind, profile } => Some(LinkPlan::NewWindow {
-            kind,
-            profile: known(profile),
-        }),
+        LinkPlan::NewWindow { kind, profile } => {
+            let profile = known(profile);
+            if kind == WindowKind::Main
+                && state.settings.single_main_window
+                && let Some(window) = state.main_window_for(Some(&profile))
+            {
+                Some(LinkPlan::NewTab {
+                    window: window.clone(),
+                    profile,
+                    group: None,
+                })
+            } else {
+                Some(LinkPlan::NewWindow { kind, profile })
+            }
+        }
     }
 }
 
@@ -754,6 +777,13 @@ mod tests {
         }
         focus(&mut s, &main);
         links_in_main_window(&mut s);
+        act(
+            &mut s,
+            Action::UpdateSettings {
+                patch: ardia_state::settings::SettingsPatch::new().set("singleMainWindow", false),
+                from_sync: false,
+            },
+        );
         assert_eq!(
             plan_link(
                 &s,

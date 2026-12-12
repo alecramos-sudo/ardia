@@ -206,6 +206,12 @@ impl Harness {
     }
 
     fn home_window(&self) -> TabId {
+        self.app
+            .dispatch_action(Action::UpdateSettings {
+                patch: SettingsPatch::new().set("singleMainWindow", false),
+                from_sync: false,
+            })
+            .expect("multi-window");
         let before = self.app.store().snapshot().window_order.len();
         self.app.open_home_window(None);
         let state = self.app.store().snapshot();

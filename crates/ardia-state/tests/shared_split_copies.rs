@@ -18,7 +18,7 @@ struct Shared {
 }
 
 fn shared() -> Shared {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let a = w.open();
     w.open_tab(&a, X);
     let b = w.open();

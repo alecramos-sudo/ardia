@@ -2135,6 +2135,11 @@ mod tests {
             .expect("work profile")
             .profile
             .expect("profile id");
+        app.dispatch_action(ardia_state::Action::UpdateSettings {
+            patch: ardia_state::settings::SettingsPatch::new().set("singleMainWindow", false),
+            from_sync: false,
+        })
+        .expect("multi-window");
         let other_window = app
             .dispatch_action(ardia_state::Action::OpenWindow {
                 kind: WindowKind::Main,

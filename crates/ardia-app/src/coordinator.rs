@@ -1690,8 +1690,22 @@ impl AppCoordinator {
         let retry_hint = self.profile_retried_by(&action);
         let counted = dispatched_counts(&action);
         let promoting = match &action {
-            Action::PromoteLittleArdia { window } => Some(window.clone()),
+            Action::PromoteLittleArdia { window }
+            | Action::OpenLittleArdiaInProfile { window, .. } => Some(window.clone()),
             _ => None,
+        };
+        let reusing_main = {
+            let before = self.store.snapshot();
+            before.settings.single_main_window
+                && before.main_window_for(None).is_some()
+                && matches!(
+                    &action,
+                    Action::OpenWindow {
+                        kind: WindowKind::Main,
+                        ..
+                    } | Action::ReopenClosed { .. }
+                        | Action::RestoreClosed { .. }
+                )
         };
         let arranged = self.arrangement_before(&action);
         let outcome = self.store.dispatch(action)?;
@@ -1717,7 +1731,7 @@ impl AppCoordinator {
         } else {
             self.mark_dirty();
         }
-        if promoting.is_some()
+        if (promoting.is_some() || reusing_main)
             && let Some(window) = outcome.window.clone()
         {
             self.effect(ShellEffect::FocusWindow { window });
@@ -6809,6 +6823,11 @@ mod tests {
         assert_eq!(ran.load(Ordering::SeqCst), 1);
 
         let (app, mock) = unstarted_app("unit-multi");
+        app.dispatch_action(Action::UpdateSettings {
+            patch: ardia_state::settings::SettingsPatch::new().set("singleMainWindow", false),
+            from_sync: false,
+        })
+        .unwrap();
         app.show_windows_before_tabs();
         let first = open_window(&app, WindowKind::Main, None, Some("https://first.example/"));
         let second = open_window(
@@ -6830,6 +6849,11 @@ mod tests {
         assert_eq!(mock.live_tabs().len(), 2);
 
         let (app, _) = unstarted_app("unit-primary-hold");
+        app.dispatch_action(Action::UpdateSettings {
+            patch: ardia_state::settings::SettingsPatch::new().set("singleMainWindow", false),
+            from_sync: false,
+        })
+        .unwrap();
         app.show_windows_before_tabs();
         let work = app
             .dispatch_action(Action::CreateProfile {
@@ -6867,6 +6891,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let data = std::fs::canonicalize(dir.path()).unwrap();
         let (app, _) = unstarted_app("unit-primary-plugin-hold");
+        app.dispatch_action(Action::UpdateSettings {
+            patch: ardia_state::settings::SettingsPatch::new().set("singleMainWindow", false),
+            from_sync: false,
+        })
+        .unwrap();
         app.show_windows_before_tabs();
         let service = crate::plugins::create(&app, &data, true);
         service.begin_async_start();
@@ -6936,6 +6965,11 @@ mod tests {
     fn switching_to_a_tab_in_another_window_and_closing_after_asking() {
         let (app, _) = plain_app();
         let here = open_window(&app, WindowKind::Main, None, Some("https://here.example/"));
+        app.dispatch_action(Action::UpdateSettings {
+            patch: ardia_state::settings::SettingsPatch::new().set("singleMainWindow", false),
+            from_sync: false,
+        })
+        .unwrap();
         let there = open_window(&app, WindowKind::Main, None, Some("https://x.example/"));
         app.dispatch_action(Action::FocusWindow { window: here })
             .unwrap();

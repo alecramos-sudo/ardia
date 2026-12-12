@@ -1382,10 +1382,9 @@ mod tests {
     #[test]
     fn a_new_window_gets_asleep_copies_of_the_pins() {
         let ids = IdGen::new(0);
-        let (mut s, _) = BrowserState::hydrate(
-            crate::persistence::session::SessionData::fresh(Default::default()),
-            0,
-        );
+        let mut session = crate::persistence::session::SessionData::fresh(Default::default());
+        session.settings.single_main_window = false;
+        let (mut s, _) = BrowserState::hydrate(session, 0);
         let w1 = open(&mut s, &ids);
         let mail = pin(&mut s, &ids, &w1, "https://mail.example.com/");
         let w2 = open(&mut s, &ids);
@@ -1418,10 +1417,9 @@ mod tests {
     #[test]
     fn activating_the_copy_hands_the_live_page_over() {
         let ids = IdGen::new(0);
-        let (mut s, _) = BrowserState::hydrate(
-            crate::persistence::session::SessionData::fresh(Default::default()),
-            0,
-        );
+        let mut session = crate::persistence::session::SessionData::fresh(Default::default());
+        session.settings.single_main_window = false;
+        let (mut s, _) = BrowserState::hydrate(session, 0);
         let w1 = open(&mut s, &ids);
         let mail = pin(&mut s, &ids, &w1, "https://mail.example.com/");
         s.apply(Action::ActivateTab { tab: mail.clone() }, 1, &ids)

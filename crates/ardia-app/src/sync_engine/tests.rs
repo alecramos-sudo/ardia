@@ -53,10 +53,11 @@ pub(super) fn pstr(p: &Path) -> String {
 }
 
 pub(super) fn fresh_store(launch: &str) -> Arc<BrowserStore> {
-    let s = BrowserState::from_session(
+    let mut s = BrowserState::from_session(
         SessionData::fresh(LoadOptions::default()),
         1_795_000_000_000,
     );
+    Arc::make_mut(&mut s.settings).single_main_window = false;
     Arc::new(BrowserStore::in_memory(s, IdGen::with_launch(launch)))
 }
 

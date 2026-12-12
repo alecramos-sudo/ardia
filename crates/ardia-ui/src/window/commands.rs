@@ -393,6 +393,15 @@ impl BrowserWindowView {
         let Some(found) = self.state.group(group.as_str()).cloned() else {
             return;
         };
+        if target.is_none()
+            && self.state.settings.single_main_window
+            && self
+                .state
+                .window(found.window_id.as_str())
+                .is_some_and(|w| w.kind == WindowKind::Main)
+        {
+            return;
+        }
         let fresh = target.is_none();
         let Some(target) = target.or_else(|| self.open_window_for(found.profile_id.clone())) else {
             return;
@@ -543,7 +552,8 @@ impl BrowserWindowView {
         let Some(source) = self.state.window(self.window_id.as_str()) else {
             return;
         };
-        if source.kind != WindowKind::Main
+        if self.state.settings.single_main_window
+            || source.kind != WindowKind::Main
             || tabs.is_empty()
             || source.tab_ids.iter().all(|t| tabs.contains(t))
         {

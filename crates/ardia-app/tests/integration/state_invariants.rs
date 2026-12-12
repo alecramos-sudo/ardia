@@ -776,6 +776,12 @@ impl CoordinatorHarness {
 #[test]
 fn multi_window_and_shared_data_spaces_preserve_top_apps_and_pins_without_loss() {
     let h = CoordinatorHarness::new();
+    h.app
+        .dispatch_action(Action::UpdateSettings {
+            patch: ardia_state::settings::SettingsPatch::new().set("singleMainWindow", false),
+            from_sync: false,
+        })
+        .unwrap();
     let w1 = h.main_window();
     let default = h.state().window(w1.as_str()).unwrap().profile_id.clone();
 

@@ -58,7 +58,7 @@ fn ids(w: &World, window: &WindowId) -> Vec<String> {
 }
 
 fn two_profiles() -> (World, ProfileId, WindowId, WindowId) {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let work = w
         .act(Action::CreateProfile {
             name: "Work".into(),

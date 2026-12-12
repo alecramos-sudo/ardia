@@ -76,7 +76,7 @@ fn without_tiles_in(state: &BrowserState, window: &WindowId) -> BrowserState {
 
 #[test]
 fn a_window_saved_without_the_profiles_top_apps_gets_them_at_load() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let a = w.open();
     let b = w.open();
     pin_tile(&mut w, &a, "https://mail.example/");
@@ -112,7 +112,7 @@ fn a_window_saved_without_the_profiles_top_apps_gets_them_at_load() {
 }
 
 fn with_work_profile() -> (World, ProfileId) {
-    let w = World::new();
+    let w = World::multi_window();
     let work = ProfileId::new("work");
     let mut s = w.state;
     let mut p = Profile::new(work.clone(), "Work", ardia_theme::ProfileColor::Plum, 0);
@@ -449,7 +449,7 @@ fn only_the_moved_sidebar_rows_can_override_a_stale_pin_type() {
     let mail_url = "https://mail.example/";
     let profile = ProfileId::default_profile();
     for edit in ["group", "move_b", "move_mail", "pin_mail", "drop_rows"] {
-        let mut w = World::new();
+        let mut w = World::multi_window();
         let main = w.open();
         let other = w.open();
         let a = w.open_tab(&main, a_url);
@@ -537,7 +537,7 @@ fn only_the_moved_sidebar_rows_can_override_a_stale_pin_type() {
 
 #[test]
 fn arranging_a_pinned_group_keeps_members_with_stale_tile_replicas() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let main = w.open();
     let other = w.open();
     let mail = w.open_tab(&main, "https://mail.example/");
@@ -587,7 +587,7 @@ fn arranging_a_pinned_group_keeps_members_with_stale_tile_replicas() {
 
 #[test]
 fn unpinning_a_row_removes_only_its_stale_tile_replica() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let main = w.open();
     let other = w.open();
     let mail = w.open_tab(&main, "https://mail.example/");
@@ -634,7 +634,7 @@ fn unpinning_a_row_removes_only_its_stale_tile_replica() {
 
 #[test]
 fn converting_a_row_to_a_tile_keeps_its_metadata_over_stale_tile_copies() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let main = w.open();
     let other = w.open();
     let row = w.open_tab(&main, "https://mail.example/");

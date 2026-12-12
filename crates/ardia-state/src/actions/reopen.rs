@@ -584,6 +584,14 @@ impl Tx<'_> {
     }
 
     pub(super) fn restore_window(&mut self, entry: &ClosedWindow) -> Result<WindowId, ActionError> {
+        if self.s.settings.single_main_window
+            && let Some(target) = self
+                .s
+                .main_window_for(entry.window.profile_id.as_ref())
+                .cloned()
+        {
+            return self.restore_window_into(entry, &target);
+        }
         self.closed_mut().remove(entry.id.as_str());
         let fallback = ProfileId::new(&self.s.settings.default_profile_id);
         let profile_ok = |p: &ProfileId| {
@@ -746,6 +754,151 @@ impl Tx<'_> {
         }
         self.out.window = Some(id.clone());
         Ok(id)
+    }
+
+    fn restore_window_into(
+        &mut self,
+        entry: &ClosedWindow,
+        target: &WindowId,
+    ) -> Result<WindowId, ActionError> {
+        self.closed_mut().remove(entry.id.as_str());
+        let fallback = ProfileId::new(&self.s.settings.default_profile_id);
+        let profile_ok = |p: &ProfileId| {
+            if self.s.profiles.contains_key(p) {
+                p.clone()
+            } else {
+                fallback.clone()
+            }
+        };
+        let profile_id = entry
+            .window
+            .profile_id
+            .as_ref()
+            .map_or_else(|| fallback.clone(), profile_ok);
+        let mut made = Vec::with_capacity(entry.tabs.len());
+        let mut active_restored: Option<TabId> = None;
+        let tabs = Arc::make_mut(&mut self.s.tabs);
+        for closed in &entry.tabs {
+            let snapshot = TabSnapshot {
+                profile_id: profile_ok(&closed.snapshot.profile_id),
+                ..closed.snapshot.clone()
+            };
+            let mut tab = Tab::new(
+                self.ids.tab(),
+                target.clone(),
+                snapshot.profile_id.clone(),
+                "",
+                self.now,
+            );
+            tab.apply_snapshot(snapshot, self.now);
+            tab.page = TabPage {
+                kind: PageKind::Idle,
+                wake: closed
+                    .tab_id
+                    .as_ref()
+                    .filter(|_| !tab.url.is_empty())
+                    .map(crate::model::restore_id),
+                nav: None,
+                nav_seq: 0,
+                made_by: None,
+            };
+            if closed.active && (tab.profile_id == profile_id || active_restored.is_none()) {
+                active_restored = Some(tab.id.clone());
+            }
+            made.push(tab.id.clone());
+            tabs.insert(tab.id.clone(), Arc::new(tab));
+        }
+        for t in &made {
+            self.note_tab(t, Topics::TABS, false);
+        }
+        if let Some(w) = self.window_mut(target) {
+            w.tab_ids.extend(made.iter().cloned());
+        }
+        let mut groups = (*self.s.groups).clone();
+        let mut renamed: Vec<(GroupId, GroupId)> = Vec::new();
+        for g in &entry.groups {
+            let members: Vec<TabId> = g
+                .tab_indexes
+                .iter()
+                .filter_map(|i| made.get(*i).cloned())
+                .collect();
+            let Some(first) = members.first().and_then(|t| self.s.tabs.get(t)) else {
+                continue;
+            };
+            let gid = if groups.contains_key(&g.id) {
+                self.ids.group()
+            } else {
+                g.id.clone()
+            };
+            let mut group = TabGroup::new(
+                gid.clone(),
+                target.clone(),
+                first.profile_id.clone(),
+                members,
+                g.created_at,
+            );
+            group.name = g.name.clone();
+            group.icon = g.icon.clone();
+            group.color = g.color;
+            group.collapsed = g.collapsed;
+            renamed.push((g.id.clone(), gid.clone()));
+            groups.insert(gid, Arc::new(group));
+        }
+        for g in &entry.groups {
+            let mapped = |old: &GroupId| {
+                renamed
+                    .iter()
+                    .find(|(o, _)| o == old)
+                    .map(|(_, n)| n.clone())
+            };
+            if let (Some(gid), Some(parent)) =
+                (mapped(&g.id), g.parent_id.as_ref().and_then(mapped))
+                && let Some(group) = groups.get_mut(&gid)
+            {
+                Arc::make_mut(group).parent_id = Some(parent);
+            }
+        }
+        self.set_groups(groups);
+        let mut taken: HashSet<TabId> = HashSet::new();
+        for shape in entry.splits.clone().unwrap_or_default() {
+            let view = shape.into_view(self.ids.split(), target.clone());
+            let panes: Option<Vec<TabId>> = view
+                .tab_ids()
+                .iter()
+                .map(|t| {
+                    t.as_str()
+                        .parse::<usize>()
+                        .ok()
+                        .and_then(|i| made.get(i).cloned())
+                })
+                .collect();
+            let Some(panes) = panes.filter(|p| {
+                p.len() >= 2
+                    && p.iter().collect::<HashSet<_>>().len() == p.len()
+                    && p.iter().all(|t| !taken.contains(t))
+            }) else {
+                continue;
+            };
+            if panes
+                .iter()
+                .any(|t| self.s.tabs[t].profile_id != self.s.tabs[&panes[0]].profile_id)
+            {
+                continue;
+            }
+            taken.extend(panes.iter().cloned());
+            let view = view.with_pane_ids(&panes).normalized();
+            self.splits_mut().insert(view.id.clone(), Arc::new(view));
+        }
+        self.reorder_window(target);
+        if let Some(shown) = active_restored.or_else(|| made.first().cloned()) {
+            self.activate(&shown);
+        } else if self.s.windows[target].profile_id != profile_id {
+            self.switch_profile(target, &profile_id)?;
+        }
+        self.focus_window(target)?;
+        self.out.window = Some(target.clone());
+        self.out.counts.push(("single_main_window_reuses", 1));
+        Ok(target.clone())
     }
 
     pub(super) fn restore_entry(

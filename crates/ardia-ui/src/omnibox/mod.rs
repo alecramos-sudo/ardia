@@ -1988,7 +1988,9 @@ mod tests {
     fn start_world() -> (BrowserState, ardia_state::IdGen, WindowId, WindowId) {
         use ardia_state::actions::Action;
         let ids = ardia_state::IdGen::with_launch("start");
-        let mut s = BrowserState::from_session(SessionData::fresh(LoadOptions::default()), 1_000);
+        let mut session = SessionData::fresh(LoadOptions::default());
+        session.settings.single_main_window = false;
+        let mut s = BrowserState::from_session(session, 1_000);
         let mut now = 1_000;
         let mut act = |s: &mut BrowserState, action: Action| {
             now += 1_000;
@@ -2669,7 +2671,9 @@ mod tests {
     ) {
         use ardia_state::actions::Action;
         let ids = ardia_state::IdGen::with_launch("hosts-shared");
-        let mut s = BrowserState::from_session(SessionData::fresh(LoadOptions::default()), 1_000);
+        let mut session = SessionData::fresh(LoadOptions::default());
+        session.settings.single_main_window = false;
+        let mut s = BrowserState::from_session(session, 1_000);
         let win_p1 = s
             .apply(
                 Action::OpenWindow {

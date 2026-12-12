@@ -22,7 +22,7 @@ fn window_with(w: &mut World, urls: &[&str]) -> (WindowId, Vec<TabId>) {
 
 #[test]
 fn torn_off_tabs_open_in_a_new_window_at_the_frame_asked_for() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let (source, tabs) = window_with(
         &mut w,
         &["https://a.com/", "https://b.com/", "https://c.com/"],
@@ -55,7 +55,7 @@ fn torn_off_tabs_open_in_a_new_window_at_the_frame_asked_for() {
 #[test]
 fn a_torn_off_window_keeps_its_source_windows_auto_hide_choice() {
     for toggles in [0, 1, 2] {
-        let mut w = World::new();
+        let mut w = World::multi_window();
         let (source, tabs) = window_with(&mut w, &["https://a.com/", "https://b.com/"]);
         for _ in 0..toggles {
             w.act(Action::ToggleSidebar {
@@ -81,7 +81,7 @@ fn a_torn_off_window_keeps_its_source_windows_auto_hide_choice() {
 
 #[test]
 fn a_torn_off_window_shows_its_profiles_pins_as_every_new_window_does() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let (first, tabs) = window_with(&mut w, &["https://pin.com/"]);
     w.act(Action::PinTabs {
         tabs: vec![tabs[0].clone()],
@@ -121,7 +121,7 @@ fn a_torn_off_window_shows_its_profiles_pins_as_every_new_window_does() {
 
 #[test]
 fn tabs_of_an_incognito_window_never_tear_off() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let private = w
         .act(Action::OpenWindow {
             kind: WindowKind::Incognito,
@@ -154,7 +154,7 @@ fn tabs_of_an_incognito_window_never_tear_off() {
 
 #[test]
 fn tabs_from_two_windows_never_tear_off_together() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let (_, a) = window_with(&mut w, &["https://a.com/", "https://a2.com/"]);
     let (_, b) = window_with(&mut w, &["https://b.com/", "https://b2.com/"]);
     let windows = w.state.windows.len();
@@ -174,7 +174,7 @@ fn tabs_from_two_windows_never_tear_off_together() {
 
 #[test]
 fn a_tab_torn_off_while_tabs_are_shared_is_shown_in_the_new_window() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let (source, tabs) = window_with(&mut w, &["https://a.com/", "https://b.com/"]);
     w.act(Action::UpdateSettings {
         patch: ardia_state::settings::SettingsPatch::new().set("shareTabsAcrossWindows", true),
@@ -205,7 +205,7 @@ fn a_tab_torn_off_while_tabs_are_shared_is_shown_in_the_new_window() {
 
 #[test]
 fn a_torn_off_pinned_tile_stays_pinned_in_the_new_window() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let (_, tabs) = window_with(&mut w, &["https://pin.com/", "https://b.com/"]);
     w.act(Action::PinTabs {
         tabs: vec![tabs[0].clone()],

@@ -71,11 +71,7 @@ impl Tx<'_> {
             .active_tab(window.as_str())
             .map(|t| t.url.clone())
             .filter(|url| !url.is_empty());
-        let shown_in = self
-            .s
-            .main_window_for(Some(profile))
-            .filter(|id| self.s.windows[*id].profile_id == *profile)
-            .cloned();
+        let shown_in = self.s.main_window_for(Some(profile)).cloned();
         let target = match shown_in {
             Some(target) => {
                 if url.is_some() {
@@ -88,6 +84,8 @@ impl Tx<'_> {
                         },
                     )?;
                     self.activate(&tab);
+                } else if &self.s.windows[&target].profile_id != profile {
+                    self.switch_profile(&target, profile)?;
                 }
                 target
             }

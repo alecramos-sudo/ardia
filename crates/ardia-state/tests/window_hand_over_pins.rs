@@ -66,7 +66,7 @@ fn two_windows(w: &mut World) -> (WindowId, WindowId) {
 
 #[test]
 fn a_profile_handed_to_the_open_window_keeps_its_pinned_tabs_and_pinned_folders() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let (a, b) = two_windows(&mut w);
     let work = profile(&mut w, "Work");
     let pin = tab_in(&mut w, &b, &work, "https://pin.com/");
@@ -135,7 +135,7 @@ fn a_profile_handed_to_the_open_window_keeps_its_pinned_tabs_and_pinned_folders(
 
 #[test]
 fn a_profile_neither_handed_over_nor_shown_elsewhere_still_parks_its_pins() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let (a, b) = two_windows(&mut w);
     let work = profile(&mut w, "Work");
     let pin = tab_in(&mut w, &b, &work, "https://pin.com/");
@@ -160,7 +160,7 @@ fn a_profile_neither_handed_over_nor_shown_elsewhere_still_parks_its_pins() {
 
 #[test]
 fn with_sharing_off_the_closing_window_parks_its_pins_and_hands_nothing_on() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let (a, b) = two_windows(&mut w);
     share(&mut w, false);
     let work = profile(&mut w, "Work");

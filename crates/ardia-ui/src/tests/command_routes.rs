@@ -215,6 +215,13 @@ fn move_to_profile_from_the_menu_moves_the_tab(cx: &mut TestAppContext) {
 #[gpui::test]
 fn move_to_window_runs_in_the_window(cx: &mut TestAppContext) {
     let browser = Browser::open(cx);
+    browser.act(
+        cx,
+        Action::UpdateSettings {
+            patch: ardia_state::settings::SettingsPatch::new().set("singleMainWindow", false),
+            from_sync: false,
+        },
+    );
     let tab = browser.new_tab(cx, "https://routes.example/page");
     run(&browser, cx, "moveTabToWindow:new");
     let home_window = browser

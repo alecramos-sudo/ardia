@@ -337,6 +337,13 @@ fn move_native_tab_to_second_window(
     hold_before_move: bool,
 ) -> (H, gpui::WindowId) {
     let b = H::open(cx);
+    b.act(
+        cx,
+        Action::UpdateSettings {
+            patch: ardia_state::settings::SettingsPatch::new().set("singleMainWindow", false),
+            from_sync: false,
+        },
+    );
     let tab = b.active();
     b.set_native(cx, &tab, raw, None);
     let first = b.update(cx, |_, w, _| w.window_handle().window_id());
@@ -1163,6 +1170,13 @@ fn shifted_shortcuts_follow_active_keyboard_layout_and_exact_symbols(cx: &mut Te
 #[gpui::test]
 fn every_core_shortcut_and_zoom_key_reaches_its_command(cx: &mut TestAppContext) {
     let b = H::open(cx);
+    b.act(
+        cx,
+        Action::UpdateSettings {
+            patch: ardia_state::settings::SettingsPatch::new().set("singleMainWindow", false),
+            from_sync: false,
+        },
+    );
     let tab = b.active();
     let before = b.state().window_order.len();
     b.keys(cx, "cmd-n");

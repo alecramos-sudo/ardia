@@ -1789,10 +1789,23 @@ pub fn plan_routed(
         open
     };
     match open {
-        OpenAs::Window => LinkPlan::NewWindow {
-            kind: ardia_state::windows::WindowKind::Main,
-            profile,
-        },
+        OpenAs::Window => {
+            if state.settings.single_main_window
+                && let Some(window) =
+                    window.or_else(|| state.main_window_for(Some(&profile)).cloned())
+            {
+                LinkPlan::NewTab {
+                    window,
+                    profile,
+                    group: None,
+                }
+            } else {
+                LinkPlan::NewWindow {
+                    kind: ardia_state::windows::WindowKind::Main,
+                    profile,
+                }
+            }
+        }
         OpenAs::LittleArdia => LinkPlan::NewWindow {
             kind: ardia_state::windows::WindowKind::LittleArdia,
             profile,

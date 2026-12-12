@@ -133,6 +133,11 @@ fn a_closed_window_counts_the_tabs_its_heir_keeps_under_the_consent_it_closed_in
     let sharing = sharing_on("window-close-counts");
     let (client, on) = (sharing.client.clone(), sharing.on.clone());
     let app = coordinator();
+    app.dispatch_action(Action::UpdateSettings {
+        patch: SettingsPatch::new().set("singleMainWindow", false),
+        from_sync: false,
+    })
+    .expect("multi-window");
     let work = app
         .dispatch_action(Action::CreateProfile {
             name: "Work".into(),

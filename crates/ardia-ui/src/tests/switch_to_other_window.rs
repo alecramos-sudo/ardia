@@ -6,6 +6,13 @@ use super::support::Browser;
 use crate::mock::HostCall;
 
 fn other_window_with(browser: &Browser, cx: &mut TestAppContext, url: &str) -> (WindowId, TabId) {
+    browser.act(
+        cx,
+        Action::UpdateSettings {
+            patch: ardia_state::settings::SettingsPatch::new().set("singleMainWindow", false),
+            from_sync: false,
+        },
+    );
     let other = browser
         .host
         .open_window(WindowKind::Main, Some(url))

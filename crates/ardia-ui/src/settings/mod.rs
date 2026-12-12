@@ -2091,7 +2091,7 @@ impl SettingsWindowView {
         }
     }
 
-    fn open_url(
+    pub(crate) fn open_url(
         &self,
         url: String,
         profile: Option<ardia_state::ProfileId>,
@@ -2104,6 +2104,9 @@ impl SettingsWindowView {
             return;
         }
         let main = match &profile {
+            Some(target) if state.settings.single_main_window => {
+                state.main_window_for(Some(target)).cloned()
+            }
             Some(target) => state
                 .main_window_for(Some(target))
                 .filter(|id| {

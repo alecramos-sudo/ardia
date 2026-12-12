@@ -46,6 +46,10 @@ fn two_windows(cx: &mut TestAppContext) -> Two {
             pinned: false,
         });
     }
+    let _ = first.host.store().dispatch(Action::UpdateSettings {
+        patch: ardia_state::settings::SettingsPatch::new().set("singleMainWindow", false),
+        from_sync: false,
+    });
     let second_id: WindowId = first
         .host
         .open_window(WindowKind::Main, Some("https://second.test/"))

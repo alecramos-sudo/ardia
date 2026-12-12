@@ -999,6 +999,12 @@ impl BrowserState {
         let mut seen = HashSet::new();
         let tabs: Vec<TabId> = tabs.iter().filter(|t| seen.insert(*t)).cloned().collect();
         let mut next = self.clone();
+        if self.settings.single_main_window {
+            let mut tx = Tx::new(&mut next, now, ids);
+            tx.keep_torn_off_in_main(&tabs)?;
+            let out = std::mem::take(&mut tx.out);
+            return Ok(next.settled_with(self, now, ids, out, &HashSet::new()));
+        }
         let mut tx = Tx::new(&mut next, now, ids);
         let (window, blank) = tx.open_torn_off_window(&tabs, frame)?;
         let out = std::mem::take(&mut tx.out);

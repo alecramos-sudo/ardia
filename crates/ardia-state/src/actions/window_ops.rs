@@ -1029,6 +1029,12 @@ impl Tx<'_> {
         url: Option<String>,
         frame: Option<Frame>,
     ) -> Result<WindowId, ActionError> {
+        if kind == WindowKind::Main
+            && self.s.settings.single_main_window
+            && let Some(existing) = self.s.main_window_for(profile.as_ref()).cloned()
+        {
+            return self.reuse_main_window(&existing, profile, url);
+        }
         let blank_little =
             kind == WindowKind::LittleArdia && url.as_deref().is_none_or(str::is_empty);
         let (id, profile_id) = self.open_bare_window(kind, profile, frame);
@@ -1055,6 +1061,274 @@ impl Tx<'_> {
         }
         self.out.window = Some(id.clone());
         Ok(id)
+    }
+
+    fn reuse_main_window(
+        &mut self,
+        existing: &WindowId,
+        profile: Option<ProfileId>,
+        url: Option<String>,
+    ) -> Result<WindowId, ActionError> {
+        let target_profile = profile.filter(|p| self.s.profiles.contains_key(p));
+        let has_url = url.as_deref().is_some_and(|u| !u.is_empty());
+        if has_url {
+            let tab = self.new_tab(
+                existing,
+                NewTab {
+                    url,
+                    profile: target_profile,
+                    ..NewTab::default()
+                },
+            )?;
+            self.activate(&tab);
+        } else if let Some(ref target_profile) = target_profile
+            && self.s.windows[existing].profile_id != *target_profile
+        {
+            self.switch_profile(existing, target_profile)?;
+            self.out.tab = self.s.windows[existing].active_tab().cloned();
+        } else {
+            let tab = self.new_tab(
+                existing,
+                NewTab {
+                    url,
+                    profile: target_profile,
+                    ..NewTab::default()
+                },
+            )?;
+            self.activate(&tab);
+        }
+        self.focus_window(existing)?;
+        self.out.window = Some(existing.clone());
+        self.out.counts.push(("single_main_window_reuses", 1));
+        Ok(existing.clone())
+    }
+
+    pub(crate) fn keep_torn_off_in_main(
+        &mut self,
+        tabs: &[TabId],
+    ) -> Result<WindowId, ActionError> {
+        let first = self.require_listed_tab(
+            tabs.first()
+                .ok_or(ActionError::Invalid("no tabs to tear off"))?,
+        )?;
+        let source = self.require_window(&first.window_id)?;
+        if source.kind != WindowKind::Main || first.profile_id.is_incognito() {
+            return Err(ActionError::Invalid(
+                "only a regular window's tabs tear off into a new window",
+            ));
+        }
+        for id in tabs {
+            if self.require_listed_tab(id)?.window_id != source.id {
+                return Err(ActionError::Invalid(
+                    "tabs only tear off together from one window",
+                ));
+            }
+        }
+        let window = source.id.clone();
+        self.activate(&first.id);
+        self.focus_window(&window)?;
+        self.out.window = Some(window.clone());
+        self.out.counts.push(("single_main_window_reuses", 1));
+        Ok(window)
+    }
+
+    pub(crate) fn collapse_extra_main_windows(&mut self) -> usize {
+        if !self.s.settings.single_main_window {
+            return 0;
+        }
+        let Some(kept) = self.s.main_window_for(None).cloned() else {
+            return 0;
+        };
+        let extras: Vec<WindowId> = self
+            .s
+            .window_order
+            .iter()
+            .filter(|id| {
+                **id != kept
+                    && self
+                        .s
+                        .windows
+                        .get(*id)
+                        .is_some_and(|w| w.kind == WindowKind::Main)
+            })
+            .cloned()
+            .collect();
+        if extras.is_empty() {
+            return 0;
+        }
+        let merged = extras.len();
+        for extra in extras {
+            let Some(ew) = self.s.windows.get(&extra).cloned() else {
+                continue;
+            };
+            if ew.chrome.peek.is_some() {
+                let _ = self.close_peek(&extra);
+            }
+            let kept_keys: HashSet<(ProfileId, String)> = self.s.windows[&kept]
+                .tab_ids
+                .iter()
+                .filter_map(|id| self.s.tabs.get(id))
+                .map(|t| (t.profile_id.clone(), t.pin_key().to_owned()))
+                .collect();
+            let mut kept_profile_tabs: HashSet<ProfileId> = self.s.windows[&kept]
+                .tab_ids
+                .iter()
+                .filter_map(|id| self.s.tabs.get(id))
+                .map(|t| t.profile_id.clone())
+                .collect();
+            let mut moved_tabs: Vec<TabId> = Vec::new();
+            let mut drop_tabs: Vec<TabId> = Vec::new();
+            for tab_id in &ew.tab_ids {
+                let Some(tab) = self.s.tabs.get(tab_id) else {
+                    continue;
+                };
+                let is_pin = tab.is_pinned() || self.s.in_pinned_container(tab_id.as_str());
+                let dup_key =
+                    kept_keys.contains(&(tab.profile_id.clone(), tab.pin_key().to_owned()));
+                let redundant_blank =
+                    tab.url.is_empty() && !is_pin && kept_profile_tabs.contains(&tab.profile_id);
+                if dup_key || redundant_blank {
+                    drop_tabs.push(tab_id.clone());
+                } else {
+                    kept_profile_tabs.insert(tab.profile_id.clone());
+                    moved_tabs.push(tab_id.clone());
+                }
+            }
+            let moved_set: HashSet<TabId> = moved_tabs.iter().cloned().collect();
+            let drop_set: HashSet<TabId> = drop_tabs.iter().cloned().collect();
+            if !drop_tabs.is_empty() {
+                let tabs_map = Arc::make_mut(&mut self.s.tabs);
+                for id in &drop_tabs {
+                    tabs_map.shift_remove(id);
+                }
+                for id in &drop_tabs {
+                    self.note_tab(id, Topics::TABS, false);
+                }
+            }
+            for id in &moved_tabs {
+                let _ = self.edit_tab(id, Topics::TABS, false, |t| {
+                    t.window_id = kept.clone();
+                });
+            }
+            let extra_groups: Vec<GroupId> = self
+                .s
+                .groups
+                .values()
+                .filter(|g| g.window_id == extra)
+                .map(|g| g.id.clone())
+                .collect();
+            if !extra_groups.is_empty() {
+                let mut groups = (*self.s.groups).clone();
+                let mut kept_pinned_groups: HashMap<(ProfileId, String), GroupId> = groups
+                    .values()
+                    .filter(|g| g.window_id == kept && g.pinned)
+                    .map(|g| ((g.profile_id.clone(), g.pin_key().to_owned()), g.id.clone()))
+                    .collect();
+                for gid in extra_groups {
+                    let Some(g) = groups.get(&gid).cloned() else {
+                        continue;
+                    };
+                    let remaining: Vec<TabId> = g
+                        .tab_ids
+                        .iter()
+                        .filter(|t| moved_set.contains(*t))
+                        .cloned()
+                        .collect();
+                    if remaining.is_empty() {
+                        groups.shift_remove(&gid);
+                        continue;
+                    }
+                    let key = (g.profile_id.clone(), g.pin_key().to_owned());
+                    if g.pinned
+                        && let Some(target_gid) = kept_pinned_groups.get(&key).cloned()
+                    {
+                        if let Some(target_group) = groups.get_mut(&target_gid) {
+                            let target_group = Arc::make_mut(target_group);
+                            for t in remaining {
+                                if !target_group.tab_ids.contains(&t) {
+                                    target_group.tab_ids.push(t);
+                                }
+                            }
+                        }
+                        groups.shift_remove(&gid);
+                    } else {
+                        if g.pinned {
+                            kept_pinned_groups.insert(key, gid.clone());
+                        }
+                        let mut updated = (*g).clone();
+                        updated.window_id = kept.clone();
+                        updated.tab_ids = remaining;
+                        groups.insert(gid, Arc::new(updated));
+                    }
+                }
+                let snapshot = groups.clone();
+                groups::reparent(&mut groups, &snapshot);
+                self.set_groups(groups);
+            }
+            let extra_splits: Vec<SplitId> = self
+                .s
+                .splits
+                .values()
+                .filter(|s| s.window_id == extra)
+                .map(|s| s.id.clone())
+                .collect();
+            if !extra_splits.is_empty() {
+                let splits = self.splits_mut();
+                for sid in extra_splits {
+                    let Some(s) = splits.get(&sid).cloned() else {
+                        continue;
+                    };
+                    let panes = s.tab_ids();
+                    if panes
+                        .iter()
+                        .all(|t| moved_set.contains(t) && !drop_set.contains(t))
+                    {
+                        let mut updated = (*s).clone();
+                        updated.window_id = kept.clone();
+                        splits.insert(sid, Arc::new(updated));
+                    } else {
+                        splits.shift_remove(&sid);
+                    }
+                }
+            }
+            if let Some(kw) = self.window_mut(&kept) {
+                kw.tab_ids.extend(moved_tabs.iter().cloned());
+                for (profile, active) in &ew.active_tab_ids {
+                    if moved_set.contains(active) && !kw.active_tab_ids.contains_key(profile) {
+                        kw.active_tab_ids.insert(profile.clone(), active.clone());
+                    }
+                }
+            }
+            let missing_active: Vec<(ProfileId, TabId)> = {
+                let kw = &self.s.windows[&kept];
+                let mut missing = Vec::new();
+                let mut seen: HashSet<ProfileId> = kw.active_tab_ids.keys().cloned().collect();
+                for id in &kw.tab_ids {
+                    if let Some(tab) = self.s.tabs.get(id)
+                        && seen.insert(tab.profile_id.clone())
+                    {
+                        missing.push((tab.profile_id.clone(), id.clone()));
+                    }
+                }
+                missing
+            };
+            if !missing_active.is_empty()
+                && let Some(kw) = self.window_mut(&kept)
+            {
+                for (profile, id) in missing_active {
+                    kw.active_tab_ids.insert(profile, id);
+                }
+            }
+            Arc::make_mut(&mut self.s.windows).shift_remove(&extra);
+            Arc::make_mut(&mut self.s.window_order).retain(|id| id != &extra);
+            Arc::make_mut(&mut self.s.focus_order).retain(|id| id != &extra);
+            self.note_window(&extra, Topics::WINDOWS | Topics::FOCUS);
+        }
+        self.reorder_window(&kept);
+        self.out
+            .counts
+            .push(("single_main_window_merges", merged as u64));
+        merged
     }
 
     pub(super) fn open_torn_off_window(

@@ -412,6 +412,12 @@ fn a_regular_window_selects_the_pane_drawn_on_and_aims_tab_commands_at_its_tab()
         },
         "a tab outside the split is never selected as a pane"
     );
+    store
+        .dispatch(Action::UpdateSettings {
+            patch: ardia_state::settings::SettingsPatch::new().set("singleMainWindow", false),
+            from_sync: false,
+        })
+        .expect("multi-window");
     let (other, _) = open_window(&store, WindowKind::Main);
     store
         .dispatch(Action::MoveTab {

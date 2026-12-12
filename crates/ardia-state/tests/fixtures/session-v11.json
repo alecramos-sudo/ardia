@@ -818,6 +818,7 @@
   "showTabHoverMenu": true,
   "showTabMenuButton": true,
   "showTopAppBadges": false,
+  "singleMainWindow": true,
   "showUnreadCounts": false,
   "sidebarMediaControls": true,
   "sidebarSide": "left",

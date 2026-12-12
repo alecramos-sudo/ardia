@@ -185,6 +185,8 @@ pub mod sharing_doc;
 pub mod shell;
 pub mod shutdown_watchdog;
 pub mod sidebar_edge;
+#[cfg(test)]
+mod single_main_window_tests;
 pub mod site;
 #[cfg(test)]
 pub(crate) mod sparse_files;

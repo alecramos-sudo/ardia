@@ -175,7 +175,9 @@ pub fn frozen_page(cx: &mut TestAppContext) -> Vec<Node> {
     browser.act(
         cx,
         Action::UpdateSettings {
-            patch: SettingsPatch::new().set("shareTabsAcrossWindows", true),
+            patch: SettingsPatch::new()
+                .set("shareTabsAcrossWindows", true)
+                .set("singleMainWindow", false),
             from_sync: false,
         },
     );

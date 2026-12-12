@@ -85,6 +85,13 @@ fn closing_a_hundred_tabs_returns_every_tab_keyed_book_to_its_baseline() {
 fn closing_a_hundred_windows_returns_every_window_keyed_book_to_its_baseline() {
     let lab = Lab::new(LabOptions::default());
     lab.settle();
+    lab.app
+        .dispatch_action(Action::UpdateSettings {
+            patch: ardia_state::settings::SettingsPatch::new().set("singleMainWindow", false),
+            from_sync: false,
+        })
+        .expect("multi-window");
+    lab.settle();
     let baseline = window_book_sizes(&lab);
     let windows: Vec<WindowId> = (0..100)
         .map(|_| {

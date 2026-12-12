@@ -927,6 +927,17 @@ pub const PHRASES: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "tabs.singleMainWindow",
+        &[
+            "single window",
+            "one main window",
+            "prevent multiple windows",
+            "combine windows",
+            "little ardia",
+            "private",
+        ],
+    ),
+    (
         "tabs.openLinksInLittleArdia",
         &[
             "little ardia",

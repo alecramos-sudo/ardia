@@ -106,7 +106,7 @@ fn the_window_shows_the_profile_used_last_among_those_left() {
 
 #[test]
 fn a_window_with_only_one_profile_still_closes_with_its_last_tab() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let win = w.open();
     let other = w.open();
     w.open_tab(&other, "https://keep.test/");
@@ -261,7 +261,7 @@ fn a_background_tab_into_a_profile_this_window_never_showed_does_not_outrank_one
 
 #[test]
 fn closing_the_last_open_pages_of_two_profiles_together_closes_the_window_without_waking_a_pin() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let win = w.open();
     let other = w.open();
     w.open_tab(&other, "https://keep.test/");
@@ -289,7 +289,7 @@ fn closing_the_last_open_pages_of_two_profiles_together_closes_the_window_withou
 
 #[test]
 fn two_profiles_with_only_sleeping_pins_left_close_the_window_instead_of_trading_blank_cards() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let win = w.open();
     let other = w.open();
     w.open_tab(&other, "https://keep.test/");
@@ -379,7 +379,7 @@ fn close_profile(w: &mut World, window: &WindowId) {
 
 #[test]
 fn undo_for_the_profile_a_window_left_stays_with_that_window() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let first = w.open();
     let personal = w.default_profile();
     w.open_tab(&first, "https://personal.test/");
@@ -668,7 +668,7 @@ fn cmd_w_closes_a_window_whose_profiles_hold_only_running_top_apps() {
 
 #[test]
 fn a_pin_mirrored_from_another_window_does_not_rank_its_profile_first_in_an_old_session() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let win = w.open();
     let personal = w.default_profile();
     let school = profile(&mut w, "School");

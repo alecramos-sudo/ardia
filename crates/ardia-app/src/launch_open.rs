@@ -106,6 +106,17 @@ impl AppCoordinator {
         }
         ardia_telemetry::counts::count(WINDOWS_OPENED);
         if !private && urls.is_empty() {
+            let state = self.store().snapshot();
+            if state.settings.single_main_window
+                && let Some(main) = state.main_window_for(None).cloned()
+            {
+                self.dispatch_quietly(Action::FocusWindow {
+                    window: main.clone(),
+                });
+                self.effect(crate::coordinator::ShellEffect::FocusWindow { window: main });
+                ardia_telemetry::counts::count("single_main_window_reuses");
+                return Ok(json!({ "opened": true, "links": 0 }));
+            }
             self.open_home_window_now(None);
             return Ok(json!({ "opened": true, "links": 0 }));
         }
@@ -152,10 +163,17 @@ impl AppCoordinator {
             return;
         }
         ardia_telemetry::counts::count(WINDOWS_OPENED);
-        if self.store().snapshot().main_window_for(None).is_none() {
-            self.open_last_window_or_new(crate::last_window::LastWindowSource::Launch);
-        } else {
-            self.open_home_window_now(None);
+        let state = self.store().snapshot();
+        match state.main_window_for(None).cloned() {
+            None => self.open_last_window_or_new(crate::last_window::LastWindowSource::Launch),
+            Some(main) if state.settings.single_main_window => {
+                self.dispatch_quietly(Action::FocusWindow {
+                    window: main.clone(),
+                });
+                self.effect(crate::coordinator::ShellEffect::FocusWindow { window: main });
+                ardia_telemetry::counts::count("single_main_window_reuses");
+            }
+            Some(_) => self.open_home_window_now(None),
         }
     }
 }
@@ -288,7 +306,7 @@ mod tests {
     #[test]
     fn a_launch_window_opens_its_links_in_order_in_a_window_of_its_own() {
         let _scope = crate::control_scope::ControlScope::isolated();
-        let app = app(links_first());
+        let app = app(links_first().set("singleMainWindow", false));
         let before = windows(&app, WindowKind::Main).len();
         assert_eq!(
             app.answer_control(
@@ -315,7 +333,7 @@ mod tests {
     #[test]
     fn a_launch_window_opens_the_links_it_admits_and_counts_them() {
         let _scope = crate::control_scope::ControlScope::isolated();
-        let app = app(links_first());
+        let app = app(links_first().set("singleMainWindow", false));
         let before = windows(&app, WindowKind::Main).len();
         assert_eq!(
             app.answer_control(
@@ -338,7 +356,9 @@ mod tests {
     fn a_launch_window_keeps_its_order_wherever_new_tabs_go() {
         for position in ["top", "nextToCurrent", "bottom"] {
             let _scope = crate::control_scope::ControlScope::isolated();
-            let app = app(links_first().set("newTabPosition", position));
+            let app = app(links_first()
+                .set("newTabPosition", position)
+                .set("singleMainWindow", false));
             let links = ["https://a.test/", "https://b.test/", "https://c.test/"];
             for private in [false, true] {
                 app.answer_control("open_window", &json!({ "private": private, "urls": links }))
@@ -394,6 +414,12 @@ mod tests {
         let engine: Arc<dyn BrowserEngine> = mock.clone();
         let app = AppCoordinator::new(store, engine, CoordinatorConfig::default());
         app.start();
+        settle(&app);
+        app.dispatch_action(ardia_state::actions::Action::UpdateSettings {
+            patch: SettingsPatch::new().set("singleMainWindow", false),
+            from_sync: false,
+        })
+        .unwrap();
         settle(&app);
         let window = app.store().snapshot().window_order[0].clone();
         let tab = app

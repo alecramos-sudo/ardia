@@ -17,6 +17,10 @@ fn kept(cx: &mut TestAppContext, window: &WindowId) -> Vec<(&'static str, usize)
 }
 
 fn open_second(browser: &Browser, cx: &mut TestAppContext) -> (WindowId, gpui::AnyWindowHandle) {
+    let _ = browser.host.store().dispatch(Action::UpdateSettings {
+        patch: ardia_state::settings::SettingsPatch::new().set("singleMainWindow", false),
+        from_sync: false,
+    });
     let id = browser
         .host
         .open_window(WindowKind::Main, Some("https://example.com/second"))

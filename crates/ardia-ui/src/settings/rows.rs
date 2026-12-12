@@ -929,6 +929,9 @@ pub const ROWS: &[Row] = &[
     row("tabs.shareTabsAcrossWindows", Tabs, "New tabs", "Share tabs across windows", Toggle("shareTabsAcrossWindows"))
         .explains("Every window shows the same tabs, like Arc.")
         .keys("arc multiple windows same tabs sync windows shared sidebar unpinned"),
+    row("tabs.singleMainWindow", Tabs, "New tabs", "Keep all tabs in one main window", Toggle("singleMainWindow"))
+        .explains("New windows, torn-off tabs and links stay in one main window. Little Ardia and Private windows stay separate.")
+        .keys("single window one main window prevent multiple windows combine windows little ardia private"),
     row("tabs.openLinksInLittleArdia", Tabs, "Links", "Open links from other apps in Little Ardia", Control::Custom(C::LinksInLittleArdia))
         .keys("little ardia little arc arc little window small window mini window external links links from other apps open links discord slack mail messages"),
     row("tabs.littleArdiaOpensNewTabLinks", Tabs, "Links", "Keep new-tab links inside a Little Ardia window", Toggle("littleArdiaOpensNewTabLinks"))

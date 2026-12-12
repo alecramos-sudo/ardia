@@ -44,7 +44,7 @@ fn work_profile(w: &mut World) -> ProfileId {
 
 #[test]
 fn clearing_empties_the_windows_profile_list_saves_it_and_leaves_other_profiles() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let home = w.open();
     let work = work_profile(&mut w);
     let other = open_in(&mut w, WindowKind::Main, Some(work.clone()));

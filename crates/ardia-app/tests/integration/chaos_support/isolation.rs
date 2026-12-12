@@ -264,6 +264,10 @@ fn seeded_shared_top_apps_and_link_isolation() {
 #[test]
 fn overlapping_drops_follow_window_focus_and_keep_the_source() {
     let fixture = Fixture::new("overlap");
+    fixture.act(Action::UpdateSettings {
+        patch: ardia_state::settings::SettingsPatch::new().set("singleMainWindow", false),
+        from_sync: false,
+    });
     let a = fixture.app.focused_window().unwrap();
     let b = open_window(&fixture, 100.0);
     let c = open_window(&fixture, 200.0);
@@ -323,6 +327,10 @@ fn overlapping_drops_follow_window_focus_and_keep_the_source() {
 #[test]
 fn a_pinned_group_edit_repairs_a_stale_tile_snapshot() {
     let fixture = Fixture::new("stale-tiles");
+    fixture.act(Action::UpdateSettings {
+        patch: ardia_state::settings::SettingsPatch::new().set("singleMainWindow", false),
+        from_sync: false,
+    });
     let profiles = [
         ProfileId::default_profile(),
         fixture.profile(1),

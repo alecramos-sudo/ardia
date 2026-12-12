@@ -59,7 +59,7 @@ struct Closed {
 }
 
 fn work_window_with_a_blank_tab() -> (World, WindowId, WindowId, ProfileId, TabId) {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let kept = w.open();
     w.open_tab(&kept, "https://a1.com/");
     let work = profile(&mut w, "Work");

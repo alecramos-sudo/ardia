@@ -308,7 +308,7 @@ fn tabs_moved_together_keep_a_split_that_lies_wholly_among_them() {
 
 #[test]
 fn dropping_a_tab_on_an_unvisited_profile_brings_back_its_parked_pins() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let work = work_profile(&mut w);
     let personal = w.default_profile();
     let first = w.open();
@@ -640,7 +640,7 @@ fn hydrated_with_order(w: &World, order: serde_json::Value) -> World {
 
 #[test]
 fn repeated_and_unknown_ids_in_saved_orders_are_counted_as_repairs() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let first = w.open();
     let second = w.open();
     let home = w.default_profile();

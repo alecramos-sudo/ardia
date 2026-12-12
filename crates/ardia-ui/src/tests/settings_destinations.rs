@@ -568,6 +568,13 @@ fn submitting_settings_urls_from_the_command_bar_keeps_the_typed_destination(
 #[gpui::test]
 fn alternate_command_bar_dispositions_still_route_native_app_urls(cx: &mut TestAppContext) {
     let browser = Browser::open(cx);
+    browser.act(
+        cx,
+        Action::UpdateSettings {
+            patch: ardia_state::settings::SettingsPatch::new().set("singleMainWindow", false),
+            from_sync: false,
+        },
+    );
     let _tab = browser.new_tab(cx, "https://keep.example/");
     let settings = open_settings_for(&browser.host, cx);
     let handle = browser.handle.into();

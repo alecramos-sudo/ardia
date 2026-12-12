@@ -176,6 +176,10 @@ fn asked(dir: &Path) -> serde_json::Value {
 }
 
 fn open_window(h: &Harness, urls: &[&str]) -> WindowId {
+    h.act(Action::UpdateSettings {
+        patch: ardia_state::settings::SettingsPatch::new().set("singleMainWindow", false),
+        from_sync: false,
+    });
     let window = h
         .act(Action::OpenWindow {
             kind: WindowKind::Main,

@@ -764,6 +764,11 @@ mod tests {
         );
         app.start();
         app.pump();
+        app.dispatch_action(Action::UpdateSettings {
+            patch: ardia_state::settings::SettingsPatch::new().set("singleMainWindow", false),
+            from_sync: false,
+        })
+        .unwrap();
         let window = app
             .dispatch_action(Action::OpenWindow {
                 kind: WindowKind::Main,

@@ -72,7 +72,11 @@ fn open_window(
         url: Some(url.to_owned()),
         frame: None,
     });
-    let created = newest_window(host, &before)?;
+    let created = newest_window(host, &before).or_else(|| {
+        (kind == WindowKind::Main)
+            .then(|| host.store().snapshot().main_window_for(None).cloned())
+            .flatten()
+    })?;
     host.dispatch(Action::FocusWindow {
         window: created.clone(),
     });

@@ -768,8 +768,10 @@ mod tests {
 
     impl World {
         fn new() -> Self {
+            let mut session = SessionData::fresh(LoadOptions::default());
+            session.settings.single_main_window = false;
             World {
-                state: BrowserState::from_session(SessionData::fresh(LoadOptions::default()), 1),
+                state: BrowserState::from_session(session, 1),
                 ids: IdGen::with_launch("warn"),
             }
         }

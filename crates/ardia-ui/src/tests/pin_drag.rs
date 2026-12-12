@@ -126,6 +126,13 @@ fn a_row_dropped_before_the_first_tile_pins_it_first(cx: &mut TestAppContext) {
 #[gpui::test]
 fn pin_drops_keep_the_original_tab_in_its_own_window(cx: &mut TestAppContext) {
     let browser = Browser::open(cx);
+    browser.act(
+        cx,
+        Action::UpdateSettings {
+            patch: ardia_state::settings::SettingsPatch::new().set("singleMainWindow", false),
+            from_sync: false,
+        },
+    );
     let favorite = docked(
         &browser,
         cx,

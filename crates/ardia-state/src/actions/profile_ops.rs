@@ -371,11 +371,15 @@ impl Tx<'_> {
                 ));
             }
             let (was_zoom, page_zoom) = (self.s.settings.page_zoom(), settings.page_zoom());
+            let was_single_main = self.s.settings.single_main_window;
             self.s.settings = Arc::new(settings);
             self.s.settings_meta = Arc::new(meta);
             self.out.changes.note(Topics::SETTINGS, false);
             if was_zoom.to_bits() != page_zoom.to_bits() {
                 self.follow_default_page_zoom(was_zoom, page_zoom);
+            }
+            if !was_single_main && self.s.settings.single_main_window {
+                self.collapse_extra_main_windows();
             }
         }
         self.drop_window_overrides(applied.auto_hide_changed, clear_tab_layouts);

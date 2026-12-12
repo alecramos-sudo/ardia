@@ -25,6 +25,16 @@ impl World {
         }
     }
 
+    pub fn multi_window() -> World {
+        let mut session = SessionData::fresh(LoadOptions::default());
+        session.settings.single_main_window = false;
+        World {
+            state: BrowserState::from_session(session, T0),
+            ids: IdGen::with_launch("test"),
+            now: T0,
+        }
+    }
+
     pub fn from_state(state: BrowserState) -> World {
         World {
             state,

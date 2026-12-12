@@ -152,6 +152,7 @@ fn settings_choices_and_toggles_are_checked_in_the_menu() {
 #[test]
 fn merge_all_windows_is_disabled_when_incognito_is_key() {
     let h = Harness::new();
+    h.settings(SettingsPatch::new().set("singleMainWindow", false));
     for kind in [WindowKind::Main, WindowKind::Incognito] {
         h.app
             .dispatch_action(Action::OpenWindow {
@@ -413,6 +414,7 @@ mod bar {
     #[test]
     fn move_to_window_lists_only_the_other_windows() {
         let h = Harness::new();
+        h.settings(SettingsPatch::new().set("singleMainWindow", false));
         let first = h.window();
         h.app
             .dispatch_action(Action::OpenWindow {
@@ -631,6 +633,7 @@ fn menu_folder_actions_are_disabled_in_little_ardia() {
 #[test]
 fn menu_reopens_a_window_beyond_the_recent_history_limit() {
     let h = Harness::new();
+    h.settings(SettingsPatch::new().set("singleMainWindow", false));
     let first = h.window();
     h.app.run_command("newWindow", None).unwrap();
     h.pump();

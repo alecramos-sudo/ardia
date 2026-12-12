@@ -383,7 +383,7 @@ fn incognito_windows_hold_no_pinned_tabs_or_groups() {
 
 #[test]
 fn dropping_a_tab_from_another_window_into_a_group_keeps_its_pin() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let here = w.open();
     let a = w.open_tab(&here, "a.com");
     let b = w.open_tab(&here, "b.com");

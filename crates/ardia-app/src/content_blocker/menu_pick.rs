@@ -395,7 +395,7 @@ mod tests {
         );
         app.start();
         app.pump();
-        let window = app
+        let tab = app
             .dispatch_action(ardia_state::Action::OpenWindow {
                 kind: ardia_state::windows::WindowKind::Main,
                 profile: None,
@@ -403,16 +403,9 @@ mod tests {
                 frame: None,
             })
             .expect("a window")
-            .window
-            .expect("its id");
+            .tab
+            .expect("its tab");
         app.pump();
-        let tab = app
-            .store()
-            .snapshot()
-            .window(window.as_str())
-            .expect("the window")
-            .tab_ids[0]
-            .clone();
         (app, mock, tab)
     }
 

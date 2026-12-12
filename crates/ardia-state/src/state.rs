@@ -453,11 +453,29 @@ impl BrowserState {
         };
         let state = state.placed_at_load(now);
         let state = if state.settings.restore_session {
-            state
+            state.collapsed_for_single_window(now)
         } else {
             state.closed_for_launch(now)
         };
         (state.settled_at_load(now), discarded)
+    }
+
+    fn collapsed_for_single_window(mut self, now: Millis) -> BrowserState {
+        if !self.settings.single_main_window {
+            return self;
+        }
+        let main_count = self
+            .windows
+            .values()
+            .filter(|w| w.kind == WindowKind::Main)
+            .count();
+        if main_count <= 1 {
+            return self;
+        }
+        let ids = crate::ids::IdGen::with_launch(crate::ids::to_base36(now.max(0) as u64));
+        let mut tx = crate::actions::Tx::new(&mut self, now, &ids);
+        tx.collapse_extra_main_windows();
+        self
     }
 
     fn closed_for_launch(mut self, now: Millis) -> BrowserState {

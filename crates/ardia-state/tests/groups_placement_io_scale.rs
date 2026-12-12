@@ -495,7 +495,7 @@ fn pin_unload_matches_normalized_history_variants() {
 
 #[test]
 fn closed_window_entry_excludes_shared_tabs_and_preserves_group_and_split_indexes() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     w.act(Action::UpdateSettings {
         patch: SettingsPatch::new().set("shareTabsAcrossWindows", true),
         from_sync: false,

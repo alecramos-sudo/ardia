@@ -35,6 +35,12 @@ impl Env {
         Self { w, win }
     }
 
+    fn multi_window() -> Self {
+        let mut w = World::multi_window();
+        let win = w.open();
+        Self { w, win }
+    }
+
     fn with_top_app(keep: bool) -> (Self, TabId) {
         let mut e = Self::new();
         let app = e.tab("app.com");
@@ -291,7 +297,7 @@ impl Env {
 
 #[test]
 fn new_window_and_last_tab_closing_lifecycle() {
-    let mut e = Env::new();
+    let mut e = Env::multi_window();
     assert_eq!(e.win().kind, WindowKind::Main);
     assert_eq!(e.win().tab_ids.len(), 1);
     assert_eq!(e.w.active_url(&e.win), "");
@@ -314,7 +320,7 @@ fn new_window_and_last_tab_closing_lifecycle() {
     e.assert_win_urls(&back, &["example.org"]);
     e.check();
 
-    let mut e = Env::new();
+    let mut e = Env::multi_window();
     let two = e.w.open();
     let moving = e.w.active(&two);
     e.navigate(&moving, "moving.com");
@@ -487,7 +493,7 @@ fn reopening_closed_tabs_restores_position_mute_and_group_slot() {
 
 #[test]
 fn closing_a_window_saves_it_and_parks_its_pins_for_the_next_one() {
-    let mut e = Env::new();
+    let mut e = Env::multi_window();
     let [pin, a, b] = e.tabs(["pinned.com", "a.com", "b.com"]);
     e.pin(&pin, TabPin::TILE);
     e.group(&[&a, &b], "Work");
@@ -1013,7 +1019,7 @@ fn reducers_are_deterministic_and_saved_sessions_reload_identically() {
 
 #[test]
 fn deleting_a_profile_forgets_everything_it_closed() {
-    let mut e = Env::new();
+    let mut e = Env::multi_window();
     let home = e.win.clone();
     let work = e.profile("Work");
     let mixed = e.w.open();

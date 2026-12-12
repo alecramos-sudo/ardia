@@ -1621,6 +1621,22 @@ impl AppCoordinator {
             (_, NewBrowserKind::Popup) => WindowKind::LittleArdia,
             _ => WindowKind::Main,
         };
+        let state = self.store.snapshot();
+        if kind == WindowKind::Main
+            && state.settings.single_main_window
+            && let Some(existing) = state.main_window_for(None).cloned()
+            && self.engine_window(&existing).is_some()
+        {
+            log::warn!(
+                "{window} opened as a second main window; closing it to keep {existing} as the single main window"
+            );
+            ardia_telemetry::counts::count("single_main_window_reuses");
+            if let Some(engine) = self.engine() {
+                let _ = engine.close_window(window);
+            }
+            self.effect(ShellEffect::FocusWindow { window: existing });
+            return;
+        }
         let Some((state_window, _)) = self.open_window_for(kind, known.as_ref(), profile) else {
             return;
         };

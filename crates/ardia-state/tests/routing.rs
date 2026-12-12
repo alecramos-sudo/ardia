@@ -174,7 +174,7 @@ fn private_and_little_windows_never_become_the_link_profile() {
 
 #[test]
 fn closing_the_focused_window_hands_links_to_the_next_one() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let first = w.open();
     let work = w
         .act(Action::CreateProfile {
@@ -277,7 +277,7 @@ fn incoming_links_follow_tab_activation_across_profiles_in_the_focused_window() 
 
 #[test]
 fn opening_little_ardia_does_not_let_a_background_profile_switch_route_the_next_link() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let background = w.open();
     let front = w.open();
     let work = w
@@ -378,9 +378,9 @@ fn open_in_another_profile_opens_the_page_as_its_tab_and_leaves_nothing_in_recen
     });
     assert!(!w.state.windows.contains_key(&small));
     let work_main = w.state.focus_order[0].clone();
-    assert_ne!(
+    assert_eq!(
         work_main, personal_main,
-        "no Work window was open, so one opens"
+        "an open main window switches to Work instead of opening a second window"
     );
     assert_eq!(w.state.windows[&work_main].kind, WindowKind::Main);
     assert_eq!(w.state.windows[&work_main].profile_id, work);
@@ -390,18 +390,20 @@ fn open_in_another_profile_opens_the_page_as_its_tab_and_leaves_nothing_in_recen
     check_invariants(&w.state);
 
     let again = little(&mut w, &personal, "https://linear.app/acme", false);
-    w.act(Action::FocusWindow {
+    w.act(Action::SwitchProfile {
         window: personal_main,
+        profile: personal,
     });
     let tabs_before = w.state.windows[&work_main].tab_ids.len();
     w.act(Action::OpenLittleArdiaInProfile {
         window: again,
-        profile: work,
+        profile: work.clone(),
     });
     assert_eq!(
         w.state.focus_order[0], work_main,
-        "the Work window comes forward"
+        "the single main window comes forward in Work"
     );
+    assert_eq!(w.state.windows[&work_main].profile_id, work);
     assert_eq!(w.state.windows[&work_main].tab_ids.len(), tabs_before + 1);
     assert_eq!(w.active_url(&work_main), "https://linear.app/acme");
     assert_eq!(w.state.closed.tabs.len(), closed_before);

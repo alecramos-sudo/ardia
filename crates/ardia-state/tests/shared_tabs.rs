@@ -32,7 +32,7 @@ fn copy_of(w: &World, win: &WindowId, url: &str) -> Option<TabId> {
 
 #[test]
 fn a_tab_opened_in_one_window_is_listed_in_every_window() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let a = w.open();
     let b = w.open();
     share(&mut w, true);
@@ -55,7 +55,7 @@ fn a_tab_opened_in_one_window_is_listed_in_every_window() {
 
 #[test]
 fn without_sharing_each_window_keeps_its_own_tabs() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let a = w.open();
     let b = w.open();
     w.open_tab(&a, "page.com");
@@ -65,7 +65,7 @@ fn without_sharing_each_window_keeps_its_own_tabs() {
 
 #[test]
 fn turning_sharing_on_merges_the_lists_and_off_keeps_one_of_each() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let a = w.open();
     let b = w.open();
     w.open_tab(&a, "one.com");
@@ -88,7 +88,7 @@ fn turning_sharing_on_merges_the_lists_and_off_keeps_one_of_each() {
 #[test]
 fn closing_a_window_hands_its_tabs_to_the_next_window() {
     for on in [true, false] {
-        let mut w = World::new();
+        let mut w = World::multi_window();
         let a = w.open();
         let page = w.open_tab(&a, "page.com");
         let work = w
@@ -123,7 +123,7 @@ fn closing_a_window_hands_its_tabs_to_the_next_window() {
 
 #[test]
 fn search_and_start_rows_list_a_shared_tab_once() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let a = w.open();
     let b = w.open();
     share(&mut w, true);
@@ -149,7 +149,7 @@ fn search_and_start_rows_list_a_shared_tab_once() {
 
 #[test]
 fn splitting_a_shared_copy_pulls_the_live_page_into_the_split() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let a = w.open();
     let b = w.open();
     share(&mut w, true);
@@ -175,7 +175,7 @@ fn splitting_a_shared_copy_pulls_the_live_page_into_the_split() {
 
 #[test]
 fn clearing_a_window_keeps_the_shared_copy_of_a_tab_that_plays_sound_in_another_window() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let a = w.open();
     let song = w.open_tab(&a, "https://music.com/");
     w.open_tab(&a, "https://other.com/");
@@ -210,7 +210,7 @@ fn clearing_a_window_keeps_the_shared_copy_of_a_tab_that_plays_sound_in_another_
 
 #[test]
 fn shared_unpinned_tab_page_updates_propagate_to_frozen_mirror() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let a = w.open();
     let b = w.open();
     share(&mut w, true);

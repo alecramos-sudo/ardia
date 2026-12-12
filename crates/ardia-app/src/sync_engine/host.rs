@@ -365,6 +365,10 @@ mod tests {
     #[test]
     fn main_thread_jobs_run_inline_instead_of_waiting_on_their_own_pump() {
         let app = coordinator();
+        app.dispatch_quietly(Action::UpdateSettings {
+            patch: ardia_state::settings::SettingsPatch::new().set("singleMainWindow", false),
+            from_sync: false,
+        });
         let host = SyncHost::new(
             app.store.clone(),
             Some(app.weak()),

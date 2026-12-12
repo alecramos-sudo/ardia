@@ -1109,6 +1109,13 @@ mod tests {
             });
         set_auto_pip_everywhere(&world, false);
         if meanwhile == WhilePending::CloseItsWindow {
+            world
+                .app
+                .dispatch_quietly(ardia_state::Action::UpdateSettings {
+                    patch: ardia_state::settings::SettingsPatch::new()
+                        .set("singleMainWindow", false),
+                    from_sync: false,
+                });
             world.app.dispatch_quietly(ardia_state::Action::OpenWindow {
                 kind: ardia_state::windows::WindowKind::Main,
                 profile: None,

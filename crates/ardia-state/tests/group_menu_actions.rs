@@ -454,7 +454,7 @@ fn reopening_a_child_inherits_surviving_parents_current_pinned_state() {
 
 #[test]
 fn reopening_a_child_in_another_window_stays_inside_moved_surviving_parent() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let win1 = w.open();
     let b1 = w.open_tab(&win1, "b1.com");
     let b2 = w.open_tab(&win1, "b2.com");

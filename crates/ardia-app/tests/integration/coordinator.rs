@@ -749,6 +749,7 @@ fn little_ardia_promotion_hooks_and_air_traffic_routing() {
         h.state().tab(h.active(&main).as_str()).unwrap().url,
         "https://docs.example"
     );
+    h.patch_settings(SettingsPatch::new().set("singleMainWindow", false));
     h.app.dispatch(Action::SetAirTraffic {
         config: ardia_state::air_traffic::AirTrafficConfig::from_value(&json!({
             "rules": [{"id": "r", "enabled": true, "from": null, "when": {"kind": "site", "host": "news.example"}, "open": "window", "profileId": null}]
@@ -979,6 +980,7 @@ fn menu_commands_platform_focus_window_close_and_dock_profiles() {
         .unwrap();
     assert!(h.engine.profile_info(ep).unwrap().off_the_record);
 
+    h.patch_settings(SettingsPatch::new().set("singleMainWindow", false));
     h.engine.emit(EngineEvent::MenuCommand {
         command: "newWindow".into(),
         arg: None,
@@ -995,6 +997,7 @@ fn menu_commands_platform_focus_window_close_and_dock_profiles() {
     assert!(h.app.is_shutting_down() && h.effects().contains(&ShellEffect::Quit));
 
     let h = Harness::new();
+    h.patch_settings(SettingsPatch::new().set("singleMainWindow", false));
     let first = h.window();
     h.engine.emit(EngineEvent::NavigationStateChanged {
         tab: h.live(&h.active(&first)),
@@ -1035,6 +1038,7 @@ fn menu_commands_platform_focus_window_close_and_dock_profiles() {
     assert_eq!(h.state().focus_order.first(), Some(&first));
 
     let h = Harness::new();
+    h.patch_settings(SettingsPatch::new().set("singleMainWindow", false));
     let first = h.window();
     h.app.run_command("newWindow", None).unwrap();
     h.pump();
@@ -2337,6 +2341,11 @@ fn hosted_windows_and_download_confirmation_questions() {
     );
 
     let (engine, app) = hosted(false);
+    app.dispatch_action(Action::UpdateSettings {
+        patch: SettingsPatch::new().set("singleMainWindow", false),
+        from_sync: false,
+    })
+    .unwrap();
     let first = app.focused_window().unwrap();
     assert_eq!(
         app.present_window(&first),
@@ -2856,6 +2865,7 @@ fn popups_window_focus_and_extension_install_prompts() {
     });
     h.pump();
     assert_eq!(focus_count(&h, &main), 0);
+    h.patch_settings(SettingsPatch::new().set("singleMainWindow", false));
     let made = h
         .engine
         .simulate_new_browser(None, NewBrowserKind::Normal)
@@ -2881,6 +2891,7 @@ fn popups_window_focus_and_extension_install_prompts() {
     let ublock = "cjpalhdlnbpafiamejdnhcphjbkeiagm";
     let store_url = format!("https://chromewebstore.google.com/detail/ublock/{ublock}");
     let h = Harness::new();
+    h.patch_settings(SettingsPatch::new().set("singleMainWindow", false));
     let window = h.window();
     let tab = h.open(&window, &store_url);
     let et = h.live(&tab);
@@ -2953,6 +2964,7 @@ fn popups_window_focus_and_extension_install_prompts() {
         ("install5", "late"),
     ] {
         let h = Harness::new();
+        h.patch_settings(SettingsPatch::new().set("singleMainWindow", false));
         let window = h.window();
         let ew = h.app.engine_window(&window).unwrap();
         let tab = h.open(&window, &store_url);

@@ -87,7 +87,9 @@ fn sorted_object(mut rows: Vec<(String, Value)>) -> Value {
 
 impl Replay {
     pub fn start(entries: EntriesHook) -> Replay {
-        let state = BrowserState::from_session(SessionData::fresh(LoadOptions::default()), T0);
+        let mut session = SessionData::fresh(LoadOptions::default());
+        session.settings.single_main_window = false;
+        let state = BrowserState::from_session(session, T0);
         let store = BrowserStore::in_memory(state, IdGen::with_launch("diff"));
         let mut replay = Replay {
             store,

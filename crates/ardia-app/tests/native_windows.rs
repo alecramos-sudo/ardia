@@ -1006,6 +1006,10 @@ mod macos {
         pump(Duration::from_millis(20));
 
         let app = coordinator();
+        let _ = app.dispatch_action(Action::UpdateSettings {
+            patch: ardia_state::settings::SettingsPatch::new().set("singleMainWindow", false),
+            from_sync: false,
+        });
         let opened = app
             .dispatch_action(Action::OpenWindow {
                 kind: WindowKind::Main,

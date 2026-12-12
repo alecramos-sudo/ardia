@@ -561,11 +561,14 @@ impl AppCoordinator {
             Some(profile) => Some(bridge.profiles.owner(profile)?.clone()),
             None => None,
         };
-        let window = state
-            .focus_order
-            .iter()
-            .chain(state.window_order.iter())
-            .filter_map(|id| state.window(id.as_str()))
+        let ordered = || {
+            state
+                .focus_order
+                .iter()
+                .chain(state.window_order.iter())
+                .filter_map(|id| state.window(id.as_str()))
+        };
+        let window = ordered()
             .find(|w| match &owner {
                 None => w.kind == WindowKind::Main,
                 Some(ProfileOwner::Private(_)) => {
@@ -585,6 +588,12 @@ impl AppCoordinator {
                                 ) == crate::reconcile::canonical_profile_folder(&state, owner))
                             || !state.view_tabs(w.id.as_str(), Some(owner)).is_empty())
                 }
+            })
+            .or_else(|| {
+                (state.settings.single_main_window
+                    && matches!(owner, Some(ProfileOwner::Regular(_))))
+                .then(|| ordered().find(|w| w.kind == WindowKind::Main))
+                .flatten()
             })?;
         bridge.windows.by_left(&window.id).copied()
     }

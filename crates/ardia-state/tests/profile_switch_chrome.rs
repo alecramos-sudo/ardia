@@ -112,7 +112,7 @@ fn a_peek_from_another_profile_is_never_shown() {
 
 #[test]
 fn switching_into_a_profile_whose_pins_are_parked_shows_a_new_tab_not_the_first_pin() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let first = w.open();
     let work = work_profile(&mut w);
     switch(&mut w, &first, &work);

@@ -119,7 +119,7 @@ fn row_of(w: &World, win: &WindowId, url: &str) -> TabId {
 }
 
 fn folder(count: usize, shared: bool) -> (World, Folder) {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let a = w.open();
     let one = w.open_tab(&a, &site("one"));
     let mut all = vec![a];
@@ -415,7 +415,7 @@ fn shared_ungroup_keeps_the_split_once_in_the_window_it_was_ungrouped_from() {
 }
 
 fn split_only_folder(extra: Option<&str>) -> (World, WindowId, WindowId, String) {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let a = window_at(&mut w, &site("one"), None);
     share(&mut w, true);
     let b = window_at(&mut w, &site("two"), None);
@@ -460,7 +460,7 @@ fn shared_ungroup_of_a_split_folder_preserves_other_window_and_diverged_panes() 
 }
 
 fn check_top_app_splits(orientations: &[Orientation], require_live_page: bool, unpinning: bool) {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let a = window_at(&mut w, &site("one"), None);
     for name in ["two", "app"] {
         bg_tab(&mut w, &a, &site(name));
@@ -557,7 +557,7 @@ fn shared_ungroup_keeps_pending_restores_across_windows_and_regular_family_tabs(
     assert_ne!(held_a.pin_key(), held_c.pin_key());
     check_invariants(&w.state);
 
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let a = window_at(&mut w, &site("one"), None);
     let two = bg_tab(&mut w, &a, &site("two"));
     share(&mut w, true);
@@ -594,7 +594,7 @@ fn unshared_or_single_window_folder_ungroup_counts_nothing() {
     }
     check_invariants(&w.state);
 
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let a = w.open();
     share(&mut w, true);
     let tabs = vec![w.open_tab(&a, &site("one")), w.open_tab(&a, &site("two"))];
@@ -622,7 +622,7 @@ impl Rng {
 
 fn generated_layout(seed: u32) -> (World, GroupId, String, Option<WindowId>) {
     let mut r = Rng(seed);
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let n = 2 + r.below(2);
     let all: Vec<WindowId> = (0..n)
         .map(|i| window_at(&mut w, &site(&format!("w{i}")), None))

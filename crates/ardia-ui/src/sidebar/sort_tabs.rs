@@ -633,6 +633,12 @@ mod tests {
             ("https://memo.test/", "Memo"),
             ("https://alpha.test/", "Alpha"),
         ]);
+        store
+            .dispatch(Action::UpdateSettings {
+                patch: ardia_state::settings::SettingsPatch::new().set("singleMainWindow", false),
+                from_sync: false,
+            })
+            .unwrap();
         let parent = store
             .dispatch(Action::GroupTabs {
                 tabs: tabs.clone(),

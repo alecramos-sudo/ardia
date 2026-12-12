@@ -875,6 +875,11 @@ fn extension_profile_pages_count_each_open_and_the_ones_sent_to_another_window()
         .expect("a profile")
         .profile
         .expect("a profile id");
+    app.dispatch_action(ardia_state::Action::UpdateSettings {
+        patch: ardia_state::settings::SettingsPatch::new().set("singleMainWindow", false),
+        from_sync: false,
+    })
+    .expect("multi-window");
     let work_window = app
         .dispatch_action(ardia_state::Action::OpenWindow {
             kind: ardia_state::windows::WindowKind::Main,

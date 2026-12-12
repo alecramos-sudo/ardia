@@ -1085,6 +1085,7 @@ mod tests {
     fn a_page_leaving_the_list_moves_onto_its_pageless_twin() {
         let ids = IdGen::with_launch("leave");
         let mut s = BrowserState::default();
+        Arc::make_mut(&mut s.settings).single_main_window = false;
         let a = open(&mut s, &ids);
         let b = open(&mut s, &ids);
         act(

@@ -206,7 +206,7 @@ fn with_it_on_parking_still_takes_the_pin_home_hash_routes_included() {
 
 #[test]
 fn with_it_off_a_sleeping_copy_in_a_second_window_takes_the_kept_route() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let (first, _) = pinned_at(&mut w, HOME, AWAY);
     reopen_setting(&mut w, false);
     let p = copy_in(&w, &first, HOME).unwrap();
@@ -261,7 +261,7 @@ fn a_window_opened_after_the_close_starts_its_copy_on_the_page_the_choice_keeps(
 
 #[test]
 fn a_sleeping_copy_that_takes_the_kept_page_drops_the_history_it_would_have_restored() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let (first, _) = pinned_at(&mut w, HOME, AWAY);
     let p = copy_in(&w, &first, HOME).unwrap();
     let second = w.open();

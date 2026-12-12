@@ -439,6 +439,16 @@
   "synced": false
  },
  {
+  "key": "singleMainWindow",
+  "schema": {
+   "type": "boolean"
+  },
+  "default": true,
+  "writable": false,
+  "why": "singleMainWindow can't be set from the ardia command yet",
+  "synced": false
+ },
+ {
   "key": "extendWebsiteColor",
   "schema": {
    "type": "boolean"

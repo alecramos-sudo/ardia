@@ -539,6 +539,7 @@ fn actions_entering_profile_adopt_parked_pins_when_unpinned_tab_exists() {
 #[test]
 fn closing_window_with_pins_then_opening_unpinned_tab_in_other_window_recovers_on_switch() {
     let mut h = Harness::work(false);
+    h.patch_settings(SettingsPatch::new().set("singleMainWindow", false));
     let win_b = h.open_work_tile_win("app.work");
     h.close_win(&win_b);
     assert!(h.has_parked());
@@ -928,7 +929,11 @@ fn adopt_parked_pins_preserves_order_when_held_pin_comes_after_parked_pin() {
 #[test]
 fn restore_group_and_duplicate_group_preserve_member_order() {
     let mut h = Harness::plain();
-    h.patch_settings(SettingsPatch::new().set("newTabPosition", json!("top")));
+    h.patch_settings(
+        SettingsPatch::new()
+            .set("newTabPosition", json!("top"))
+            .set("singleMainWindow", false),
+    );
     let first = ["a.ex", "b.ex", "c.ex"];
     let [a, b, c, d, e] = h.htabs(["a.ex", "b.ex", "c.ex", "d.ex", "e.ex"]);
     let g1 = h.folder(&[&a, &b, &c], "First");

@@ -737,6 +737,10 @@ fn open_second_profile_window(
         .last()
         .cloned()
         .expect("a second profile");
+    host.dispatch(ardia_state::Action::UpdateSettings {
+        patch: ardia_state::settings::SettingsPatch::new().set("singleMainWindow", false),
+        from_sync: false,
+    });
     let window = host
         .store()
         .dispatch(ardia_state::Action::OpenWindow {

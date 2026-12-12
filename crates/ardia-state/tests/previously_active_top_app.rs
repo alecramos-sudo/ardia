@@ -281,6 +281,10 @@ fn a_shared_top_app_handoff_moves_the_way_back_to_this_windows_copy() {
         ..
     } = top_app_in_front(true);
     let opened = new_tab(&mut w, &window, Some("https://opened.test/"));
+    w.act(Action::UpdateSettings {
+        patch: SettingsPatch::new().set("singleMainWindow", false),
+        from_sync: false,
+    });
     let other = w.open();
     let mirrored = w
         .order(&other)
@@ -306,6 +310,10 @@ fn a_top_app_pinned_in_another_window_does_not_block_the_way_back() {
         ..
     } = top_app_in_front(true);
     let opened = new_tab(&mut w, &window, Some("https://opened.test/"));
+    w.act(Action::UpdateSettings {
+        patch: SettingsPatch::new().set("singleMainWindow", false),
+        from_sync: false,
+    });
     let other = w.open();
     let elsewhere = w.open_tab(&other, "https://elsewhere.test/");
     w.act(Action::SetPin {

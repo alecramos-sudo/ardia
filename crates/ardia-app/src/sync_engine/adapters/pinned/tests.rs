@@ -867,6 +867,7 @@ fn auto_cleanup_remote_close_and_shared_window_cleanup_preserve_open_tabs() {
     assert!(b.count_url(url) > 0);
 
     let a = Device::base("devA", "wA", "https://start.example/", true);
+    a.set_setting("singleMainWindow", false);
     let open = Action::OpenWindow {
         kind: WindowKind::Main,
         profile: Some(profile()),

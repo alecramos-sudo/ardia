@@ -75,6 +75,12 @@ impl Harness {
     }
 
     fn second_window(&self) -> WindowId {
+        self.app
+            .dispatch_action(Action::UpdateSettings {
+                patch: ardia_state::settings::SettingsPatch::new().set("singleMainWindow", false),
+                from_sync: false,
+            })
+            .unwrap();
         let before = self.main_windows();
         self.app
             .dispatch_action(Action::OpenWindow {

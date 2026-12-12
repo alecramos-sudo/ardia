@@ -139,7 +139,7 @@ mod tests {
         );
         app.start();
         app.pump();
-        let window = app
+        let tab = app
             .dispatch_action(Action::OpenWindow {
                 kind: ardia_state::windows::WindowKind::Main,
                 profile: None,
@@ -147,16 +147,9 @@ mod tests {
                 frame: None,
             })
             .unwrap()
-            .window
+            .tab
             .unwrap();
         app.pump();
-        let tab = app
-            .store()
-            .snapshot()
-            .window(window.as_str())
-            .unwrap()
-            .tab_ids[0]
-            .clone();
         (app, mock, tab)
     }
 

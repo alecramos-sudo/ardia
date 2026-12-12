@@ -1492,6 +1492,13 @@ mod tests {
         browser.act(
             cx,
             Action::UpdateSettings {
+                patch: SettingsPatch::new().set("singleMainWindow", false),
+                from_sync: false,
+            },
+        );
+        browser.act(
+            cx,
+            Action::UpdateSettings {
                 patch: SettingsPatch::new()
                     .set("tabLayout", "top")
                     .set("tabStripMode", "genius"),

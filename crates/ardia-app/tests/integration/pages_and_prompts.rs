@@ -153,6 +153,12 @@ fn a_page_that_asks_before_closing_stays_or_goes_on_the_answer() {
 #[test]
 fn a_window_with_tabs_stays_open_while_its_warning_is_unanswered() {
     let h = Harness::new();
+    h.app
+        .dispatch_action(Action::UpdateSettings {
+            patch: ardia_state::settings::SettingsPatch::new().set("singleMainWindow", false),
+            from_sync: false,
+        })
+        .unwrap();
     let first = h.window();
     h.app
         .dispatch_action(Action::OpenWindow {
@@ -193,6 +199,12 @@ fn a_window_with_tabs_stays_open_while_its_warning_is_unanswered() {
 #[test]
 fn a_window_whose_page_asks_before_closing_stays_or_goes_on_the_answer() {
     let h = Harness::new();
+    h.app
+        .dispatch_action(Action::UpdateSettings {
+            patch: ardia_state::settings::SettingsPatch::new().set("singleMainWindow", false),
+            from_sync: false,
+        })
+        .unwrap();
     let first = h.window();
     h.app
         .dispatch_action(Action::OpenWindow {

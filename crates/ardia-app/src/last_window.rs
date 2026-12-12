@@ -170,6 +170,10 @@ mod tests {
             ..crate::CoordinatorConfig::default()
         };
         let app = AppCoordinator::new(store, engine, config);
+        app.dispatch_quietly(Action::UpdateSettings {
+            patch: ardia_state::settings::SettingsPatch::new().set("singleMainWindow", false),
+            from_sync: false,
+        });
         app.open_home_window_now(None);
         app.open_home_window_now(None);
         app

@@ -115,6 +115,7 @@ mod sidebar_profile_name;
 mod sidebar_rows;
 mod sidebar_scale;
 mod sidebar_scrolling;
+mod single_main_window;
 mod site;
 mod site_engines;
 mod sleeping_titles;

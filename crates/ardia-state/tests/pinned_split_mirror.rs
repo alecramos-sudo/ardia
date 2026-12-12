@@ -134,7 +134,7 @@ fn panes_together(w: &World, win: &WindowId) {
 
 #[test]
 fn a_pinned_split_shows_as_a_split_in_every_window() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let (x, other) = pinned_split(&mut w);
     assert!(
         w.state.tabs[&x.c].pin == Some(TabPin::Row),
@@ -159,7 +159,7 @@ fn a_pinned_split_shows_as_a_split_in_every_window() {
 
 #[test]
 fn orientation_and_separating_follow_in_every_window() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let (x, other) = pinned_split(&mut w);
     w.act(Action::FlipSplit {
         split: x.split.clone(),
@@ -190,7 +190,7 @@ fn orientation_and_separating_follow_in_every_window() {
 
 #[test]
 fn unsplitting_in_the_mirror_window_follows_everywhere() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let (x, other) = pinned_split(&mut w);
     w.act(Action::FocusWindow {
         window: other.clone(),
@@ -207,7 +207,7 @@ fn unsplitting_in_the_mirror_window_follows_everywhere() {
 
 #[test]
 fn a_pane_added_to_a_pinned_split_follows_in_the_other_window() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let (x, other) = pinned_split(&mut w);
     w.act(Action::FocusWindow {
         window: x.w.clone(),
@@ -237,7 +237,7 @@ fn a_pane_added_to_a_pinned_split_follows_in_the_other_window() {
 
 #[test]
 fn closing_a_pane_in_the_mirror_keeps_the_split_everywhere() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let (x, other) = pinned_split(&mut w);
     w.act(Action::FocusWindow {
         window: other.clone(),
@@ -253,7 +253,7 @@ fn closing_a_pane_in_the_mirror_keeps_the_split_everywhere() {
 
 #[test]
 fn unpinning_a_pinned_split_removes_it_from_every_window() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let (x, other) = pinned_split(&mut w);
     w.act(Action::PinTabs {
         tabs: vec![x.b.clone()],
@@ -274,7 +274,7 @@ fn unpinning_a_pinned_split_removes_it_from_every_window() {
 
 #[test]
 fn a_split_inside_a_pinned_folder_is_mirrored() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let win = window_at(&mut w, "https://a.com/");
     let one = background(&mut w, &win, "https://one.com/");
     let two = background(&mut w, &win, "https://two.com/");
@@ -313,7 +313,7 @@ fn a_split_inside_a_pinned_folder_is_mirrored() {
 
 #[test]
 fn a_split_with_a_top_app_or_an_unpinned_tab_stays_in_its_window() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let win = window_at(&mut w, "https://a.com/");
     let tile = background(&mut w, &win, "https://tile.com/");
     let row = background(&mut w, &win, "https://row.com/");
@@ -352,7 +352,7 @@ fn a_split_with_a_top_app_or_an_unpinned_tab_stays_in_its_window() {
 
 #[test]
 fn resizing_is_not_mirrored() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let (x, other) = pinned_split(&mut w);
     let copy = split_in(&w, &other);
     let before = w.state.splits[&copy].clone();
@@ -366,7 +366,7 @@ fn resizing_is_not_mirrored() {
 
 #[test]
 fn an_adopted_pinned_split_shows_in_the_other_window() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let win = window_at(&mut w, "https://a.com/");
     let row = background(&mut w, &win, "https://row.com/");
     let loose = background(&mut w, &win, "https://loose.com/");
@@ -426,7 +426,7 @@ fn loaded(doc: serde_json::Map<String, serde_json::Value>, now: i64) -> BrowserS
 
 #[test]
 fn a_pinned_split_survives_a_relaunch_in_every_window() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let (x, other) = pinned_split(&mut w);
     let again = World::from_state(reloaded(&w.state, w.now + 1));
     assert_eq!(panes_of(&again, &x.w), [["b", "c"]]);
@@ -453,7 +453,7 @@ fn a_pinned_split_survives_a_relaunch_in_every_window() {
 
 #[test]
 fn merging_never_folds_a_pinned_split_pane_into_another_windows_pin() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let wa = window_at(&mut w, "https://y.com/");
     let a1 = background(&mut w, &wa, "https://x.com/");
     pin_row(&mut w, &[&a1]);
@@ -511,7 +511,7 @@ fn merging_never_folds_a_pinned_split_pane_into_another_windows_pin() {
 
 #[test]
 fn a_synced_pin_change_keeps_the_mirrored_splits() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let (x, other) = pinned_split(&mut w);
     let ids_before: Vec<SplitId> = w.state.splits.keys().cloned().collect();
     let prev = w.state.clone();
@@ -535,7 +535,7 @@ fn a_synced_pin_change_keeps_the_mirrored_splits() {
 
 #[test]
 fn unpinning_one_pane_of_a_three_pane_pinned_split_leaves_the_same_split_in_every_window() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let (x, other) = pinned_split(&mut w);
     w.act(Action::FocusWindow {
         window: x.w.clone(),
@@ -569,7 +569,7 @@ fn unpinning_one_pane_of_a_three_pane_pinned_split_leaves_the_same_split_in_ever
 
 #[test]
 fn a_restored_split_of_two_pins_with_one_key_never_holds_a_tab_twice() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let win = window_at(&mut w, "https://a.com/");
     let one = background(&mut w, &win, "https://one.com/");
     let two = background(&mut w, &win, "https://two.com/");
@@ -591,7 +591,7 @@ fn a_restored_split_of_two_pins_with_one_key_never_holds_a_tab_twice() {
 
 #[test]
 fn a_restored_split_of_pins_with_one_key_never_erases_another_valid_split() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let win = window_at(&mut w, "https://a.com/");
     let one = background(&mut w, &win, "https://one.com/");
     let two = background(&mut w, &win, "https://two.com/");
@@ -634,7 +634,7 @@ fn a_restored_split_of_pins_with_one_key_never_erases_another_valid_split() {
 
 #[test]
 fn a_fresh_split_from_a_pinned_row_still_leaves_the_new_tab_unpinned() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let x = split_window(&mut w);
     let a = w.state.windows[&x.w].tab_ids[0].clone();
     pin_row(&mut w, &[&a]);

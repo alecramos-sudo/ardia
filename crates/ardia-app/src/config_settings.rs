@@ -46,6 +46,7 @@ pub const DESCRIBED: &[(&str, &str)] = &[
     ("undoReopensClosedTab", "must be true or false"),
     ("warnBeforeMovingTabsToProfile", "must be true or false"),
     ("shareTabsAcrossWindows", "must be true or false"),
+    ("singleMainWindow", "must be true or false"),
     ("tabReorderHaptics", "must be true or false"),
     ("swipeBetweenTabs", "must be true or false"),
     ("extendWebsiteColor", "must be true or false"),
