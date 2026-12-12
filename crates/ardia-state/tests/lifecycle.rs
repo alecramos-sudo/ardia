@@ -1501,6 +1501,7 @@ fn a_pinned_tab_moved_first_doesnt_steer_where_the_regular_tabs_land() {
 #[test]
 fn a_batch_from_two_windows_keeps_its_order_in_each_window() {
     let mut e = Env::new();
+    e.set("singleMainWindow", false);
     let personal = e.w.default_profile();
     let work = e.profile("Work");
     let win = e.win.clone();
