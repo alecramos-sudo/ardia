@@ -356,7 +356,7 @@ impl Render for LettersView {
                     .text_size(px(crate::primitives::tokens::type_size::small()))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.text)
-                    .child("Tile Letters"),
+                    .child(crate::i18n::t("Tile Letters")),
             )
             .child(text_field_box(&p, false).child(self.input.clone()))
             .child(

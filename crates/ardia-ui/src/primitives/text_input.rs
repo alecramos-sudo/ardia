@@ -391,6 +391,7 @@ pub struct TextInput {
     marked: Option<Range<usize>>,
     completion: bool,
     placeholder: SharedString,
+    verbatim_placeholder: bool,
     spoken_label: SharedString,
     style: InputStyle,
     layout: Option<ShapedLine>,
@@ -826,6 +827,7 @@ impl TextInput {
             marked: None,
             completion: false,
             placeholder: placeholder.into(),
+            verbatim_placeholder: false,
             spoken_label: SharedString::default(),
             style: InputStyle::default(),
             layout: None,
@@ -860,6 +862,10 @@ impl TextInput {
             refused_long: false,
             tab_to_next: false,
         }
+    }
+
+    pub fn set_verbatim_placeholder(&mut self, raw: bool) {
+        self.verbatim_placeholder = raw;
     }
 
     pub fn substitutions(&self) -> Substitutions {
@@ -3293,8 +3299,16 @@ impl Render for TextInput {
         let shown = self.a11y_shown_text();
         let selection = self.a11y_selection();
         let role = self.a11y_role();
-        let placeholder = self.placeholder.clone();
-        let spoken = self.spoken_label().clone();
+        let placeholder = if self.verbatim_placeholder {
+            self.placeholder.clone()
+        } else {
+            crate::i18n::shared(self.placeholder.clone())
+        };
+        let spoken = if self.spoken_label.is_empty() {
+            placeholder.clone()
+        } else {
+            crate::i18n::shared(self.spoken_label.clone())
+        };
         let wraps = self.wraps();
         let line_height = if wraps {
             self.multiline_line_height
@@ -3619,7 +3633,12 @@ impl Element for InputLine {
         let style = input.style;
         let focused = input.focus.is_focused(window);
         let (shown, color) = if input.text.is_empty() {
-            (input.placeholder.clone(), style.placeholder)
+            let placeholder = if input.verbatim_placeholder {
+                input.placeholder.clone()
+            } else {
+                crate::i18n::shared(input.placeholder.clone())
+            };
+            (placeholder, style.placeholder)
         } else if input.secure {
             (SharedString::from(secure_display(&input.text)), style.text)
         } else {
@@ -5191,5 +5210,60 @@ mod tests {
             })
         });
         assert_eq!(text_of(&input, cx), "one two\n");
+    }
+
+    #[gpui::test]
+    fn verbatim_placeholder_preserves_a11y_label_and_placeholder_in_chinese(
+        cx: &mut TestAppContext,
+    ) {
+        let (input, cx) = field(cx, false);
+        cx.update(|window, _| window.activate_a11y_for_tests());
+        crate::i18n::with_locale(crate::i18n::Locale::SimplifiedChinese, || {
+            input.update(cx, |i, cx| {
+                i.set_verbatim_placeholder(true);
+                i.set_placeholder("Ask", cx);
+            });
+            cx.refresh().expect("refresh");
+            cx.run_until_parked();
+            let (label, placeholder) = cx.update(|window, _| {
+                let tree = window
+                    .a11y_tree_for_tests()
+                    .expect("a11y tree when enabled");
+                let (_, node) = tree
+                    .nodes
+                    .iter()
+                    .find(|(_, node)| node.role() == gpui::accesskit::Role::TextInput)
+                    .expect("text input accessibility node");
+                (
+                    node.label().map(str::to_owned),
+                    node.placeholder().map(str::to_owned),
+                )
+            });
+            assert_eq!(label.as_deref(), Some("Ask"));
+            assert_eq!(placeholder.as_deref(), Some("Ask"));
+
+            input.update(cx, |i, cx| {
+                i.set_verbatim_placeholder(false);
+                i.set_placeholder("Ask", cx);
+            });
+            cx.refresh().expect("refresh");
+            cx.run_until_parked();
+            let (label, placeholder) = cx.update(|window, _| {
+                let tree = window
+                    .a11y_tree_for_tests()
+                    .expect("a11y tree when enabled");
+                let (_, node) = tree
+                    .nodes
+                    .iter()
+                    .find(|(_, node)| node.role() == gpui::accesskit::Role::TextInput)
+                    .expect("text input accessibility node");
+                (
+                    node.label().map(str::to_owned),
+                    node.placeholder().map(str::to_owned),
+                )
+            });
+            assert_eq!(label.as_deref(), Some("询问"));
+            assert_eq!(placeholder.as_deref(), Some("询问"));
+        });
     }
 }

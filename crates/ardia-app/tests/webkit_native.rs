@@ -804,11 +804,16 @@ document.dispatchEvent(new MouseEvent("click", {{ bubbles: true, cancelable: tru
                 |event| matches!(event, WebKitEvent::Navigation(nav) if nav.theme_color.as_deref() == Some(expected)),
             )
         };
+        let loaded_with_theme = || {
+            any(
+                &seen,
+                |event| matches!(event, WebKitEvent::Navigation(nav) if !nav.loading && nav.theme_color.as_deref() == Some("#2E86DE")),
+            )
+        };
         run.check(
             "the theme fixture starts with its blue meta tint",
-            opened && window.is_some() && wait(20, || has_theme("#2E86DE")),
+            opened && window.is_some() && wait(20, loaded_with_theme),
         );
-        pump(Duration::from_millis(4000));
         for (name, script, expected) in [
             (
                 "removing the theme meta resamples the body tint",
@@ -868,6 +873,14 @@ document.dispatchEvent(new MouseEvent("click", {{ bubbles: true, cancelable: tru
             }
         }
         page::close(&tab);
+    }
+
+    fn never_loaded(web: &AnyObject) -> bool {
+        unsafe {
+            let url: *mut AnyObject = msg_send![web, URL];
+            let loading: bool = msg_send![web, isLoading];
+            url.is_null() && !loading
+        }
     }
 
     fn titled<'a>(seen: &'a Seen, title: &'static str) -> impl FnMut() -> bool + 'a {
@@ -1262,11 +1275,12 @@ document.dispatchEvent(new MouseEvent("click", {{ bubbles: true, cancelable: tru
                 |view| unsafe { objc2::rc::Retained::retain(view.0.cast::<AnyObject>()) },
             );
         page::close(&early_tab);
-        pump(Duration::from_millis(1500));
+        let first_load_decided = wait(5, || content_rules::loads_waiting() == 0);
         if rules_waiting {
             run.check(
                 "a tab closed before its first load never sends its request",
-                kept_view.is_some()
+                first_load_decided
+                    && kept_view.as_deref().is_some_and(never_loaded)
                     && !server
                         .requests
                         .lock()

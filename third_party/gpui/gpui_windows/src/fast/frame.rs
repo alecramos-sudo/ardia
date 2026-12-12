@@ -47,8 +47,11 @@ pub(crate) struct FrameState {
     /// Set where overdraw culling is not wanted (`fast::occlusion::wanted`).
     pub(crate) skip_occlusion: bool,
     pub(crate) erases_native_views: bool,
-    pub(crate) native_view_erases:
-        Vec<(gpui::NativeViewId, gpui::HitboxId, crate::directx_renderer::NativeViewErase)>,
+    pub(crate) native_view_erases: Vec<(
+        gpui::NativeViewId,
+        gpui::HitboxId,
+        crate::directx_renderer::NativeViewErase,
+    )>,
 }
 
 impl FrameState {

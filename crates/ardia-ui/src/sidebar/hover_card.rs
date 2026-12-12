@@ -1202,7 +1202,7 @@ pub fn tab_card(c: &Chrome, tab: &Tab) -> AnyElement {
                         div()
                             .text_size(px(crate::primitives::tokens::type_size::caption()))
                             .text_color(p.text_tertiary)
-                            .child("This tab needs to reload"),
+                            .child(crate::i18n::t("This tab needs to reload")),
                     ),
             )
         })

@@ -38,6 +38,10 @@ impl Sharing {
         ardia_telemetry::counts::take(self.on.as_ref())
     }
 
+    pub(crate) fn timings_taken(&self) -> serde_json::Map<String, serde_json::Value> {
+        ardia_telemetry::perf::take(self.on.as_ref())
+    }
+
     pub(crate) fn count_of(
         fields: &serde_json::Map<String, serde_json::Value>,
         field: &str,

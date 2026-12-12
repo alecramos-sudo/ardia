@@ -12,7 +12,6 @@ $ErrorActionPreference = "Stop"
 $exe = Join-Path (Resolve-Path -LiteralPath $App).Path "Ardia.exe"
 if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "'$App' has no Ardia.exe" }
 if (-not (Test-Path -LiteralPath (Join-Path (Split-Path -Parent $exe) "ArdiaApp.dll") -PathType Leaf)) { throw "'$App' has no ArdiaApp.dll" }
-if (-not (Test-Path -LiteralPath (Join-Path (Split-Path -Parent $exe) "ardia-plugin-host.exe") -PathType Leaf)) { throw "'$App' has no ardia-plugin-host.exe" }
 
 New-Item -ItemType Directory -Force -Path $Out | Out-Null
 $outRoot = (Resolve-Path -LiteralPath $Out).Path

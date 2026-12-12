@@ -2,6 +2,7 @@
 
 #include <sys/stat.h>
 
+#include <algorithm>
 #include <map>
 #include <string>
 #include <utility>
@@ -301,6 +302,24 @@ void CaptureLinuxLaunchArgs() {
   }
 }
 
+void MergeLinuxFeatures(base::CommandLine* command_line,
+                        std::string_view list,
+                        std::string_view features) {
+  std::vector<std::string> merged =
+      base::SplitString(command_line->GetSwitchValueASCII(list), ",",
+                        base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY);
+  for (std::string& feature : base::SplitString(
+           features, ",", base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY)) {
+    if (std::find(merged.begin(), merged.end(), feature) == merged.end()) {
+      merged.push_back(std::move(feature));
+    }
+  }
+  command_line->RemoveSwitch(list);
+  if (!merged.empty()) {
+    command_line->AppendSwitchASCII(list, base::JoinString(merged, ","));
+  }
+}
+
 void InitializeLinuxLaunchConfig() {
   static bool initialized = false;
   if (std::exchange(initialized, true)) {
@@ -384,12 +403,7 @@ void InitializeLinuxLaunchConfig() {
       command->AppendSwitchNative("ardia-hyprland-runtime-dir", *runtime);
     }
   }
-  std::string disabled = command->GetSwitchValueASCII(kDisableFeaturesSwitch);
-  if (!disabled.empty()) {
-    disabled += ",";
-  }
-  disabled += kApprovalDebuggingFeature;
-  command->AppendSwitchASCII(kDisableFeaturesSwitch, disabled);
+  MergeLinuxFeatures(command, kDisableFeaturesSwitch, kApprovalDebuggingFeature);
   const bool isolated = command->HasSwitch(switches::kUserDataDir);
   ReadPackage(*environment, isolated);
   ReadCliEnvironment(*environment, isolated);

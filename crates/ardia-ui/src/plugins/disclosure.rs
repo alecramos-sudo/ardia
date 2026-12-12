@@ -80,10 +80,12 @@ pub enum AccessToggle {
     WindowRoot,
     TabViewport,
     WebViewOrigins,
+    Extensions,
+    Scripts,
 }
 
 impl AccessToggle {
-    pub const ALL: [AccessToggle; 7] = [
+    pub const ALL: [AccessToggle; 9] = [
         AccessToggle::Enabled,
         AccessToggle::PrivateWindows,
         AccessToggle::Subprocesses,
@@ -91,6 +93,8 @@ impl AccessToggle {
         AccessToggle::WindowRoot,
         AccessToggle::TabViewport,
         AccessToggle::WebViewOrigins,
+        AccessToggle::Extensions,
+        AccessToggle::Scripts,
     ];
 
     pub const fn key(self) -> &'static str {
@@ -102,6 +106,8 @@ impl AccessToggle {
             AccessToggle::WindowRoot => "windowRoot",
             AccessToggle::TabViewport => "tabViewport",
             AccessToggle::WebViewOrigins => "webviewOrigins",
+            AccessToggle::Extensions => "extensions",
+            AccessToggle::Scripts => "scripts",
         }
     }
 
@@ -120,6 +126,8 @@ impl AccessToggle {
             AccessToggle::WindowRoot => "Replace the Whole Window",
             AccessToggle::TabViewport => "Show Tabs in Its Panels",
             AccessToggle::WebViewOrigins => "Show Its Web Pages",
+            AccessToggle::Extensions => "Chrome Extensions",
+            AccessToggle::Scripts => "Page Scripts and Styles",
         }
     }
 
@@ -138,6 +146,8 @@ impl AccessToggle {
                 "Lets it embed live tabs; embedded tabs stay awake while on screen."
             }
             AccessToggle::WebViewOrigins => "Lets it show pages from the sites listed above.",
+            AccessToggle::Extensions => "Lets it install its bundled Chrome extensions.",
+            AccessToggle::Scripts => "Lets it run scripts and styles on the sites listed above.",
         }
     }
 }
@@ -167,6 +177,7 @@ pub struct AccessDisclosure {
     pub needs_review: bool,
     pub problems: Vec<String>,
     pub capability_hash: String,
+    pub files: Option<String>,
 }
 
 impl AccessDisclosure {
@@ -191,9 +202,25 @@ impl AccessDisclosure {
     pub fn is_on(&self, toggle: AccessToggle) -> bool {
         self.toggle(toggle).is_some_and(|state| state.on)
     }
+
+    pub fn reviewed(&self) -> String {
+        reviewed(&self.capability_hash, self.files.as_deref())
+    }
 }
 
+pub const REVIEWED_MANIFEST_LEN: usize = 64;
 pub const MAX_REVIEWED_HASH_LEN: usize = 128;
+
+pub fn reviewed(capability_hash: &str, files: Option<&str>) -> String {
+    format!("{capability_hash}{}", files.unwrap_or_default())
+}
+
+pub fn split_reviewed(reviewed: &str) -> (&str, Option<&str>) {
+    match reviewed.split_at_checked(REVIEWED_MANIFEST_LEN) {
+        Some((manifest, files)) if !files.is_empty() => (manifest, Some(files)),
+        _ => (reviewed, None),
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AccessChange {
@@ -243,8 +270,13 @@ fn group_row(id: &str, blast: Blast, items: &[&AccessItem], p: &Palette) -> AnyE
         .map(|item| item.detail.as_str())
         .filter(|detail| !detail.is_empty())
         .collect();
-    let hidden = details.len().saturating_sub(MAX_DETAILS_SHOWN);
-    details.truncate(MAX_DETAILS_SHOWN);
+    let limit = if blast == Blast::PageScripts {
+        details.len()
+    } else {
+        MAX_DETAILS_SHOWN
+    };
+    let hidden = details.len().saturating_sub(limit);
+    details.truncate(limit);
     let mut description = blast.summary().to_owned();
     if !details.is_empty() {
         description.push('\n');
@@ -275,7 +307,7 @@ fn toggle_row(
     on_toggle: &OnToggle,
 ) -> AnyElement {
     let id = disclosure.id.clone();
-    let reviewed = disclosure.capability_hash.clone();
+    let reviewed = disclosure.reviewed();
     let selector = format!("access-toggle:{}:{}", id, state.toggle.key());
     let handler = on_toggle.clone();
     let toggle = state.toggle;
@@ -456,5 +488,29 @@ mod tests {
         assert_eq!(parse_toggle_command("enabled:on:ab:a\nb"), None);
         assert_eq!(parse_toggle_command("enabled:on:x"), None);
         assert_eq!(parse_toggle_command("enabled:on:zz:x"), None);
+    }
+
+    #[test]
+    fn a_card_that_pins_files_reviews_its_manifest_and_files_together() {
+        let manifest = "a".repeat(REVIEWED_MANIFEST_LEN);
+        let files = "b".repeat(64);
+        let card = AccessDisclosure {
+            capability_hash: manifest.clone(),
+            files: Some(files.clone()),
+            ..disclosure()
+        };
+        let change = AccessChange {
+            plugin: "chat".into(),
+            toggle: AccessToggle::Enabled,
+            on: true,
+            reviewed: card.reviewed(),
+        };
+        let sent = parse_toggle_command(&toggle_command(&change)).expect("it fits a command");
+        assert_eq!(
+            split_reviewed(&sent.reviewed),
+            (manifest.as_str(), Some(files.as_str()))
+        );
+        assert_eq!(split_reviewed(&manifest), (manifest.as_str(), None));
+        assert_eq!(split_reviewed("ab"), ("ab", None));
     }
 }

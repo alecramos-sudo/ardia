@@ -296,6 +296,7 @@ fn the_sidebar_and_profile_menus_match_the_old_ones(cx: &mut TestAppContext) {
             "Reopen Closed Tab",
             "-",
             "New Group",
+            "New Live Folder",
             "Sort Tabs",
             "-",
             "Browser Layout",
@@ -310,11 +311,24 @@ fn the_sidebar_and_profile_menus_match_the_old_ones(cx: &mut TestAppContext) {
         ["Sidebar on Left", "Sidebar on Right", "Top Tab Bar"]
     );
     assert!(layout.contains(&"Minimalism Mode".to_owned()));
+    assert_eq!(
+        submenu_titles(&sidebar, &["New Live Folder"]),
+        ["Pull Requests", "Documents"]
+    );
     let profiles = titles(&profile_menu(&state, &window));
     assert_eq!(
         profiles[profiles.len() - 3..],
         ["-", "New Profile…", "Manage Profiles…"]
     );
+}
+
+#[gpui::test]
+fn the_incognito_sidebar_menu_has_no_live_folder(cx: &mut TestAppContext) {
+    let browser = Browser::open_kind(cx, ardia_state::windows::WindowKind::Incognito, |_| {});
+    let state = browser.state();
+    let window = window_of(&browser, &state);
+    let sidebar = sidebar_menu(&state, &window);
+    assert!(!titles(&sidebar).contains(&"New Live Folder".to_owned()));
 }
 
 #[gpui::test]

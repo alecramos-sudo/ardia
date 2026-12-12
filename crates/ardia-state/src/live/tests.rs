@@ -357,3 +357,59 @@ fn folder_after_keeps_missing_null_and_string_apart() {
     let round: LiveFolder = serde_json::from_value(written(&top)).expect("round");
     assert_eq!(round.after, Some(None));
 }
+
+#[test]
+fn github_session_toggle_and_status_recording() {
+    let mut s = LiveState::default();
+    assert!(!s.github_session_off);
+    assert!(s.apply_local(&LiveCommand::SetGithubSession { on: false }, 0));
+    assert!(s.github_session_off);
+    s.apply_local(&LiveCommand::SetGithubSession { on: true }, 0);
+    assert!(!s.github_session_off);
+    s.record_github_session(
+        "p",
+        Some(GithubSessionStatus::SignedIn {
+            login: "octo".into(),
+        }),
+    );
+    assert_eq!(
+        s.github_sessions.get("p"),
+        Some(&GithubSessionStatus::SignedIn {
+            login: "octo".into()
+        })
+    );
+    s.record_github_session("p", Some(GithubSessionStatus::SignedOut));
+    assert_eq!(
+        s.github_sessions.get("p"),
+        Some(&GithubSessionStatus::SignedOut)
+    );
+    s.record_github_session("p", None);
+    assert!(!s.github_sessions.contains_key("p"));
+    let saved = s.saved();
+    assert!(saved.get("githubSessions").is_none());
+}
+
+#[test]
+fn github_counts_as_connected_without_a_token_when_the_session_is_on() {
+    let mut s = LiveState::default();
+    assert_eq!(
+        s.connected_sources(LiveFolderKind::PullRequests),
+        vec![LiveSourceId::Github]
+    );
+    s.github_session_off = true;
+    assert!(s.connected_sources(LiveFolderKind::PullRequests).is_empty());
+    s.github_session_off = false;
+    s.set_account(
+        LiveSourceId::Github,
+        Some(LiveAccount {
+            login: "octo".into(),
+            name: None,
+            avatar: None,
+            connected_at: 1,
+        }),
+    );
+    assert_eq!(
+        s.connected_sources(LiveFolderKind::PullRequests),
+        vec![LiveSourceId::Github]
+    );
+}

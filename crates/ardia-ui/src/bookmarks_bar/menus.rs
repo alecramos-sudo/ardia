@@ -814,7 +814,7 @@ pub fn render_panels(
                 .items_center()
                 .text_size(px(crate::primitives::tokens::type_size::body()))
                 .text_color(p.text_tertiary)
-                .child("Empty")
+                .child(crate::i18n::t("Empty"))
         });
         let footer = has_links.then(|| {
             let makes = super::groups::makes_group(tree, &panel.parent);

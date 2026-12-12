@@ -167,7 +167,7 @@ with `launch(app, { instance, test, trace, switches })` in `scripts/lib/instance
   in the dev harness has the current scale, `pixelRatio` and `hairline`. For a real 1× backing scale (pixel checks),
   add `--arg=-AppleMagnifiedMode --arg=YES` (low resolution mode, `devicePixelRatio` 1). Dev clicks and `windows.dev`
   points are root points.
-- **`applePasswordsPanel`** (password manager plugins, `packages/plugin-broker/plugins.md` › passwordManager): background mode only logs
+- **`applePasswordsPanel`** (macOS system Passwords panel test hook): background mode only logs
   `[ardiacore] system passwords panel (background mode, not shown)` for the key and Edit › AutoFill › Passwords…; with
   this key it sends AppKit's `_handleInsertFromPasswordsCommand:` for real and logs the first responder, the target and
   whether AppKit took it (`log show --predicate 'eventMessage CONTAINS "system passwords panel"'`). Apple's panel

@@ -948,7 +948,7 @@ pub fn downloads(c: &Chrome, appear: f32, closes_on_outside_press: bool) -> AnyE
                         .text_size(px(crate::primitives::tokens::type_size::caption()))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(p.text_secondary)
-                        .child("RECENT DOWNLOADS"),
+                        .child(crate::i18n::t("RECENT DOWNLOADS")),
                 )
                 .when(clearable, |this| {
                     this.child(text_button(
@@ -974,7 +974,7 @@ pub fn downloads(c: &Chrome, appear: f32, closes_on_outside_press: bool) -> AnyE
                     .items_center()
                     .text_size(px(crate::primitives::tokens::type_size::body()))
                     .text_color(p.text_secondary)
-                    .child("No downloads yet"),
+                    .child(crate::i18n::t("No downloads yet")),
             )
         })
         .when(!items.is_empty(), |this| {
@@ -1054,7 +1054,7 @@ fn view_all(c: &Chrome) -> AnyElement {
                         .text_size(px(crate::primitives::tokens::type_size::body()))
                         .text_color(p.text_secondary)
                         .group_hover("downloads-view-all", move |style| style.text_color(p.text))
-                        .child("View all downloads"),
+                        .child(crate::i18n::t("View all downloads")),
                 )
                 .child(
                     div()

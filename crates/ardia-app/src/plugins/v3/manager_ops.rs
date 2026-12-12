@@ -1,4 +1,5 @@
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -6,7 +7,7 @@ use std::time::{Duration, Instant};
 use ardia_shell::{MountSpec, ShellRuntime, ThemePalette};
 use ardia_telemetry::plugins_v3::{self as telemetry, Event};
 use ardia_ui::chrome_slots::SlotId;
-use ardia_ui::plugins::disclosure::{AccessDisclosure, AccessToggle, ToggleState};
+use ardia_ui::plugins::disclosure::{AccessDisclosure, AccessToggle, ToggleState, split_reviewed};
 use serde_json::json;
 
 use super::super::discovery;
@@ -14,6 +15,7 @@ use super::super::grants;
 use super::super::host::{self, PluginCtx, ThemeInfo};
 use super::super::manifest::{MANIFEST_FILE, valid_id};
 use super::super::pillars::Pillars;
+use super::super::programs;
 use super::super::ui::{DockMount, ShortcutBind, SlotMount, UiOp, ViewMount};
 use super::{
     Manager, PushedPalette, Running, SHUTDOWN_BUDGET, STALE_REVIEW, STOP_TIMEOUT, WorkGuard,
@@ -31,9 +33,18 @@ impl Manager {
         on: bool,
         reviewed: Option<&str>,
     ) -> Result<bool, String> {
+        let files = if toggle == AccessToggle::Enabled && on {
+            self.files_to_approve(id)?
+        } else {
+            None
+        };
         let mut book = self.book.lock();
         let manifest = self.manifest(id);
         if on && let Some(reviewed) = reviewed {
+            let (reviewed, files_seen) = split_reviewed(reviewed);
+            if toggle == AccessToggle::Enabled && files_seen != files.as_deref() {
+                return Err(super::STALE_REVIEW.to_owned());
+            }
             let matches = |manifest: &super::super::manifest::ManifestV3| {
                 manifest.capability_hash() == reviewed
             };
@@ -46,7 +57,7 @@ impl Manager {
             }
         }
         let changed = match manifest {
-            Some(manifest) => book.set(&manifest, toggle, on),
+            Some(manifest) => book.set(&manifest, toggle, on, files.as_deref()),
             None if toggle == AccessToggle::Enabled && !on => book.turn_off(id),
             None => Ok(false),
         };
@@ -150,8 +161,9 @@ impl Manager {
     pub fn install_from(self: &Arc<Self>, source: &Path) -> Result<String, String> {
         let text = discovery::read_manifest_text(source)
             .ok_or_else(|| format!("{} has no readable {MANIFEST_FILE}", source.display()))?;
-        let manifest =
+        let mut manifest =
             super::super::manifest::parse(&text).map_err(|problems| problems.join("; "))?;
+        super::super::extension_access::load(source, &mut manifest)?;
         let target = self.roots()[0].0.join(&manifest.id);
         let _serial = self.lifecycle.lock();
         self.stop_locked(&manifest.id, false);
@@ -308,6 +320,7 @@ impl Manager {
     }
 
     pub fn disclosures(&self) -> Vec<AccessDisclosure> {
+        let receipts = super::super::official::read_receipts(&self.config.data_dir);
         let book = self.book.lock();
         self.plugins
             .lock()
@@ -319,7 +332,21 @@ impl Manager {
                         title: manifest.name.clone(),
                         version: manifest.version.clone(),
                         description: manifest.description.clone(),
-                        items: grants::access_items(manifest),
+                        items: grants::access_items(
+                            manifest,
+                            programs::file_pin_note(
+                                manifest,
+                                manifest.official || receipts.contains_key(&manifest.id),
+                                self.programs.pins_here(),
+                            ),
+                        ),
+                        files: (self.programs.pins_here()
+                            && programs::pins_files(
+                                manifest,
+                                manifest.official || receipts.contains_key(&manifest.id),
+                            ))
+                        .then(|| entry.review.as_ref().map(|review| review.files.clone()))
+                        .flatten(),
                         toggles: grants::toggles(manifest, book.get(&manifest.id)),
                         running: entry.running.is_some(),
                         needs_review: (entry.announced && book.get(&manifest.id).is_none())
@@ -465,6 +492,43 @@ impl Manager {
             .get(id)
             .and_then(|entry| entry.running.as_ref())
             .and_then(|running| running.pillars.clone())
+    }
+
+    pub(super) fn review_snapshots(
+        &self,
+        found: &[super::super::discovery::Found],
+    ) -> BTreeMap<String, super::Review> {
+        if !self.programs.pins_here() {
+            return BTreeMap::new();
+        }
+        let receipts = super::super::official::read_receipts(&self.config.data_dir);
+        let kept: BTreeMap<String, (PathBuf, super::Review)> = self
+            .plugins
+            .lock()
+            .iter()
+            .filter_map(|(id, entry)| {
+                Some((id.clone(), (entry.found.dir.clone(), entry.review.clone()?)))
+            })
+            .collect();
+        found
+            .iter()
+            .filter_map(|found| {
+                let manifest = found.manifest.as_ref().ok()?;
+                let official = manifest.official || receipts.contains_key(&manifest.id);
+                if !programs::pins_files(manifest, official) {
+                    return None;
+                }
+                let signature = programs::files_signature(&found.dir);
+                let unchanged = kept.get(&found.id).filter(|(dir, review)| {
+                    *dir == found.dir && signature.is_some() && review.signature == signature
+                });
+                let files = match unchanged {
+                    Some((_, review)) => review.files.clone(),
+                    None => programs::files_now(&found.dir).ok()?,
+                };
+                Some((found.id.clone(), super::Review { signature, files }))
+            })
+            .collect()
     }
 
     pub(super) fn discovered(&self) -> Vec<super::super::discovery::Found> {

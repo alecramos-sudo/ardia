@@ -12,7 +12,9 @@ after the UI loop ended (quit) joins it instead of hanging on it. After each dis
 after each UI-thread roundtrip, g_ardia_wayland_after_dispatch tells the app so it can drain its own queue. A normal
 window whose app id is ardia-hosted-page becomes a WaylandHostedWindow: a surface with no shell role, configured
 once it is shown. Its popups open under the host's xdg_surface, offset to where the page sits in the host, and fail
-cleanly when the page has no host; its dialogs take the host's xdg_toplevel as their parent. While the host's
+cleanly when the page has no host; its dialogs take the host's xdg_toplevel as their parent. It enters and leaves
+full screen the moment Chromium asks, because the app takes its own toplevel full screen around it; a page that
+kept reporting normal made Chromium drop tab full screen as soon as a video entered it. While the host's
 surface has keyboard or text-input focus, keys and IME go to the hosted page the host chose; each key, and every
 modifier and focus change after it, is held in order until the app has seen the same events, a key the app claims
 (g_ardia_wayland_hosted_key_claimed) never reaches the page, nor does its release on any route, and a page activated
@@ -438,7 +440,7 @@ diff --git a/ui/ozone/platform/wayland/host/wayland_hosted_window.cc b/ui/ozone/
 new file mode 100644
 --- /dev/null
 +++ b/ui/ozone/platform/wayland/host/wayland_hosted_window.cc
-@@ -0,0 +1,583 @@
+@@ -0,0 +1,596 @@
 +// Copyright 2026 The Chromium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -886,6 +888,19 @@ new file mode 100644
 +  return -offset_in_host_dip_;
 +}
 +
++void WaylandHostedWindow::SetFullscreen(bool fullscreen,
++                                        int64_t target_display_id) {
++  const PlatformWindowState target =
++      fullscreen ? PlatformWindowState::kFullScreen
++                 : PlatformWindowState::kNormal;
++  PlatformWindowDelegate::State state = GetLatestRequestedState();
++  if (state.window_state == target) {
++    return;
++  }
++  state.window_state = target;
++  RequestStateFromClient(state);
++}
++
 +bool WaylandHostedWindow::OnInitialize(PlatformWindowInitProperties properties,
 +                                       PlatformWindowDelegate::State* state) {
 +  state->window_state = PlatformWindowState::kNormal;
@@ -1024,7 +1039,7 @@ new file mode 100644
 +}
 --- /dev/null
 +++ b/ui/ozone/platform/wayland/host/wayland_hosted_window.h
-@@ -0,0 +1,140 @@
+@@ -0,0 +1,141 @@
 +// Copyright 2026 The Chromium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -1099,6 +1114,7 @@ new file mode 100644
 +  uint32_t DispatchEvent(const PlatformEvent& event) override;
 +  void OnDragEnter(const gfx::PointF& point, int operations) override;
 +  int OnDragMotion(const gfx::PointF& point, int operations) override;
++  void SetFullscreen(bool fullscreen, int64_t target_display_id) override;
 +
 +  void OnSequencePoint(int64_t seq) override;
 +  void AckConfigure(uint32_t serial) override {}

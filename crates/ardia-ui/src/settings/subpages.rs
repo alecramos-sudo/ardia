@@ -567,18 +567,25 @@ fn unlocked(view: &SettingsWindowView, profile: &ProfileId) -> bool {
         .unwrap_or(false)
 }
 
-pub fn password_manager_apps_note(in_applications: bool) -> &'static str {
-    if in_applications {
-        "1Password, Bitwarden, KeePassXC and Proton Pass extensions connect to their Mac apps. For 1Password, add Ardia once: in the 1Password app, open Settings › Browser › Add Browser and choose Ardia."
-    } else {
-        "1Password, Bitwarden, KeePassXC and Proton Pass extensions connect to their Mac apps. For 1Password, move Ardia to your Applications folder and reopen it (1Password only connects to browsers there), then in the 1Password app open Settings › Browser › Add Browser and choose it."
+pub fn password_manager_apps_note(
+    platform: crate::platform_copy::Platform,
+    in_applications: bool,
+) -> &'static str {
+    use crate::platform_copy::Platform;
+    match platform {
+        Platform::Linux => {
+            "1Password, Bitwarden, KeePassXC and Proton Pass extensions connect to their desktop apps. For 1Password, add ardia on its own line to /etc/1password/custom_allowed_browsers (owned by root, writable only by root), then quit and reopen 1Password."
+        }
+        Platform::Windows => {
+            "1Password, Bitwarden, KeePassXC and Proton Pass extensions connect to their desktop apps."
+        }
+        Platform::Mac if in_applications => {
+            "1Password, Bitwarden, KeePassXC and Proton Pass extensions connect to their Mac apps. For 1Password, add Ardia once: in the 1Password app, open Settings › Browser › Add Browser and choose Ardia."
+        }
+        Platform::Mac => {
+            "1Password, Bitwarden, KeePassXC and Proton Pass extensions connect to their Mac apps. For 1Password, move Ardia to your Applications folder and reopen it (1Password only connects to browsers there), then in the 1Password app open Settings › Browser › Add Browser and choose it."
+        }
     }
-}
-
-fn in_applications_folder() -> bool {
-    std::env::current_exe()
-        .map(|path| path.starts_with("/Applications"))
-        .unwrap_or(true)
 }
 
 pub const fn passwords_detail(platform: crate::platform_copy::Platform) -> &'static str {
@@ -647,7 +654,10 @@ fn passwords_page(view: &SettingsWindowView, profile: &ProfileId) -> AnyElement 
                             .child(icon(Icon::QuestionCircle, 15., p.icon)),
                     )
                     .title_line("Password manager apps")
-                    .description(password_manager_apps_note(in_applications_folder()))
+                    .description(password_manager_apps_note(
+                        crate::platform_copy::PLATFORM,
+                        crate::settings::extras::in_applications_folder(),
+                    ))
                     .into_any_element(),
             ],
         )
@@ -667,13 +677,15 @@ fn passwords_page(view: &SettingsWindowView, profile: &ProfileId) -> AnyElement 
                     div()
                         .text_size(px(crate::primitives::tokens::type_size::title()))
                         .font_weight(FontWeight::MEDIUM)
-                        .child("Passwords are locked"),
+                        .child(crate::i18n::t("Passwords are locked")),
                 )
                 .child(
                     div()
                         .text_size(px(crate::primitives::tokens::type_size::small()))
                         .text_color(p.text_secondary)
-                        .child("Unlock with Touch ID or your login password to see them."),
+                        .child(crate::i18n::t(
+                            "Unlock with Touch ID or your login password to see them.",
+                        )),
                 )
                 .child(tagged(
                     "passwords-unlock".into(),
@@ -1429,7 +1441,7 @@ fn engine_row(
                 div()
                     .text_size(px(crate::primitives::tokens::type_size::small()))
                     .text_color(p.text_secondary)
-                    .child("Default"),
+                    .child(crate::i18n::t("Default")),
             )
             .into_any_element()
     } else {
@@ -3593,7 +3605,7 @@ pub fn sheet(view: &SettingsWindowView, cx: &gpui::App) -> Option<AnyElement> {
                         .mb(px(4.))
                         .text_size(px(crate::primitives::tokens::type_size::caption()))
                         .text_color(p.text_secondary)
-                        .child("Site"),
+                        .child(crate::i18n::t("Site")),
                 )
                 .child(
                     field_box(&p)
@@ -4148,7 +4160,7 @@ fn install_dialog(
                     .mt(px(space::XL))
                     .mb(px(space::S))
                     .text_size(px(TypeSize::Body.points()))
-                    .child("It can:"),
+                    .child(crate::i18n::t("It can:")),
             )
             .child(
                 div()

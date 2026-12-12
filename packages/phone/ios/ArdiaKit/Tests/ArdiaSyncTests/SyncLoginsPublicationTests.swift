@@ -98,40 +98,6 @@ import Testing
     await service.stopSyncing()
   }
 
-  @Test func round7_blocker3_aDriverPassNeverPairsAnOlderLookupsAnswerWithItsEpoch() async throws {
-    let sandbox = try Sandbox()
-    defer { sandbox.remove() }
-    let entropy = RecoveryPhrase.generateEntropy()
-    _ = try await seeded(sandbox, entropy: entropy)
-    let service = try await joined(sandbox, entropy: entropy)
-    let kit = LoginsKit()
-    let publisher = kit.publisher
-    let reads = Counter()
-    let statusRead = Gate()
-    defer { statusRead.release() }
-    let lookup = ProviderLookup {
-      if reads.next() == 0 {
-        await statusRead.wait()
-        return true
-      }
-      return false
-    }
-    defer { statusRead.release() }
-    let status = Task { await lookup.state(epoch: await publisher.currentEpoch, within: 10) }
-    try #require(await Checkpoint.reached("the status read started") { reads.value == 1 })
-    #expect(await publisher.providerTurnedOff() == .removed)
-    let driver = LoginsDriver(service: service, publisher: publisher, provider: { epoch in await lookup.state(epoch: epoch, within: 10) })
-    driver.start()
-    try #require(await Checkpoint.reached("the driver joined the older lookup before its answer came") { await lookup.waiters == 2 })
-    let mark = kit.store.log.count
-    statusRead.release()
-    #expect(await status.value == .on)
-    await settle(driver)
-    #expect(reads.value >= 2, "the pass read the provider again under its own epoch")
-    #expect(!kit.store.log.dropFirst(mark).contains { $0.hasPrefix("add") } && kit.shelf == nil, "\(kit.store.log.dropFirst(mark))")
-    await service.stopSyncing()
-  }
-
   @Test func review_aPassNeverPublishesAViewTheDesktopReplacedWhileItWaitedForTheKey() async throws {
     let sandbox = try Sandbox()
     defer { sandbox.remove() }

@@ -417,7 +417,7 @@ impl Render for PluginInspectorView {
                     .flex_1()
                     .text_size(px(15.0))
                     .text_color(p.text)
-                    .child("Plugin Inspector"),
+                    .child(crate::i18n::t("Plugin Inspector")),
             )
             .child(if latched {
                 button(

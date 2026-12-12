@@ -107,7 +107,6 @@ echo "ok   the pre-rename build upgrades to $version; its running browser relaun
 test -f /usr/lib/ardia/libardia_app.so || fail "no libardia_app.so"
 test ! -e /usr/lib/ardia/ardia-ui || fail "retired ardia-ui folder is present"
 check_bins=(/usr/lib/ardia/ardia /usr/lib/ardia/chrome_crashpad_handler /usr/lib/ardia/libardia_app.so)
-if [ -x /usr/lib/ardia/ardia-plugin-host ]; then check_bins+=(/usr/lib/ardia/ardia-plugin-host); fi
 linked=$(LD_LIBRARY_PATH=/usr/lib/ardia ldd "${check_bins[@]}" 2>&1) || fail "ldd could not inspect ${check_bins[*]}: $linked"
 missing=$(grep "not found" <<<"$linked" || true)
 [ -z "$missing" ] || fail "unresolved libraries: $missing"

@@ -1002,6 +1002,75 @@ mod macos {
         Ok(())
     }
 
+    fn an_explicit_page_focus_reaches_the_renderer_view_that_replaced_the_focused_one()
+    -> Result<(), String> {
+        let (hooks, _) = install()?;
+        let platform = MacPlatform::new_attached();
+        let host = host_window(class!(NSWindow));
+        hooks.attach(&native(&host)).map_err(|e| e.to_string())?;
+        let (window, _) = open_hosted(&platform, 73, &host, None)?;
+        let contents: Retained<AnyObject> = unsafe { msg_send![class!(NSView), new] };
+        let old_renderer: Retained<AnyObject> = unsafe { msg_send![page_class(), new] };
+        unsafe {
+            let _: () = msg_send![&*contents, addSubview: &*old_renderer];
+        }
+        let page_id = NativeViewId::for_test(9);
+        let attachment = unsafe {
+            window.attach_native_view(page_id, NonNull::from(&*contents).cast::<c_void>())
+        }
+        .ok_or("native views attach to hosted windows")?;
+        window.on_key_down_before_native_view(Box::new(|_| false));
+        window.on_hit_test_native_view(Box::new(move |_| Some(page_id)));
+        let draw = |window: &dyn PlatformWindow| {
+            let mut scene = Scene::default();
+            scene.insert_primitive(page_view(9, scaled(0., 0., 1200., 1000.)));
+            scene.finish();
+            window.draw(&scene);
+        };
+        draw(window.as_ref());
+        let first_responder = || -> *mut AnyObject { unsafe { msg_send![&*host, firstResponder] } };
+        window.set_focused_native_view(Some(page_id));
+        let took: Bool = unsafe { msg_send![&*host, makeFirstResponder: &*old_renderer] };
+        ensure(
+            took.as_bool() && ptr::eq(first_responder(), &*old_renderer),
+            "the page's first renderer view holds the keyboard",
+        )?;
+        let new_renderer: Retained<AnyObject> = unsafe { msg_send![page_class(), new] };
+        unsafe {
+            let _: () = msg_send![&*old_renderer, removeFromSuperview];
+            let _: () = msg_send![&*contents, addSubview: &*new_renderer];
+        }
+        draw(window.as_ref());
+        run_main_queue(0.1);
+        ensure(
+            !ptr::eq(first_responder(), &*new_renderer),
+            "a swapped-in renderer view doesn't get the keyboard by itself",
+        )?;
+        let took: Bool = unsafe { msg_send![&*host, makeFirstResponder: &*new_renderer] };
+        ensure(
+            took.as_bool() && ptr::eq(first_responder(), &*new_renderer),
+            "the explicit focus request gives the new renderer view the keyboard",
+        )?;
+        draw(window.as_ref());
+        window.set_focused_native_view(Some(page_id));
+        run_main_queue(0.1);
+        ensure(
+            ptr::eq(first_responder(), &*new_renderer),
+            "GPUI's next focus pass leaves the new renderer view holding the keyboard",
+        )?;
+        PAGE_KEYS.with_borrow_mut(Vec::clear);
+        unsafe {
+            let _: () = msg_send![&*host, sendEvent: &*key_event(&host, c"j", 38, false)];
+        }
+        let keys = PAGE_KEYS.with_borrow(|keys| keys.clone());
+        ensure(keys == ["j"], format!("the new renderer saw {keys:?}"))?;
+        drop(attachment);
+        drop(window);
+        run_main_queue(0.2);
+        drop(hooks);
+        Ok(())
+    }
+
     fn unattached_windows_of_a_hooked_class_are_untouched() -> Result<(), String> {
         let (hooks, counts) = install()?;
         let attached = host_window(class!(NSWindow));
@@ -1272,7 +1341,7 @@ mod macos {
 
     pub fn run() -> i32 {
         let _app: *mut AnyObject = unsafe { msg_send![class!(NSApplication), sharedApplication] };
-        let checks: [(&str, Check); 10] = [
+        let checks: [(&str, Check); 11] = [
             (
                 "hooks install once and track windows",
                 hooks_install_once_and_track_windows,
@@ -1280,6 +1349,10 @@ mod macos {
             (
                 "GPUI routes input through a plain host window",
                 gpui_routes_input_through_a_plain_host_window,
+            ),
+            (
+                "an explicit page focus reaches the renderer view that replaced the focused one",
+                an_explicit_page_focus_reaches_the_renderer_view_that_replaced_the_focused_one,
             ),
             (
                 "unattached windows of a hooked class are untouched",

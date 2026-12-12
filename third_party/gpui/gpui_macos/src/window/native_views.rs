@@ -14,6 +14,7 @@ use super::{
     composited_groups::{CompositedLayout, PreparedGroup},
     convert_mouse_position, current_capslock, current_modifiers,
     gesture_forwarding::GestureMonitor,
+    layout_writes::{self, Writer},
     liquid_glass::{GlassLayout, new_layer, set_layer_color, with_disabled_actions},
     traffic_lights::TrafficLightRequest,
     underlay::Underlay,
@@ -1344,12 +1345,14 @@ fn place_view(view: &NSView, container: &NSView, placement: &Placement) -> bool 
     }
     let container_frame = to_rect(placement.container);
     if container.frame() != container_frame {
+        layout_writes::record_in_view(Writer::PageView, container);
         container.setFrame(container_frame);
     }
     placement.transform_container(container);
     let frame = to_rect(placement.view);
     if in_container {
         if view.frame() != frame {
+            layout_writes::record_in_view(Writer::PageView, view);
             view.setFrame(frame);
         }
         fit_render_widget_layers(view);
@@ -1357,6 +1360,7 @@ fn place_view(view: &NSView, container: &NSView, placement: &Placement) -> bool 
     }
     for placeholder in container.subviews().iter() {
         if placeholder.frame() != frame {
+            layout_writes::record_in_view(Writer::PageView, &placeholder);
             placeholder.setFrame(frame);
         }
     }

@@ -49,6 +49,7 @@ string_enum!(LiveFolderIcon { Folder = "folder", Service = "service" } default F
 string_enum!(EngineMode { Automatic = "automatic", Chromium = "chromium", Webkit = "webkit" } default Automatic);
 string_enum!(ReaderTextSize { Small = "small", Medium = "medium", Large = "large", Larger = "larger", Largest = "largest" } default Medium);
 string_enum!(ReaderFont { Serif = "serif", Sans = "sans" } default Serif);
+string_enum!(Language { System = "system", English = "en", SimplifiedChinese = "zh-Hans" } default System);
 
 impl SelectedTabGlowSetting {
     pub const fn glow(self) -> ardia_theme::SelectedTabGlow {
@@ -424,6 +425,7 @@ settings! {
     balanced_top_apps: "balancedTopApps" => bool = false, any, true;
     selected_tab_glow: "selectedTabGlow" => SelectedTabGlowSetting = SelectedTabGlowSetting::Full, any, true;
     interface_scale: "interfaceScale" => f64 = 1.0, valid_interface_scale, false;
+    language: "language" => Language = Language::System, any, false;
     sidebar_text_size: "sidebarTextSize" => SidebarTextSize = SidebarTextSize::Default, any, false;
     sidebar_text_contrast: "sidebarTextContrast" => SidebarTextContrast = SidebarTextContrast::Auto, any, true;
     selected_top_app: "selectedTopApp" => SelectedTopApp = SelectedTopApp::Ring, any, true;

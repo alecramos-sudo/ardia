@@ -72,6 +72,7 @@ pub struct ExtensionDecl {
     pub name: String,
     pub path: String,
     pub crx: bool,
+    pub permissions: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -358,6 +359,7 @@ fn read_extensions(
                 name: name.to_owned(),
                 path: path.to_owned(),
                 crx: path.ends_with(".crx"),
+                permissions: Vec::new(),
             })
         })
         .collect()

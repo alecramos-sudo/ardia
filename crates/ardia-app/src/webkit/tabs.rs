@@ -746,7 +746,6 @@ impl AppCoordinator {
                     &tab,
                     &nav.committed_url,
                 );
-                self.note_plugin_webkit_navigation(&tab, &nav.committed_url);
                 self.note_webkit_page_settled(&tab, &nav.url, &nav.committed_url, nav.loading);
                 if moved && !blank {
                     self.note_site_visit(&tab, PageEngine::Webkit, &nav.url);
@@ -787,7 +786,6 @@ impl AppCoordinator {
                 self.note_document(&tab, PageEngine::Webkit);
                 self.note_document_committed_for_file_arms();
                 crate::control_events::note_webkit_commit(&tab);
-                self.note_plugin_webkit_commit(&tab);
                 self.bridge.lock().webkit.visited.remove(&tab);
                 self.webkit_services_committed(&tab);
             }

@@ -21,7 +21,7 @@ DEFAULT_CPU = {"mac": "arm64", "linux": "x64"}
 PLATFORM_HELIUM = {"mac": "helium-macos", "linux": "helium-linux"}
 STEP3_FILES = ("03-helium.py", "ardia_namesub.py", "ardia_resources.txt", "domsub-keep-store.txt", "helium-pins.ini",
                "env.sh", "target_config.py")
-STEP3_STAGES = ("patches", "fixups", "domsub", "namesub", "brand-namesub", "version", "resources")
+STEP3_STAGES = ("mount", "patches", "fixups", "domsub", "namesub", "brand-namesub", "version", "resources")
 MANIFEST = "manifest.json"
 FILES_ROOT = "src/"
 FORMAT = 2

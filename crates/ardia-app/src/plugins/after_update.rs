@@ -548,8 +548,7 @@ pub fn record_quit_stops(data_dir: &Path, stops: QuitStops, consent: &str) {
 }
 
 fn read_quit_stops(path: &Path) -> (String, QuitStops) {
-    let Some(doc) = std::fs::read(path)
-        .ok()
+    let Some(doc) = crate::opened_file::read_regular(path, 4096, crate::opened_file::Links::Refuse)
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
     else {
         return (String::new(), QuitStops::default());

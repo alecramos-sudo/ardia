@@ -302,17 +302,195 @@ fn a_narrow_split_view_panes_speaker_stays_under_the_pointer_and_mutes(cx: &mut 
     assert_eq!(browser.active(), shown, "the click selects no pane");
 }
 
+fn pinned_tile(browser: &Browser, cx: &mut TestAppContext, tab: &TabId) {
+    browser.act(
+        cx,
+        Action::SetPin {
+            tab: tab.clone(),
+            pin: Some(TabPin::TILE),
+        },
+    );
+}
+
+fn quiet(browser: &Browser, cx: &mut TestAppContext, tab: &TabId) {
+    browser.act(
+        cx,
+        Action::UpdatePage {
+            tab: tab.clone(),
+            update: PageUpdate {
+                audible: Some(false),
+                ..PageUpdate::default()
+            },
+        },
+    );
+    browser.redraw(cx);
+}
+
+fn shows(browser: &Browser, cx: &mut TestAppContext, name: &'static str) -> bool {
+    browser.bounds(cx, name).is_some()
+}
+
+fn pinned_speaker_lifecycle(
+    browser: &Browser,
+    cx: &mut TestAppContext,
+    name: &'static str,
+    face: &'static str,
+) {
+    let playing = browser.active();
+    pinned_tile(browser, cx, &playing);
+    let shown = browser.new_tab(cx, "https://example.net/");
+    browser.redraw(cx);
+    assert!(shows(browser, cx, face), "the pinned face renders");
+    assert!(
+        !shows(browser, cx, name),
+        "a quiet pinned tab shows no speaker"
+    );
+    audible(browser, cx, &playing);
+    assert!(
+        shows(browser, cx, name),
+        "a playing pinned tab shows its speaker"
+    );
+    press_twice_and_check(browser, cx, name, &playing, &shown);
+    browser.redraw(cx);
+    browser.click(cx, name);
+    assert!(muted(browser, &playing));
+    quiet(browser, cx, &playing);
+    assert!(
+        shows(browser, cx, name),
+        "a muted pinned tab keeps its speaker after the sound stops"
+    );
+    browser.click(cx, name);
+    assert!(!muted(browser, &playing), "the muted speaker unmutes");
+    assert_eq!(browser.active(), shown, "unmuting selects nothing");
+    browser.redraw(cx);
+    browser.click(cx, face);
+    assert_eq!(browser.active(), playing, "the pinned face still selects");
+    assert!(!muted(browser, &playing), "the pinned face does not mute");
+}
+
+fn share(browser: &Browser, tab: &TabId, capturer: &TabId) {
+    browser.host.set_share_bar(
+        tab,
+        capturer,
+        crate::media::share::TabShare {
+            captured: tab.clone(),
+            origin: "https://meet.example".into(),
+            dismissed: Default::default(),
+        },
+    );
+}
+
+fn step(browser: &Browser, cx: &mut TestAppContext, ms: u64) {
+    crate::sidebar::motion_clock::advance(std::time::Duration::from_millis(ms));
+    browser.redraw(cx);
+}
+
+fn capture_takes_the_pinned_speakers_corner(
+    browser: &Browser,
+    cx: &mut TestAppContext,
+    name: &'static str,
+) {
+    use crate::sidebar::motion_clock;
+    use crate::sidebar::tab_badge_motion::{BADGE_MS, speaker};
+    let playing = browser.active();
+    pinned_tile(browser, cx, &playing);
+    let capturer = browser.new_tab(cx, "https://meet.example/room");
+    audible(browser, cx, &playing);
+    assert!(
+        shows(browser, cx, name),
+        "a playing pinned tab shows its speaker"
+    );
+    let badge = selector("capture-badge", &playing);
+    motion_clock::step_by_hand();
+    let window = browser.window.as_str().to_owned();
+
+    share(browser, &playing, &capturer);
+    browser.redraw(cx);
+    step(browser, cx, BADGE_MS / 2);
+    assert!(shows(browser, cx, badge), "the capture badge fades in");
+    assert!(
+        !shows(browser, cx, name),
+        "the capture badge takes the corner from the speaker"
+    );
+    step(browser, cx, BADGE_MS);
+    assert!(shows(browser, cx, badge));
+    assert!(!shows(browser, cx, name));
+
+    let state = browser.state();
+    let mutes = ardia_state::mute::toggle_mute(&state, state.tab(playing.as_str()).expect("open"));
+    for action in mutes {
+        browser.act(cx, action);
+    }
+    browser.redraw(cx);
+    assert!(muted(browser, &playing), "the tab mutes during capture");
+    assert!(
+        !shows(browser, cx, name),
+        "muting during capture keeps the speaker hidden"
+    );
+
+    browser.host.clear_share_bar(&playing);
+    browser.redraw(cx);
+    assert!(
+        !shows(browser, cx, name),
+        "the capture badge starts fading out"
+    );
+    step(browser, cx, BADGE_MS - 1);
+    assert!(
+        !shows(browser, cx, name),
+        "the speaker waits through the last visible capture frame"
+    );
+    step(browser, cx, 2);
+    assert!(
+        shows(browser, cx, name),
+        "the speaker returns once the capture badge is gone"
+    );
+    let back = speaker(&window, &playing, true, true);
+    assert!(
+        back.moving && back.presence < 0.01,
+        "the speaker fades in from zero, not from {}",
+        back.presence
+    );
+    assert!(back.muted, "the returned speaker shows the mute");
+    step(browser, cx, BADGE_MS);
+    browser.click(cx, name);
+    assert!(!muted(browser, &playing), "the returned speaker unmutes");
+    assert_eq!(browser.active(), capturer, "unmuting selects nothing");
+
+    share(browser, &playing, &capturer);
+    browser.redraw(cx);
+    step(browser, cx, BADGE_MS);
+    assert!(!shows(browser, cx, name));
+    quiet(browser, cx, &playing);
+    browser.host.clear_share_bar(&playing);
+    browser.redraw(cx);
+    step(browser, cx, BADGE_MS * 2);
+    step(browser, cx, BADGE_MS * 2);
+    assert!(
+        !shows(browser, cx, name),
+        "a tab that went quiet during capture comes back without a speaker"
+    );
+    motion_clock::run_freely();
+}
+
+#[gpui::test]
+fn a_top_app_tiles_capture_badge_takes_the_speakers_corner(cx: &mut TestAppContext) {
+    let browser = Browser::open(cx);
+    let playing = browser.active();
+    capture_takes_the_pinned_speakers_corner(&browser, cx, selector("tile-mute", &playing));
+}
+
+#[gpui::test]
+fn a_pinned_strip_tabs_capture_badge_takes_the_speakers_corner(cx: &mut TestAppContext) {
+    let browser = top_strip(cx);
+    let playing = browser.active();
+    capture_takes_the_pinned_speakers_corner(&browser, cx, selector("strip-pin-mute", &playing));
+}
+
 #[gpui::test]
 fn a_top_app_tiles_speaker_badge_mutes_without_selecting(cx: &mut TestAppContext) {
     let browser = Browser::open(cx);
     let playing = browser.active();
-    browser.act(
-        cx,
-        Action::SetPin {
-            tab: playing.clone(),
-            pin: Some(TabPin::TILE),
-        },
-    );
+    pinned_tile(&browser, cx, &playing);
     browser.act(
         cx,
         Action::UpdateSettings {
@@ -328,6 +506,31 @@ fn a_top_app_tiles_speaker_badge_mutes_without_selecting(cx: &mut TestAppContext
         selector("tile-mute", &playing),
         &playing,
         &shown,
+    );
+}
+
+#[gpui::test]
+fn a_top_app_tiles_speaker_shows_and_mutes_with_badges_off(cx: &mut TestAppContext) {
+    let browser = Browser::open(cx);
+    let playing = browser.active();
+    assert!(!browser.state().settings.show_top_app_badges);
+    pinned_speaker_lifecycle(
+        &browser,
+        cx,
+        selector("tile-mute", &playing),
+        selector("tile", &playing),
+    );
+}
+
+#[gpui::test]
+fn a_pinned_strip_tabs_speaker_shows_and_mutes_without_selecting(cx: &mut TestAppContext) {
+    let browser = top_strip(cx);
+    let playing = browser.active();
+    pinned_speaker_lifecycle(
+        &browser,
+        cx,
+        selector("strip-pin-mute", &playing),
+        selector("strip-pin", &playing),
     );
 }
 

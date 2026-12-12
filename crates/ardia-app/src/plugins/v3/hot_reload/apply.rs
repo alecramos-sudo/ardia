@@ -6,11 +6,14 @@ use super::plan::Plan;
 use super::{BUDGET, NOT_RUNNING};
 
 fn run(manager: &Arc<Manager>, id: &str, plan: &Plan) -> Result<(), String> {
+    if plan.programs {
+        manager.recheck_programs(id);
+    }
     if plan.restarts_runtime() {
         return manager.reload(id);
     }
     let Some(pillars) = manager.pillars(id) else {
-        return if plan.is_empty() {
+        return if !plan.reloads_pillars() {
             Ok(())
         } else if manager.is_running(id) {
             Err(format!("{id}: {NOT_RUNNING}"))

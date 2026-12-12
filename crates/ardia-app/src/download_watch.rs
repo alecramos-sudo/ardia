@@ -124,6 +124,11 @@ impl AppCoordinator {
         self.engine_download_seen(profile, item, false);
     }
 
+    pub(crate) fn engine_download_removed(&self, id: String) {
+        self.dispatch_quietly(Action::RemoveDownload { id });
+        self.note_downloads_without_windows();
+    }
+
     fn engine_download_listed(&self, profile: Option<String>, item: DownloadItem) {
         self.engine_download_seen(profile, item, true);
     }

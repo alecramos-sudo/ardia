@@ -1311,6 +1311,25 @@ test("a failed check the retired Linked issue workflow left on a head never keep
   assert.deepEqual(ruleWrites(other)[0], ["add", 95, INCOMPLETE]);
 });
 
+test("the Land gate's own failing check run never keeps a pull request incomplete, since it fails by design for unvouched authors and until `land`", async () => {
+  const gate = (overrides = {}) => ({ __typename: "CheckRun", name: "Land gate", status: "COMPLETED", conclusion: "FAILURE", startedAt: "2026-11-15T03:00:00Z", checkSuite: { app: { slug: "github-actions" } }, ...overrides });
+  const build = { __typename: "CheckRun", name: "app", status: "COMPLETED", conclusion: "SUCCESS", startedAt: "2026-11-15T02:00:00Z", checkSuite: { app: { slug: "github-actions" }, workflowRun: { event: "pull_request", workflow: { name: "Rust" } } } };
+  const failedBuild = { ...build, conclusion: "FAILURE" };
+  const verdicts = async (number, checks) => {
+    const pull = fresh(number, "stranger", { checks });
+    const github = fakeGithub({ pulls: [pull], issues: [BUG] });
+    await event(github, "edited", pull);
+    return ruleWrites(github)[0];
+  };
+  assert.deepEqual(await verdicts(96, [build, gate()]), ["add", 96, READY]);
+  assert.deepEqual(await verdicts(97, [gate({ checkSuite: { app: { slug: "github-actions" }, workflowRun: { event: "pull_request_target", workflow: { name: "Land" } } } })]), ["add", 97, READY]);
+  assert.deepEqual(await verdicts(98, [failedBuild, gate()]), ["add", 98, INCOMPLETE]);
+  assert.deepEqual(await verdicts(99, [gate({ checkSuite: { app: { slug: "someone-else" } } })]), ["add", 99, INCOMPLETE]);
+  assert.deepEqual(await verdicts(101, [gate({ checkSuite: null })]), ["add", 101, INCOMPLETE]);
+  assert.deepEqual(await verdicts(102, [{ __typename: "StatusContext", context: "Land gate", state: "FAILURE", createdAt: "2026-11-15T03:00:00Z" }]), ["add", 102, INCOMPLETE]);
+  assert.equal(vouch.LAND_GATE_CHECK, require("../land/gate.cjs").GATE);
+});
+
 test("open bot review threads and failing head checks keep a pull request incomplete", async () => {
   const pull = fresh(93, "stranger", {
     threads: [{ by: "coderabbitai[bot]" }, { by: "alice" }],

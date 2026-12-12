@@ -24,6 +24,7 @@ impl DrawnAsLinux {
 impl Drop for DrawnAsLinux {
     fn drop(&mut self) {
         draw_as(None);
+        crate::sidebar::motion_clock::run_freely();
     }
 }
 
@@ -510,5 +511,212 @@ fn linux_keyboard_opens_the_header_menu_under_its_button(cx: &mut TestAppContext
                 .expect("the window is open");
             browser.redraw(cx);
         }
+    }
+}
+
+#[gpui::test]
+fn linux_hidden_sidebar_never_draws_a_floating_menu_button(cx: &mut TestAppContext) {
+    let _linux = DrawnAsLinux::on();
+    for address_bar in ["sidebar", "toolbar"] {
+        let browser = Browser::open(cx);
+        browser.new_tab(cx, "https://example.com/");
+        set(&browser, cx, "addressBar", address_bar);
+        browser
+            .handle
+            .update(cx, |view, window, cx| {
+                view.handle(crate::msg::Msg::command("toggleSidebar"), window, cx);
+                view.dock.snap(0.0);
+            })
+            .expect("the window is open");
+        browser.redraw(cx);
+
+        for style in ["hidden", "trafficLights", "native"] {
+            set(&browser, cx, "windowButtons", style);
+            let row = Row {
+                browser: &browser,
+                case: format!("hidden sidebar, {address_bar}, {style}"),
+            };
+            row.absent(cx, &LIGHTS);
+            match (address_bar, style) {
+                ("sidebar", "native") => {
+                    row.absent(cx, &["app-menu"]);
+                    row.left_to_right(cx, &CAPTIONS);
+                    let corner = row.at(cx, "caption-corner");
+                    row.at(cx, "caption-corner-plate");
+                    for selector in CAPTIONS {
+                        assert!(corner.contains(&row.at(cx, selector).center()));
+                    }
+                }
+                ("toolbar", "native") => {
+                    row.absent(cx, &["caption-corner-plate"]);
+                    row.left_to_right(
+                        cx,
+                        &[
+                            "app-menu",
+                            "caption-minimize",
+                            "caption-maximize",
+                            "caption-close",
+                        ],
+                    );
+                    let hidden_corner = row.at(cx, "caption-corner");
+                    browser
+                        .handle
+                        .update(cx, |view, _, _| view.peek.snap(1.0))
+                        .expect("the window is open");
+                    browser.redraw(cx);
+                    assert_eq!(
+                        row.at(cx, "caption-corner"),
+                        hidden_corner,
+                        "native toolbar corner stays steady when sidebar peeks"
+                    );
+                    browser
+                        .handle
+                        .update(cx, |view, _, _| view.peek.snap(0.0))
+                        .expect("the window is open");
+                    browser.redraw(cx);
+                }
+                _ => {
+                    row.absent(cx, &["app-menu"]);
+                    row.absent(cx, &CAPTIONS);
+                    row.absent(cx, &["caption-corner", "caption-corner-plate"]);
+                }
+            }
+
+            if address_bar == "sidebar" || style != "native" {
+                browser
+                    .handle
+                    .update(cx, |view, _, _| view.peek.snap(1.0))
+                    .expect("the window is open");
+                browser.redraw(cx);
+                let sidebar = row.at(cx, "peek-sidebar");
+                let menu = row.at(cx, "app-menu");
+                assert!(
+                    sidebar.contains(&menu.center()),
+                    "{}: peeking restores app-menu inside the sidebar",
+                    row.case
+                );
+                browser
+                    .handle
+                    .update(cx, |view, _, _| view.peek.snap(0.0))
+                    .expect("the window is open");
+                browser.redraw(cx);
+            }
+        }
+    }
+}
+
+#[gpui::test]
+fn linux_hidden_top_strip_puts_menu_in_peek_not_floating_corner(cx: &mut TestAppContext) {
+    use crate::msg::{MenuTarget, Msg};
+    use crate::sidebar::motion_clock;
+    use std::time::Duration;
+
+    let _linux = DrawnAsLinux::on();
+    let browser = Browser::open(cx);
+    browser.new_tab(cx, "https://example.com/");
+    set(&browser, cx, "tabLayout", "top");
+    browser
+        .handle
+        .update(cx, |view, window, cx| {
+            view.handle(Msg::command("toggleSidebar"), window, cx);
+            view.dock.snap(0.0);
+        })
+        .expect("the window is open");
+    browser.redraw(cx);
+
+    motion_clock::step_by_hand();
+    for style in ["hidden", "trafficLights", "native"] {
+        set(&browser, cx, "windowButtons", style);
+        crate::sidebar::tab_strip::reset_peek(&browser.window);
+        browser.redraw(cx);
+
+        let closed = Row {
+            browser: &browser,
+            case: format!("top strip hidden, {style}"),
+        };
+        closed.absent(cx, &["caption-corner-plate"]);
+        if style == "native" {
+            closed.left_to_right(
+                cx,
+                &[
+                    "app-menu",
+                    "caption-minimize",
+                    "caption-maximize",
+                    "caption-close",
+                ],
+            );
+        } else {
+            closed.absent(cx, &["app-menu", "caption-corner"]);
+            closed.absent(cx, &CAPTIONS);
+            closed.absent(cx, &LIGHTS);
+        }
+
+        crate::sidebar::tab_strip::with_peek(&browser.window, |peek| {
+            peek.out = true;
+            peek.from = 0.0;
+            peek.leave_at = None;
+            peek.moved_at = Some(motion_clock::now());
+        });
+        motion_clock::advance(Duration::from_millis(400));
+        browser.redraw(cx);
+
+        let open = Row {
+            browser: &browser,
+            case: format!("top strip peek, {style}"),
+        };
+        let strip = open.at(cx, "strip-peek");
+        let menu = open.at(cx, "app-menu");
+        match style {
+            "hidden" => {
+                open.absent(cx, &CAPTIONS);
+                open.absent(cx, &LIGHTS);
+                assert!(
+                    strip.contains(&menu.center()),
+                    "{}: {menu:?} in {strip:?}",
+                    open.case
+                );
+            }
+            "trafficLights" => {
+                open.absent(cx, &CAPTIONS);
+                open.left_to_right(
+                    cx,
+                    &[
+                        "traffic-light-close",
+                        "traffic-light-minimize",
+                        "traffic-light-zoom",
+                        "app-menu",
+                    ],
+                );
+                assert!(
+                    strip.contains(&menu.center()),
+                    "{}: {menu:?} in {strip:?}",
+                    open.case
+                );
+            }
+            _ => {
+                let corner = open.at(cx, "caption-corner");
+                assert!(
+                    corner.contains(&menu.center()),
+                    "{}: {menu:?} stays in {corner:?}",
+                    open.case
+                );
+            }
+        }
+        browser.click(cx, "app-menu");
+        assert!(
+            matches!(
+                browser.view(cx, |view| view.ui.menu.clone()),
+                Some((MenuTarget::App, _))
+            ),
+            "{}: clicking app-menu opens the app menu",
+            open.case
+        );
+        browser
+            .handle
+            .update(cx, |view, window, cx| {
+                view.handle(Msg::Menu(None), window, cx)
+            })
+            .expect("the window is open");
+        browser.redraw(cx);
     }
 }

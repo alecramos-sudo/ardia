@@ -1414,7 +1414,7 @@ impl OnboardingWindowView {
                         .text_color(ink.subtitle)
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cancel)
-                        .child("Cancel"),
+                        .child(crate::i18n::t("Cancel")),
                 )
             })
             .into_any_element()
@@ -1501,7 +1501,6 @@ impl OnboardingWindowView {
             window.request_animation_frame();
         }
         let actions = self.actions(cx);
-        let plugin_consent = self.plugins_consent(window, cx);
         let preview = show_preview.then(|| self.preview_stage(window, cx));
         let card = div()
             .id("onboarding-card")
@@ -1543,7 +1542,7 @@ impl OnboardingWindowView {
                     ),
             )
             .children(preview);
-        root.child(card).children(plugin_consent)
+        root.child(card)
     }
 }
 

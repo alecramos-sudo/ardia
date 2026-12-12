@@ -41,7 +41,7 @@ UI update still happens.
   unknown param, never a match from `Object.prototype`), and numbers must be finite (`1e999` parses to Infinity and is
   refused). A handler only sees the params its schema lists: reading, `in`-testing, `Object.hasOwn`-checking or describing any
   other key fails the call with `failed`, at the top level and inside nested closed objects (`subscribe`'s `idle`);
-  values the schema leaves open (`apply`'s `ops`, `settings.set`'s `values`, `plugins.call`'s `input`) are the
+  values the schema leaves open (`apply`'s `ops`, `settings.set`'s `values`) are the
   handler's to check. A test registers every handler the app registers (the core, area and plugin ones) and calls every
   method through it, so none reads an unlisted key and none is left without a handler. `ardia methods` prints it and `ardia call <method> [params]` calls any
   of them.
@@ -59,9 +59,8 @@ UI update still happens.
   unknown); in Little Ardia's close after its quit prompt; in `tabs.reload`,
   `tabs.back` and `tabs.forward` after a shared page is handed over, and in cross-engine back after its unsaved-work
   check; in `downloads.open` before it reveals an opened archive; in `history.clear` before the cache write (the engine
-  clear already ran, and the cache reconciles from the engine's own events); in `offscreen` after its ownership read;
-  and in `plugins.remove` after the plugin is saved as off and again after its programs are unlinked, before its files go. A write that already happened is
-  reported as done, never as "nothing changed". `apply` checks between ops and after each engine call inside `tab.sleep` and
+  clear already ran, and the cache reconciles from the engine's own events); and in `offscreen` after its ownership read.
+  A write that already happened is reported as done, never as "nothing changed". `apply` checks between ops and after each engine call inside `tab.sleep` and
   `tab.wake`. Each such call has 10 s; past that its op fails with `failed` and "outcome unknown", the batch queue moves on,
   and the tab stays busy (any op naming it is `refused` as busy) until the engine answers, the tab closes, control goes
   off, or 60 s pass (then the outcome stays unknown). The answer belongs to the connection whose op timed out: its
@@ -302,7 +301,6 @@ changes it today, 🔍 read only, 🗺️ designed below, ⛔ deliberately not e
 | `offscreen` | yes | Moves a tab the command opened off-screen |
 | `subscribe` | yes | Events and decide hooks this connection serves: `{events, fullUrls?, idle?, hooks?}` |
 | `answer` | yes | Answers a decide hook: `{decide, answer?}`; Ardia acts on the answer |
-| `plugins`, `plugins.official`, `plugins.enable`, `plugins.disable`, `plugins.remove`, `plugins.call` | mixed | Plugins |
 
 ### Added here
 

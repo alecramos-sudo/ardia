@@ -923,3 +923,63 @@ fn github_session_signed_out_reports_signed_out_error() {
     let retry_at = hub.next_auto_at.lock().get(&folder).copied().unwrap_or(0);
     assert_ne!(retry_at, i64::MAX);
 }
+
+#[test]
+fn github_session_page_error_keeps_the_signed_in_status() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let transport = StubTransport::new(Box::new(|_, _, _| reply(500, json!({}))));
+    let hub = hub_with(dir.path(), transport, None);
+    let runner = Arc::new(MockSessionRunner {
+        calls: Mutex::new(Vec::new()),
+        reply: Box::new(|_| {
+            Ok(json!({
+                "signedOut": false,
+                "login": "octo",
+                "error": "HTTP 500",
+                "authored": [session_pr("bad", 1, "Broken")],
+                "reviewRequested": []
+            }))
+        }),
+    });
+    hub.set_session_runner(runner);
+
+    hub.update(false, |s| s.record_github_session("default", None));
+    hub.check_github_session("default");
+    let status = hub
+        .snapshot()
+        .github_sessions
+        .get("default")
+        .cloned()
+        .expect("login survives a page error");
+    assert_eq!(
+        status,
+        ardia_state::live::GithubSessionStatus::SignedIn {
+            login: "octo".to_owned()
+        }
+    );
+}
+
+#[test]
+fn github_session_runner_error_records_check_failed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let transport = StubTransport::new(Box::new(|_, _, _| reply(500, json!({}))));
+    let hub = hub_with(dir.path(), transport, None);
+    let runner = Arc::new(MockSessionRunner {
+        calls: Mutex::new(Vec::new()),
+        reply: Box::new(|_| Err(LiveError::new(LiveErrorKind::Network, "offline"))),
+    });
+    hub.set_session_runner(runner);
+
+    hub.check_github_session("default");
+    assert_eq!(
+        hub.snapshot().github_sessions.get("default"),
+        Some(&ardia_state::live::GithubSessionStatus::CheckFailed {
+            message: "offline".to_owned()
+        })
+    );
+
+    hub.command(LiveCommand::CheckGithubSession {
+        profile: "default".to_owned(),
+    });
+    assert!(!hub.snapshot().github_sessions.contains_key("default"));
+}

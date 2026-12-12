@@ -1,5 +1,7 @@
 use super::*;
 
+type Arrivals = HashMap<(WindowId, u8), TabId>;
+
 impl Tx<'_> {
     pub(super) fn move_tabs_to_profile(
         &mut self,
@@ -14,8 +16,9 @@ impl Tx<'_> {
         self.show_parked_pins_for(tabs, profile);
         let kept_splits = self.splits_within(tabs);
         let mut last = None;
+        let mut arrivals = Arrivals::new();
         for id in tabs {
-            if self.move_tab_into_profile(id, profile, before) {
+            if self.move_tab_into_profile(id, profile, before, &mut arrivals) {
                 last = Some(id.clone());
             }
         }
@@ -56,6 +59,7 @@ impl Tx<'_> {
         id: &TabId,
         profile: &ProfileId,
         before: Option<&TabId>,
+        arrivals: &mut Arrivals,
     ) -> bool {
         let Some(tab) = self.s.tabs.get(id).cloned() else {
             return false;
@@ -69,16 +73,22 @@ impl Tx<'_> {
         if window.kind == WindowKind::Incognito {
             return false;
         }
-        let old_index = window.tab_ids.iter().position(|t| t == id);
         self.remove_tabs(std::slice::from_ref(id), false);
         let Some(w) = self.s.windows.get(&window.id).cloned() else {
             return false;
         };
+        let section = (window.id.clone(), section_rank(&tab, &HashSet::new()));
         let index = before
             .filter(|b| *b != id)
             .and_then(|b| w.tab_ids.iter().position(|t| t == b))
-            .or(old_index.map(|i| i.min(w.tab_ids.len())))
-            .unwrap_or(w.tab_ids.len());
+            .or_else(|| {
+                arrivals
+                    .get(&section)
+                    .filter(|a| *a != id)
+                    .and_then(|a| w.tab_ids.iter().position(|t| t == a))
+                    .map(|i| i + 1)
+            })
+            .unwrap_or_else(|| self.arrival_index(&w, profile));
         let mut moved = (*tab).clone();
         moved.move_to_profile(profile.clone());
         moved.page = if tab.page.has_page() && !tab.url.is_empty() {
@@ -106,6 +116,7 @@ impl Tx<'_> {
                 .or_insert_with(|| id.clone());
         }
         self.reorder_window(&window.id);
+        arrivals.insert(section, id.clone());
         true
     }
 
@@ -142,8 +153,9 @@ impl Tx<'_> {
                 .filter_map(|id| self.s.groups.get(id).cloned()),
         );
         let kept_splits = self.splits_within(&g.tab_ids);
+        let mut arrivals = Arrivals::new();
         for id in &g.tab_ids {
-            self.move_tab_into_profile(id, profile, None);
+            self.move_tab_into_profile(id, profile, None, &mut arrivals);
         }
         let arrived = |s: &BrowserState, id: &TabId| {
             s.tabs
@@ -363,8 +375,9 @@ impl Tx<'_> {
                 push_unique(&mut placed, id);
             }
         }
+        let mut arrivals = Arrivals::new();
         for id in &arriving {
-            self.move_tab_into_profile(id, profile, before);
+            self.move_tab_into_profile(id, profile, before, &mut arrivals);
         }
         let mut windows: Vec<WindowId> = Vec::new();
         for id in &placed {

@@ -15,7 +15,8 @@ apps/phone/                 the app, and the root of its own pnpm workspace with
   src/                      the Mac's folder rules (.agents/guides/conventions.md): components/ui, components/<feature>,
                             state/<domain>, platform, lib
   ios/                      the iPhone project, checked in (bundle id com.ardia.browser.ios, the SwiftUI app's,
-                            iOS 27, React Native's prebuilt core); iPhone only, so an iPad runs it as an iPhone app
+                            iOS 26 and later, React Native's prebuilt core); iPhone only, so an iPad runs it as an
+                            iPhone app
   scripts/gradle-locked     Gradle under one lock, so one Android build runs at a time
 packages/phone/             @ardia/phone-native, the Expo module package
   src/                      the TypeScript side: PageView and its types
@@ -403,7 +404,7 @@ from every other app. The user's own autofill service keeps working in Ardia's p
   worlds (`JS_INJECTION_IN_FRAME_AND_WORLD`); without one the row says the feature isn't supported and nothing is
   kept. Turning it on needs a screen lock the device check can prove (Android 11+: `BIOMETRIC_STRONG |
   DEVICE_CREDENTIAL`; Android 10: a strong biometric); without one the switch stays off and the row asks for one.
-  `ArdiaLogins.setEnabled(on)` is Android's; `openProviderSettings` does nothing there. The switch is the saved
+  `ArdiaLogins.setEnabled(on)` is the app-owned switch on both phones. The switch is the saved
   preference and nothing else (`LoginSwitch`): whether this phone can fill at all is its own input. Both `commit()`
   results are checked. An off that can't be saved still reads off in this process (`offNotSaved`), revokes, tells JS,
   and is saved again on every state read and on returning to the foreground; an on that can't be saved stays off and
@@ -2054,7 +2055,10 @@ Metal.
     spaces and mark.
   - Views are drawn off the main thread (`GlassLayerCopy`, `GlassSteps`): on the main thread the walk copies the
     layer tree it would draw from the presentation tree, so it matches what is on screen mid-animation (at most
-    2,000 layers), and a capture queue renders the copy with `layer.render(in:)`. The copy carries only immutable
+    2,000 layers), and a capture queue renders the copy with `layer.render(in:)`. That queue opens no
+    `CATransaction`: a commit on a worker thread is the outermost one, so Core Animation would commit every live window
+    there and run `layoutSubviews` off the main thread, which aborts in Auto Layout (the crash while a video played, #7722).
+    `scripts/glass-capture-queue.test.mjs` fails if one comes back. The copy carries only immutable
     things across: geometry, colours, corners, borders, shapes, gradients and `CGImage` contents, so a new picture
     is decoded off the main thread. Anything else a layer draws itself (a drawn backing store, text) is rasterized on
     the main thread at the capture's scale, a cheap blit of pixels that already exist, and carried as a picture.
@@ -6029,7 +6033,7 @@ Found on the way, not speed:
 
 What a simulator can't show here: the 120 Hz pacing of the list scrolls, touch-to-screen delay, and how much slower a
 phone's CPU makes Expo UI's frame build; the Archive's 260 ms frame on the Mac's CPU could be several times that on the
-oldest iPhone that runs iOS 27.
+oldest iPhone that runs iOS 26.
 
 Traps for anyone repeating this:
 - A Simlock lease ends after about an hour (13:30, 14:32, 15:34, 16:37 here) whatever the load; its `agent-device` then
@@ -6235,7 +6239,7 @@ What it needs, for a yes or no:
    - Let Xcode create a development certificate and profile for the bundle id. For the measurement id, that means an App ID `com.ardia.browser.ios.measure`, with no capabilities beyond the defaults if it's built without the app group.
    - On the phone, turn on Developer Mode (Settings › Privacy & Security › Developer Mode) and trust the Mac.
 3. **The devices.**
-   - The oldest iPhone that runs iOS 27 (the deployment target is iOS 27.0 in both apps). It shows the worst case for JavaScript, glass and memory.
+   - The oldest iPhone that runs iOS 26 (the deployment target is iOS 26.0 in both apps). It shows the worst case for JavaScript, glass and memory.
    - A current one, with 120 Hz ProMotion, for frame pacing.
    - Which phones he has is his to say.
 4. **The Mac.** This Mac, with Xcode 27.1, over a cable for the first pairing, then over the same network.
@@ -7276,7 +7280,7 @@ offers to save a new password or update a changed one, and the saved login syncs
   view holds the saved seal), `passwords_save_never` (only when the never list was written) or `passwords_save_failed`. With sync on, each launch sends
   `passwords_mirrored_bucket` and the legacy field `autofill_provider_enabled`, which now means the local in-Ardia
   filling setting on both phones, not an OS provider. Counts contain no URLs, site names, usernames or passwords.
-  `autofill_fills_suggestion` remains an existing field for the Android direct-fill path; iPhone uses its native list.
+  `autofill_fills_suggestion` counts direct suggestion-pill fills on both Android and iPhone; `autofill_fills_list` counts multi-match menu/picker fills.
 - **Verification.** Run the password and sync-logins suites through `scripts/agent/run` on a Mac, including the
   opener vectors, hostile origins and bounds, state/key/activation checks, revoke and connection transitions.
   Verify scoped Keychain deletion in the running app as well. Run the phone's node tests and typecheck as its CI does.

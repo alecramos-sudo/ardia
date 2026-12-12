@@ -337,7 +337,7 @@ fn pr_preview(ctx: &CardContext, folder: &str, item: &LiveItem) -> AnyElement {
                     .text_size(px(crate::primitives::tokens::type_size::tiny()))
                     .line_height(px(crate::primitives::tokens::line_height::tiny()))
                     .text_color(colors.draft)
-                    .child("Draft"),
+                    .child(crate::i18n::t("Draft")),
             )
         });
     let checks = summary.map(|summary| {
@@ -448,7 +448,7 @@ fn pr_preview(ctx: &CardContext, folder: &str, item: &LiveItem) -> AnyElement {
                         ctx.emit
                             .click(open_url(ctx, format!("{}/conflicts", item.url))),
                     )
-                    .child("Resolve Conflicts"),
+                    .child(crate::i18n::t("Resolve Conflicts")),
             )
     });
     let review = pr.review.map(|review| {

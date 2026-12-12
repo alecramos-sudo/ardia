@@ -28,12 +28,12 @@ runs:
       if: inputs.save == 'true'
       shell: bash
       run: |
-        for dir in target packages/plugin-broker/target; do
+        for dir in target; do
           [ -d "$dir" ] || continue
           find "$dir" -maxdepth 4 -type d \( -name incremental -o -name doc -o -name '*.dSYM' \) -prune -exec rm -rf {} + 2>/dev/null || true
           find "$dir" -type f \( -name '*.pdb' -o -name '*.ilk' -o -name '*.exp' \) -delete 2>/dev/null || true
         done
-        du -sh target packages/plugin-broker/target 2>/dev/null || true
+        du -sh target 2>/dev/null || true
     - name: Record cached source timestamps
       if: inputs.save == 'true' && inputs.record_times == 'true'
       shell: bash

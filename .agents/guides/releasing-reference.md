@@ -647,8 +647,7 @@ Use the same tested commit for the dry run and release. Locally, run `scripts/re
 **What changes in the pipeline.** Only the build phase: `scripts/release/gpui-archive.sh` builds the port with
 `build-gpui-macos.sh --release` against the prebuilt engine of the *port's* engine key (with `ARDIA_RELEASE_VERSION`
 set, so `--version`, diagnostics and plugin compatibility report the release version), and lays the result out as
-an `Ardia.xcarchive`, the layout the sign phase takes. It renames the executable to `Ardia` and the plugin host to
-`ArdiaPluginHost`, adds Sparkle 2.9.6 (pinned SHA-256), stamps the version, build, channel, `ArdiaMacApp=gpui` and
+an `Ardia.xcarchive`, the layout the sign phase takes. It renames the executable to `Ardia`, adds Sparkle 2.9.6 (pinned SHA-256), stamps the version, build, channel, `ArdiaMacApp=gpui` and
 `ArdiaGpuiCommit`, and copies the update and app keys (`SUFeedURL`, `SUPublicEDKey`, the `SU*` defaults,
 `ACReleaseNotesURL`, the feedback keys, the calendar usage string, `CFBundleLocalizations`) from
 `crates/ardia-app/resources/release/Info.plist`. It writes `dSYMs/Ardia.app.dSYM` (cargo's packed debug info, renamed) and

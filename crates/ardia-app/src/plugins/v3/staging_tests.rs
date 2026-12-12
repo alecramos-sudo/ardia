@@ -168,7 +168,7 @@ fn a_restage_that_fails_keeps_the_last_working_tree() {
 
     for broken in [
         "{ not json".to_owned(),
-        r#"{"manifest_version":3,"web_accessible_resources":[{"resources":["%5f%5fardia/*"],"matches":["<all_urls>"]}]}"#.to_owned(),
+        r#"{"manifest_version":3,"web_accessible_resources":[{"resources":["%61rdia_bridge/*"],"matches":["<all_urls>"]}]}"#.to_owned(),
         r#"{"manifest_version":2}"#.to_owned(),
     ] {
         write(&plugin.path().join("ext/manifest.json"), &broken);

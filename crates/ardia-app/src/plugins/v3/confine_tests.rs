@@ -95,6 +95,7 @@ fn a_service_worker_outside_the_extension_is_refused_before_anything_is_written(
 fn an_extension_that_ships_the_wrapper_name_fails_without_losing_its_file() {
     for (worker, shipped) in [
         ("sw.js", WORKER_BESIDE.to_owned()),
+        ("sw.js", format!("{}/helper.js", bridge_shim::SHIM_DIR)),
         ("js/sw.js", format!("js/{WORKER_BESIDE}")),
     ] {
         let root = tempfile::tempdir().unwrap();

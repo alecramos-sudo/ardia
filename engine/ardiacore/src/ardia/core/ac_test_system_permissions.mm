@@ -43,6 +43,9 @@ class TestSystemPermissions : public system_permission_settings::PlatformHandle 
   bool IsAllowed(ContentSettingsType type) override {
     return IsMedia(type) ? !denied_ && granted_[type] : Real()->IsAllowed(type);
   }
+  bool HasInitializedPermissionState(ContentSettingsType type) const override {
+    return IsMedia(type) || Real()->HasInitializedPermissionState(type);
+  }
   void IsDeniedFresh(ContentSettingsType type,
                      system_permission_settings::SystemPermissionDeniedCallback
                          callback) override {

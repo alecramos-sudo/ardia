@@ -49,7 +49,6 @@ enum Scene {
     OnboardingButtons,
     SharePermission,
     ReleaseNotes,
-    PluginSurfaces,
     ProfileDots,
     ShortcutsHovered,
     AutomationsFull,
@@ -706,34 +705,6 @@ const OLD: &[Old] = &[
         Exactly("Close release notes"),
     ),
     old(
-        "plugins/PluginPageBar.tsx",
-        "\"Edit Address\"",
-        S::PluginSurfaces,
-        Role::Button,
-        Exactly("Edit Address"),
-    ),
-    old(
-        "plugins/PluginPageBar.tsx",
-        "{`${match.plugin} page bar`}",
-        S::PluginSurfaces,
-        Role::Group,
-        Exactly("Notes page bar"),
-    ),
-    old(
-        "plugins/SurfaceForm.tsx",
-        "{label}",
-        S::PluginSurfaces,
-        Role::Switch,
-        Exactly("Notify me"),
-    ),
-    old(
-        "plugins/SurfaceForm.tsx",
-        "{str(node.props.title)}",
-        S::PluginSurfaces,
-        Role::Button,
-        Exactly("Frequency"),
-    ),
-    old(
         "profiles/ProfileDots.tsx",
         "{name}",
         S::ProfileDots,
@@ -825,20 +796,6 @@ const OLD: &[Old] = &[
         Exactly("Turn on Demo"),
     ),
     old(
-        "settings/panes/Plugins.tsx",
-        "{row.title}",
-        S::PluginDetail,
-        Role::Switch,
-        Exactly("Read pages aloud"),
-    ),
-    old(
-        "settings/panes/Plugins.tsx",
-        "{row.title}",
-        S::PluginDetail,
-        Role::Button,
-        Exactly("Voice"),
-    ),
-    old(
         "settings/panes/Profiles.tsx",
         "\"Sync All Open Tabs\"",
         S::ProfilesFull,
@@ -864,7 +821,7 @@ const OLD: &[Old] = &[
         "{setting(\"general.autoUpdate\").title}",
         S::GeneralFull,
         Role::Switch,
-        Exactly("Install updates automatically"),
+        Exactly(crate::settings::rows::AUTO_UPDATE_TITLE),
     ),
     old(
         "sidebar/SelectedRowPill.tsx",
@@ -899,8 +856,6 @@ const OLD: &[Old] = &[
 const EXTRA: &[(Scene, Role, &str)] = &[
     (S::TelemetryAsk, Role::Link, "What's Sent"),
     (S::TelemetryAsk, Role::Button, "Dismiss"),
-    (S::PluginSurfaces, Role::Heading, "Release plan"),
-    (S::PluginSurfaces, Role::Link, "the docs"),
 ];
 
 fn render(scene: Scene, cx: &mut TestAppContext) -> Vec<Node> {
@@ -945,7 +900,6 @@ fn render(scene: Scene, cx: &mut TestAppContext) -> Vec<Node> {
         S::OnboardingButtons => onboarding::primary_and_back(cx),
         S::SharePermission => browser::share_permission(cx),
         S::ReleaseNotes => browser::release_notes_open(cx),
-        S::PluginSurfaces => browser::plugin_surfaces(cx),
         S::ProfileDots => browser::profile_dots(cx),
         S::ShortcutsHovered => settings::shortcuts_hovered(cx),
         S::AutomationsFull => settings::automations_full(cx),
@@ -1062,7 +1016,6 @@ scene_tests! {
     old_labels_on_onboarding_buttons => S::OnboardingButtons,
     old_labels_for_screen_recording_permission => S::SharePermission,
     old_labels_in_release_notes => S::ReleaseNotes,
-    old_labels_on_plugin_surfaces => S::PluginSurfaces,
     old_labels_on_profile_dots => S::ProfileDots,
     old_labels_on_a_hovered_shortcut => S::ShortcutsHovered,
     old_labels_in_automations => S::AutomationsFull,

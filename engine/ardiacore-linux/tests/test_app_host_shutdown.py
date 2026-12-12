@@ -7,7 +7,7 @@ from support import VALUES, compile_and_run, method as extract
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 APP_HOST = (ROOT / 'src/ardia/linux/ac_linux_app_host.cc').read_text()
-SHUTDOWN_PATHS = ('  void StopLibrary() {', '  void FailStart(const std::string& reason) {', '  void CommitQuit() {')
+SHUTDOWN_PATHS = ('  void StopLibrary() {', '  void FailStart(const std::string& reason) {', '  void CommitQuit(bool restart) {')
 
 HARNESS = r'''#include <cassert>
 #include <cstdint>
@@ -87,6 +87,7 @@ void AppStop() { ++app_stops; }
 struct LinuxAppHost {
   bool library_stopped_ = false;
   bool quit_committed_ = false;
+  std::optional<uint64_t> restart_attempt_ = 3;
   int closing_all_browsers_subscription_ = 1;
   bool page_shortcuts_watched_ = true;
   Stoppable terminate_check_timer_;
@@ -161,7 +162,7 @@ int main() {
     base::SingleThreadTaskRunner runner;
     LinuxAppHost host;
     host.ui_task_runner_ = &runner;
-    host.CommitQuit();
+    host.CommitQuit(false);
     assert(host.bridge_events == std::vector<std::string>{"willShutDown"});
     runner.RunAll();
     assert(engine_calls == std::vector<std::string>{"quit"} && live_keep_alives == 0);
@@ -169,7 +170,7 @@ int main() {
   {
     LaunchedWithRemoteDebugging();
     LinuxAppHost host;
-    host.CommitQuit();
+    host.CommitQuit(false);
     assert(!host.keep_alive_ && !remote_debugging_keep_alive && live_keep_alives == 0);
   }
 }

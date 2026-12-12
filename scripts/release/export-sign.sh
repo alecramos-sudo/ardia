@@ -53,6 +53,4 @@ sign_as "$identity" --options restrict,library,kill,runtime "$fwv/Helpers/app_mo
 [ -e "$fwv/Helpers/web_app_shortcut_copier" ] && sign_as "$identity" --options restrict,library,kill,runtime \
   --identifier "$bundle_id.web_app_shortcut_copier" "$fwv/Helpers/web_app_shortcut_copier"
 sign_as "$identity" "$fw"
-plugin_host="$app/Contents/Helpers/ArdiaPluginHost"
-[ -e "$plugin_host" ] && sign_as "$identity" --options runtime --identifier "$bundle_id.plugin-host" "$plugin_host"
 sign_as "$identity" --preserve-metadata=entitlements,requirements,flags,runtime "$app"

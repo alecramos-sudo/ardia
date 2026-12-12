@@ -369,14 +369,10 @@ const SYSTEM_SIGNALS: &[&str] = &[
 ];
 
 pub fn stop_all() {
-    let plugin = crate::plugins::service::is_plugin_connection;
     let watching = with_book(|book| {
-        book.subs.retain(|c, _| plugin(*c));
-        book.queues.retain(|c, _| plugin(*c));
-        book.pending_replay.retain(|(c, _), _| plugin(*c));
-        if !book.subs.is_empty() {
-            return None;
-        }
+        book.subs.clear();
+        book.queues.clear();
+        book.pending_replay.clear();
         book.idle.clear();
         book.prev = None;
         book.watching.take()
@@ -435,17 +431,21 @@ pub fn event_line(name: &str, time: i64, data: &Value) -> String {
     json!({ "event": name, "time": time, "data": { "truncated": true } }).to_string()
 }
 
+fn minimized_url(url: &str) -> String {
+    url.split(['?', '#']).next().unwrap_or_default().to_owned()
+}
+
 pub fn redacted(data: &Value) -> Value {
     let mut out = data.clone();
     if let Some(fields) = out.as_object_mut() {
         if let Some(Value::String(url)) = fields.get("url") {
-            let short = crate::plugins::workspace::minimized_url(url);
+            let short = minimized_url(url);
             fields.insert("url".into(), Value::String(short));
         }
         if let Some(Value::Array(urls)) = fields.get_mut("urls") {
             for url in urls.iter_mut() {
                 if let Value::String(text) = url {
-                    *text = crate::plugins::workspace::minimized_url(text);
+                    *text = minimized_url(text);
                 }
             }
         }
@@ -511,14 +511,6 @@ fn deliver_to(book: &mut Book, connection: u64, name: &'static str, data: &Value
     } else {
         event_line(name, time, &redacted(data))
     };
-    if crate::plugins::service::is_plugin_connection(connection) {
-        if let Some((writer, permit)) = book.writers.get(&connection)
-            && permit()
-        {
-            let _ = writeln!(writer.lock(), "{line}");
-        }
-        return;
-    }
     let Some(queue) = queue_for(book, connection) else {
         return;
     };

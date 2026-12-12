@@ -14,6 +14,8 @@ const STYLE_TS: &str = "{ id?: string; matches: string[]; excludeMatches?: strin
 fn live(pillars: &Arc<Pillars>) -> Result<(), String> {
     if pillars.is_retired() {
         Err(STOPPED.into())
+    } else if pillars.manifest().capabilities.scripts.is_none() {
+        Err("page scripts and styles access is turned off".into())
     } else {
         Ok(())
     }

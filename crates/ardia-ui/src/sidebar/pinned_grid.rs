@@ -25,7 +25,7 @@ use crate::primitives::glass::{GlassState, grouped_control_glass, pinned_grid_gl
 use crate::primitives::icons::{Icon, icon};
 use crate::primitives::theme_bridge::hsla;
 use crate::primitives::unread::tile_unread;
-use crate::sidebar::drag::{self, DragKind, DropContext, Ghost, GridTarget};
+use crate::sidebar::drag::{self, DragKind, DropContext, Ghost, GridPlace, GridTarget};
 use crate::sidebar::drag_motion;
 use crate::sidebar::folders::{self, TileCell};
 use crate::sidebar::hover_card;
@@ -155,6 +155,13 @@ pub struct GridFit {
     pub height: f32,
 }
 
+impl GridFit {
+    pub fn span(&self, count: usize) -> f32 {
+        let rows = count.div_ceil(self.columns.max(1)) as f32;
+        (rows * self.height + (rows - 1.0) * self.gap).max(0.0)
+    }
+}
+
 pub fn fitted_grid(count: usize, inner_width: f32, balanced: bool, scale: DeviceScale) -> GridFit {
     let (columns, width) = pin_grid(count, inner_width, balanced);
     let gap = sidebar::PINNED_TILE_GAP;
@@ -267,26 +274,39 @@ pub(crate) fn sized_glass_hue(
         .into_any_element()
 }
 
-fn status(c: &Chrome, tab: &Tab) -> Option<AnyElement> {
+fn status(
+    c: &Chrome,
+    tab: &Tab,
+    capture: crate::sidebar::tab_badge_motion::CaptureFrame,
+) -> Option<AnyElement> {
     let badges_on = c.state.settings.show_top_app_badges;
     let (box_w, box_h) = row_look::TILE_STATUS_BOX;
     let (inset_x, inset_y) = row_look::TILE_STATUS_INSET;
     let mute = ardia_state::mute::mute_state(c.state, tab);
-    let playing = badges_on && (tab.live.audible || mute.is_some());
+    let playing = tab.live.audible || mute.is_some();
     let pip_open = badges_on && c.host.media_pip_open(&tab.id);
     let pip_frame = crate::sidebar::tab_badge_motion::pip(c.window.id.as_str(), &tab.id, pip_open);
-    let speaker_frame = crate::sidebar::tab_badge_motion::speaker(
-        c.window.id.as_str(),
-        &tab.id,
-        playing,
-        mute.is_some(),
-    );
+    let speaker_frame = if capture.visible() {
+        crate::sidebar::tab_badge_motion::speaker_held(
+            c.window.id.as_str(),
+            &tab.id,
+            mute.is_some(),
+        )
+    } else {
+        crate::sidebar::tab_badge_motion::speaker(
+            c.window.id.as_str(),
+            &tab.id,
+            playing,
+            mute.is_some(),
+        )
+    };
     let active_unread = badges_on
         .then(|| tab_unread(&c.state.settings, tab))
         .flatten();
     let unread_frame =
         crate::sidebar::tab_badge_motion::unread(c.window.id.as_str(), &tab.id, active_unread);
-    if !pip_frame.visible() && !speaker_frame.visible() && !unread_frame.visible() {
+    let speaker_shown = speaker_frame.visible();
+    if !pip_frame.visible() && !speaker_shown && !unread_frame.visible() {
         return None;
     }
     Some(
@@ -313,7 +333,7 @@ fn status(c: &Chrome, tab: &Tab) -> Option<AnyElement> {
                         )),
                 )
             })
-            .when(speaker_frame.visible(), |this| {
+            .when(speaker_shown, |this| {
                 let glyph = crate::sidebar::tab_row::animated_speaker_glyph(
                     speaker_frame,
                     row_look::TILE_STATUS_SPEAKER,
@@ -788,6 +808,7 @@ fn tile(
             cx.new(|_| ghost)
         })
         .on_drop(move |drag: &TabDrag, window, cx| drop_ctx.drop(drag, window, cx));
+    let capture = crate::media::tab_badges::capture_frame(c, tab);
     hover_card::attach(row, c, tab)
         .when(
             crate::sidebar::tile_letters::open_tab(c.window.id.as_str()).as_ref() == Some(&tab.id),
@@ -798,7 +819,7 @@ fn tile(
                 ))
             },
         )
-        .child(crate::media::tab_badges::with_badges(
+        .child(crate::media::tab_badges::with_capture_frame(
             c,
             tab,
             c.look.icon_points(16.),
@@ -811,9 +832,10 @@ fn tile(
                     PEEK_MARK_ICON,
                 ))
                 .into_any_element(),
+            capture,
         ))
         .children(crate::live::views::tile_badge(c, tab))
-        .children(status(c, tab))
+        .children(status(c, tab, capture))
         .into_any_element()
 }
 
@@ -1224,7 +1246,7 @@ pub fn pinned_grid(
     profile: &ProfileId,
     tiles: &[Arc<Tab>],
     inner_width: f32,
-    floor: f32,
+    place: GridPlace,
 ) -> AnyElement {
     let glass_group = pinned_grid_glass_group(profile.as_str());
     let balanced = c.state.settings.balanced_top_apps;
@@ -1254,8 +1276,12 @@ pub fn pinned_grid(
             !matches!(cell, TileCell::Folder { folder, .. } if Some(&folder.id) == dragged_folder.as_ref())
         })
         .collect();
+    let aimed = dragging.spot.is_some() || dragging.into.is_some();
+    let resting_gap = home
+        .filter(|_| !aimed || !cells.is_empty())
+        .map(|_| drag::resting_tile_gap(home, cells.len(), aimed));
     let gap_at = drag::tile_gap_index(c)
-        .or_else(|| home.filter(|_| dragging.spot.is_none()))
+        .or(resting_gap)
         .map(|i| i.min(cells.len()));
     let total = cells.len() + usize::from(gap_at.is_some());
     let scale = DeviceScale::of(c);
@@ -1293,7 +1319,7 @@ pub fn pinned_grid(
         folders: c.state.settings.top_app_folders,
         can_folder,
         current: drops.current,
-        floor,
+        place,
     };
     let drop_ctx = drops.clone();
     if cells.is_empty() && gap_at.is_none() {

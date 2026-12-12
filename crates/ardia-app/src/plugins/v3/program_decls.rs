@@ -7,7 +7,7 @@ use serde_json::{Map, Value};
 use super::contributions::valid_relative;
 use super::manifest::{clean_text, object_list};
 use crate::plugins::folders::PinEntry;
-use crate::plugins::manifest::is_name;
+use crate::plugins::folders::is_name;
 
 pub const MAX_PROGRAMS: usize = 4;
 pub const MAX_AFTER_UPDATE: usize = 4;

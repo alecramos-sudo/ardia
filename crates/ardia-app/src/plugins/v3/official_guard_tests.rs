@@ -3,10 +3,8 @@ use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use ardia_ui::host::{LinkedProgram, OfficialPlugin, OfficialPluginState, PluginDetail};
+use ardia_ui::host::{LinkedProgram, OfficialPlugin, OfficialPluginState};
 use ardia_ui::plugins::disclosure::AccessToggle;
-use ardia_ui::plugins::model::{PluginRemoval, RemovalIdentity};
-use parking_lot::Mutex;
 
 use super::grants::GrantBook;
 use super::manager::{Manager, ManagerConfig};
@@ -19,7 +17,7 @@ use super::programs_tests::{
     Bench, NoBrowser, Quiet, bench, enable, launcher, programs_manifest, tool, write_plugin,
 };
 use super::safe_mode::SafeModeReason;
-use super::settings_route::{LegacyPlugins, Route};
+use super::settings_route::Route;
 use crate::plugins::programs::tests::{program_file, write_script};
 use crate::plugins::programs::{self, Bin, Places, owned_launchers, remove_still_held};
 
@@ -51,8 +49,86 @@ fn relinking_after_plugin_json_changes_stages_nothing_unreviewed() {
         bench.manager.programs().relink("tool"),
         Ok(LinkState::Failed(UNREVIEWED.into()))
     );
-    assert_eq!(listed(&store), before, "nothing new was staged");
+    assert!(listed(&store).is_subset(&before), "nothing new was staged");
     assert!(std::fs::symlink_metadata(launcher(&bench.scratch, "extra")).is_err());
+    assert!(
+        std::fs::symlink_metadata(launcher(&bench.scratch, "tool")).is_err(),
+        "the launcher approved for the old plugin.json comes off PATH"
+    );
+}
+
+fn official_with_extension() -> Vec<u8> {
+    use crate::plugins::official::tests::{Entry, file, gz, tar};
+    let text = r#"{"manifest":3,"id":"cli","name":"Command Line","version":"1.0.0","official":true,"capabilities":{"programs":true,"extensions":true},"contributes":{"programs":[{"name":"ardia","path":"bin/ardia","claim":true}],"extensions":[{"name":"companion","path":"ext"}]}}"#;
+    let extension =
+        br#"{"manifest_version":3,"name":"companion","version":"1.0","permissions":["storage"]}"#;
+    let folder = |path| Entry {
+        path,
+        body: b"",
+        mode: 0o755,
+        kind: b'5',
+    };
+    gz(&tar(&[
+        folder("cli/"),
+        folder("cli/bin/"),
+        folder("cli/ext/"),
+        file("cli/plugin.json", text.as_bytes()),
+        file("cli/ext/manifest.json", extension),
+        Entry {
+            path: "cli/bin/ardia",
+            body: b"#!/bin/sh\necho new\n",
+            mode: 0o755,
+            kind: b'0',
+        },
+    ]))
+}
+
+#[test]
+fn an_official_plugin_whose_extension_asks_for_permissions_starts_once_approved() {
+    let bench = bench();
+    let bytes = official_with_extension();
+    bench
+        .manager
+        .set_official_catalog(vec![entry(&bytes, None)]);
+    bench
+        .manager
+        .install_official_archive("cli", &saved(&bench, &bytes))
+        .unwrap();
+    bench.manager.discover();
+    bench
+        .manager
+        .set_grant("cli", AccessToggle::Enabled, true)
+        .unwrap();
+    assert_eq!(bench.manager.enable("cli"), Ok(()));
+    assert!(bench.manager.is_running("cli"));
+}
+
+#[test]
+fn startup_keeps_only_the_v2_commands_a_verified_official_takes_over() {
+    let bench = bench();
+    let good = archive("1.0.0", "");
+    bench.manager.set_official_catalog(vec![entry(&good, None)]);
+    bench
+        .manager
+        .install_official_archive("cli", &saved(&bench, &good))
+        .unwrap();
+    bench.manager.discover();
+    bench
+        .manager
+        .set_grant("cli", AccessToggle::Enabled, true)
+        .unwrap();
+    let v2 = super::pinning_tests::legacy_v2(&bench, "cli", &["ardia", "gone"]);
+    assert!(bench.manager.enter_safe_mode(SafeModeReason::Flag));
+    bench.manager.start();
+    assert!(
+        std::fs::symlink_metadata(&v2[0]).is_ok(),
+        "the command the verified manifest takes over waits for its handoff"
+    );
+    assert!(
+        std::fs::symlink_metadata(&v2[1]).is_err(),
+        "a command it no longer declares comes off PATH"
+    );
+    bench.manager.shutdown();
 }
 
 #[test]
@@ -311,57 +387,6 @@ fn the_catalog_dispatch_installs_migrates_and_updates_a_manifest_3_package() {
     assert!(std::fs::symlink_metadata(launcher(&bench.scratch, "ardia")).is_ok());
 }
 
-struct Legacy {
-    listed: Mutex<bool>,
-    official: Mutex<bool>,
-    removed: Mutex<Vec<String>>,
-}
-
-impl Default for Legacy {
-    fn default() -> Self {
-        Self {
-            listed: Mutex::new(false),
-            official: Mutex::new(true),
-            removed: Mutex::new(Vec::new()),
-        }
-    }
-}
-
-impl LegacyPlugins for Legacy {
-    fn detail(&self, name: &str) -> Option<PluginDetail> {
-        (*self.listed.lock()).then(|| PluginDetail {
-            name: name.to_owned(),
-            title: "Legacy copy".into(),
-            official: *self.official.lock(),
-            ..PluginDetail::default()
-        })
-    }
-
-    fn removal_identity(&self, _name: &str) -> Option<RemovalIdentity> {
-        (*self.listed.lock()).then(|| RemovalIdentity {
-            official: *self.official.lock(),
-            folder_id: "legacy".into(),
-        })
-    }
-
-    fn remove_confirmed(&self, name: &str, confirmed: &RemovalIdentity) -> PluginRemoval {
-        assert_eq!(confirmed.folder_id, "legacy");
-        self.removed.lock().push(name.to_owned());
-        *self.listed.lock() = false;
-        PluginRemoval {
-            removed: true,
-            reason: None,
-        }
-    }
-
-    fn linked_programs(&self, _name: &str) -> Vec<LinkedProgram> {
-        vec![LinkedProgram {
-            program: "legacy-ardia".into(),
-            version: None,
-        }]
-    }
-}
-
 fn install_cli(bench: &Bench) {
     let good = archive("1.0.0", "");
     bench.manager.set_official_catalog(vec![entry(&good, None)]);
@@ -398,37 +423,14 @@ fn removes_through_v3(route: &Route<'_>, bench: &Bench) {
 #[test]
 fn settings_detail_removal_and_path_status_reach_the_manager_that_owns_the_install() {
     let bench = bench();
-    let legacy = Legacy::default();
     let route = Route {
         v3: Some(&bench.manager),
-        legacy: Some(&legacy),
     };
     install_cli(&bench);
     removes_through_v3(&route, &bench);
-    assert!(legacy.removed.lock().is_empty(), "v3 only: nothing else");
     assert!(route.detail("cli").is_none());
-    *legacy.listed.lock() = true;
     install_cli(&bench);
     removes_through_v3(&route, &bench);
-    assert_eq!(
-        *legacy.removed.lock(),
-        vec!["cli".to_owned()],
-        "the legacy copy goes too"
-    );
-    *legacy.listed.lock() = true;
-    assert_eq!(route.detail("cli").unwrap().title, "Legacy copy");
-    let identity = route.removal_identity("cli").unwrap();
-    assert_eq!(identity.folder_id, "legacy");
-    assert_eq!(route.linked_programs("cli")[0].program, "legacy-ardia");
-    legacy.removed.lock().clear();
-    *legacy.official.lock() = false;
-    install_cli(&bench);
-    removes_through_v3(&route, &bench);
-    assert!(
-        legacy.removed.lock().is_empty(),
-        "a same-named personal plugin is never deleted with the official copy"
-    );
-    assert!(*legacy.listed.lock());
 }
 
 fn installed_then_tampered(bench: &Bench) -> Vec<super::super::folders::PinEntry> {
@@ -537,10 +539,8 @@ fn a_local_plugin_in_data_root_blocks_official_install_without_being_changed() {
 #[test]
 fn settings_route_exposes_v3_programs_and_relinks_through_v3() {
     let bench = bench();
-    let legacy = Legacy::default();
     let route = Route {
         v3: Some(&bench.manager),
-        legacy: Some(&legacy),
     };
     install_cli(&bench);
     let listed = route.plugin_programs();
@@ -549,4 +549,70 @@ fn settings_route_exposes_v3_programs_and_relinks_through_v3() {
     assert_eq!(listed[0].programs, vec!["ardia".to_owned()]);
     assert!(route.relink_programs("cli").is_ok());
     bench.manager.shutdown();
+}
+
+#[test]
+fn extension_permissions_come_only_from_bytes_that_match_the_verified_copy() {
+    let bench = bench();
+    let dir = bench.config.join("plugins").join("kit");
+    let text = r#"{"manifest":3,"id":"kit","name":"kit","version":"1.0.0","capabilities":{"extensions":true},"contributes":{"extensions":[{"name":"companion","path":"ext"}]}}"#;
+    std::fs::create_dir_all(dir.join("ext")).unwrap();
+    std::fs::write(dir.join("plugin.json"), text).unwrap();
+    std::fs::write(
+        dir.join("ext").join("manifest.json"),
+        r#"{"manifest_version":3,"name":"companion","version":"1.0","permissions":["storage"]}"#,
+    )
+    .unwrap();
+    let pinned = crate::plugins::official::tree_pinned(&dir).unwrap();
+    let mut manifest = parse(text).unwrap();
+    super::extension_access::load_matching(&dir, &mut manifest, |relative, bytes| {
+        pinned.matches(relative, bytes)
+    })
+    .unwrap();
+    assert_eq!(
+        manifest.contributions.extensions[0].permissions,
+        vec!["permissions: storage".to_owned()]
+    );
+    std::fs::write(
+        dir.join("ext").join("manifest.json"),
+        r#"{"manifest_version":3,"name":"companion","version":"1.0","permissions":["tabs"]}"#,
+    )
+    .unwrap();
+    let mut swapped = parse(text).unwrap();
+    assert!(
+        super::extension_access::load_matching(&dir, &mut swapped, |relative, bytes| {
+            pinned.matches(relative, bytes)
+        })
+        .is_err(),
+        "permissions read after the copy was verified never stand in for the verified ones"
+    );
+}
+
+#[test]
+fn an_official_extension_folder_spelled_with_other_case_still_verifies() {
+    let bench = bench();
+    let dir = bench.config.join("plugins").join("kit");
+    std::fs::create_dir_all(dir.join("Ext")).unwrap();
+    if !dir.join("ext").exists() {
+        return;
+    }
+    let text = r#"{"manifest":3,"id":"kit","name":"kit","version":"1.0.0","capabilities":{"extensions":true},"contributes":{"extensions":[{"name":"companion","path":"ext"}]}}"#;
+    std::fs::write(dir.join("plugin.json"), text).unwrap();
+    std::fs::write(
+        dir.join("Ext").join("manifest.json"),
+        r#"{"manifest_version":3,"name":"companion","version":"1.0","permissions":["storage"]}"#,
+    )
+    .unwrap();
+    super::programs_tests::trust(&bench, "kit", &dir);
+    let verified = super::official::verified_manifest(
+        &bench.manager.official_catalog(),
+        &read_receipts(&bench.data),
+        "kit",
+        &dir,
+    )
+    .expect("an intact copy verifies whatever case its folder was saved in");
+    assert_eq!(
+        verified.contributions.extensions[0].permissions,
+        vec!["permissions: storage".to_owned()]
+    );
 }

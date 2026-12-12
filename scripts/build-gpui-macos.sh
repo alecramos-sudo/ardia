@@ -6,7 +6,7 @@ usage() {
 Usage: scripts/build-gpui-macos.sh [options]
 
 Builds the GPUI Ardia (crates/ardia-app) and packages it as a macOS app:
-  <out>/Ardia.app/Contents/{MacOS/ardia, Helpers/ardia-plugin-host,
+  <out>/Ardia.app/Contents/{MacOS/ardia,
                             Frameworks/Chromium Framework.framework,
                             Resources/{AppIcon.icns, Ardia.sdef, Extensions/ublock,
                                        Extensions/ublock-lite-settings, Extensions/ardia-crawler,
@@ -180,7 +180,6 @@ if [[ $test_build -eq 1 ]]; then
   cargo_flags+=(--features test-build)
 fi
 binary="$profile_dir/$profile/ardia"
-plugin_host="$profile_dir/$profile/ardia-plugin-host"
 out="${out:-$repo/target/gpui-app}"
 [[ "$out" == /* ]] || out="$PWD/$out"
 out="${out%/}"
@@ -364,36 +363,20 @@ if [[ $skip_build -eq 0 ]]; then
   fi
   slot=()
   [[ -z "${CI:-}" && -x "$repo/scripts/agent/locked" ]] && slot=("$repo/scripts/agent/locked" cargo --wait 1500 --)
-  host_flags=(build -p ardia-plugin-host ${target_flags[@]+"${target_flags[@]}"})
-  host_env=(CARGO_TARGET_DIR="$target_dir")
-  if [[ $release -eq 1 ]]; then
-    host_flags+=(--release)
-    host_env+=(
-      CARGO_PROFILE_RELEASE_OPT_LEVEL="${CARGO_PROFILE_RELEASE_OPT_LEVEL:-s}"
-      CARGO_PROFILE_RELEASE_LTO="${CARGO_PROFILE_RELEASE_LTO:-fat}"
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-1}"
-    )
-  fi
   link_fw=""
   if [[ $bundle_framework -eq 1 && -n "$framework" && -x "$framework/Chromium Framework" ]]; then
     link_fw="$framework/Chromium Framework"
   fi
   run ${slot[@]+"${slot[@]}"} env CARGO_TARGET_DIR="$target_dir" ARDIA_LINK_CHROMIUM_FRAMEWORK="$link_fw" cargo "${cargo_flags[@]}" --manifest-path "$repo/Cargo.toml"
-  run ${slot[@]+"${slot[@]}"} env "${host_env[@]}" cargo "${host_flags[@]}" --manifest-path "$repo/packages/plugin-broker/Cargo.toml"
 fi
 if [[ $dry -eq 0 && ! -x "$binary" ]]; then
   fail "$binary isn't built; drop --skip-build"
-fi
-if [[ $dry -eq 0 && ! -x "$plugin_host" ]]; then
-  fail "$plugin_host isn't built; drop --skip-build"
 fi
 has_arch_slice() {
   [[ " $(lipo -archs "$1" 2>/dev/null) " == *" $2 "* ]]
 }
 if [[ $dry -eq 0 && -n "$arch" ]]; then
-  for built_binary in "$binary" "$plugin_host"; do
-    has_arch_slice "$built_binary" "$arch" || fail "$built_binary has no $arch slice ($(lipo -archs "$built_binary" 2>/dev/null || echo "not Mach-O"))"
-  done
+  has_arch_slice "$binary" "$arch" || fail "$binary has no $arch slice ($(lipo -archs "$binary" 2>/dev/null || echo "not Mach-O"))"
   if [[ $bundle_framework -eq 1 && -x "$framework/Chromium Framework" ]]; then
     has_arch_slice "$framework/Chromium Framework" "$arch" || fail "$framework has no $arch slice: pass the $engine_cpu engine"
   fi
@@ -430,9 +413,8 @@ else
 fi
 staging="$staging_root/Ardia.app"
 contents="$staging/Contents"
-run mkdir -p "$contents/MacOS" "$contents/Frameworks" "$contents/Resources" "$contents/Helpers"
+run mkdir -p "$contents/MacOS" "$contents/Frameworks" "$contents/Resources"
 run cp "$binary" "$contents/MacOS/ardia"
-run cp "$plugin_host" "$contents/Helpers/ardia-plugin-host"
 embed_webkit_rules() {
   if ! UBOL_VENDOR_DIR="$ubol_vendor" bash "$crate/resources/ubol-webkit.sh"; then
     printf 'build-gpui-macos: warning: the WebKit content rules could not be built; WebKit tabs have no ad blocking\n' >&2

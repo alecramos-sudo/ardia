@@ -19,6 +19,38 @@ const PROFILE_ATTEMPTS: u32 = 3;
 const WINDOW_ATTEMPTS: u32 = 2;
 const DEFERRED_ACTIVATE_DEADLINE: std::time::Duration =
     ardia_ui::window::switch_hold::SWITCH_ACTIVATE_AFTER;
+const BLOCKED_RESTORE_CHROME_HOSTS: &[&str] = &[
+    "badcastcrash",
+    "checkcrash",
+    "crash",
+    "crashdump",
+    "gpuclean",
+    "gpucrash",
+    "gpuhang",
+    "hang",
+    "inducebrowsercrashforrealz",
+    "inducebrowserdcheckforrealz",
+    "kill",
+    "memory-exhaust",
+    "memory-pressure-critical",
+    "memory-pressure-moderate",
+    "quit",
+    "restart",
+    "shorthang",
+    "webuijserror",
+];
+
+fn engine_restore_url(url: &str) -> String {
+    let target = ardia_state::omnibox::url::to_engine_url(url);
+    let lower = target.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("chrome://") {
+        let host = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+        if BLOCKED_RESTORE_CHROME_HOSTS.contains(&host) {
+            return String::new();
+        }
+    }
+    target
+}
 
 #[cfg(test)]
 thread_local! {
@@ -1438,7 +1470,7 @@ impl AppCoordinator {
         active_tab: Option<&TabId>,
         current: Option<EngineTabId>,
         now: std::time::Instant,
-    ) {
+    ) -> bool {
         self.bridge
             .lock()
             .strip_follow
@@ -1465,10 +1497,12 @@ impl AppCoordinator {
                 if let Some(tab) = active_tab {
                     self.note_front_tab(window_id, tab);
                 }
+                true
             }
             Err(problem) => {
                 ardia_telemetry::counts::count("tab_strip_commands_refused");
-                log::debug!("{window_id} couldn't show its tab: {problem}")
+                log::debug!("{window_id} couldn't show its tab: {problem}");
+                false
             }
         }
     }
@@ -1606,7 +1640,7 @@ impl AppCoordinator {
         let Some(engine) = self.engine() else {
             return;
         };
-        self.activate_engine_tab(
+        let shown = self.activate_engine_tab(
             window_id,
             &engine,
             pending.0,
@@ -1615,6 +1649,9 @@ impl AppCoordinator {
             pending.3,
             std::time::Instant::now(),
         );
+        if shown {
+            self.ask_to_refocus_page(&pending.2);
+        }
     }
 
     pub(crate) fn forget_engine_profile(&self, engine_profile: EngineProfileId) -> Vec<ProfileId> {
@@ -1774,7 +1811,6 @@ impl AppCoordinator {
         if listed.page.is_asleep()
             || matches!(listed.page.kind, PageKind::Frozen { .. })
             || ardia_ui::InternalPage::of(url).is_some()
-            || self.plugin_page_title(url).is_some()
             || self.is_webkit_page(tab)
             || (self.offers_webkit()
                 && ardia_state::engines::tab_engine(&state, tab.as_str())
@@ -2323,18 +2359,6 @@ impl AppCoordinator {
             }
         }
         let listed = state.tab(tab.as_str())?;
-        let candidate_url = listed
-            .live
-            .navigation
-            .as_deref()
-            .filter(|url| !url.is_empty())
-            .unwrap_or(&listed.url);
-        if self.plugins_discovering()
-            && ardia_ui::InternalPage::of(candidate_url).is_none()
-            && ardia_ui::plugins::overlays::plugin_page_name(candidate_url).is_some()
-        {
-            return None;
-        }
         let profile = self.resolve_profile(&listed.profile_id)?;
         let restore = listed
             .page
@@ -2358,14 +2382,10 @@ impl AppCoordinator {
             .clone()
             .unwrap_or_else(|| listed.url.clone());
         let internal = ardia_ui::InternalPage::of(&url);
-        let plugin_page = self
-            .plugin_page_title(&url)
-            .filter(|_| internal.is_none())
-            .map(|title| (url.clone(), title));
-        let url = if internal.is_some() || plugin_page.is_some() {
+        let url = if internal.is_some() {
             String::new()
         } else {
-            ardia_state::omnibox::url::to_engine_url(&url)
+            engine_restore_url(&url)
         };
         match engine.open_tab(
             engine_window,
@@ -2381,9 +2401,6 @@ impl AppCoordinator {
                 self.tag_for_restore(tab, engine_tab, &listed.profile_id, engine);
                 if let Some(page) = internal {
                     self.show_internal_page(tab, &page);
-                }
-                if let Some((url, title)) = plugin_page {
-                    self.show_plugin_page(tab, &url, title);
                 }
                 Some(engine_tab)
             }
@@ -2503,12 +2520,8 @@ impl AppCoordinator {
         }
         let navigation = listed.live.navigation.clone().filter(|url| !url.is_empty());
         let internal = ardia_ui::InternalPage::of(navigation.as_deref().unwrap_or(&listed.url));
-        let plugin_page = internal
-            .is_none()
-            .then(|| navigation.clone().unwrap_or_else(|| listed.url.clone()))
-            .and_then(|url| self.plugin_page_title(&url).map(|title| (url, title)));
-        let navigation = navigation.filter(|_| internal.is_none() && plugin_page.is_none());
-        if !reopening && saved.is_some() && internal.is_none() && plugin_page.is_none() {
+        let navigation = navigation.filter(|_| internal.is_none());
+        if !reopening && saved.is_some() && internal.is_none() {
             ardia_telemetry::counts::count(if restored.is_some() {
                 crate::saved_history::LAUNCH_HISTORY_RESTORED
             } else {
@@ -2518,8 +2531,10 @@ impl AppCoordinator {
         let engine_tab = match restored {
             Some(engine_tab) => {
                 if let Some(url) = navigation.as_deref() {
-                    let target = ardia_state::omnibox::url::to_engine_url(url);
-                    if let Err(problem) = engine.load_url(engine_tab, &target, true) {
+                    let target = engine_restore_url(url);
+                    if !target.is_empty()
+                        && let Err(problem) = engine.load_url(engine_tab, &target, true)
+                    {
                         log::warn!("{tab} couldn't load {url} after it was restored: {problem}");
                     }
                 }
@@ -2528,11 +2543,11 @@ impl AppCoordinator {
             None => match engine.open_tab(
                 engine_window,
                 OpenTab {
-                    url: match (&internal, &plugin_page) {
-                        (None, None) => ardia_state::omnibox::url::to_engine_url(
-                            &navigation.unwrap_or_else(|| listed.url.clone()),
-                        ),
-                        _ => String::new(),
+                    url: match &internal {
+                        None => {
+                            engine_restore_url(&navigation.unwrap_or_else(|| listed.url.clone()))
+                        }
+                        Some(_) => String::new(),
                     },
                     profile,
                     foreground: false,
@@ -2565,7 +2580,7 @@ impl AppCoordinator {
                 );
             }
             self.tag_for_restore(tab, engine_tab, &listed.profile_id, &engine);
-            if reopening && internal.is_none() && plugin_page.is_none() {
+            if reopening && internal.is_none() {
                 self.bridge
                     .lock()
                     .lifecycle
@@ -2574,9 +2589,6 @@ impl AppCoordinator {
             }
             if let Some(page) = internal.as_ref() {
                 self.show_internal_page(tab, page);
-            }
-            if let Some((url, title)) = plugin_page {
-                self.show_plugin_page(tab, &url, title);
             }
         }
         self.mark_dirty();
@@ -2842,6 +2854,7 @@ impl AppCoordinator {
                 shown.retain(|known| known != tab);
             }
             if let Some(engine_tab) = engine_tab {
+                bridge.resize_acks.forget(engine_tab);
                 bridge
                     .engine_active
                     .retain(|_, active| *active != engine_tab);
@@ -3019,6 +3032,7 @@ impl AppCoordinator {
         bridge.toolbar_snapshots.remove(window);
         bridge.snapshots_pending.remove(window);
         bridge.pin_dialogs.remove(window);
+        bridge.pages_to_refocus.remove(window);
     }
 }
 
@@ -3375,6 +3389,106 @@ mod little_frame_tests {
     }
 
     #[test]
+    fn a_shown_page_is_refocused_after_its_document_commits_or_its_deferred_switch_lands() {
+        let world = SwitchWorld::new();
+        let take = |world: &SwitchWorld| {
+            ardia_ui::UiHost::take_pages_to_refocus(world.app.as_ref(), &world.window)
+        };
+        world.select(1);
+        let ticket = world.defer(1).expect("deferred");
+        world.app.reconcile();
+        take(&world);
+        world.release(1, ticket);
+        assert_eq!(world.shown(), Some(world.tabs[1].1));
+        assert_eq!(take(&world), vec![world.tabs[1].0.clone()]);
+        assert!(take(&world).is_empty(), "a request is handed over once");
+
+        world.engine.emit(EngineEvent::DocumentCommitted {
+            tab: world.tabs[1].1,
+        });
+        world.app.pump();
+        assert_eq!(take(&world), vec![world.tabs[1].0.clone()]);
+
+        world.engine.emit(EngineEvent::DocumentCommitted {
+            tab: world.tabs[0].1,
+        });
+        world.app.pump();
+        assert!(
+            take(&world).is_empty(),
+            "a tab the window doesn't show never asks for focus"
+        );
+    }
+
+    #[test]
+    fn refocus_requests_go_with_an_engine_closed_window_and_never_queue_for_little_ardia() {
+        let world = SwitchWorld::new();
+        world.engine.emit(EngineEvent::DocumentCommitted {
+            tab: world.tabs[2].1,
+        });
+        world.app.pump();
+        assert!(
+            world
+                .app
+                .bridge
+                .lock()
+                .pages_to_refocus
+                .contains_key(&world.window),
+            "the shown page's commit is queued"
+        );
+        world.engine.emit(EngineEvent::WindowClosed {
+            window: world.engine_window,
+        });
+        world.app.pump();
+        assert!(
+            !world
+                .app
+                .bridge
+                .lock()
+                .pages_to_refocus
+                .contains_key(&world.window),
+            "a window the engine closed leaves nothing queued"
+        );
+
+        let world = SwitchWorld::new();
+        let little = world
+            .app
+            .dispatch_action(Action::OpenWindow {
+                kind: WindowKind::LittleArdia,
+                profile: None,
+                url: Some("https://little.test/".into()),
+                frame: None,
+            })
+            .unwrap()
+            .window
+            .expect("Little Ardia");
+        world.app.pump();
+        let page = world
+            .app
+            .store()
+            .snapshot()
+            .window(little.as_str())
+            .and_then(|window| window.active_tab())
+            .cloned()
+            .expect("Little Ardia's page");
+        world
+            .app
+            .bridge
+            .lock()
+            .shown
+            .insert(little.clone(), vec![page.clone()]);
+        world.app.ask_to_refocus_page(&page);
+        assert!(
+            !world
+                .app
+                .bridge
+                .lock()
+                .pages_to_refocus
+                .contains_key(&little),
+            "Little Ardia never takes the queue, so nothing is left in it"
+        );
+    }
+
+    #[test]
     fn deferred_tab_switch_tickets_releases_and_echoes() {
         let world = SwitchWorld::new();
         assert_eq!(world.shown(), Some(world.tabs[2].1));
@@ -3545,6 +3659,44 @@ mod little_frame_tests {
 
     #[test]
     fn shared_profile_shortcuts_private_replies_download_settings_and_tab_binding() {
+        use crate::plugins::v3::env::{CoordinatorV3Env, V3Env};
+
+        let (shared, mock) = coordinator_with_mock();
+        let loaded = shared.store().snapshot().profile_order[0].clone();
+        let alias = create_profile(&shared, "Unloaded alias");
+        share_profile(&shared, &alias, &loaded);
+        let mut state = (*shared.store().snapshot()).clone();
+        state.profile_order = vec![alias.clone(), loaded.clone()].into();
+        let folder = canonical_profile_folder(&state, &loaded);
+        shared.store().replace_settled(state);
+        assert!(shared.engine_profile(&alias).is_none());
+        let directory = shared.service_profile_dir(&loaded).unwrap();
+        mock.set_service_handler("ac_extensions_list", |directory, _| {
+            Ok(serde_json::json!({"directory": directory}))
+        });
+        let env = CoordinatorV3Env::new(Arc::downgrade(&shared));
+        for expected in [
+            Ok(serde_json::json!({"directory": directory})),
+            Err("the extension's profile is no longer loaded".into()),
+        ] {
+            let (send, receive) = std::sync::mpsc::channel();
+            env.engine_call(
+                &folder,
+                "ac_extensions_list",
+                serde_json::json!({}),
+                Box::new(move |reply| send.send(reply).unwrap()),
+            );
+            shared.pump();
+            assert_eq!(
+                receive
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap(),
+                expected
+            );
+            shared.forget_profile_binding(&loaded);
+            shared.forget_profile_binding(&alias);
+        }
+
         let (app, engine) = coordinator_with_mock();
         let default = app.store().snapshot().profile_order[0].clone();
         let work = create_profile(&app, "Work");
@@ -5793,5 +5945,30 @@ mod tests {
         assert!(!world.app.bridge.lock().hard_reload_on_bind.contains(&tab));
         world.pump();
         assert_eq!(hard_reload_count(&world, opening), 1);
+    }
+
+    #[test]
+    fn engine_restore_url_blocks_destructive_chrome_commands_but_keeps_pages() {
+        for blocked in [
+            "ardia://restart",
+            "ARDIA://Restart/now",
+            "chrome://restart",
+            "about:restart",
+            "ardia://quit",
+            "ardia://crash",
+            "chrome://kill",
+            "chrome://inducebrowsercrashforrealz",
+        ] {
+            assert_eq!(engine_restore_url(blocked), "", "{blocked}");
+        }
+        assert_eq!(engine_restore_url("ardia://flags"), "chrome://flags");
+        assert_eq!(
+            engine_restore_url("chrome://extensions"),
+            "chrome://extensions"
+        );
+        assert_eq!(
+            engine_restore_url("https://example.com"),
+            "https://example.com"
+        );
     }
 }

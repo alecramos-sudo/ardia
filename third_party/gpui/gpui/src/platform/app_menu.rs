@@ -10,6 +10,9 @@ pub struct Menu {
 
     /// Whether this menu is disabled
     pub disabled: bool,
+
+    /// Whether this menu is the application's Window menu on macOS
+    pub is_windows_menu: bool,
 }
 
 impl Menu {
@@ -19,6 +22,7 @@ impl Menu {
             name: name.into(),
             items: vec![],
             disabled: false,
+            is_windows_menu: false,
         }
     }
 
@@ -40,6 +44,7 @@ impl Menu {
             name: self.name.to_string().into(),
             items: self.items.into_iter().map(|item| item.owned()).collect(),
             disabled: self.disabled,
+            is_windows_menu: self.is_windows_menu,
         }
     }
 }
@@ -244,6 +249,9 @@ pub struct OwnedMenu {
 
     /// Whether this menu is disabled
     pub disabled: bool,
+
+    /// Whether this menu is the application's Window menu on macOS
+    pub is_windows_menu: bool,
 }
 
 /// The different kinds of items that can be in a menu
@@ -417,6 +425,7 @@ mod tests {
             name: "Submenu".into(),
             items: vec![],
             disabled: true,
+            is_windows_menu: false,
         });
         assert_eq!(
             match &submenu {

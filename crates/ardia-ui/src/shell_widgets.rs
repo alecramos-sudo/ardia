@@ -351,7 +351,11 @@ struct ShellInput {
 
 impl ShellInput {
     fn new(placeholder: SharedString, cx: &mut Context<Self>) -> Self {
-        let input = cx.new(|cx| TextInput::new(placeholder.clone(), cx));
+        let input = cx.new(|cx| {
+            let mut input = TextInput::new(placeholder.clone(), cx);
+            input.set_verbatim_placeholder(true);
+            input
+        });
         let events = cx.subscribe(
             &input,
             |shell: &mut ShellInput, input, event: &InputEvent, cx| {

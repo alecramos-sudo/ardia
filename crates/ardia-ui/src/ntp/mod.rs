@@ -375,7 +375,7 @@ fn incognito_heading(c: &Chrome, bar: Rect, page: Rect) -> AnyElement {
                         .line_height(px(ardia_theme::tokens::DISPLAY_LINE_HEIGHT))
                         .font_weight(gpui::FontWeight::BOLD)
                         .text_color(c.p.text)
-                        .child("Incognito"),
+                        .child(crate::i18n::t("Incognito")),
                 ),
         )
         .child(

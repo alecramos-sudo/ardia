@@ -11,6 +11,7 @@ use gpui::{
 
 use crate::icon_picker::symbols::SymbolWeight;
 use crate::msg::Msg;
+use crate::primitives::a11y::{Accessible, Role};
 use crate::primitives::controls::{TextButton, TextLook, spinner};
 use crate::primitives::tokens::{line_height, type_size};
 use crate::scale::px;
@@ -846,13 +847,15 @@ pub fn device_chooser(
                     row = row.leading(signal(c, option.signal));
                 }
                 if let Some(detail) = detail {
-                    row = row.accessory(
-                        div()
-                            .text_size(px(type_size::caption()))
-                            .text_color(p.text_secondary)
-                            .child(detail)
-                            .into_any_element(),
-                    );
+                    row = row
+                        .accessible_name(format!("{}, {detail}", option.name))
+                        .accessory(
+                            div()
+                                .text_size(px(type_size::caption()))
+                                .text_color(p.text_secondary)
+                                .child(detail)
+                                .into_any_element(),
+                        );
                 }
                 if is_selected {
                     row = row.accessory(sym_weight(
@@ -912,6 +915,7 @@ pub fn device_chooser(
         vec![
             div()
                 .id("device-options")
+                .a11y(Role::ListBox, "Devices")
                 .max_h(px(200.))
                 .mx(px(-panel::INSET))
                 .overflow_y_scroll()

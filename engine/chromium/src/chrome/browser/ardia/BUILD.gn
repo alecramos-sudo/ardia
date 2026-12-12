@@ -237,7 +237,7 @@ source_set("ardia") {
     "//components/download/public/common:public",
     "//components/enterprise/buildflags",
     "//components/enterprise/common/proto:connectors_proto",
-    "//components/dom_distiller/core",
+    "//components/web_distiller/core",
     "//components/favicon/core",
     "//components/favicon_base",
     "//components/history/core/browser",

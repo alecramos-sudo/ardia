@@ -4,7 +4,7 @@
 The Mac step (engine/patches/build/03-helium.py) with helium-windows in place of helium-macos: helium-chromium $HELIUM_TAG plus
 helium-windows (scripts/windows/engine/helium-pins.ini pins both by commit; the checkouts are $CB/helium and $CB/helium-windows).
 The stages, the omitted downloads, the guard and the Mac step's skips of helium-chromium patches are the same.
-The helium-macos skips are replaced by WINDOWS_SKIP, and scripts/windows/engine/ardia_resources_win.txt adds the Windows icons after
+helium-macos's own skips are replaced by WINDOWS_REPO_SKIP and WINDOWS_SKIP joins the shared ones, and scripts/windows/engine/ardia_resources_win.txt adds the Windows icons after
 the Mac step's resources. --helium-macos takes the helium-windows checkout, and the shared step runs its one-platform-repo path
 (--platform mac) on any host, so a Linux host doesn't take helium-linux and its skips. The Windows pins are its own:
 helium-chromium may stay behind the Mac's until helium-windows follows; the guard still fails on a shared skip
@@ -35,23 +35,32 @@ WINDOWS_SKIP = {
     'ungoogled-chromium/windows/windows-disable-encryption.patch':
         'a --disable-encryption switch that stores cookies and passwords unencrypted',
     'helium/windows/rbe-linux-workers.patch': 'Helium\'s remote build setup',
+}
+
+WINDOWS_REPO_SKIP = {
     'helium/windows/updater/winsparkle-drop-3rdparty-deps.patch': 'WinSparkle; the app has its own updater',
     'helium/windows/updater/winsparkle-api-extensions.patch': 'WinSparkle; the app has its own updater',
     'helium/windows/updater/winsparkle-headless-ui.patch': 'WinSparkle; the app has its own updater',
-    'helium/windows/updater/glue.patch': 'WinSparkle; the app has its own updater',
-    'helium/windows/updater/build-wiring.patch': 'WinSparkle; the app has its own updater',
-    'helium/windows/updater/register.patch': 'WinSparkle; the app has its own updater',
-    'helium/windows/updater/helper.patch': 'WinSparkle; the app has its own updater',
-    'helium/windows/updater/update-notifications.patch': 'WinSparkle; the app has its own updater',
+    'helium/windows/updater/winsparkle-no-autolink.patch': 'WinSparkle; the app has its own updater',
 }
 
 WINDOWS_GUARD_MARKERS = [('os_crypt', False), ('DPAPI', False), ('app_bound', True), ('elevation_service', False)]
 
+WINDOWS_GUARD_MOUNTED = {
+    'components/sync/service/sync_client.cc': 'Helium sync hands its backends the browser\'s own encryptor; it reads it, never replaces it',
+}
+
 WINDOWS_GUARD_ALLOWED = {
-    ('helium/core/sync/service-backends.patch', 'os_crypt',
-     '+#include "components/os_crypt/async/common/encryptor.h"'),
-    ('helium/core/sync/service-backends.patch', 'os_crypt',
-     '+    scoped_refptr<os_crypt_async::Encryptor> encryptor) {'),
+    ('helium/macos/prevent-reset-on-keychain-unavailability.patch', 'os_crypt',
+     '+++ b/components/os_crypt/common/keychain_password_mac.h'),
+    ('helium/macos/prevent-reset-on-keychain-unavailability.patch', 'os_crypt',
+     '+++ b/components/os_crypt/common/keychain_password_mac.mm'),
+    ('helium/macos/prevent-reset-on-keychain-unavailability.patch', 'os_crypt',
+     '+++ b/components/os_crypt/async/browser/keychain_key_provider.h'),
+    ('helium/macos/prevent-reset-on-keychain-unavailability.patch', 'os_crypt',
+     '+++ b/components/os_crypt/async/browser/keychain_key_provider.mm'),
+    ('helium/macos/prevent-reset-on-keychain-unavailability.patch', 'os_crypt',
+     '+          std::make_unique<os_crypt_async::KeychainKeyProvider>('),
     ('helium/core/sync/service-backends.patch', 'os_crypt', '+namespace os_crypt_async {'),
     ('helium/core/sync/service-backends.patch', 'os_crypt',
      '+      scoped_refptr<os_crypt_async::Encryptor> encryptor);'),
@@ -124,10 +133,11 @@ def stage_resources_windows(ctx):
 
 def install():
     mac.__doc__ = __doc__
-    mac.SKIP = {k: v for k, v in mac.SKIP.items() if not k.startswith(('helium/macos/', 'rebel/macos/'))}
-    mac.SKIP.update(WINDOWS_SKIP)
+    mac.SKIP = dict(mac.SKIP, **WINDOWS_SKIP)
+    mac.MAC_REPO_SKIP = WINDOWS_REPO_SKIP
     mac.GUARD_MARKERS = mac.GUARD_MARKERS + WINDOWS_GUARD_MARKERS
-    mac.GUARD_ALLOWED = {a for a in mac.GUARD_ALLOWED if not a[0].startswith('helium/macos/')} | WINDOWS_GUARD_ALLOWED
+    mac.GUARD_ALLOWED = mac.GUARD_ALLOWED | WINDOWS_GUARD_ALLOWED
+    mac.GUARD_MOUNTED = dict(mac.GUARD_MOUNTED, **WINDOWS_GUARD_MOUNTED)
     mac.pins = windows_pins
     mac.helium_patches = windows_helium_patches
     mac.HANDLERS['pins'] = stage_pins_windows

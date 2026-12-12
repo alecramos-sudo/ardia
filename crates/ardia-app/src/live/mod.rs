@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use ardia_state::live::{
     CompletionState, FolderError, FolderState, LiveAccount, LiveCommand, LiveError, LiveErrorKind,
-    LiveFolder, LiveItem, LiveSourceId, LiveState, order_items, repo_key,
+    LiveFilters, LiveFolder, LiveItem, LiveSourceId, LiveState, order_items, repo_key,
 };
 use ardia_state::model::LiveItem as TabLiveItem;
 use ardia_state::{Action, BrowserStore, NewTab, TabId, WindowId};
@@ -44,6 +44,9 @@ enum Job {
         folder: String,
         interactive: bool,
         asked: u64,
+    },
+    CheckSession {
+        profile: String,
     },
     Focus,
     Wake,
@@ -301,6 +304,33 @@ impl LiveHub {
         });
     }
 
+    fn ask_refresh_github_folders(&self) {
+        let live = self.snapshot();
+        for id in live.folder_order.clone() {
+            if live
+                .folders
+                .get(&id)
+                .is_some_and(|f| f.sources.contains(&LiveSourceId::Github))
+            {
+                self.ask_refresh(id, false);
+            }
+        }
+    }
+
+    fn check_github_session(&self, profile: &str) {
+        let _counting = crate::counted::carried().enter();
+        let Some(runner) = self.session.lock().clone() else {
+            return;
+        };
+        let live = self.snapshot();
+        if live.accounts.contains_key(&LiveSourceId::Github) {
+            return;
+        }
+        let (_, status) =
+            session::fetch_github_session(runner.as_ref(), profile, LiveFilters::default());
+        self.update(false, |s| s.record_github_session(profile, status));
+    }
+
     fn send(&self, job: Job) {
         if let Some(jobs) = self.jobs.lock().as_ref() {
             let _ = jobs.send(crate::counted::Counted::new(job));
@@ -466,6 +496,25 @@ impl LiveHub {
                 } else if self.secrets.delete(&self.endpoints.account(source)) {
                     self.update(true, |s| s.set_account(source, None));
                 }
+            }
+            LiveCommand::SetGithubSession { on } => {
+                self.update(true, |s| {
+                    s.apply_local(&LiveCommand::SetGithubSession { on }, now);
+                });
+                self.bump_source_gen(LiveSourceId::Github);
+                self.shared_fetches.lock().clear();
+                self.ask_refresh_github_folders();
+            }
+            LiveCommand::CheckGithubSession { profile } => {
+                self.update(false, |s| {
+                    if matches!(
+                        s.github_sessions.get(&profile),
+                        Some(ardia_state::live::GithubSessionStatus::CheckFailed { .. })
+                    ) {
+                        s.record_github_session(&profile, None);
+                    }
+                });
+                self.send(Job::CheckSession { profile });
             }
             other => {
                 let options_changed = matches!(other, LiveCommand::SetOptions { .. });
@@ -838,14 +887,15 @@ impl LiveHub {
                 if use_github_session {
                     let runner = self.session.lock().clone();
                     if let Some(runner) = runner {
-                        return (
-                            session::fetch_github_session(
-                                runner.as_ref(),
-                                &folder.profile_id,
-                                folder.filters,
-                            ),
-                            false,
+                        let (fetched, status) = session::fetch_github_session(
+                            runner.as_ref(),
+                            &folder.profile_id,
+                            folder.filters,
                         );
+                        self.update(false, |s| {
+                            s.record_github_session(&folder.profile_id, status)
+                        });
+                        return (fetched, false);
                     }
                 }
                 let mut github = self.github.lock();
@@ -1011,8 +1061,10 @@ impl LiveHub {
             })
         });
         let has_github = folder.sources.contains(&LiveSourceId::Github);
-        let use_github_session =
-            has_github && !self.github_uses_token(&net, &before) && self.has_session_runner();
+        let use_github_session = has_github
+            && !before.github_session_off
+            && !self.github_uses_token(&net, &before)
+            && self.has_session_runner();
         let mut fetched: Vec<LiveItem> = Vec::new();
         let mut failed: Vec<(LiveSourceId, LiveError)> = Vec::new();
         for (source, source_gen) in &source_gens {
@@ -1703,6 +1755,11 @@ fn worker(hub: std::sync::Weak<LiveHub>, jobs: Receiver<crate::counted::Counted<
                 } => {
                     if let Some(live) = hub.upgrade() {
                         live.refresh_folder_asked(&folder, interactive, asked);
+                    }
+                }
+                Job::CheckSession { profile } => {
+                    if let Some(live) = hub.upgrade() {
+                        live.check_github_session(&profile);
                     }
                 }
                 Job::Focus => {

@@ -91,12 +91,17 @@ pub mod ipc;
 pub mod last_window;
 pub mod launch_journey;
 pub mod launch_open;
+pub mod layout_write_counts;
 pub mod library_actions;
 pub mod link_activation;
 pub mod link_clicks;
 pub mod link_sources;
 pub mod links;
 pub mod linux_page_keys;
+#[cfg(target_os = "linux")]
+pub mod linux_update_kind;
+#[cfg(target_os = "linux")]
+pub mod linux_updates;
 pub mod little_handoff;
 pub mod little_iphone;
 pub mod live;
@@ -167,6 +172,7 @@ pub mod report_draft;
 pub mod report_local;
 pub mod report_telemetry;
 pub mod request_ticket;
+pub mod resize_acks;
 pub mod saved_history;
 pub mod scratch_dir;
 pub mod screen_capture;

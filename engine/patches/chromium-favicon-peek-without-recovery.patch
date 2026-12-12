@@ -20,7 +20,7 @@ New unit test: ArdiaReadWithoutRecoveryLeavesCorruptFileAlone.
  #include "base/logging.h"
  #include "base/memory/ref_counted_memory.h"
  #include "base/metrics/histogram_macros.h"
-@@ -91,6 +93,9 @@ namespace favicon {
+@@ -91,6 +93,9 @@
  
  namespace {
  
@@ -30,7 +30,7 @@ New unit test: ArdiaReadWithoutRecoveryLeavesCorruptFileAlone.
  // For this database, schema migrations are deprecated after two
  // years.  This means that the oldest non-deprecated version should be
  // two years old or greater (thus the migrations to get there are
-@@ -194,6 +199,12 @@ void DatabaseErrorCallback(sql::Database* db,
+@@ -194,6 +199,12 @@
    // AFAICT, should be the history thread, but at this level I can't
    // see how to reach that.
  
@@ -43,7 +43,7 @@ New unit test: ArdiaReadWithoutRecoveryLeavesCorruptFileAlone.
    // Attempt to recover a corrupt database, if it is eligible to be recovered.
    if (sql::Recovery::RecoverIfPossible(
            db, extended_error,
-@@ -224,6 +235,14 @@ void DatabaseErrorCallback(sql::Database* db,
+@@ -224,6 +235,14 @@
  
  }  // namespace
  
@@ -61,7 +61,7 @@ New unit test: ArdiaReadWithoutRecoveryLeavesCorruptFileAlone.
 --- a/components/favicon/core/favicon_database_unittest.cc
 +++ b/components/favicon/core/favicon_database_unittest.cc
 @@ -12,7 +12,9 @@
- #include "base/compiler_specific.h"
+ #include "base/containers/span.h"
  #include "base/files/file_enumerator.h"
  #include "base/files/file_path.h"
 +#include "base/files/file_util.h"
@@ -70,19 +70,22 @@ New unit test: ArdiaReadWithoutRecoveryLeavesCorruptFileAlone.
  #include "base/memory/ref_counted_memory.h"
  #include "base/path_service.h"
  #include "base/time/time.h"
-@@ -37,6 +39,8 @@ using testing::Return;
+@@ -36,6 +38,8 @@
+ using testing::Return;
  
  namespace favicon {
- 
-+bool ArdiaRunWithoutRecovery(base::FunctionRef<void()> run);
 +
++bool ArdiaRunWithoutRecovery(base::FunctionRef<void()> run);
+ 
  namespace {
  
- // Blobs for the bitmap tests.  These aren't real bitmaps.  Golden
-@@ -1216,6 +1220,38 @@ TEST_F(FaviconDatabaseTest, RecoveryLatest) {
-   }
- }
- 
+@@ -1205,7 +1209,39 @@
+     EXPECT_TRUE(CheckPageHasIcon(&db, kPageUrl2,
+                                  favicon_base::IconType::kFavicon, kIconUrl2,
+                                  kLargeSize, kBlob2, PageUrlType::kRegular));
++  }
++}
++
 +TEST_F(FaviconDatabaseTest, ArdiaReadWithoutRecoveryLeavesCorruptFileAlone) {
 +  EXPECT_TRUE(history::CreateDatabaseFromSQL(file_name_, "Favicons.v9.sql"));
 +  ASSERT_TRUE(sql::test::CorruptIndexRootPage(file_name_,
@@ -108,13 +111,11 @@ New unit test: ArdiaReadWithoutRecoveryLeavesCorruptFileAlone.
 +    std::string after;
 +    ASSERT_TRUE(base::ReadFileToString(file_name_, &after));
 +    EXPECT_EQ(corrupt, after);
-+  }
+   }
 +
 +  sql::Database raw_db(sql::test::kTestTag);
 +  EXPECT_TRUE(raw_db.Open(file_name_));
 +  EXPECT_NE("ok", sql::test::IntegrityCheck(raw_db));
-+}
-+
+ }
+ 
  TEST_F(FaviconDatabaseTest, Recovery8) {
-   // Create an example database without loading into FaviconDatabase which would
-   // upgrade it.

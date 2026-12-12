@@ -111,6 +111,7 @@ pub(crate) struct WindowsWindowInner {
     pub(crate) is_resizable: bool,
     pub(crate) is_minimizable: bool,
     rounds_corners: bool,
+    extends_frame: bool,
     pub(crate) executor: ForegroundExecutor,
     pub(crate) validation_number: usize,
     pub(crate) main_receiver: PriorityQueueReceiver<RunnableVariant>,
@@ -314,6 +315,7 @@ impl WindowsWindowInner {
             is_resizable: context.is_resizable,
             is_minimizable: context.is_minimizable,
             rounds_corners: context.rounds_corners,
+            extends_frame: context.extends_frame,
             executor: context.executor.clone(),
             validation_number: context.validation_number,
             main_receiver: context.main_receiver.clone(),
@@ -388,6 +390,9 @@ impl WindowsWindowInner {
                     )
                 }
                 .log_err();
+                if this.extends_frame && !this.state.is_fullscreen() {
+                    extend_frame(this.hwnd);
+                }
             })
             .detach();
     }
@@ -447,6 +452,7 @@ struct WindowCreateContext {
     is_resizable: bool,
     is_minimizable: bool,
     rounds_corners: bool,
+    extends_frame: bool,
     min_size: Option<Size<Pixels>>,
     executor: ForegroundExecutor,
     current_cursor: Option<HCURSOR>,
@@ -518,27 +524,12 @@ impl WindowsWindow {
                 .unwrap_or(""),
         );
 
-        let (mut dwexstyle, dwstyle) = if params.kind == WindowKind::PopUp {
-            (WS_EX_TOOLWINDOW | WS_EX_TOPMOST, WINDOW_STYLE(0x0))
-        } else {
-            let mut dwstyle = WS_SYSMENU;
-
-            if params.is_resizable {
-                dwstyle |= WS_THICKFRAME | WS_MAXIMIZEBOX;
-            }
-
-            if params.is_minimizable {
-                dwstyle |= WS_MINIMIZEBOX;
-            }
-            let dwexstyle = if params.kind == WindowKind::Dialog {
-                dwstyle |= WS_POPUP | WS_CAPTION;
-                WS_EX_DLGMODALFRAME
-            } else {
-                WS_EX_APPWINDOW
-            };
-
-            (dwexstyle, dwstyle)
-        };
+        let (mut dwexstyle, dwstyle) = crate::window_frame::window_styles(
+            &params.kind,
+            params.is_resizable,
+            params.is_minimizable,
+            hide_title_bar,
+        );
         if !disable_direct_composition {
             dwexstyle |= WS_EX_NOREDIRECTIONBITMAP;
         }
@@ -561,6 +552,7 @@ impl WindowsWindow {
             is_resizable: params.is_resizable,
             is_minimizable: params.is_minimizable,
             rounds_corners: rounds_corners(&params.kind),
+            extends_frame: hide_title_bar && crate::window_frame::keeps_system_frame(&params.kind),
             min_size: params.window_min_size,
             executor,
             current_cursor,
@@ -603,6 +595,9 @@ impl WindowsWindow {
         register_drag_drop(&this)?;
         set_non_rude_hwnd(hwnd, true);
         configure_dwm_dark_mode(hwnd, appearance);
+        if this.extends_frame {
+            extend_frame(hwnd);
+        }
         set_corner_preference(hwnd, window_corner_preference(this.rounds_corners, false));
         this.state.border_offset.update(hwnd)?;
         let placement =
@@ -686,19 +681,16 @@ fn window_corner_preference(
     })
 }
 
+fn extend_frame(hwnd: HWND) {
+    crate::window_frame::extend_frame(hwnd)
+        .context("failed to extend the DWM frame into the client area")
+        .log_err();
+}
+
 fn set_corner_preference(hwnd: HWND, preference: Option<DWM_WINDOW_CORNER_PREFERENCE>) {
-    let Some(preference) = preference else {
-        return;
-    };
-    unsafe {
-        DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            (&raw const preference).cast(),
-            std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
-        )
-    }
-    .ok();
+    crate::window_frame::set_corner_preference(hwnd, preference)
+        .context("failed to set the window corner preference")
+        .log_err();
 }
 
 fn zoom_show_command(is_maximized: bool) -> SHOW_WINDOW_CMD {
@@ -829,7 +821,7 @@ impl PlatformWindow for WindowsWindow {
                 unsafe {
                     let mut config = TASKDIALOGCONFIG::default();
                     config.cbSize = std::mem::size_of::<TASKDIALOGCONFIG>() as _;
-                    config.hwndParent = handle;
+                    config.hwndParent = handle.unwrap_or_default();
                     config.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION;
                     let title;
                     let main_icon;

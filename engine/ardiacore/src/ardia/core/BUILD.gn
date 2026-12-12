@@ -49,6 +49,8 @@ source_set("core") {
     "ac_tab_bridge.mm",
     "ac_tab_bridge_media.mm",
     "ac_tab_bridge_navigation.mm",
+    "ac_resize_acks.cc",
+    "ac_resize_acks.h",
     "ac_tab_diagnostics.cc",
     "ac_tab_diagnostics.h",
     "ac_tab_input.cc",

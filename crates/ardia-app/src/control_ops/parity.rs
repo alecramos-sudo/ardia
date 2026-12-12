@@ -1,6 +1,31 @@
 use std::collections::BTreeSet;
 
-pub const NOT_ON_MAC: &[(&str, &str)] = &[];
+pub const NOT_ON_MAC: &[(&str, &str)] = &[
+    (
+        "plugins",
+        "served only by the legacy manifest 1 and 2 plugin runtime, which is gone; Plugins v3 plugins call Ardia in process (#7479)",
+    ),
+    (
+        "plugins.call",
+        "served only by the legacy manifest 1 and 2 plugin runtime, which is gone; Plugins v3 plugins call Ardia in process (#7479)",
+    ),
+    (
+        "plugins.disable",
+        "served only by the legacy manifest 1 and 2 plugin runtime, which is gone; Plugins v3 plugins call Ardia in process (#7479)",
+    ),
+    (
+        "plugins.enable",
+        "served only by the legacy manifest 1 and 2 plugin runtime, which is gone; Plugins v3 plugins call Ardia in process (#7479)",
+    ),
+    (
+        "plugins.official",
+        "served only by the legacy manifest 1 and 2 plugin runtime, which is gone; Plugins v3 plugins call Ardia in process (#7479)",
+    ),
+    (
+        "plugins.remove",
+        "served only by the legacy manifest 1 and 2 plugin runtime, which is gone; Plugins v3 plugins call Ardia in process (#7479)",
+    ),
+];
 
 pub const STILL_TO_PORT: &[&str] = &[];
 

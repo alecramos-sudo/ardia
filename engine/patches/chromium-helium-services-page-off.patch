@@ -8,7 +8,7 @@ and no "set up services" button that opened chrome://setup, which isn't built. H
 
 --- a/chrome/browser/resources/settings/privacy_page/privacy_page.ts
 +++ b/chrome/browser/resources/settings/privacy_page/privacy_page.ts
-@@ -167,12 +167,6 @@
+@@ -165,12 +165,6 @@
      Router.getInstance().navigateTo(routes.SITE_SETTINGS);
    }
  
@@ -21,7 +21,7 @@ and no "set up services" button that opened chrome://setup, which isn't built. H
    protected onSecurityPageClick_() {
      this.interactedWithPage_();
      this.metricsBrowserProxy_.recordAction(
-@@ -236,10 +230,6 @@
+@@ -234,10 +228,6 @@
        map.set(routes.NOISE.path, '#noiseLinkRow');
      }
  
@@ -32,7 +32,7 @@ and no "set up services" button that opened chrome://setup, which isn't built. H
      if (routes.COOKIES) {
        map.set(routes.COOKIES.path, '#thirdPartyCookiesLinkRow');
      }
-@@ -266,9 +256,6 @@
+@@ -264,9 +254,6 @@
        case 'noise':
          triggerId = 'noiseLinkRow';
          break;
@@ -84,7 +84,7 @@ and no "set up services" button that opened chrome://setup, which isn't built. H
            <div id="changelog-notice">
 --- a/chrome/browser/resources/settings/privacy_page/services_page.ts
 +++ b/chrome/browser/resources/settings/privacy_page/services_page.ts
-@@ -231,10 +231,6 @@
+@@ -229,10 +229,6 @@
            'helium.services.push_server', target.value);
      }
    }
@@ -97,7 +97,7 @@ and no "set up services" button that opened chrome://setup, which isn't built. H
  declare global {
 --- a/chrome/browser/resources/settings/route.ts
 +++ b/chrome/browser/resources/settings/route.ts
-@@ -21,8 +21,6 @@
+@@ -29,8 +29,6 @@
    if (loadTimeData.getBoolean('heliumNoiseAvailable')) {
      r.NOISE = r.PRIVACY.createChild('noise');
    }
@@ -108,11 +108,11 @@ and no "set up services" button that opened chrome://setup, which isn't built. H
  
 --- a/chrome/browser/resources/settings/router.ts
 +++ b/chrome/browser/resources/settings/router.ts
-@@ -39,7 +39,6 @@
-   GEMINI_LOGIN: Route;
+@@ -40,7 +40,6 @@
    GEMINI_ENTERPRISE: Route;
+   GENERAL: Route;
    GLIC_SECTION: Route;
 -  HELIUM_SERVICES: Route;
-   HISTORY_SEARCH: Route;
    IDENTITY_DOCS: Route;
    INLINE_CUE_MENU: Route;
+   LANGUAGES: Route;

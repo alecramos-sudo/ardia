@@ -5,9 +5,9 @@ use std::time::Duration;
 use ardia_engine::{BrowserEngine, EngineTabId, OpenTab, Rect, WindowCommand};
 use ardia_state::ProfileId;
 use ardia_state::live::github_session::{
-    PULLS_PAGE_SCRIPT, PULLS_PAGE_URL, map_pulls_page, parse_pulls_page,
+    PULLS_PAGE_SCRIPT, PULLS_PAGE_URL, map_pulls_page, parse_pulls_page, session_status,
 };
-use ardia_state::live::{LiveError, LiveErrorKind, LiveFilters, LiveItem};
+use ardia_state::live::{GithubSessionStatus, LiveError, LiveErrorKind, LiveFilters, LiveItem};
 use parking_lot::Mutex;
 use serde_json::Value;
 
@@ -210,19 +210,37 @@ pub fn fetch_github_session(
     runner: &dyn SessionPageRunner,
     profile_id: &str,
     filters: LiveFilters,
-) -> Result<Vec<LiveItem>, LiveError> {
-    let raw = runner.run_session_page(profile_id, PULLS_PAGE_URL, PULLS_PAGE_SCRIPT)?;
+) -> (
+    Result<Vec<LiveItem>, LiveError>,
+    Option<GithubSessionStatus>,
+) {
+    let raw = match runner.run_session_page(profile_id, PULLS_PAGE_URL, PULLS_PAGE_SCRIPT) {
+        Ok(raw) => raw,
+        Err(error) => {
+            let status = Some(GithubSessionStatus::CheckFailed {
+                message: error.message.clone(),
+            });
+            return (Err(error), status);
+        }
+    };
+    let status = session_status(&raw);
     let page = match parse_pulls_page(&raw) {
         Ok(page) => page,
         Err(error) => {
             if error.kind == LiveErrorKind::SignedOut {
                 ardia_telemetry::counts::count("live_github_session_signed_out");
+                return (Err(error), Some(GithubSessionStatus::SignedOut));
             }
-            return Err(error);
+            let fallback = status.or_else(|| {
+                Some(GithubSessionStatus::CheckFailed {
+                    message: error.message.clone(),
+                })
+            });
+            return (Err(error), fallback);
         }
     };
     let items = map_pulls_page(&page, filters);
     ardia_telemetry::counts::count("live_github_session_fetches");
     ardia_telemetry::counts::add("live_github_session_pulls", items.len() as u64);
-    Ok(items)
+    (Ok(items), status)
 }

@@ -146,7 +146,7 @@ pub fn install_dialog(c: &Chrome, install: &ExtensionInstallView) -> AnyElement 
                 .mt(px(space::XL))
                 .mb(px(space::S))
                 .text_size(px(TypeSize::Body.points()))
-                .child("It can:")
+                .child(crate::i18n::t("It can:"))
                 .into_any_element(),
         );
         body.push(
@@ -201,7 +201,7 @@ pub fn pin_dialog(c: &Chrome, list: &ExtensionList) -> AnyElement {
                 .mt(px(space::L))
                 .text_size(px(TypeSize::Body.points()))
                 .text_color(p.text_tertiary)
-                .child("No extensions are turned on.")
+                .child(crate::i18n::t("No extensions are turned on."))
                 .into_any_element(),
         );
     } else {

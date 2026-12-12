@@ -147,6 +147,7 @@ pub enum Spot {
     DiaSidebar,
     Strip,
     Bare,
+    BareToolbar,
 }
 
 impl Spot {
@@ -155,7 +156,11 @@ impl Spot {
         if layout.strip.is_some() {
             Spot::Strip
         } else if layout.controls.is_none() {
-            Spot::Bare
+            if layout.layout == EffectiveLayout::ArcSidebar {
+                Spot::Bare
+            } else {
+                Spot::BareToolbar
+            }
         } else if layout.layout == EffectiveLayout::ArcSidebar {
             Spot::ArcSidebar
         } else {
@@ -165,6 +170,10 @@ impl Spot {
 
     fn sidebar(self) -> bool {
         matches!(self, Spot::ArcSidebar | Spot::DiaSidebar)
+    }
+
+    fn bare(self) -> bool {
+        matches!(self, Spot::Bare | Spot::BareToolbar)
     }
 }
 
@@ -183,7 +192,7 @@ pub fn placement(platform: Platform, spot: Spot, maximized: bool, full_screen: b
         Platform::Windows => {
             let mut row = vec![Control::Menu];
             row.extend(shown.iter().copied());
-            if spot == Spot::Bare {
+            if spot.bare() {
                 Placement {
                     corner: shown,
                     ..Placement::default()
@@ -196,7 +205,7 @@ pub fn placement(platform: Platform, spot: Spot, maximized: bool, full_screen: b
             }
         }
         Platform::Linux if full_screen => Placement {
-            spot: if spot == Spot::Bare {
+            spot: if spot.bare() {
                 Vec::new()
             } else {
                 vec![Control::Menu]
@@ -216,43 +225,45 @@ fn linux_placement(shown: Vec<Control>, spot: Spot) -> Placement {
     if lights(&shown) {
         let header = spot.sidebar();
         return Placement {
-            spot: if spot == Spot::Bare {
+            spot: if spot.bare() {
                 Vec::new()
             } else {
                 shown.clone()
             },
-            corner: if header {
-                Vec::new()
-            } else {
+            corner: if spot == Spot::Strip {
                 vec![Control::Menu]
+            } else {
+                Vec::new()
             },
             header_menu: header,
             caption_row: spot == Spot::ArcSidebar,
         };
     }
     if shown.is_empty() {
-        let header = spot.sidebar();
         return Placement {
-            corner: if header {
-                Vec::new()
-            } else {
+            corner: if spot == Spot::Strip {
                 vec![Control::Menu]
+            } else {
+                Vec::new()
             },
-            header_menu: header,
+            header_menu: spot.sidebar(),
             ..Placement::default()
         };
     }
-    if spot == Spot::ArcSidebar {
-        Placement {
+    match spot {
+        Spot::ArcSidebar => Placement {
             spot: menu_row(),
             caption_row: true,
             ..Placement::default()
-        }
-    } else {
-        Placement {
+        },
+        Spot::Bare => Placement {
+            corner: shown,
+            ..Placement::default()
+        },
+        Spot::DiaSidebar | Spot::Strip | Spot::BareToolbar => Placement {
             corner: menu_row(),
             ..Placement::default()
-        }
+        },
     }
 }
 
@@ -296,7 +307,7 @@ pub fn wants_corner(platform: Platform, spot: Spot, full_screen: bool) -> bool {
             .corner
             .is_empty()
     } else {
-        spot == Spot::Bare
+        spot.bare()
     }
 }
 
@@ -1104,15 +1115,23 @@ pub fn strip_peek_controls(
     corner_holds_captions: bool,
 ) -> Vec<Control> {
     let cornered = if corner_holds_captions {
-        placement(platform, Spot::Bare, maximized, full_screen).corner
+        placement(platform, Spot::BareToolbar, maximized, full_screen).corner
     } else {
         Vec::new()
     };
-    placement(platform, Spot::Strip, maximized, full_screen)
+    let strip = placement(platform, Spot::Strip, maximized, full_screen);
+    let mut out: Vec<Control> = strip
         .spot
         .into_iter()
         .filter(|control| !cornered.contains(control) || *control == Control::Menu)
-        .collect()
+        .collect();
+    if strip.corner.contains(&Control::Menu)
+        && !cornered.contains(&Control::Menu)
+        && !out.contains(&Control::Menu)
+    {
+        out.push(Control::Menu);
+    }
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1206,7 +1225,13 @@ mod tests {
         let _linux = Pinned::on(Platform::Linux);
         let menu_captions = vec![Menu, Minimize, Maximize, Close];
         let lights_set = vec![CloseLight, MinimizeLight, ZoomLight];
-        let spots = [Spot::ArcSidebar, Spot::DiaSidebar, Spot::Strip, Spot::Bare];
+        let spots = [
+            Spot::ArcSidebar,
+            Spot::DiaSidebar,
+            Spot::Strip,
+            Spot::Bare,
+            Spot::BareToolbar,
+        ];
         for style in [
             WindowButtons::Native,
             WindowButtons::TrafficLights,
@@ -1219,7 +1244,7 @@ mod tests {
                     Placement::default()
                 );
                 let windows = placement(Platform::Windows, spot, false, false);
-                if spot == Spot::Bare {
+                if spot.bare() {
                     assert_eq!(windows.corner, vec![Minimize, Maximize, Close]);
                     assert!(windows.spot.is_empty());
                 } else {
@@ -1227,11 +1252,8 @@ mod tests {
                     assert!(windows.corner.is_empty());
                 }
                 assert!(!windows.header_menu && !windows.caption_row);
-                assert_eq!(
-                    wants_corner(Platform::Windows, spot, false),
-                    spot == Spot::Bare
-                );
-                assert_eq!(wants_corner(Platform::Mac, spot, false), spot == Spot::Bare);
+                assert_eq!(wants_corner(Platform::Windows, spot, false), spot.bare());
+                assert_eq!(wants_corner(Platform::Mac, spot, false), spot.bare());
                 let linux = placement(Platform::Linux, spot, false, false);
                 let sidebar = matches!(spot, Spot::ArcSidebar | Spot::DiaSidebar);
                 let case = format!("{style:?} {spot:?}");
@@ -1240,6 +1262,11 @@ mod tests {
                         assert_eq!(linux.spot, menu_captions, "{case}");
                         assert!(linux.corner.is_empty() && linux.caption_row, "{case}");
                     }
+                    WindowButtons::Native if spot == Spot::Bare => {
+                        assert!(linux.spot.is_empty(), "{case}");
+                        assert_eq!(linux.corner, vec![Minimize, Maximize, Close], "{case}");
+                        assert!(!linux.caption_row, "{case}");
+                    }
                     WindowButtons::Native => {
                         assert!(linux.spot.is_empty(), "{case}");
                         assert_eq!(linux.corner, menu_captions, "{case}");
@@ -1247,35 +1274,50 @@ mod tests {
                     }
                     WindowButtons::TrafficLights => {
                         assert_eq!(linux.caption_row, spot == Spot::ArcSidebar, "{case}");
-                        let spot_lights = if spot == Spot::Bare {
+                        let spot_lights = if spot.bare() {
                             Vec::new()
                         } else {
                             lights_set.clone()
                         };
                         assert_eq!(linux.spot, spot_lights, "{case}");
                         assert_eq!(linux.header_menu, sidebar, "{case}");
-                        assert_eq!(linux.corner.is_empty(), sidebar, "{case}");
+                        assert_eq!(
+                            linux.corner,
+                            if spot == Spot::Strip {
+                                vec![Menu]
+                            } else {
+                                Vec::new()
+                            },
+                            "{case}"
+                        );
                     }
                     WindowButtons::Hidden => {
                         assert!(linux.spot.is_empty(), "{case}");
                         assert_eq!(linux.header_menu, sidebar, "{case}");
-                        assert_eq!(linux.corner.is_empty(), sidebar, "{case}");
+                        assert_eq!(
+                            linux.corner,
+                            if spot == Spot::Strip {
+                                vec![Menu]
+                            } else {
+                                Vec::new()
+                            },
+                            "{case}"
+                        );
                     }
                 }
                 assert!(!linux.header_menu || linux.corner.is_empty(), "{case}");
-                assert!(
+                let keeps_toolbar_menu =
+                    style == WindowButtons::Native && spot == Spot::BareToolbar;
+                assert_eq!(
                     linux.header_menu || linux.spot.contains(&Menu) || linux.corner.contains(&Menu),
-                    "{case}: the menu is always somewhere"
+                    !spot.bare() || keeps_toolbar_menu,
+                    "{case}: no floating menu when bare"
                 );
                 let full_screen = placement(Platform::Linux, spot, false, true);
                 assert_eq!(
                     full_screen,
                     Placement {
-                        spot: if spot == Spot::Bare {
-                            Vec::new()
-                        } else {
-                            vec![Menu]
-                        },
+                        spot: if spot.bare() { Vec::new() } else { vec![Menu] },
                         ..Placement::default()
                     },
                     "{case}: full screen keeps only the menu, where it was before"
@@ -1357,10 +1399,24 @@ mod tests {
                     );
                 }
                 let hidden = hidden_layout(kind, 0.0, 0.0, true);
-                assert!(
+                assert_eq!(
                     hidden.caption_corner.is_some(),
-                    "{style:?} {kind:?}: the menu stays"
+                    style == WindowButtons::Native,
+                    "{style:?} {kind:?}: only native keeps min/max/close in the corner"
                 );
+                if kind == EffectiveLayout::Sidebar {
+                    let peeking = hidden_layout(kind, 0.0, 1.0, true);
+                    assert_eq!(
+                        toolbar_corner_room(&hidden, Platform::Linux, hidden.card.w),
+                        toolbar_corner_room(&peeking, Platform::Linux, peeking.card.w),
+                        "{style:?}: toolbar corner room stays steady across sidebar peek"
+                    );
+                    assert_eq!(
+                        toolbar_corner_room(&hidden, Platform::Linux, hidden.card.w),
+                        room,
+                        "{style:?}: toolbar corner room stays steady when sidebar hides"
+                    );
+                }
             }
         }
     }
@@ -1665,23 +1721,26 @@ mod tests {
             controls(Platform::Windows, false, false)
         );
         let _linux = Pinned::on(Platform::Linux);
-        for (style, peek) in [
-            (WindowButtons::Native, Vec::new()),
-            (WindowButtons::Hidden, Vec::new()),
+        for (style, corner_holds, peek) in [
+            (WindowButtons::Native, true, Vec::new()),
+            (WindowButtons::Native, false, vec![Control::Menu]),
+            (WindowButtons::Hidden, false, vec![Control::Menu]),
             (
                 WindowButtons::TrafficLights,
+                false,
                 vec![
                     Control::CloseLight,
                     Control::MinimizeLight,
                     Control::ZoomLight,
+                    Control::Menu,
                 ],
             ),
         ] {
             set_style(style);
             assert_eq!(
-                strip_peek_controls(Platform::Linux, false, false, true),
+                strip_peek_controls(Platform::Linux, false, false, corner_holds),
                 peek,
-                "{style:?}: the corner keeps the menu"
+                "{style:?} corner {corner_holds}: strip peek keeps menu reachable without doubling"
             );
         }
         assert_eq!(
@@ -1773,20 +1832,16 @@ mod tests {
         let corner = layout.caption_corner.expect("a corner");
         let count = captions(Platform::Windows, false, false).len();
         let minimize_left = corner_first(corner, count)[0] - BUTTON / 2.0;
-        for edge in [
-            crate::content::developer_bar::TRAILING_EDGE,
-            crate::plugins::page_bar::TRAILING_EDGE,
-        ] {
-            let padded = bar_trailing_edge(&layout, Platform::Windows, layout.card.w, edge);
-            assert!(
-                layout.card.right() - padded <= minimize_left - CORNER_GAP + 0.01,
-                "a bar's trailing items end left of minimize"
-            );
-            assert_eq!(
-                bar_trailing_edge(&layout, Platform::Mac, layout.card.w, edge),
-                edge
-            );
-        }
+        let edge = crate::content::developer_bar::TRAILING_EDGE;
+        let padded = bar_trailing_edge(&layout, Platform::Windows, layout.card.w, edge);
+        assert!(
+            layout.card.right() - padded <= minimize_left - CORNER_GAP + 0.01,
+            "a bar's trailing items end left of minimize"
+        );
+        assert_eq!(
+            bar_trailing_edge(&layout, Platform::Mac, layout.card.w, edge),
+            edge
+        );
     }
 
     #[test]

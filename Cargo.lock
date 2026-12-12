@@ -287,7 +287,6 @@ dependencies = [
  "ardia-crypto",
  "ardia-engine",
  "ardia-import-core",
- "ardia-plugin-jail",
  "ardia-profile",
  "ardia-shell",
  "ardia-state",
@@ -425,17 +424,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "ardia-plugin-jail"
-version = "0.1.0"
-dependencies = [
- "libc",
-]
-
-[[package]]
 name = "ardia-profile"
 version = "0.3.0"
 dependencies = [
+ "libc",
  "log",
+ "mach2",
  "parking_lot",
  "proptest",
  "serde_json",
@@ -551,6 +545,7 @@ dependencies = [
  "gpui_macos",
  "gpui_platform",
  "image",
+ "libc",
  "log",
  "objc2-core-foundation",
  "parking_lot",
@@ -559,6 +554,7 @@ dependencies = [
  "serde",
  "serde_json",
  "smallvec",
+ "sys-locale",
  "unicode-normalization",
  "unicode-segmentation",
  "usvg",

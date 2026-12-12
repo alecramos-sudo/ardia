@@ -18,7 +18,7 @@ function Check-Throws([string]$Name, [string]$Pattern, [scriptblock]$Action) {
 
 function New-ValidLayout([string]$Path) {
   New-Item -ItemType Directory -Force -Path (Join-Path $Path "Resources\Extensions\ublock") | Out-Null
-  foreach ($name in "Ardia.exe", "ArdiaApp.dll", "chrome.dll", "Ardia.build.json", "ardia-update-verify.exe", "windows-update.pem", "ardia-plugin-host.exe") {
+  foreach ($name in "Ardia.exe", "ArdiaApp.dll", "chrome.dll", "Ardia.build.json", "ardia-update-verify.exe", "windows-update.pem") {
     [System.IO.File]::WriteAllText((Join-Path $Path $name), "stub")
   }
   [System.IO.File]::WriteAllText((Join-Path $Path "Resources\Extensions\ublock\manifest.json"), "{}")
@@ -63,11 +63,11 @@ try {
   Remove-Item -LiteralPath (Join-Path $good "ardia-webui-migrate.exe") -Force
   Remove-Item -LiteralPath (Join-Path $good "Ardia.test-build") -Force
 
-  Remove-Item -LiteralPath (Join-Path $good "ardia-plugin-host.exe") -Force
-  Check "missing ardia-plugin-host.exe fails layout check" 1 (Get-GpuiLayoutProblems $good).Count
-  Check "the plugin host problem names it" $true ((Get-GpuiLayoutProblems $good)[0] -match "ardia-plugin-host\.exe")
   [System.IO.File]::WriteAllText((Join-Path $good "ardia-plugin-host.exe"), "stub")
-  Check "the installed file list names ardia-plugin-host.exe" $true ((Get-GpuiInstalledFiles) -contains "ardia-plugin-host.exe")
+  Check "a leftover ardia-plugin-host.exe fails layout check" 1 (Get-GpuiLayoutProblems $good).Count
+  Check "the retired plugin host problem names it" $true ((Get-GpuiLayoutProblems $good)[0] -match "ardia-plugin-host\.exe")
+  Remove-Item -LiteralPath (Join-Path $good "ardia-plugin-host.exe") -Force
+  Check "the installed file list no longer names ardia-plugin-host.exe" $false ((Get-GpuiInstalledFiles) -contains "ardia-plugin-host.exe")
 
   Remove-Item -LiteralPath (Join-Path $good "ArdiaApp.dll") -Force
   Check "missing ArdiaApp.dll fails layout check" 1 (Get-GpuiLayoutProblems $good).Count

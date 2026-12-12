@@ -116,6 +116,96 @@ fn harness_renders_a_quad_at_the_right_pixels() {
     assert_eq!(pixel(&pixels, 32, 1, 1), [255, 255, 255, 255]);
 }
 
+fn knocked_out_shadow_scene(shadowed: bool, knocked_out: bool) -> Scene {
+    let canvas = Bounds {
+        origin: point(ScaledPixels(0.), ScaledPixels(0.)),
+        size: size(ScaledPixels(96.), ScaledPixels(80.)),
+    };
+    let element = Bounds {
+        origin: point(ScaledPixels(24.), ScaledPixels(20.)),
+        size: size(ScaledPixels(48.), ScaledPixels(36.)),
+    };
+    let offset = point(ScaledPixels(0.), ScaledPixels(4.));
+    let shape_bounds = Bounds {
+        origin: point(element.origin.x + offset.x, element.origin.y + offset.y),
+        size: element.size,
+    };
+    let mut scene = Scene::default();
+    scene.insert_primitive(Quad {
+        bounds: canvas,
+        content_mask: ContentMask { bounds: canvas },
+        background: Rgba {
+            r: 0.925,
+            g: 0.85,
+            b: 0.87,
+            a: 1.,
+        }
+        .into(),
+        ..Default::default()
+    });
+    if shadowed {
+        let blur_radius = ScaledPixels(8.);
+        scene.insert_primitive(Shadow {
+            order: 0,
+            blur_radius,
+            bounds: shape_bounds.dilate(blur_radius * 3.),
+            corner_radii: Corners::default(),
+            content_mask: ContentMask { bounds: canvas },
+            color: gpui::black().opacity(0.4),
+            shape_bounds,
+            shape_corner_radii: Corners::all(ScaledPixels(14.)),
+            inset: false.into(),
+            knockout: if knocked_out {
+                Shadow::knockout_from_shape(offset)
+            } else {
+                0
+            },
+        });
+    }
+    scene.finish();
+    scene
+}
+
+#[test]
+fn a_knocked_out_shadow_leaves_its_element_untouched_and_shades_only_outside() {
+    let Some(mut harness) = Harness::new() else {
+        eprintln!("skipped: no wgpu adapter");
+        return;
+    };
+    let extent = device_size(96, 80);
+    let clear = rgba(0x000000ff);
+    let bare = harness.render(&knocked_out_shadow_scene(false, false), extent, clear);
+    let full = harness.render(&knocked_out_shadow_scene(true, false), extent, clear);
+    let knocked = harness.render(&knocked_out_shadow_scene(true, true), extent, clear);
+    let inside = [(48, 38), (30, 26), (66, 50), (25, 38), (48, 21), (28, 24)];
+    for (x, y) in inside {
+        assert_eq!(
+            pixel(&knocked, 96, x, y),
+            pixel(&bare, 96, x, y),
+            "inside at {x},{y}"
+        );
+    }
+    assert!(
+        pixel(&full, 96, 48, 38)[0] < pixel(&bare, 96, 48, 38)[0],
+        "without the knockout the shadow shows under the element"
+    );
+    for (x, y) in [(48, 60), (48, 64), (76, 40), (20, 40)] {
+        assert_eq!(
+            pixel(&knocked, 96, x, y),
+            pixel(&full, 96, x, y),
+            "outside at {x},{y}"
+        );
+        assert!(
+            pixel(&knocked, 96, x, y)[0] < pixel(&bare, 96, x, y)[0],
+            "the shadow still shows outside at {x},{y}"
+        );
+    }
+    assert!(
+        pixel(&knocked, 96, 25, 21)[0] < pixel(&bare, 96, 25, 21)[0],
+        "the rounded corner outside its arc keeps the shadow"
+    );
+}
+
 const TILE: u32 = 512;
 
 #[cfg(feature = "test-support")]
@@ -594,7 +684,7 @@ fn add_content(
         shape_bounds: at(380., 420., 120., 70.),
         shape_corner_radii: Corners::all(ScaledPixels(6.)),
         inset: false.into(),
-        pad: 0,
+        knockout: 0,
     });
     scene.insert_primitive(Quad {
         bounds: at(600., 600., 300., 200.),

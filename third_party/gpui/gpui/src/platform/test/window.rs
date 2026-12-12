@@ -340,6 +340,13 @@ impl TestWindow {
         self.0.lock().titlebar_double_clicks
     }
 
+    pub fn hit_test_window_control(&self) -> Option<WindowControlArea> {
+        let mut callback = self.0.lock().hit_test_window_control_callback.take()?;
+        let area = callback();
+        self.0.lock().hit_test_window_control_callback = Some(callback);
+        area
+    }
+
     pub fn minimizes(&self) -> usize {
         self.0.lock().minimizes
     }

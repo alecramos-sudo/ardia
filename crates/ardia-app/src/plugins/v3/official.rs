@@ -138,7 +138,22 @@ pub fn verified_manifest(
     if !pinned.matches(manifest::MANIFEST_FILE, text.as_bytes()) {
         return None;
     }
-    let parsed = manifest::parse(&text).ok()?;
+    let mut parsed = manifest::parse(&text).ok()?;
+    super::extension_access::load_matching(dir, &mut parsed, |relative, bytes| {
+        match pinned.file(relative) {
+            Some(_) => pinned.matches(relative, bytes),
+            None => {
+                let mut spelled = pinned
+                    .files()
+                    .filter(|(key, _)| key.eq_ignore_ascii_case(relative));
+                match (spelled.next(), spelled.next()) {
+                    (Some((key, _)), None) => pinned.matches(key, bytes),
+                    _ => false,
+                }
+            }
+        }
+    })
+    .ok()?;
     (parsed.id == id).then_some(parsed)
 }
 

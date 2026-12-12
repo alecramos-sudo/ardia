@@ -2,7 +2,7 @@ SPDX-License-Identifier: GPL-3.0-only
 
 --- a/chrome/browser/helium_flag_choices.h
 +++ b/chrome/browser/helium_flag_choices.h
-@@ -38,22 +38,22 @@
+@@ -38,25 +38,25 @@
  constexpr const char kEnableCacheEncryptionCommandLine[] =
      "enable-cache-encryption";
  
@@ -29,6 +29,10 @@ SPDX-License-Identifier: GPL-3.0-only
  constexpr const char kHeliumHidePageActionsCommandLine[] =
 -    "helium-hide-page-actions";
 +    "ardia-hide-page-actions";
+ 
+ constexpr const char kMiddleClickPasteEnabledCommandLine[] =
+-    "helium-middle-click-paste-enabled";
++    "ardia-middle-click-paste-enabled";
  }  // namespace helium
  
  #endif /* CHROME_BROWSER_HELIUM_FLAG_CHOICES_H_ */
@@ -155,7 +159,7 @@ SPDX-License-Identifier: GPL-3.0-only
 +     "overflow instead of shrinking them further. Ardia flag.",
       kOsDesktop, FEATURE_VALUE_TYPE(tabs::kTabStripUnification)},
      // platform
- #endif  // CHROME_BROWSER_HELIUM_FLAG_ENTRIES_H_
+ #if BUILDFLAG(IS_LINUX)
 --- a/chrome/browser/ui/webui/settings/brave_full_disk_access_confirm_dialog_delegate_mac.mm
 +++ b/chrome/browser/ui/webui/settings/brave_full_disk_access_confirm_dialog_delegate_mac.mm
 @@ -39,7 +39,7 @@
@@ -171,10 +175,10 @@ SPDX-License-Identifier: GPL-3.0-only
  }
  
  void FullDiskAccessConfirmDialogDelegate::OnLinkClicked(
--    WindowOpenDisposition disposition) {
+-    ui::mojom::WindowOpenDisposition disposition) {
 -  const int target_index = browser_->GetTabStripModel()->active_index() + 1;
 -  // Add import help tab right after current settings tab.
 -  chrome::AddTabAt(browser_, GURL("https://github.com/imputnet/helium-macos/wiki/Import-data-from-Safari"), target_index,
 -                   true /* foreground */);
 -}
-+    WindowOpenDisposition disposition) {}
++    ui::mojom::WindowOpenDisposition disposition) {}

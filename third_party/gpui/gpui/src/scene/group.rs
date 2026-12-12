@@ -622,9 +622,27 @@ impl Scene {
                     .iter()
                     .copied()
                     .map(|p| (p.order, Primitive::from(p)))
-                    .chain(content.quads.iter().copied().map(|p| (p.order, Primitive::from(p))))
-                    .chain(content.paths.iter().cloned().map(|p| (p.order, Primitive::from(p))))
-                    .chain(content.underlines.iter().copied().map(|p| (p.order, Primitive::from(p))))
+                    .chain(
+                        content
+                            .quads
+                            .iter()
+                            .copied()
+                            .map(|p| (p.order, Primitive::from(p))),
+                    )
+                    .chain(
+                        content
+                            .paths
+                            .iter()
+                            .cloned()
+                            .map(|p| (p.order, Primitive::from(p))),
+                    )
+                    .chain(
+                        content
+                            .underlines
+                            .iter()
+                            .copied()
+                            .map(|p| (p.order, Primitive::from(p))),
+                    )
                     .chain(
                         content
                             .monochrome_sprites
@@ -646,7 +664,13 @@ impl Scene {
                             .copied()
                             .map(|p| (p.order, Primitive::from(p))),
                     )
-                    .chain(content.surfaces.iter().cloned().map(|p| (p.order, Primitive::from(p))));
+                    .chain(
+                        content
+                            .surfaces
+                            .iter()
+                            .cloned()
+                            .map(|p| (p.order, Primitive::from(p))),
+                    );
                 for (child_order, primitive) in primitives {
                     flat.push_primitive(
                         primitive,

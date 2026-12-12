@@ -25,7 +25,7 @@ icons already replaced from ardia_resources.txt); it covers what those can't rea
 - chrome/app/theme/chromium/BRANDING is Chromium's again (Ardia builds with chrome/app/theme/ardia/BRANDING).
 --- a/chrome/app/chrome_crash_reporter_client.cc
 +++ b/chrome/app/chrome_crash_reporter_client.cc
-@@ -137,7 +137,7 @@
+@@ -141,7 +141,7 @@
  void ChromeCrashReporterClient::GetProductInfo(ProductInfo* product_info) {
    CHECK(product_info);
  
@@ -58,7 +58,7 @@ icons already replaced from ardia_resources.txt); it covers what those can't rea
 +MAC_TEAM_ID=
 --- a/chrome/browser/autocomplete/chrome_autocomplete_provider_client.cc
 +++ b/chrome/browser/autocomplete/chrome_autocomplete_provider_client.cc
-@@ -430,7 +430,7 @@
+@@ -424,7 +424,7 @@
  std::string
  ChromeAutocompleteProviderClient::GetEmbedderRepresentationOfAboutScheme()
      const {
@@ -105,20 +105,21 @@ icons already replaced from ardia_resources.txt); it covers what those can't rea
        content::kChromeUIUntrustedScheme,
        url::kDataScheme,
  #if BUILDFLAG(IS_CHROMEOS)
---- a/chrome/browser/resources/settings/privacy_page/privacy_page.html
-+++ b/chrome/browser/resources/settings/privacy_page/privacy_page.html
-@@ -45,11 +45,6 @@
-         sub-label="$i18n{siteSettingsSublabel}"
-         @click="${this.onSiteSettingsLinkRowClick_}"
-         role-description="$i18n{subpageArrowRoleDescription}"></cr-link-row>
--    <cr-link-row id="heliumServicesLinkRow" start-icon="cr:chrome-product"
--        class="hr" label="$i18n{heliumServicesTitle}"
--        sub-label="$i18n{heliumServicesDescription}"
--        @click="${this.onHeliumServicesPageClick_}"
--        role-description="$i18n{subpageArrowRoleDescription}"></cr-link-row>
-     <cr-toast id="deleteBrowsingDataToast" duration="5000">
-       <div>${this.dbdDeletionConfirmationToastLabel_}</div>
-     </cr-toast>
+--- a/chrome/browser/resources/settings/privacy_page/privacy_page.html.ts
++++ b/chrome/browser/resources/settings/privacy_page/privacy_page.html.ts
+@@ -51,12 +51,6 @@
+       @click="${this.onSiteSettingsLinkRowClick_}"
+       role-description="$i18n{subpageArrowRoleDescription}">
+   </cr-link-row>
+-  <cr-link-row id="heliumServicesLinkRow" start-icon="cr:chrome-product"
+-      class="hr" label="$i18n{heliumServicesTitle}"
+-      sub-label="$i18n{heliumServicesDescription}"
+-      @click="${this.onHeliumServicesPageClick_}"
+-      role-description="$i18n{subpageArrowRoleDescription}">
+-  </cr-link-row>
+   <cr-toast id="deleteBrowsingDataToast" duration="5000">
+     <div>${this.dbdDeletionConfirmationToastLabel_}</div>
+   </cr-toast>
 --- a/chrome/browser/resources/settings/privacy_page/services_page.html
 +++ b/chrome/browser/resources/settings/privacy_page/services_page.html
 @@ -182,7 +182,7 @@
@@ -145,7 +146,7 @@ icons already replaced from ardia_resources.txt); it covers what those can't rea
  
 --- a/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.cc
 +++ b/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.cc
-@@ -843,13 +843,6 @@
+@@ -868,13 +868,6 @@
  
  void BrowserWebContentsDelegate::UpdateTargetURL(content::WebContents* source,
                                                   const GURL& url) {
@@ -159,7 +160,7 @@ icons already replaced from ardia_resources.txt); it covers what those can't rea
    std::vector<StatusBubble*> status_bubbles =
        browser_ui_controller_->GetStatusBubbles();
    for (StatusBubble* status_bubble : status_bubbles) {
-@@ -858,7 +851,7 @@
+@@ -883,7 +876,7 @@
      ContentsWebView* anchor =
          static_cast<ContentsWebView*>(status_bubble_views->base_view());
      if (source == anchor->GetWebContents()) {
@@ -170,7 +171,7 @@ icons already replaced from ardia_resources.txt); it covers what those can't rea
    }
 --- a/chrome/browser/ui/navigator/browser_navigator.cc
 +++ b/chrome/browser/ui/navigator/browser_navigator.cc
-@@ -823,12 +823,6 @@
+@@ -831,12 +831,6 @@
      }
    }
  #endif  // BUILDFLAG(IS_CHROMEOS)
@@ -211,7 +212,7 @@ icons already replaced from ardia_resources.txt); it covers what those can't rea
    map.AddWebUIConfig(std::make_unique<SigninErrorUIConfig>());
 --- a/components/crash/core/app/crash_reporter_client.cc
 +++ b/components/crash/core/app/crash_reporter_client.cc
-@@ -26,10 +26,6 @@
+@@ -28,10 +28,6 @@
  const char kDefaultUploadURL[] = "https://clients2.9oo91e.qjz9zk/cr/report";
  #endif
  
@@ -222,7 +223,7 @@ icons already replaced from ardia_resources.txt); it covers what those can't rea
  }  // namespace
  
  void SetCrashReporterClient(CrashReporterClient* client) {
-@@ -146,18 +142,7 @@
+@@ -148,18 +144,7 @@
  #endif
  
  std::string CrashReporterClient::GetUploadUrl() {
@@ -342,19 +343,19 @@ icons already replaced from ardia_resources.txt); it covers what those can't rea
      // Match input about: or |embedderAbout| URL input against builtin URLs.
 --- a/components/omnibox/browser/omnibox_text_util.cc
 +++ b/components/omnibox/browser/omnibox_text_util.cc
-@@ -165,12 +165,6 @@
-   if (!has_user_modified_text) {
-     *url_from_text = navigation_entry_url;
-     *write_url = true;
+@@ -152,12 +152,6 @@
+     const GURL& navigation_entry_url,
+     const GURL& contextual_tasks_inner_frame_url) {
+   GURL url = navigation_entry_url;
 -
--    if (url_from_text->scheme() == content::kChromeUIScheme) {
--      GURL::Replacements replacements;
--      replacements.SetSchemeStr(content::kHeliumUIScheme);
--      *url_from_text = url_from_text->ReplaceComponents(replacements);
--    }
+-  if (url.scheme() == content::kChromeUIScheme) {
+-    GURL::Replacements replacements;
+-    replacements.SetSchemeStr(content::kHeliumUIScheme);
+-    url = url.ReplaceComponents(replacements);
+-  }
  
-     // Don't let users copy Reader Mode page URLs.
-     // We display the original article's URL in the omnibox, so users will
+   // Don't let users copy Reader Mode page URLs.
+   // We display the original article's URL in the omnibox, so users will
 --- a/components/url_formatter/url_fixer.cc
 +++ b/components/url_formatter/url_fixer.cc
 @@ -40,7 +40,6 @@
@@ -519,7 +520,7 @@ icons already replaced from ardia_resources.txt); it covers what those can't rea
    // Prevent future modification of the scheme lists. This is to prevent
 --- a/content/renderer/render_thread_impl.cc
 +++ b/content/renderer/render_thread_impl.cc
-@@ -891,13 +891,6 @@
+@@ -893,13 +893,6 @@
        chrome_scheme);
    WebSecurityPolicy::RegisterURLSchemeAsWebUI(chrome_scheme);
  
@@ -535,7 +536,7 @@ icons already replaced from ardia_resources.txt); it covers what those can't rea
  
 --- a/tools/licenses/licenses.py
 +++ b/tools/licenses/licenses.py
-@@ -1130,8 +1130,8 @@
+@@ -1157,8 +1157,8 @@
    reciprocal_contents = EvaluateTemplate(
      reciprocal_template,
      {

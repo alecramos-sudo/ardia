@@ -30,6 +30,7 @@ use gpui::{
 };
 use objc2::{
     class, msg_send,
+    rc::Retained,
     runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel},
     sel,
 };
@@ -674,7 +675,14 @@ pub(crate) fn window_activation_changed(state: &Rc<Mutex<MacWindowState>>, activ
     }
 }
 
-pub(crate) fn start_window_move(state: &Rc<Mutex<MacWindowState>>) {
+fn window_move_follows_press(current: NSEventType) -> bool {
+    current == NSEventType::LeftMouseDragged
+}
+
+pub(crate) fn start_window_move(
+    state: &Rc<Mutex<MacWindowState>>,
+    press: Option<Retained<AnyObject>>,
+) {
     let window = {
         let state = state.lock();
         if state.simple_fullscreen_state.is_some() {
@@ -685,7 +693,16 @@ pub(crate) fn start_window_move(state: &Rc<Mutex<MacWindowState>>) {
     clear_pointer_capture(state);
     unsafe {
         let app: Id = msg_send![class!(NSApplication), sharedApplication];
-        let event: Id = msg_send![app, currentEvent];
+        let current: Id = msg_send![app, currentEvent];
+        let current_type: Option<NSEventType> =
+            (!current.is_null()).then(|| msg_send![current, type]);
+        let press: Option<Id> = press
+            .as_ref()
+            .map(|press| Retained::as_ptr(press).cast_mut());
+        let event = match (press, current_type) {
+            (Some(press), Some(current_type)) if window_move_follows_press(current_type) => press,
+            _ => current,
+        };
         let _: () = msg_send![window, performWindowDragWithEvent: event];
     }
 }

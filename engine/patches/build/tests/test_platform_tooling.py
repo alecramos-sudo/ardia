@@ -5,6 +5,7 @@ import gzip
 import hashlib
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -36,6 +37,13 @@ packaging = module('packaging', REPO / 'scripts/linux/package.py')
 elf_fixture = module('elf_fixture', REPO / 'scripts/linux/elf_fixture.py')
 formats = packaging.linux_formats
 
+
+def bash_shells():
+    found = {}
+    for candidate in (shutil.which('bash'), '/bin/bash'):
+        if candidate and os.path.exists(candidate):
+            found.setdefault(os.path.realpath(candidate), candidate)
+    return list(found.values())
 
 
 class RetireSeriesBaseTests(unittest.TestCase):
@@ -210,6 +218,60 @@ class TargetTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 result = apply('--check')
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
+class BuildStepTests(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        root = pathlib.Path(scratch.name)
+        self.repo = root / 'repo'
+        self.build = self.repo / 'engine/patches/build'
+        self.build.mkdir(parents=True)
+        (self.repo / 'engine/patches/series').write_text('')
+        for name in ('05-build.sh', 'env.sh', 'target_config.py'):
+            shutil.copy2(BUILD / name, self.build / name)
+        (self.build / 'step-guard.sh').write_text('')
+        (self.build / 'pathguard.py').write_text('')
+        game = self.build / 'game-resource.sh'
+        game.write_text('#!/usr/bin/env bash\nexit 0\n')
+        game.chmod(0o755)
+        self.cb = root / 'chromium-build'
+        (self.cb / 'chromium_git/chromium/src').mkdir(parents=True)
+        (self.cb / 'depot_tools').mkdir()
+        autoninja = self.cb / 'depot_tools/autoninja'
+        autoninja.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$@"\n')
+        autoninja.chmod(0o755)
+        self.platform = 'mac' if sys.platform == 'darwin' else 'linux'
+        self.config = target.configuration(self.platform, 'arm64', {})
+
+    def autoninja_args(self, shell, **extra):
+        env = {key: value for key, value in os.environ.items() if key not in ('JOBS', 'TARGETS', 'KEEP_GOING', 'GN_OUT_CONFIGS')}
+        env.update(AC_CHROMIUM_BUILD=str(self.cb), AC_REPO=str(self.repo), AC_TARGET_OS=self.platform, AC_TARGET_CPU='arm64', **extra)
+        result = subprocess.run([shell, str(self.build / '05-build.sh'), '--apply'], env=env, text=True, capture_output=True, timeout=60)
+        self.assertEqual(result.returncode, 0, f'{shell}: {result.stderr}')
+        return result.stdout.split()
+
+    def autoninja_tail(self):
+        return ['-k', '0', '-C', f'out/{self.config["GN_OUT_CONFIGS"]}', *self.config['AC_CHROMIUM_TARGET'].split()]
+
+    def test_autoninja_takes_no_job_flag_when_jobs_is_unset(self):
+        for shell in bash_shells():
+            with self.subTest(shell=shell):
+                self.assertEqual(self.autoninja_args(shell), self.autoninja_tail())
+
+    def test_jobs_becomes_the_job_flag(self):
+        for shell in bash_shells():
+            with self.subTest(shell=shell):
+                self.assertEqual(self.autoninja_args(shell, JOBS='8'), ['-j', '8', *self.autoninja_tail()])
+
+    def test_a_step_never_expands_an_array_that_can_stay_empty_without_the_guard(self):
+        for script in sorted(BUILD.glob('*.sh')):
+            text = script.read_text()
+            for name in sorted(set(re.findall(r'^\s*(?:local\s+)?(\w+)=\(\)', text, re.M))):
+                guarded = f'${{{name}[@]+"${{{name}[@]}}"}}'
+                bare = re.findall(r'\$\{' + name + r'\[[@*]\]\}', text.replace(guarded, ''))
+                self.assertEqual(bare, [], f'{script.name}: {name}=() can stay empty, and bash older than 4.4 (macOS /bin/bash 3.2) stops with "{name}[@]: unbound variable" under set -u; expand it as {guarded}')
 
 
 class SeriesFixtureTests(unittest.TestCase):
@@ -403,12 +465,75 @@ cp "$here/../external.h" "$src/shared/external.h"
 
 
 class HeliumTests(unittest.TestCase):
-    def test_linux_skips_have_no_macos_requirements(self):
-        skips = helium.platform_skips('linux')
-        self.assertFalse(any('/macos/' in name for name in skips))
-        self.assertIn('helium/linux/rename-chrome-binary.patch', skips)
-        self.assertIn('helium/linux/change-chromium-branding.patch', skips)
-        self.assertIn('helium/macos/change-keychain-name.patch', helium.platform_skips('mac'))
+    def test_shared_series_skips_hold_on_every_platform(self):
+        mac, linux = helium.platform_skips('mac'), helium.platform_skips('linux')
+        for skips in (mac, linux):
+            self.assertIn('helium/macos/change-keychain-name.patch', skips)
+            self.assertIn('helium/linux/rename-chrome-binary.patch', skips)
+            self.assertIn('helium/linux/change-chromium-branding.patch', skips)
+            self.assertIn('helium/windows/updater/build-wiring.patch', skips)
+        self.assertIn('helium/macos/updater/sparkle-sources.patch', mac)
+        self.assertNotIn('helium/macos/updater/sparkle-sources.patch', linux)
+
+    def mount_context(self, root, extra=()):
+        sources = root / 'helium' / helium.SOURCES_DIR
+        for rel in ('chrome/browser/helium_new.cc', 'third_party/ublock/BUILD.gn', *extra):
+            (sources / rel).parent.mkdir(parents=True, exist_ok=True)
+            (sources / rel).write_text(rel)
+        self.commit_helium(root / 'helium')
+        tree = root / 'src'
+        tree.mkdir()
+        return argparse.Namespace(hc=root / 'helium', tree=tree)
+
+    def commit_helium(self, repo):
+        env = dict(os.environ, GIT_AUTHOR_NAME='t', GIT_AUTHOR_EMAIL='t@example.com',
+                   GIT_COMMITTER_NAME='t', GIT_COMMITTER_EMAIL='t@example.com')
+        for args in (['init', '-q'], ['add', '-A'], ['commit', '-q', '--allow-empty', '-m', 'helium']):
+            subprocess.run(['git', '-C', str(repo), *args], check=True, env=env, capture_output=True)
+
+    def test_mount_copies_only_files_in_the_pinned_commit(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            ctx = self.mount_context(pathlib.Path(scratch))
+            stray = ctx.hc / helium.SOURCES_DIR / 'chrome/browser/stray.cc'
+            stray.write_text('not in the commit')
+            helium.stage_mount(ctx)
+            self.assertTrue((ctx.tree / 'chrome/browser/helium_new.cc').is_file())
+            self.assertFalse((ctx.tree / 'chrome/browser/stray.cc').exists())
+
+    def test_mount_copies_helium_sources_but_not_omitted_downloads(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            ctx = self.mount_context(pathlib.Path(scratch))
+            helium.stage_mount(ctx)
+            self.assertEqual((ctx.tree / 'chrome/browser/helium_new.cc').read_text(), 'chrome/browser/helium_new.cc')
+            self.assertFalse((ctx.tree / 'third_party/ublock/BUILD.gn').exists())
+            self.assertFalse((ctx.tree / 'chrome/browser/helium_new.cc').is_symlink())
+
+    def test_mount_refuses_to_replace_a_file_in_the_tree(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            ctx = self.mount_context(pathlib.Path(scratch))
+            (ctx.tree / 'chrome/browser').mkdir(parents=True)
+            (ctx.tree / 'chrome/browser/helium_new.cc').write_text('chromium')
+            with self.assertRaisesRegex(helium.StageError, 'would replace files already in the tree'):
+                helium.stage_mount(ctx)
+            self.assertEqual((ctx.tree / 'chrome/browser/helium_new.cc').read_text(), 'chromium')
+
+    def test_guard_reviews_mounted_sources_that_touch_a_skip(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = pathlib.Path(scratch)
+            ctx = self.mount_context(root)
+            (ctx.hc / 'patches').mkdir()
+            (ctx.hc / 'patches/series').write_text(''.join(name + '\n' for name in helium.platform_skips('mac')))
+            ctx.hm = root / 'helium-macos'
+            (ctx.hm / 'patches').mkdir(parents=True)
+            ctx.platform, ctx.platform_repo, ctx.guard_extra = 'mac', 'helium-macos', []
+            sneaky = ctx.hc / helium.SOURCES_DIR / 'chrome/browser/sneaky_sparkle.mm'
+            sneaky.write_text('#include "chrome/browser/mac/sparkle_glue.h"\n')
+            self.commit_helium(ctx.hc)
+            with mock.patch.object(helium, 'GUARD_ALLOWED', set()), mock.patch.object(helium, 'GUARD_MOUNTED', {}):
+                with self.assertRaisesRegex(helium.StageError, 'mounted chrome/browser/sneaky_sparkle.mm touches what a skip protects'):
+                    helium.stage_guard(ctx)
+            with mock.patch.object(helium, 'GUARD_ALLOWED', set()), mock.patch.object(helium, 'GUARD_MOUNTED', {'chrome/browser/sneaky_sparkle.mm': 'reviewed'}):
+                helium.stage_guard(ctx)
 
     def test_linux_icon_generation_never_calls_sips(self):
         with mock.patch.object(helium.shutil, 'which', side_effect=lambda name: '/usr/bin/' + name if name in ('sips', 'magick') else None), mock.patch.object(helium.subprocess, 'run', return_value=argparse.Namespace(returncode=0)) as run:
@@ -461,14 +586,11 @@ class PackagingTests(unittest.TestCase):
             (output / 'libEGL.so').write_bytes(b'library')
             app_lib = root / 'libardia_app_host.so'
             app_lib.write_bytes(elf_fixture.elf_needing('GLIBC_2.2.5', 'GLIBC_2.28'))
-            plugin_host = root / 'ardia-plugin-host'
-            plugin_host.write_bytes(elf_fixture.elf_needing('GLIBC_2.2.5', 'GLIBC_2.28'))
-            plugin_host.chmod(0o755)
-            archive = packaging.package(output, app_lib, root / 'ardia.tar.xz', plugin_host=plugin_host)
+            archive = packaging.package(output, app_lib, root / 'ardia.tar.xz')
             with tarfile.open(archive) as packed:
                 names = packed.getnames()
                 self.assertIn('ardia/lib/ardia/libardia_app.so', names)
-                self.assertIn('ardia/lib/ardia/ardia-plugin-host', names)
+                self.assertFalse(any('ardia-plugin' in name for name in names))
                 self.assertIn('ardia/lib/ardia/libEGL.so', names)
                 self.assertFalse(any('ardia-ui' in name for name in names))
                 self.assertNotIn('--no-sandbox', packed.extractfile('ardia/bin/ardia').read().decode())
@@ -829,6 +951,7 @@ class PackagingTests(unittest.TestCase):
             self.assertTrue((pkgdir / 'usr/share/polkit-1/actions/dev.ardia.linux.policy').is_file())
             self.assertTrue((pkgdir / 'usr/bin/ardia').is_file())
             self.assertTrue((pkgdir / 'usr/lib/ardia/ardia').is_file())
+            self.assertEqual((pkgdir / 'usr/lib/ardia/package-manager').read_text(), 'pacman\n')
         if shutil.which('makepkg'):
             with tempfile.TemporaryDirectory() as scratch:
                 shutil.copy(REPO / 'scripts/linux/arch/PKGBUILD', scratch)

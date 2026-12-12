@@ -240,6 +240,11 @@ fn the_synthesized_extension_covers_worlds_timing_frames_and_live_style_updates(
         .synthesize("p", "Sink", Some(&config()))
         .into_iter()
         .collect();
+    assert!(
+        files
+            .keys()
+            .all(|path| { path.split('/').all(|part| !part.starts_with('_')) })
+    );
     let manifest: Value = serde_json::from_str(&files["manifest.json"]).unwrap();
     let entries = manifest["content_scripts"].as_array().unwrap();
     assert_eq!(
@@ -266,8 +271,8 @@ fn the_synthesized_extension_covers_worlds_timing_frames_and_live_style_updates(
         manifest["background"]["service_worker"],
         bridge_shim::WORKER_FILE
     );
-    assert!(files[bridge_shim::WORKER_FILE].contains("/__ardia/background.js"));
-    assert!(files[bridge_shim::WORKER_FILE].contains("/__ardia/styles.js"));
+    assert!(files[bridge_shim::WORKER_FILE].contains("/ardia_bridge/background.js"));
+    assert!(files[bridge_shim::WORKER_FILE].contains("/ardia_bridge/styles.js"));
     assert_eq!(
         manifest["permissions"],
         json!(["scripting", "webNavigation"])
@@ -358,7 +363,7 @@ fn bundled_extensions_get_the_bridge_without_exposing_its_secret() {
         bridge_shim::WORKER_BESIDE
     );
     let worker = std::fs::read_to_string(ext.join(bridge_shim::WORKER_BESIDE)).unwrap();
-    assert!(worker.contains("/__ardia/background.js") && worker.contains("/bg.js"));
+    assert!(worker.contains("/ardia_bridge/background.js") && worker.contains("/bg.js"));
     let scripts = manifest["content_scripts"].as_array().unwrap();
     assert_eq!(scripts[0]["js"][0], bridge_shim::CONTENT_FILE);
     assert_eq!(scripts[1]["js"], json!(["m.js"]));
@@ -387,12 +392,12 @@ fn bundled_extensions_get_the_bridge_without_exposing_its_secret() {
             .unwrap();
     assert!(bridge_shim::patch_manifest(&mut v2, "p", "companion").is_err());
     assert!(bridge_shim::glob_matches(
-        "__ardia/*",
-        "__ardia/background.js"
+        "ardia_bridge/*",
+        "ardia_bridge/background.js"
     ));
     assert!(!bridge_shim::glob_matches(
         "images/*",
-        "__ardia/background.js"
+        "ardia_bridge/background.js"
     ));
 }
 

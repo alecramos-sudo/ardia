@@ -358,17 +358,6 @@ fn needs_a_window(command: Command) -> bool {
     )
 }
 
-impl CommandPanel {
-    pub fn add_actions(&mut self, more: Vec<CommandAction>) {
-        if more.is_empty() {
-            return;
-        }
-        let mut all = (*self.actions).clone();
-        all.extend(more);
-        self.actions = Arc::new(all);
-    }
-}
-
 pub fn command_actions(state: &BrowserState, window: Option<&str>) -> Vec<CommandAction> {
     let mut actions: Vec<CommandAction> = COMMANDS
         .iter()
@@ -410,9 +399,9 @@ pub fn command_actions(state: &BrowserState, window: Option<&str>) -> Vec<Comman
 
 pub fn placeholder(scope: Option<&SearchScope>, incognito: bool) -> String {
     match scope {
-        Some(scope) => format!("Search {}", scope.name),
-        None if incognito => "Search privately or enter address".to_owned(),
-        None => "Search or enter address".to_owned(),
+        Some(scope) => crate::i18n::tf("Search {name}", &[("name", scope.name.as_str())]),
+        None if incognito => crate::i18n::t("Search privately or enter address").to_owned(),
+        None => crate::i18n::t("Search or enter address").to_owned(),
     }
 }
 

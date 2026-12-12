@@ -7,6 +7,7 @@ pub mod crash_guard;
 pub mod crx;
 pub mod discovery;
 pub mod env;
+pub mod extension_access;
 pub mod extensions;
 pub mod extensions_round;
 pub mod grants;
@@ -58,6 +59,8 @@ mod page_scripts_tests;
 mod park_tests;
 #[cfg(test)]
 mod pillars_tests;
+#[cfg(all(test, unix))]
+mod pinning_tests;
 #[cfg(test)]
 mod programs_tests;
 #[cfg(test)]

@@ -101,6 +101,7 @@ struct GammaParams {
 @group(2) @binding(1) var s_sprite: sampler;
 
 const M_PI_F: f32 = 3.1415926;
+const SHADOW_KNOCKOUT_UNITS_PER_PIXEL: f32 = 64.0;
 const GRAYSCALE_FACTORS: vec3<f32> = vec3<f32>(0.2126, 0.7152, 0.0722);
 
 const SIMPLE_PRIMITIVE_FLAG: u32 = 0x80000000u;
@@ -1013,7 +1014,7 @@ struct Shadow {
     shape_corner_radii: Corners,
     // 0 = drop shadow, 1 = inset shadow.
     inset: u32,
-    pad: u32, // align to 8 bytes
+    knockout: u32,
 }
 
 struct ShadowVarying {
@@ -1109,6 +1110,10 @@ fn vs_shadow(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) ins
     return out;
 }
 
+fn shadow_knockout_offset(bits: u32) -> f32 {
+    return f32(i32(bits & 0xffffu) - 32768) / SHADOW_KNOCKOUT_UNITS_PER_PIXEL;
+}
+
 @fragment
 fn fs_shadow(input: ShadowVarying) -> @location(0) vec4<f32> {
     let shadow = load_shadow(input.shadow_id);
@@ -1130,6 +1135,12 @@ fn fs_shadow(input: ShadowVarying) -> @location(0) vec4<f32> {
         alpha = 1.0 - alpha;
         let element_distance = quad_sdf(input.position.xy, shadow.bounds, shadow.corner_radii);
         alpha *= saturate(0.5 - element_distance);
+    } else if (shadow.knockout != 0u) {
+        var knocked_out = shadow.shape_bounds;
+        knocked_out.origin.x -= shadow_knockout_offset(shadow.knockout);
+        knocked_out.origin.y -= shadow_knockout_offset(shadow.knockout >> 16u);
+        let knocked_out_distance = quad_sdf(input.position.xy, knocked_out, shadow.shape_corner_radii);
+        alpha *= saturate(0.5 + knocked_out_distance);
     }
 
     return blend_color(input.color, alpha);

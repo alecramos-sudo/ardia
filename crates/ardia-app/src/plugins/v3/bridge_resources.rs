@@ -179,19 +179,19 @@ mod tests {
     #[test]
     fn every_spelling_that_reaches_the_shim_folder_is_refused() {
         for resource in [
-            "__ardia/**",
-            "__ardia/**/*.js",
-            "%5f%5fardia/background.js",
-            "%5F%5Fardia/*",
-            "%255f%255fardia/background.js",
-            "./__ardia/background.js",
-            "/__ARDIA/worker.js",
-            "//__ardia//content.js",
+            "ardia_bridge/**",
+            "ardia_bridge/**/*.js",
+            "%61rdia_bridge/background.js",
+            "%61rdia_bridge/*",
+            "%2561rdia_bridge/background.js",
+            "./ardia_bridge/background.js",
+            "/ARDIA_BRIDGE/worker.js",
+            "//ardia_bridge//content.js",
             "**/background.js",
-            "???????/background.js",
+            "????????????/background.js",
             "*",
             "*/*.js",
-            "_?ardia/content.js",
+            "a?dia_bridge/content.js",
         ] {
             assert!(exposes(resource), "{resource} must be refused");
         }
@@ -202,13 +202,19 @@ mod tests {
 
     #[test]
     fn globs_follow_chromium_semantics() {
-        assert!(glob_matches("*", "__ardia/background.js"));
-        assert!(glob_matches("__ardia/**/*.js", "__ardia/background.js"));
-        assert!(glob_matches("**/background.js", "__ardia/background.js"));
+        assert!(glob_matches("*", "ardia_bridge/background.js"));
+        assert!(glob_matches(
+            "ardia_bridge/**/*.js",
+            "ardia_bridge/background.js"
+        ));
+        assert!(glob_matches(
+            "**/background.js",
+            "ardia_bridge/background.js"
+        ));
         assert!(glob_matches("a?c", "abc"));
         assert!(!glob_matches("a?c", "ac"));
-        assert!(!glob_matches("*.css", "__ardia/background.js"));
-        assert_eq!(normalize_resource("%2e/%5F_ARDIA"), "__ardia");
+        assert!(!glob_matches("*.css", "ardia_bridge/background.js"));
+        assert_eq!(normalize_resource("%2e/%41RDIA_BRIDGE"), "ardia_bridge");
         assert_eq!(
             normalize_resource(&"%25".repeat(3)),
             normalize_resource(&"%25".repeat(3))
@@ -227,7 +233,7 @@ mod tests {
         let files =
             super::super::bridge_shim::patch_manifest(&mut manifest, "p", "companion").unwrap();
         let entry = manifest["background"]["service_worker"].as_str().unwrap();
-        assert_eq!(entry, "bg/__ardia_worker.js");
+        assert_eq!(entry, "bg/ardia_bridge_worker.js");
         let wrapper = &files.iter().find(|(path, _)| path == entry).unwrap().1;
         assert!(wrapper.starts_with("importScripts("));
         assert!(wrapper.contains("\"/bg/worker.js\""));
@@ -247,7 +253,10 @@ mod tests {
         .clone();
         let files =
             super::super::bridge_shim::patch_manifest(&mut module, "p", "companion").unwrap();
-        assert_eq!(module["background"]["service_worker"], "__ardia_worker.js");
+        assert_eq!(
+            module["background"]["service_worker"],
+            "ardia_bridge_worker.js"
+        );
         assert!(files[0].1.contains("import \"/sw.js\";"));
     }
 
@@ -255,20 +264,20 @@ mod tests {
     fn content_scripts_and_service_worker_cannot_reference_the_shim_folder() {
         for world in [None, Some("MAIN")] {
             for script in [
-                "__ardia/background.js",
-                "./__ardia/background.js",
-                "/__ARDIA/background.js",
-                "%5f%5fardia/background.js",
-                "foo/../__ardia/background.js",
-                "__ardia/background.js#v1",
-                "__ardia/content.js",
-                "bg/__ardia_worker.js",
-                "__ardia_worker.js#v1",
-                "bg/__ardia_worker.js?q=1",
-                "__ardia_worker.js%23x",
-                "foo#bar/__ardia_worker.js",
-                "foo?bar/__ardia_worker.js",
-                "foo%23bar/__ardia_worker.js",
+                "ardia_bridge/background.js",
+                "./ardia_bridge/background.js",
+                "/ARDIA_BRIDGE/background.js",
+                "%61rdia_bridge/background.js",
+                "foo/../ardia_bridge/background.js",
+                "ardia_bridge/background.js#v1",
+                "ardia_bridge/content.js",
+                "bg/ardia_bridge_worker.js",
+                "ardia_bridge_worker.js#v1",
+                "bg/ardia_bridge_worker.js?q=1",
+                "ardia_bridge_worker.js%23x",
+                "foo#bar/ardia_bridge_worker.js",
+                "foo?bar/ardia_bridge_worker.js",
+                "foo%23bar/ardia_bridge_worker.js",
             ] {
                 let mut entry = json!({ "matches": ["<all_urls>"], "js": [script] });
                 if let Some(world) = world {
@@ -289,9 +298,9 @@ mod tests {
             }
         }
         for worker in [
-            "__ardia/background.js",
-            "__ardia_worker.js#v1",
-            "bg/__ardia_worker.js?q=1",
+            "ardia_bridge/background.js",
+            "ardia_bridge_worker.js#v1",
+            "bg/ardia_bridge_worker.js?q=1",
         ] {
             let mut worker_ref = json!({
                 "manifest_version": 3,
@@ -319,11 +328,11 @@ mod tests {
         );
         let benign = json!({
             "manifest_version": 3,
-            "background": { "service_worker": "scripts/__ardia_helpers.js" },
+            "background": { "service_worker": "scripts/ardia_bridge_helpers.js" },
             "content_scripts": [{
                 "matches": ["<all_urls>"],
-                "js": ["content.js", "scripts/__ardia_helpers.js", "__ardia_helpers.js", "dir#1/content.js"],
-                "css": ["styles/__ardia_theme.css"],
+                "js": ["content.js", "scripts/ardia_bridge_helpers.js", "ardia_bridge_helpers.js", "dir#1/content.js"],
+                "css": ["styles/ardia_bridge_theme.css"],
                 "world": "MAIN"
             }],
         });

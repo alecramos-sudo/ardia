@@ -54,6 +54,11 @@ pub const BUSY_TAB_KEEP: &str = "busyTabKeep:";
 pub const QUOTE_LINK_ACTION: &str = "copyQuoteLink:";
 pub const PASSWORD_APP_OPEN: &str = "openPasswordApp:";
 pub const PASSWORD_APP_DISMISS: &str = "passwordAppPairing.dismiss";
+pub const PASSWORD_APP_COPY: &str = "passwordAppPairing.copyCommand";
+
+pub fn is_password_app_action(action: &str) -> bool {
+    action.starts_with(PASSWORD_APP_OPEN) || action == PASSWORD_APP_COPY
+}
 pub const GPU_RELAUNCH_ACTION: &str = "gpuAccess.relaunch";
 pub const GPU_LATER_ACTION: &str = "gpuAccess.later";
 
@@ -61,6 +66,12 @@ pub fn toast_buttons(action: &str) -> Vec<(&'static str, String)> {
     if action.starts_with(PASSWORD_APP_OPEN) {
         return vec![
             ("Open 1Password", action.to_owned()),
+            ("Dismiss", PASSWORD_APP_DISMISS.to_owned()),
+        ];
+    }
+    if action == PASSWORD_APP_COPY {
+        return vec![
+            ("Copy Command", PASSWORD_APP_COPY.to_owned()),
             ("Dismiss", PASSWORD_APP_DISMISS.to_owned()),
         ];
     }
@@ -584,7 +595,7 @@ pub fn title_lines(toast: &Toast) -> Option<usize> {
     let action = toast.action.as_deref()?;
     if action.starts_with(BUSY_TAB_ACTION) {
         Some(BUSY_TAB_TITLE_LINES)
-    } else if action.starts_with(PASSWORD_APP_OPEN) || action == GPU_RELAUNCH_ACTION {
+    } else if is_password_app_action(action) || action == GPU_RELAUNCH_ACTION {
         Some(1)
     } else {
         None

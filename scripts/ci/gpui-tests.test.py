@@ -960,6 +960,31 @@ class ScopeTest(unittest.TestCase):
     def plan(self, *paths, full=False):
         return self.planner.plan(self.packages, paths, full)
 
+    def test_vendored_workspace_tests_are_planned_per_platform(self):
+        names = ("gpui", "gpui_platform", "gpui_linux", "gpui_windows", "gpui_macos", "gpui_apple")
+        packages = [
+            {"id": name, "name": name, "dependencies": [],
+             "manifest_path": str(self.planner.ROOT / "third_party" / "gpui" / name / "Cargo.toml")}
+            for name in names
+        ]
+        metadata = {"packages": packages, "workspace_members": list(names)}
+        with patch.object(self.planner.subprocess, "check_output", return_value=json.dumps(metadata)):
+            discovered = self.planner.cargo_packages()
+        self.assertEqual({package["name"] for package in discovered.values()}, set(names))
+        for scope in (
+            self.planner.plan(discovered, [], full=True),
+            self.planner.plan(discovered, ["third_party/gpui/gpui/src/app.rs"]),
+        ):
+            for platform, backend in (("linux", "gpui_linux"), ("windows", "gpui_windows"), ("macos", "gpui_macos")):
+                expected = {"gpui", "gpui_platform", backend}
+                if platform == "macos":
+                    expected.add("gpui_apple")
+                self.assertEqual(set(scope[f"{platform}_crates_csv"].split(",")), expected)
+        self.assertEqual(gpui.manifest_custom_harnesses("gpui_platform"), {
+            "attached_linux", "attached_windows", "attached_macos",
+        })
+        self.assertEqual(gpui.expected_macos_harnesses(["gpui", "gpui_platform"]), [])
+
     def test_app_only_and_macos_only(self):
         scope = self.plan("crates/ardia-app/src/webkit/pane.rs")
         self.assertEqual(scope["crates"], ["ardia-app"])
@@ -973,14 +998,6 @@ class ScopeTest(unittest.TestCase):
         self.assertEqual(self.plan("crates/ardia-ui/src/lib.rs")["crates"], ["ardia-app", "ardia-ui"])
         self.assertTrue(self.plan("crates/ardia-ui/src/lib.rs")["macos_visual"])
         self.assertEqual(len(self.plan("crates/ardia-state/src/lib.rs")["crates"]), 3)
-
-    def test_plugin_host_changes_build_the_macos_helper_without_the_bundle(self):
-        paths = ("packages/plugin-broker/crates/host/src/host.rs",)
-        scope = self.plan(*paths)
-        self.assertTrue(scope["plugin_host"])
-        self.assertFalse(scope["bundle"])
-        self.assertFalse(self.plan(*paths, "Cargo.lock")["plugin_host"])
-        self.assertFalse(self.plan("crates/ardia-app/src/main.rs")["plugin_host"])
 
     def test_packaging_and_full_matrix(self):
         scope = self.plan("crates/ardia-app/resources/logo.icns")

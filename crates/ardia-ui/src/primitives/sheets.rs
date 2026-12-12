@@ -383,7 +383,7 @@ pub fn dialog_title(
                 .line_height(px(line_height::title()))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(p.text)
-                .child(title.into()),
+                .child(crate::i18n::shared(title.into())),
         )
         .when_some(subtitle, |this, subtitle| {
             this.child(
@@ -392,7 +392,7 @@ pub fn dialog_title(
                     .text_size(px(type_size::small()))
                     .line_height(px(line_height::PROSE_SMALL))
                     .text_color(p.text_secondary)
-                    .child(subtitle),
+                    .child(crate::i18n::shared(subtitle)),
             )
         });
     match leading {

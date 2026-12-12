@@ -3,11 +3,12 @@ use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 
 use super::folders::PinEntry;
+use super::folders::is_name;
 use super::legacy_install::{self, Adoption, LegacyInstall};
-use super::manifest::{MANIFEST_FILE, is_name};
 use super::official::{Pinned, PinnedHasher, discard, instance_value};
 use super::os_fs::{EntryKind, FileLock, is_real_folder, modified_secs, pointer, unique_tag};
 use super::records::approval_hash;
+use super::v3::manifest::MANIFEST_FILE;
 use crate::fs_modes::{NO_FOLLOW, NO_WAIT, OpenFlags, UnixMode, mode_of, set_file_mode, set_mode};
 
 pub const CURRENT: &str = "current";
@@ -23,6 +24,7 @@ const RESERVED: [&str; 3] = [LEASES, ".after-update", ".after-update-claim"];
 const CACHES: &str = "__pycache__";
 const STALE_SECONDS: u64 = 3600;
 const MANIFEST_LIMIT: u64 = 256 * 1024;
+pub use approved_files::FILES_CHANGED;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Program {
@@ -274,13 +276,6 @@ pub(crate) fn while_current<T>(
     let _held = plugin_lock(places, plugin)?;
     let store = places.plugin_store(plugin);
     (pointer::read(&store, CURRENT).as_deref() == Some(version)).then(|| run(&store.join(version)))
-}
-
-pub(crate) fn pinned_copy_of(
-    folder: &Path,
-    folder_id: &str,
-) -> Result<Option<std::sync::Arc<Pinned>>, String> {
-    official_pinned(folder, folder_id)
 }
 
 pub(crate) fn runnable(version_folder: &Path, relative: &str) -> bool {
@@ -944,7 +939,7 @@ fn check_tree(folder: &Path, root: bool) -> bool {
             return false;
         };
         if meta.is_dir() {
-            check_tree(&entry.path(), false)
+            name != CACHES && check_tree(&entry.path(), false)
         } else {
             meta.is_file()
                 && os::plain_mode(&meta)
@@ -1592,6 +1587,121 @@ pub fn remove(plugin: &str, places: &Places) -> bool {
     }
     discard(&plugin_store);
     true
+}
+
+fn version_folder(plugin_store: &Path, name: &str) -> Option<PathBuf> {
+    let mut parts = Path::new(name).components();
+    let single = match (parts.next(), parts.next()) {
+        (Some(std::path::Component::Normal(part)), None) => part == std::ffi::OsStr::new(name),
+        _ => false,
+    };
+    let named = single && !name.starts_with('.') && name != CURRENT && name != PREVIOUS;
+    let copy = plugin_store.join(name);
+    (named && is_real_folder(plugin_store) && is_real_folder(&copy)).then_some(copy)
+}
+
+fn linked_version(plugin_store: &Path) -> Option<PathBuf> {
+    link_target(&plugin_store.join(CURRENT)).and_then(|name| version_folder(plugin_store, &name))
+}
+
+pub fn current_holds(plugin: &str, places: &Places, files: Option<&str>) -> bool {
+    is_real_folder(&places.store)
+        && linked_version(&places.plugin_store(plugin))
+            .is_some_and(|copy| check_tree(&copy, true) && approved_files::held(&copy, files))
+}
+
+#[derive(Default)]
+struct Declared {
+    proven: BTreeSet<(String, Vec<u8>)>,
+    complete: bool,
+}
+
+fn relative_program(path: &str) -> bool {
+    !path.is_empty()
+        && Path::new(path)
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)))
+}
+
+fn declared_launchers(store: &Path, owner: &str) -> Declared {
+    let plugin_store = store.join(owner);
+    let Some(doc) = linked_version(&plugin_store)
+        .and_then(|copy| read_manifest(&copy))
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .filter(serde_json::Value::is_object)
+    else {
+        return Declared::default();
+    };
+    let Some(declared) = doc
+        .get("contributes")
+        .and_then(|contributes| contributes.get("programs"))
+        .or_else(|| doc.get("programs"))
+    else {
+        return Declared {
+            proven: BTreeSet::new(),
+            complete: true,
+        };
+    };
+    let Some(declared) = declared.as_array() else {
+        return Declared::default();
+    };
+    let current = plugin_store.join(CURRENT);
+    let proven: BTreeSet<(String, Vec<u8>)> = declared
+        .iter()
+        .filter_map(|program| {
+            let name = program.get("name")?.as_str().filter(|name| is_name(name))?;
+            let path = program
+                .get("path")?
+                .as_str()
+                .filter(|path| relative_program(path))?;
+            Some((name.to_owned(), os::path_bytes(&current.join(path))))
+        })
+        .collect();
+    Declared {
+        complete: proven.len() == declared.len(),
+        proven,
+    }
+}
+
+pub fn withdraw_retired(places: &Places, sweep: impl Fn(&str, &str) -> bool) {
+    let Some(retired) = places.handoff.as_deref() else {
+        return;
+    };
+    let mut old = places.clone();
+    old.store = retired.to_path_buf();
+    old.handoff = None;
+    let Some(_bin_held) = bin_lock(&old).or_else(|| bin_lock(places)) else {
+        return;
+    };
+    let Ok(bin) = Bin::open(&old, false) else {
+        return;
+    };
+    let mut evidence: BTreeMap<String, Declared> = BTreeMap::new();
+    let mut unproven: BTreeMap<String, bool> = BTreeMap::new();
+    let mut stale: Vec<(String, Vec<u8>)> = Vec::new();
+    for (name, target) in bin.links_into_store(&old) {
+        let Some(owner) = launcher_owner(&target, retired) else {
+            continue;
+        };
+        let swept = sweep(&owner, &name);
+        let known = evidence
+            .entry(owner.clone())
+            .or_insert_with(|| declared_launchers(retired, &owner));
+        if known.proven.contains(&(name.clone(), target.clone())) {
+            if swept {
+                stale.push((name, target));
+            }
+        } else if !known.complete {
+            *unproven.entry(owner).or_insert(true) &= swept;
+        }
+    }
+    remove_still_held(&bin, &stale);
+    for (owner, all_swept) in unproven {
+        let plugin_store = retired.join(&owner);
+        if all_swept && is_real_folder(retired) && is_real_folder(&plugin_store) {
+            pointer::remove(&plugin_store, CURRENT);
+        }
+    }
 }
 
 pub fn withdraw_all_but(

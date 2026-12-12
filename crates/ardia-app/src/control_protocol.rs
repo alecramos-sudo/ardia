@@ -528,65 +528,7 @@ pub const CATALOG: &[MethodSpec] = &[
         params: none,
         result: "{ quitting }",
     },
-    MethodSpec {
-        name: "plugins",
-        area: "plugins",
-        mutates: false,
-        description: "Installed plugins.",
-        params: none,
-        result: "[{ name, title, version, enabled, active, needsReview, process, contributes, tools, problems }]",
-    },
-    MethodSpec {
-        name: "plugins.official",
-        area: "plugins",
-        mutates: false,
-        description: "The official plugins Ardia offers.",
-        params: none,
-        result: "[{ name, title, blurb, icon, version, example, update, state }]",
-    },
-    MethodSpec {
-        name: "plugins.enable",
-        area: "plugins",
-        mutates: true,
-        description: "Ask the user to turn a plugin on (shows its consent sheet).",
-        params: plugin_name,
-        result: "{ ok } | { waiting }",
-    },
-    MethodSpec {
-        name: "plugins.disable",
-        area: "plugins",
-        mutates: true,
-        description: "Turn a plugin off.",
-        params: plugin_name,
-        result: "{ ok }",
-    },
-    MethodSpec {
-        name: "plugins.remove",
-        area: "plugins",
-        mutates: true,
-        description: "Remove a plugin.",
-        params: plugin_name,
-        result: "{ ok }",
-    },
-    MethodSpec {
-        name: "plugins.call",
-        area: "plugins",
-        mutates: true,
-        description: "Call a plugin's tool.",
-        params: || {
-            json!({ "type": "object", "properties": {
-                "plugin": { "type": "string" }, "tool": { "type": "string" }, "input": {}
-            }, "required": ["plugin", "tool"], "additionalProperties": false })
-        },
-        result: "the tool's result",
-    },
 ];
-
-fn plugin_name() -> Value {
-    json!({ "type": "object", "properties": {
-        "name": { "type": "string", "description": "A plugin name from plugins" }
-    }, "required": ["name"], "additionalProperties": false })
-}
 
 pub fn catalog() -> Value {
     Value::Array(

@@ -322,6 +322,7 @@ class TabBridge : public content::WebContentsObserver,
   bool frozen() const { return frozen_; }
   void set_frozen(bool frozen) { frozen_ = frozen; }
   void MediaAccessChanged();
+  void ResizeAcked(base::TimeDelta latency);
 
   void BlockedUrlAdded(int32_t popup_id, const GURL& url) override;
   float pinch_scale() const { return pinch_scale_; }

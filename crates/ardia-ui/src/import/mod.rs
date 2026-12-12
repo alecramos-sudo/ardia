@@ -577,10 +577,7 @@ impl ImportWindowView {
             prompt: None,
         });
         cx.spawn_in(window, async move |view, cx| {
-            let Ok(Ok(Some(paths))) = paths.await else {
-                return;
-            };
-            let Some(path) = paths.into_iter().next() else {
+            let Some(path) = crate::file_prompt::chosen_path(paths, "Safari export").await else {
                 return;
             };
             let _ = view.update(cx, |view, cx| {
@@ -600,10 +597,7 @@ impl ImportWindowView {
         });
         let target = self.target.clone();
         cx.spawn_in(window, async move |view, cx| {
-            let Ok(Ok(Some(paths))) = paths.await else {
-                return;
-            };
-            let Some(path) = paths.into_iter().next() else {
+            let Some(path) = crate::file_prompt::chosen_path(paths, "bookmarks file").await else {
                 return;
             };
             let name = path
@@ -991,7 +985,7 @@ fn choose_body(view: &ImportWindowView) -> gpui::AnyElement {
                                 .mb(px(space::M))
                                 .text_size(px(TypeSize::Body.points()))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .child("What to import"),
+                                .child(crate::i18n::t("What to import")),
                         )
                         .child(div().flex().flex_wrap().gap(px(space::XL)).children(
                             shown_kinds(browser).into_iter().map(|kind| {
@@ -1322,7 +1316,7 @@ fn target_picker(view: &ImportWindowView) -> gpui::AnyElement {
     let choices: Vec<PopUpChoice> = profiles
         .iter()
         .map(|(id, name)| {
-            PopUpChoice::new(
+            PopUpChoice::raw(
                 name.clone(),
                 view.target.as_ref() == Some(id),
                 vec![command(format!("import:target:{id}"))],
@@ -1339,11 +1333,11 @@ fn target_picker(view: &ImportWindowView) -> gpui::AnyElement {
             div()
                 .text_size(px(TypeSize::Small.points()))
                 .text_color(p.text_secondary)
-                .child("Import into"),
+                .child(crate::i18n::t("Import into")),
         )
         .child(
             div().debug_selector(|| "import-target".into()).child(
-                PopUp::new("import-target", SharedString::from(current), &p)
+                PopUp::raw("import-target", SharedString::from(current), &p)
                     .min_width(130.)
                     .on_click(pop_up_menu::opener(
                         &view.host,
@@ -1361,7 +1355,7 @@ fn target_picker(view: &ImportWindowView) -> gpui::AnyElement {
                         .bottom(px(26.))
                         .right_0()
                         .children(profiles.iter().map(|(id, name)| {
-                            MenuRow::new(
+                            MenuRow::raw(
                                 SharedString::from(format!("import-target:{id}")),
                                 name.clone(),
                                 &p,
@@ -1586,7 +1580,7 @@ fn progress_body(
                 .mb(px(space::L))
                 .text_size(px(TypeSize::Small.points()))
                 .text_color(p.text_secondary)
-                .child("Hold on while we fetch your data..."),
+                .child(crate::i18n::t("Hold on while we fetch your data...")),
         )
         .child(
             div()
@@ -1686,7 +1680,7 @@ fn done_body(
                     .mb(px(space::S))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_size(px(TypeSize::Body.points()))
-                    .child("Some import steps failed:"),
+                    .child(crate::i18n::t("Some import steps failed:")),
             )
             .children(failed.into_iter().map(|line| {
                 div()
@@ -1720,7 +1714,9 @@ fn done_body(
                     .mt(px(space::L))
                     .text_size(px(TypeSize::Small.points()))
                     .text_color(p.text_tertiary)
-                    .child("You can retry the import later from the app menu."),
+                    .child(crate::i18n::t(
+                        "You can retry the import later from the app menu.",
+                    )),
             )
             .into_any_element();
     }
@@ -1743,7 +1739,7 @@ fn done_body(
             div()
                 .text_size(px(DISPLAY_TITLE))
                 .font_weight(FontWeight::SEMIBOLD)
-                .child("You're all set"),
+                .child(crate::i18n::t("You're all set")),
         )
         .child(
             div()

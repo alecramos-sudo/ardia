@@ -42,5 +42,5 @@ autopush driver, whatever the feature says. The driver's code stays and compiles
 -  }
 -
    service = std::make_unique<GCMProfileService>(
-       profile->GetPrefs(), profile->GetPath(),
+       profile->GetPath(),
        base::BindRepeating(&RequestProxyResolvingSocketFactory,

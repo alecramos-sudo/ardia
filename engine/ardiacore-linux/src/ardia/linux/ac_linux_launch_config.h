@@ -9,6 +9,10 @@
 #include "base/files/file_path.h"
 #include "base/values.h"
 
+namespace base {
+class CommandLine;
+}
+
 namespace ardiacore {
 
 struct LinuxPackageInfo {
@@ -42,6 +46,10 @@ struct LinuxDesktopEnvironment {
 
 void CaptureLinuxLaunchArgs();
 void InitializeLinuxLaunchConfig();
+
+void MergeLinuxFeatures(base::CommandLine* command_line,
+                        std::string_view list,
+                        std::string_view features);
 
 std::optional<std::string> WellFormedLinuxVersion(std::string_view text);
 

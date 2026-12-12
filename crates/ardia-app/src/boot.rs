@@ -300,7 +300,7 @@ fn stop_after_updates(
     if runs().running() == 0 {
         return None;
     }
-    let data_dir = coordinator.plugin_service()?.folders().data_dir.clone();
+    let data_dir = coordinator.config.data_dir.clone()?;
     let consent = crate::counted::token()
         .map(|c| c.epoch().to_owned())
         .unwrap_or_default();
@@ -692,6 +692,7 @@ pub fn hosted_coordinator(
             onboarding,
             data_dir: Some(config.data_dir.clone()),
             scratch: config.scratch,
+            data_dir_from_env: config.data_dir_from_env,
             force_low_power: config.force_low_power,
             favicon_dir: Some(config.data_dir.join("Favicons")),
             delays_new_tab_pages: true,
@@ -725,7 +726,7 @@ pub fn hosted_coordinator(
             crate::gpu_access::start(&coordinator, &config);
             kept.push(Box::new(crate::auto_clean_up::start(&store)));
             owner_writes.run(&coordinator);
-            coordinator.start_plugins_async(&config.data_dir, config.scratch);
+            coordinator.start_plugins(&config.data_dir, config.scratch);
             coordinator.start_user_scripts(&config.data_dir);
             start_ipc(&config, &coordinator);
             kept
@@ -781,6 +782,7 @@ fn run_standalone(
             onboarding,
             data_dir: Some(config.data_dir.clone()),
             scratch: config.scratch,
+            data_dir_from_env: config.data_dir_from_env,
             force_low_power: config.force_low_power,
             favicon_dir: Some(config.data_dir.join("Favicons")),
             delays_new_tab_pages: true,
@@ -797,7 +799,7 @@ fn run_standalone(
     let _clean_up = crate::auto_clean_up::start(coordinator.store());
     ardia_telemetry::counts::add("launch_command_line_links", config.open_urls.len() as u64);
     coordinator.queue_urls(config.open_urls.clone());
-    coordinator.start_plugins_async(&config.data_dir, config.scratch);
+    coordinator.start_plugins(&config.data_dir, config.scratch);
     coordinator.start_user_scripts(&config.data_dir);
     start_ipc(&config, &coordinator);
     let (sender, wakes) = unbounded();

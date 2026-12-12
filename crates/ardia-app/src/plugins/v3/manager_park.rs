@@ -54,6 +54,7 @@ impl Manager {
                         running: None,
                         problems,
                         announced: false,
+                        review: None,
                     },
                 );
                 recovered.push(id);

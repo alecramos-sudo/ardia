@@ -1110,6 +1110,101 @@ fn strip_still() -> bool {
     crate::sidebar::motion_clock::still()
 }
 
+fn favicon_speaker_badge(
+    c: &Chrome,
+    tab: &Tab,
+    id: &'static str,
+    speaker_frame: crate::sidebar::tab_badge_motion::SpeakerFrame,
+    sound: bool,
+) -> AnyElement {
+    let badge_symbol = |muted: bool| {
+        crate::primitives::icons::symbol_icon(
+            if muted {
+                "speaker.slash.fill"
+            } else {
+                "speaker.wave.2.fill"
+            },
+            if muted {
+                Icon::SpeakerSlash
+            } else {
+                Icon::Speaker
+            },
+            7.,
+            c.p.text_tab,
+        )
+        .fit_within(AUDIO_BADGE - 2.0, AUDIO_BADGE - 2.0)
+    };
+    let glyph = div()
+        .relative()
+        .size(px(AUDIO_BADGE - 2.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .when(speaker_frame.swap < 0.999, |inner| {
+            inner.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .opacity(1.0 - speaker_frame.swap)
+                    .scale(speaker_frame.outgoing_scale())
+                    .child(badge_symbol(!speaker_frame.muted)),
+            )
+        })
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .opacity(speaker_frame.swap)
+                .scale(speaker_frame.incoming_scale())
+                .child(badge_symbol(speaker_frame.muted)),
+        )
+        .into_any_element();
+    if sound {
+        crate::sidebar::tab_row::speaker_badge(
+            c,
+            tab,
+            crate::sidebar::tab_row::SpeakerBadge {
+                id,
+                size: (AUDIO_BADGE, AUDIO_BADGE),
+                radius: AUDIO_BADGE / 2.0,
+                backing: Some(hsla(c.look.theme.window_tint[0])),
+            },
+            glyph,
+        )
+        .absolute()
+        .right(px(-AUDIO_BADGE_OVERHANG))
+        .bottom(px(-AUDIO_BADGE_OVERHANG))
+        .opacity(speaker_frame.presence)
+        .scale(speaker_frame.scale())
+        .when(speaker_frame.moving, |d| {
+            d.child(crate::sidebar::tab_row::frame_pump())
+        })
+        .into_any_element()
+    } else {
+        div()
+            .absolute()
+            .right(px(-AUDIO_BADGE_OVERHANG))
+            .bottom(px(-AUDIO_BADGE_OVERHANG))
+            .size(px(AUDIO_BADGE))
+            .rounded(px(AUDIO_BADGE / 2.0))
+            .bg(hsla(c.look.theme.window_tint[0]))
+            .flex()
+            .items_center()
+            .justify_center()
+            .opacity(speaker_frame.presence)
+            .scale(speaker_frame.scale())
+            .child(glyph)
+            .when(speaker_frame.moving, |d| {
+                d.child(crate::sidebar::tab_row::frame_pump())
+            })
+            .into_any_element()
+    }
+}
+
 fn tab_chip_tucked(c: &Chrome, tab: &Tab, width: f32, tuck: Option<TabId>) -> AnyElement {
     let active = c.is_active(&tab.id);
     let surface = c.surface();
@@ -1173,93 +1268,13 @@ fn tab_chip_tucked(c: &Chrome, tab: &Tab, width: f32, tuck: Option<TabId>) -> An
             .when(
                 compact && speaker_frame.visible() && c.host.tab_capture(&tab.id).is_none(),
                 |this| {
-                    let badge_symbol = |muted: bool| {
-                        crate::primitives::icons::symbol_icon(
-                            if muted {
-                                "speaker.slash.fill"
-                            } else {
-                                "speaker.wave.2.fill"
-                            },
-                            if muted {
-                                Icon::SpeakerSlash
-                            } else {
-                                Icon::Speaker
-                            },
-                            7.,
-                            p.text_tab,
-                        )
-                        .fit_within(AUDIO_BADGE - 2.0, AUDIO_BADGE - 2.0)
-                    };
-                    let glyph = div()
-                        .relative()
-                        .size(px(AUDIO_BADGE - 2.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .when(speaker_frame.swap < 0.999, |inner| {
-                            inner.child(
-                                div()
-                                    .absolute()
-                                    .inset_0()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .opacity(1.0 - speaker_frame.swap)
-                                    .scale(speaker_frame.outgoing_scale())
-                                    .child(badge_symbol(!speaker_frame.muted)),
-                            )
-                        })
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .opacity(speaker_frame.swap)
-                                .scale(speaker_frame.incoming_scale())
-                                .child(badge_symbol(speaker_frame.muted)),
-                        )
-                        .into_any_element();
-                    let badge = if sound {
-                        crate::sidebar::tab_row::speaker_badge(
-                            c,
-                            tab,
-                            crate::sidebar::tab_row::SpeakerBadge {
-                                id: "strip-badge-mute",
-                                size: (AUDIO_BADGE, AUDIO_BADGE),
-                                radius: AUDIO_BADGE / 2.0,
-                                backing: Some(hsla(c.look.theme.window_tint[0])),
-                            },
-                            glyph,
-                        )
-                        .absolute()
-                        .right(px(-AUDIO_BADGE_OVERHANG))
-                        .bottom(px(-AUDIO_BADGE_OVERHANG))
-                        .opacity(speaker_frame.presence)
-                        .scale(speaker_frame.scale())
-                        .when(speaker_frame.moving, |d| {
-                            d.child(crate::sidebar::tab_row::frame_pump())
-                        })
-                        .into_any_element()
-                    } else {
-                        div()
-                            .absolute()
-                            .right(px(-AUDIO_BADGE_OVERHANG))
-                            .bottom(px(-AUDIO_BADGE_OVERHANG))
-                            .size(px(AUDIO_BADGE))
-                            .rounded(px(AUDIO_BADGE / 2.0))
-                            .bg(hsla(c.look.theme.window_tint[0]))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .opacity(speaker_frame.presence)
-                            .scale(speaker_frame.scale())
-                            .child(glyph)
-                            .when(speaker_frame.moving, |d| {
-                                d.child(crate::sidebar::tab_row::frame_pump())
-                            })
-                            .into_any_element()
-                    };
-                    this.child(badge)
+                    this.child(favicon_speaker_badge(
+                        c,
+                        tab,
+                        "strip-badge-mute",
+                        speaker_frame,
+                        sound,
+                    ))
                 },
             ),
     )
@@ -2282,6 +2297,32 @@ fn dock_face_unread(c: &Chrome, tab: &Tab) -> Option<AnyElement> {
     )
 }
 
+fn dock_face_speaker(
+    c: &Chrome,
+    tab: &Tab,
+    capture: crate::sidebar::tab_badge_motion::CaptureFrame,
+) -> Option<AnyElement> {
+    let mute = ardia_state::mute::mute_state(c.state, tab);
+    if capture.visible() {
+        crate::sidebar::tab_badge_motion::speaker_held(
+            c.window.id.as_str(),
+            &tab.id,
+            mute.is_some(),
+        );
+        return None;
+    }
+    let sound = tab.live.audible || mute.is_some();
+    let frame = crate::sidebar::tab_badge_motion::speaker(
+        c.window.id.as_str(),
+        &tab.id,
+        sound,
+        mute.is_some(),
+    );
+    frame
+        .visible()
+        .then(|| favicon_speaker_badge(c, tab, "strip-pin-mute", frame, sound))
+}
+
 fn pinned_dock(c: &Chrome, ids: &[TabId]) -> AnyElement {
     let p = *c.p;
     let glass = c.look.glass;
@@ -2352,6 +2393,7 @@ fn pinned_dock(c: &Chrome, ids: &[TabId]) -> AnyElement {
                 ));
             }
             let active = c.is_active(id);
+            let capture = crate::media::tab_badges::capture_frame(c, tab);
             let face = div()
                 .id(row_id("strip-pin", id.as_str()))
                 .debug_selector({
@@ -2384,12 +2426,24 @@ fn pinned_dock(c: &Chrome, ids: &[TabId]) -> AnyElement {
                     this.hover(move |s| s.bg(p.tab_hover))
                         .active(move |s| s.bg(p.tab_pressed))
                 })
-                .child(crate::media::tab_badges::with_badges(
-                    c,
-                    tab,
-                    FAVICON,
-                    dock_face_glyph(c, tab, active),
-                ))
+                .child(
+                    div()
+                        .relative()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .min_w(px(FAVICON))
+                        .min_h(px(FAVICON))
+                        .child(crate::media::tab_badges::with_capture_frame(
+                            c,
+                            tab,
+                            FAVICON,
+                            dock_face_glyph(c, tab, active),
+                            capture,
+                        ))
+                        .children(dock_face_speaker(c, tab, capture)),
+                )
                 .when(
                     crate::sidebar::tile_letters::open_tab(c.window.id.as_str()).as_ref()
                         == Some(id),

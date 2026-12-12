@@ -124,6 +124,7 @@ struct MenuSyncKey {
     peek_bound: bool,
     active_reader: Option<ardia_ui::ReaderStatus>,
     peek_reader: Option<ardia_ui::ReaderStatus>,
+    locale: ardia_ui::i18n::Locale,
 }
 
 fn watch_closed_windows(coordinator: Arc<AppCoordinator>, cx: &mut App) {
@@ -143,6 +144,7 @@ fn watch_closed_windows(coordinator: Arc<AppCoordinator>, cx: &mut App) {
 pub struct Shell {
     coordinator: Arc<AppCoordinator>,
     quits_with_last_window: bool,
+    windows_ran_out: bool,
     mode: ShellMode,
     utility: HashMap<UtilityWindowKind, AnyWindowHandle>,
     menu_signature: Option<(u64, Option<u64>)>,
@@ -158,13 +160,13 @@ pub struct Shell {
 }
 
 fn utility_title(kind: UtilityWindowKind) -> &'static str {
-    match kind {
+    ardia_ui::i18n::t(match kind {
         UtilityWindowKind::Settings => "Settings",
         UtilityWindowKind::Import => "Import",
         UtilityWindowKind::Onboarding => "Welcome to Ardia",
         UtilityWindowKind::Intro => "Ardia",
         UtilityWindowKind::PluginInspector => ardia_ui::plugins::inspector::TITLE,
-    }
+    })
 }
 
 impl Shell {
@@ -172,6 +174,7 @@ impl Shell {
         Self {
             coordinator,
             quits_with_last_window: crate::last_window::QUITS_WITH_LAST_WINDOW,
+            windows_ran_out: false,
             mode,
             utility: HashMap::new(),
             menu_signature: None,
@@ -225,6 +228,7 @@ impl Shell {
         }
         let report = self.coordinator.pump();
         let opened = self.apply_effects(cx);
+        self.check_windows_ran_out(cx);
         let hidden =
             crate::hidden_frames::nudges_hidden_windows(self.coordinator.config().background);
         for window in report.refresh {
@@ -254,9 +258,19 @@ impl Shell {
     fn apply_effects(&mut self, cx: &mut App) -> bool {
         self.opened_browser = false;
         for effect in self.coordinator.take_effects() {
+            if effect == ShellEffect::WindowsRanOut {
+                self.windows_ran_out = true;
+                continue;
+            }
             self.apply(effect, cx);
         }
         std::mem::take(&mut self.opened_browser)
+    }
+
+    fn check_windows_ran_out(&mut self, cx: &mut App) {
+        if std::mem::take(&mut self.windows_ran_out) {
+            self.apply(ShellEffect::WindowsRanOut, cx);
+        }
     }
 
     fn apply(&mut self, effect: ShellEffect, cx: &mut App) {
@@ -330,12 +344,8 @@ impl Shell {
                     let coordinator = self.coordinator.clone();
                     self.coordinator
                         .spawn_under(crate::counted::token(), async move {
-                            let folder = paths
+                            let folder = ardia_ui::file_prompt::chosen_path(paths, "sync folder")
                                 .await
-                                .ok()
-                                .and_then(Result::ok)
-                                .flatten()
-                                .and_then(|mut paths| (paths.len() == 1).then(|| paths.remove(0)))
                                 .and_then(|path| path.into_os_string().into_string().ok());
                             coordinator.answer_sync_picker(id, folder);
                         });
@@ -344,6 +354,10 @@ impl Shell {
             ShellEffect::OpenPluginSettings(name) => {
                 ardia_ui::settings::request_plugin_page(&name, cx);
                 self.open_utility(UtilityWindowKind::Settings, cx);
+            }
+            #[cfg(target_os = "linux")]
+            ShellEffect::UpdateNotice(notice, carried) => {
+                self.show_update_notice(notice, carried, cx)
             }
             ShellEffect::Confirm(request) => {
                 let coordinator = self.coordinator.clone();
@@ -737,6 +751,29 @@ impl Shell {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn show_update_notice(
+        &mut self,
+        notice: crate::linux_update_kind::UpdateNotice,
+        carried: crate::counted::Carried,
+        cx: &mut App,
+    ) {
+        let state = self.coordinator.store().snapshot();
+        let shown_in = self
+            .coordinator
+            .focused_window()
+            .map(|window| window.as_str().to_owned())
+            .unwrap_or_default();
+        let palette = move |appearance| ardia_ui::look::Look::new(&state, &shown_in, appearance).p;
+        let coordinator = Arc::downgrade(&self.coordinator);
+        crate::updater::present_notice(cx, notice, carried, palette, move |url| {
+            coordinator
+                .upgrade()
+                .ok_or_else(|| "Ardia is quitting".to_owned())?
+                .open_in_tab_of(None, url)
+        });
+    }
+
     fn open_browser_window(
         &mut self,
         window: WindowId,
@@ -1017,6 +1054,7 @@ impl Shell {
             peek_bound,
             active_reader,
             peek_reader,
+            locale: ardia_ui::i18n::active(),
         };
         (key, command_window, on_top)
     }
@@ -1063,7 +1101,8 @@ impl Shell {
         let signature = native::titled_signature(&context, &titles)
             .wrapping_add(u64::from(on_top))
             .wrapping_add(native::marks_signature(&marks))
-            .wrapping_add(availability);
+            .wrapping_add(availability)
+            .wrapping_add(ardia_ui::i18n::active().index() << 48);
         let shortcuts = (!draws_its_own_menus).then(|| ardia_ui::keybindings::signature(&state));
         let signature = (signature, shortcuts);
         if self.menu_signature == Some(signature) {
@@ -1088,7 +1127,9 @@ impl Shell {
         if routes_undo {
             native::route_undo(&mut bar);
         }
-        let dock = ardia_engine::macos::dock_menu::dock_menu(&context);
+        localize_menus(&mut bar.menus);
+        let mut dock = ardia_engine::macos::dock_menu::dock_menu(&context);
+        localize_menus(std::slice::from_mut(&mut dock));
         match self.mode {
             ShellMode::Hosted => {
                 if let Err(problem) = bar.install() {
@@ -1116,6 +1157,58 @@ impl Shell {
 
     #[cfg(not(target_os = "macos"))]
     fn sync_menu(&mut self, _: &mut App) {}
+}
+
+#[cfg(target_os = "macos")]
+fn is_user_titled_command(command: &ardia_engine::macos::menu::CommandItem) -> bool {
+    match command.command.as_str() {
+        "switchProfile" | "moveTabToProfile" | "openBookmark" | "restoreClosed"
+        | "openExtension" => true,
+        "moveTabToWindow" => command.arg.as_deref() != Some("new"),
+        "newWindow" | "newLittleArdia" => command.arg.is_some(),
+        _ => false,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn localize_menu_list(menus: &mut [ardia_engine::macos::menu::Menu], inside_bookmarks: bool) {
+    use ardia_engine::macos::menu::MenuItem;
+    let locale = ardia_ui::i18n::active();
+    let localize = |title: &mut String| {
+        if let Some(found) = ardia_ui::i18n::lookup(locale, title) {
+            *title = found.to_owned();
+        }
+    };
+    for menu in menus {
+        let is_bookmark_root =
+            !inside_bookmarks && matches!(menu.title.as_str(), "Bookmarks Bar" | "Other Bookmarks");
+        if !inside_bookmarks {
+            localize(&mut menu.title);
+        }
+        let children_are_bookmarks = inside_bookmarks || is_bookmark_root;
+        for item in &mut menu.items {
+            match item {
+                MenuItem::Command(command) => {
+                    if !is_user_titled_command(command) {
+                        localize(&mut command.title);
+                    }
+                }
+                MenuItem::Standard(standard) => localize(&mut standard.title),
+                MenuItem::Submenu(submenu) => {
+                    localize_menu_list(std::slice::from_mut(submenu), children_are_bookmarks);
+                }
+                MenuItem::Separator => {}
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn localize_menus(menus: &mut [ardia_engine::macos::menu::Menu]) {
+    if ardia_ui::i18n::active() == ardia_ui::i18n::Locale::English {
+        return;
+    }
+    localize_menu_list(menus, false);
 }
 
 #[cfg(target_os = "macos")]
@@ -1180,6 +1273,7 @@ pub fn gpui_menus(bar: &ardia_engine::macos::menu::MenuBar) -> Vec<gpui::Menu> {
                             name: submenu.title.clone().into(),
                             items: children,
                             disabled: false,
+                            is_windows_menu: false,
                         }));
                     }
                 }
@@ -1199,6 +1293,7 @@ pub fn gpui_menus(bar: &ardia_engine::macos::menu::MenuBar) -> Vec<gpui::Menu> {
             name: menu.title.clone().into(),
             items: items(menu),
             disabled: false,
+            is_windows_menu: menu.role == Some(MenuRole::Windows),
         })
         .collect()
 }
@@ -2009,6 +2104,7 @@ mod tests {
         let browser: gpui::AnyWindowHandle = cx.add_window(|_, _| Blank).into();
         app.bridge.lock().gpui.insert(main.clone(), browser);
         let mut shell = super::Shell::new(app.clone(), super::ShellMode::Standalone);
+        assert_eq!(shell.quits_with_last_window, !cfg!(target_os = "macos"));
         shell.quits_with_last_window = true;
         cx.update(|cx| super::watch_closed_windows(app.clone(), cx));
         let run_out_checks = |shell: &mut super::Shell, cx: &mut gpui::TestAppContext| {
@@ -2042,6 +2138,88 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(run_out_checks(&mut shell, cx), 1);
         assert!(app.take_effects().contains(&ShellEffect::Quit));
+    }
+
+    #[gpui::test]
+    fn only_the_mac_shell_keeps_running_once_the_last_window_closes(cx: &mut gpui::TestAppContext) {
+        use std::sync::Arc;
+
+        use ardia_engine::{BrowserEngine, MockBrowserEngine};
+        use ardia_state::actions::Action;
+
+        use crate::ShellEffect;
+
+        let store = Arc::new(ardia_state::BrowserStore::in_memory(
+            ardia_state::BrowserState::from_session(
+                ardia_state::persistence::session::SessionData::fresh(
+                    ardia_state::persistence::session::LoadOptions::default(),
+                ),
+                1_795_000_000_000,
+            ),
+            ardia_state::ids::IdGen::with_launch("w7687-default"),
+        ));
+        let engine: Arc<dyn BrowserEngine> = Arc::new(MockBrowserEngine::started());
+        let app = crate::AppCoordinator::new(store, engine, crate::CoordinatorConfig::default());
+        app.open_home_window_now(None);
+        let main = app.store().snapshot().window_order[0].clone();
+        app.dispatch_quietly(Action::CloseWindow { window: main });
+        app.take_effects();
+        let mut shell = super::Shell::new(app.clone(), super::ShellMode::Standalone);
+
+        app.effect(ShellEffect::WindowsRanOut);
+        cx.update(|cx| {
+            let _ = shell.run_pump(cx);
+        });
+
+        assert_eq!(
+            app.take_effects().contains(&ShellEffect::Quit),
+            !cfg!(target_os = "macos"),
+            "Windows and Linux quit with their last window, the Mac keeps its dock"
+        );
+    }
+
+    #[gpui::test]
+    fn a_relaunch_in_the_same_pump_as_the_last_window_closing_opens_a_window(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::sync::Arc;
+
+        use ardia_engine::{BrowserEngine, EngineEvent, MockBrowserEngine};
+        use ardia_state::actions::Action;
+
+        use crate::ShellEffect;
+
+        let store = Arc::new(ardia_state::BrowserStore::in_memory(
+            ardia_state::BrowserState::from_session(
+                ardia_state::persistence::session::SessionData::fresh(
+                    ardia_state::persistence::session::LoadOptions::default(),
+                ),
+                1_795_000_000_000,
+            ),
+            ardia_state::ids::IdGen::with_launch("w7687-relaunch"),
+        ));
+        let mock = Arc::new(MockBrowserEngine::started());
+        let engine: Arc<dyn BrowserEngine> = mock.clone();
+        let app = crate::AppCoordinator::new(store, engine, crate::CoordinatorConfig::default());
+        app.open_home_window_now(None);
+        let main = app.store().snapshot().window_order[0].clone();
+        app.dispatch_quietly(Action::CloseWindow { window: main });
+        app.take_effects();
+        let mut shell = super::Shell::new(app.clone(), super::ShellMode::Standalone);
+        shell.quits_with_last_window = true;
+
+        app.effect(ShellEffect::WindowsRanOut);
+        mock.emit(EngineEvent::WindowRequested);
+        cx.update(|cx| {
+            let _ = shell.run_pump(cx);
+        });
+
+        assert!(
+            !app.is_shutting_down(),
+            "the relaunch the engine already answered keeps Ardia running"
+        );
+        assert!(!app.take_effects().contains(&ShellEffect::Quit));
+        assert_eq!(app.store().snapshot().windows.len(), 1);
     }
 
     #[gpui::test]
@@ -2385,11 +2563,148 @@ mod tests {
             peek_bound: false,
             active_reader: None,
             peek_reader: None,
+            locale: ardia_ui::i18n::Locale::English,
         };
         let key_on = super::MenuSyncKey {
             on_top: true,
             ..key_off.clone()
         };
         assert_ne!(key_off, key_on);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn localize_menus_translates_marked_and_tile_pin_items_and_keeps_user_names() {
+        use ardia_engine::macos::menu::{
+            MenuBookmark, MenuBookmarks, MenuContext, MenuEntry, MenuItem,
+        };
+        use ardia_ui::i18n::{Locale, with_locale};
+
+        fn find_command_title(
+            items: &[MenuItem],
+            command: &str,
+            arg: Option<&str>,
+        ) -> Option<String> {
+            for item in items {
+                match item {
+                    MenuItem::Command(c) if c.command == command && c.arg.as_deref() == arg => {
+                        return Some(c.title.clone());
+                    }
+                    MenuItem::Submenu(sub) => {
+                        if let Some(found) = find_command_title(&sub.items, command, arg) {
+                            return Some(found);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            None
+        }
+
+        fn find_submenu_title(items: &[MenuItem], wanted: &str) -> Option<String> {
+            for item in items {
+                if let MenuItem::Submenu(sub) = item {
+                    if sub.title == wanted {
+                        return Some(sub.title.clone());
+                    }
+                    if let Some(found) = find_submenu_title(&sub.items, wanted) {
+                        return Some(found);
+                    }
+                }
+            }
+            None
+        }
+
+        with_locale(Locale::SimplifiedChinese, || {
+            let context = MenuContext {
+                profiles: vec![
+                    MenuEntry {
+                        id: "p1".into(),
+                        title: "General".into(),
+                        current: true,
+                    },
+                    MenuEntry {
+                        id: "p2".into(),
+                        title: "Work".into(),
+                        current: false,
+                    },
+                ],
+                bookmarks: MenuBookmarks {
+                    recent: Vec::new(),
+                    bar: vec![MenuBookmark {
+                        id: "folder-1".into(),
+                        title: "General".into(),
+                        url: None,
+                        children: Some(vec![MenuBookmark {
+                            id: "bm-1".into(),
+                            title: "General".into(),
+                            url: Some("https://example.com".into()),
+                            children: None,
+                        }]),
+                    }],
+                    other: Vec::new(),
+                },
+                ..MenuContext::default()
+            };
+            let mut bar = crate::menu_bridge::native::menu_bar(&context);
+            crate::menu_bridge::native::add_tile_pin_item(&mut bar, true);
+            let mut marks = crate::menu_marks::MenuMarks::default();
+            marks.titles.push(("togglePin".into(), "Unpin".into()));
+            marks
+                .titles
+                .push(("bookmarkPage".into(), "Edit Bookmark\u{2026}".into()));
+            crate::menu_bridge::native::apply_marks(&mut bar, &marks);
+            super::localize_menus(&mut bar.menus);
+
+            let gpui = super::gpui_menus(&bar);
+            let windows_menus: Vec<&str> = gpui
+                .iter()
+                .filter(|menu| menu.is_windows_menu)
+                .map(|menu| menu.name.as_ref())
+                .collect();
+            assert_eq!(windows_menus, vec!["窗口"]);
+
+            let all: Vec<MenuItem> = bar.menus.into_iter().map(MenuItem::Submenu).collect();
+            assert_eq!(
+                find_command_title(&all, "togglePin", None).as_deref(),
+                Some("取消置顶")
+            );
+            assert_eq!(
+                find_command_title(&all, "togglePin", Some("tile")).as_deref(),
+                Some("将置顶标签页移至顶部应用")
+            );
+            assert_eq!(
+                find_command_title(&all, "bookmarkPage", None).as_deref(),
+                Some("编辑书签\u{2026}")
+            );
+            assert_eq!(
+                find_command_title(&all, "switchProfile", Some("p1")).as_deref(),
+                Some("General")
+            );
+            assert_eq!(
+                find_command_title(&all, "moveTabToProfile", Some("p1")).as_deref(),
+                Some("General")
+            );
+            assert_eq!(
+                find_command_title(&all, "openBookmark", Some("bm-1")).as_deref(),
+                Some("General")
+            );
+            assert_eq!(
+                find_command_title(&all, "addFolderToSidebar", Some("folder-1")).as_deref(),
+                Some("作为分组添加到侧边栏")
+            );
+            assert_eq!(
+                find_submenu_title(&all, "General").as_deref(),
+                Some("General")
+            );
+            assert_eq!(
+                find_submenu_title(&all, "书签栏").as_deref(),
+                Some("书签栏")
+            );
+            assert_eq!(
+                find_command_title(&all, "moveTabToWindow", Some("new")).as_deref(),
+                Some("新建窗口")
+            );
+        });
     }
 }

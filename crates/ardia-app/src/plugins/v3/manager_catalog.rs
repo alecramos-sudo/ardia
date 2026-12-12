@@ -4,14 +4,16 @@ use std::sync::Arc;
 
 use ardia_shell::HostModule;
 use ardia_ui::host::{LinkedProgram, OfficialPlugin, OfficialPluginState, PluginDetail};
-use ardia_ui::plugins::disclosure::AccessToggle;
+use ardia_ui::plugins::disclosure::{AccessToggle, reviewed};
 use ardia_ui::plugins::model::{PluginPrograms, ProgramsStatus, RemovalIdentity};
 
 use super::super::host::{self, PluginCtx};
 use super::super::manifest::ManifestV3;
 use super::super::migrate;
 use super::super::official::{self, Receipt, TAMPERED_OFFICIAL};
-use super::super::programs::{LinkState, Linker, Request};
+use super::super::programs::{
+    FILES_UNREADABLE, LinkState, Linker, Request, files_now, holds_files, pins_files,
+};
 use super::Manager;
 use crate::plugins::folders::PinEntry;
 use crate::plugins::official::Download;
@@ -60,7 +62,7 @@ impl Manager {
         Some(self.programs.status(id, &manifest))
     }
 
-    fn pins(&self, id: &str, claims: bool) -> bool {
+    pub(super) fn pins(&self, id: &str, claims: bool) -> bool {
         claims || official::read_receipts(&self.config.data_dir).contains_key(id)
     }
 
@@ -72,14 +74,40 @@ impl Manager {
         }
         let dir = self.folder(id)?;
         let official = self.pins(id, manifest.official);
-        let approved_hash = self.book.lock().get(id)?.approved.clone();
+        let grants = self.book.lock().get(id)?.clone();
         self.programs.link(Request {
             id: id.to_owned(),
             dir,
             manifest,
             official,
-            approved_hash,
+            approved_hash: grants.approved,
+            approved_files: grants.files,
         })
+    }
+
+    pub(super) fn files_to_approve(&self, id: &str) -> Result<Option<String>, String> {
+        let Some(manifest) = self.manifest(id) else {
+            return Ok(None);
+        };
+        if !self.programs.pins_here() || !pins_files(&manifest, self.pins(id, manifest.official)) {
+            return Ok(None);
+        }
+        let dir = self.folder(id).ok_or_else(|| FILES_UNREADABLE.to_owned())?;
+        files_now(&dir)
+            .map(Some)
+            .map_err(|reason| format!("{FILES_UNREADABLE}: {reason}"))
+    }
+
+    fn files_still_approved(&self, id: &str) -> bool {
+        let Ok(files) = self.files_to_approve(id) else {
+            return false;
+        };
+        files.is_none()
+            || self
+                .book
+                .lock()
+                .get(id)
+                .is_some_and(|grants| grants.files == files)
     }
 
     pub(super) fn runtime_manifest(
@@ -112,15 +140,61 @@ impl Manager {
         let eligible: BTreeSet<String> = installed
             .iter()
             .filter(|id| {
-                self.manifest(id)
-                    .is_some_and(|manifest| !manifest.contributions.programs.is_empty())
-                    && self
-                        .effective(id)
-                        .is_some_and(|effective| effective.enabled)
+                self.manifest(id).is_some_and(|manifest| {
+                    !manifest.contributions.programs.is_empty()
+                        && self.files_verified_at_start(id, &manifest)
+                }) && self
+                    .effective(id)
+                    .is_some_and(|effective| effective.enabled)
             })
             .cloned()
             .collect();
-        self.programs.reconcile(&eligible, &installed);
+        let handoffs = self.official_handoffs(&eligible);
+        self.programs.reconcile(&eligible, &installed, &handoffs);
+    }
+
+    fn official_handoffs(&self, eligible: &BTreeSet<String>) -> BTreeMap<String, BTreeSet<String>> {
+        let catalog = self.official_catalog();
+        let receipts = official::read_receipts(&self.config.data_dir);
+        eligible
+            .iter()
+            .filter_map(|id| {
+                let dir = self
+                    .folder(id)
+                    .filter(|dir| *dir == self.official_root().join(id))?;
+                let verified = official::verified_manifest(&catalog, &receipts, id, &dir)?;
+                let names = verified
+                    .contributions
+                    .programs
+                    .iter()
+                    .map(|program| program.name.clone())
+                    .collect();
+                Some((id.clone(), names))
+            })
+            .collect()
+    }
+
+    fn files_verified_at_start(&self, id: &str, manifest: &ManifestV3) -> bool {
+        if !pins_files(manifest, self.pins(id, manifest.official)) {
+            return true;
+        }
+        let Some(dir) = self.folder(id) else {
+            return false;
+        };
+        let files = self
+            .book
+            .lock()
+            .get(id)
+            .and_then(|grants| grants.files.clone());
+        self.programs.pins_here()
+            && holds_files(&dir, files.as_deref())
+            && self.programs.installed_holds(id, files.as_deref())
+    }
+
+    pub fn recheck_programs(&self, id: &str) {
+        if self.programs.recheck(id).is_some() {
+            self.env.changed();
+        }
     }
 
     pub(super) fn migrate_at_start(self: &Arc<Self>) {
@@ -189,6 +263,49 @@ impl Manager {
             name,
             &self.official_root().join(name),
         )
+    }
+
+    pub fn official_plugins(&self) -> Vec<OfficialPlugin> {
+        let mut shown: Vec<OfficialPlugin> = self
+            .official_catalog()
+            .into_iter()
+            .map(|entry| {
+                let offered = entry.url.is_some();
+                OfficialPlugin {
+                    name: entry.name,
+                    title: entry.title,
+                    blurb: entry.blurb,
+                    icon: entry.icon,
+                    state: if offered {
+                        OfficialPluginState::Available
+                    } else {
+                        OfficialPluginState::Unsupported
+                    },
+                    version: Some(entry.version).filter(|version| !version.is_empty()),
+                    update: None,
+                    example: entry.example.filter(|_| offered),
+                }
+            })
+            .collect();
+        for soon in crate::plugins::folders::bundled_coming_soon() {
+            if !crate::plugins::folders::experiment_on(&soon.experiment)
+                || shown.iter().any(|plugin| plugin.name == soon.name)
+            {
+                continue;
+            }
+            shown.push(OfficialPlugin {
+                name: soon.name,
+                title: soon.title,
+                blurb: soon.blurb,
+                icon: soon.icon,
+                state: OfficialPluginState::ComingSoon,
+                version: None,
+                update: None,
+                example: None,
+            });
+        }
+        self.show_officials(&mut shown);
+        shown
     }
 
     pub fn show_officials(&self, shown: &mut [OfficialPlugin]) {
@@ -367,12 +484,16 @@ impl Manager {
             return false;
         };
         let hash = manifest.capability_hash();
-        let approved = self
+        let saved = self
             .book
             .lock()
             .get(id)
-            .is_some_and(|grants| grants.approved == hash);
-        approved && self.set_toggle(id, AccessToggle::Enabled, true, &hash)
+            .filter(|grants| grants.approved == hash)
+            .map(|grants| reviewed(&hash, grants.files.as_deref()));
+        saved.is_some_and(|reviewed| {
+            self.files_still_approved(id)
+                && self.set_toggle(id, AccessToggle::Enabled, true, &reviewed)
+        })
     }
 
     pub(super) fn unlink_programs(&self, id: &str, uninstalled: bool) {

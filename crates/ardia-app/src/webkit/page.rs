@@ -865,7 +865,7 @@ mod mac {
 
             #[unsafe(method(ardiaSaveHistory))]
             fn save_history(&self) {
-                save_history_now(self);
+                run_scheduled_history_save(self);
             }
 
             #[unsafe(method(ardiaLoadUrl:))]
@@ -3699,7 +3699,8 @@ pub use stub::*;
 #[cfg(target_os = "macos")]
 pub use mac::{
     capture_history, close_main_pump, copy_history, flush_history, forget_external_asks,
-    history_saved_by, keep_copied_history, open_blocked, resolve_external, set_history_dir,
+    history_save_scheduled, history_saved_by, keep_copied_history, open_blocked, resolve_external,
+    set_history_dir,
 };
 
 #[cfg(all(test, target_os = "macos"))]
@@ -3735,6 +3736,11 @@ pub fn keep_copied_history(_: impl Fn(&TabId) -> bool) {}
 
 #[cfg(not(target_os = "macos"))]
 pub fn close_main_pump() {}
+
+#[cfg(not(target_os = "macos"))]
+pub fn history_save_scheduled(_: &TabId) -> bool {
+    false
+}
 
 #[cfg(not(target_os = "macos"))]
 pub fn history_saved_by(_: std::time::Instant) -> ardia_state::settled::Settled {

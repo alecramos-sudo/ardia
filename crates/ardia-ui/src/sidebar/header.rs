@@ -1,12 +1,14 @@
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::scale::px;
 use ardia_state::windows::{Popover, WindowKind};
 use ardia_theme::layout::{lights, sidebar};
 use gpui::{
-    AnyElement, App, Element, ElementId, FontWeight, GlobalElementId, InspectorElementId,
-    IntoElement, LayoutId, MouseButton, ParentElement, Pixels, SharedString, Styled, TextRun,
-    Window, div, prelude::*,
+    AnyElement, App, ClickEvent, DispatchPhase, Element, ElementId, FontWeight, GlobalElementId,
+    InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement, Pixels, SharedString, Styled, TextRun, Window, div, prelude::*,
 };
 
 use crate::content::find_bar::with_shortcut;
@@ -151,14 +153,6 @@ pub fn move_window_natively(window: &gpui::Window) {
     hand_window_drag_to_system(window, gpui::Window::start_window_move);
 }
 
-pub fn native_window_drag(this: gpui::Div) -> gpui::Div {
-    this.on_mouse_down(MouseButton::Left, |event, window, _| {
-        if event.click_count < 2 {
-            hand_window_drag_to_system(window, |_| {});
-        }
-    })
-}
-
 pub fn hand_window_drag_to_system(window: &gpui::Window, start: impl FnOnce(&gpui::Window)) {
     if !window.is_fullscreen() {
         ardia_telemetry::counts::count("window_drags_native");
@@ -219,26 +213,102 @@ pub fn window_drag(this: gpui::Div) -> gpui::Div {
     })
 }
 
-pub fn native_drag_areas(platform: ardia_state::shortcuts::Platform) -> bool {
-    platform == ardia_state::shortcuts::Platform::Windows
+pub const PRESS_DRAG_SLOP: f32 = 3.0;
+
+#[derive(Clone, Copy, Debug)]
+struct HeldPress {
+    at: [f32; 2],
+    dragged: bool,
+    released: bool,
+}
+
+#[derive(Clone, Default)]
+pub struct PressToDrag(Rc<Cell<Option<HeldPress>>>);
+
+impl PressToDrag {
+    pub fn press(&self, event: &MouseDownEvent) {
+        let (x, y) = crate::scale::logical_point(event.position);
+        self.0.set(Some(HeldPress {
+            at: [x, y],
+            dragged: false,
+            released: false,
+        }));
+    }
+
+    pub fn moved(&self, event: &MouseMoveEvent, window: &Window) {
+        let Some(held) = self.0.get() else {
+            return;
+        };
+        if held.released || event.pressed_button != Some(MouseButton::Left) {
+            self.0.set(None);
+            return;
+        }
+        let (x, y) = crate::scale::logical_point(event.position);
+        if held.dragged || (x - held.at[0]).hypot(y - held.at[1]) < PRESS_DRAG_SLOP {
+            return;
+        }
+        self.0.set(Some(HeldPress {
+            dragged: true,
+            ..held
+        }));
+        move_window_natively(window);
+    }
+
+    fn released(&self) {
+        if let Some(held) = self.0.get() {
+            self.0.set(Some(HeldPress {
+                released: true,
+                ..held
+            }));
+        }
+    }
+
+    pub fn is_click(&self, event: &ClickEvent) -> bool {
+        let held = self.0.take();
+        !(matches!(event, ClickEvent::Mouse(_)) && held.is_some_and(|held| held.dragged))
+    }
+
+    pub fn watch(&self) -> impl IntoElement + use<> {
+        let press = self.clone();
+        gpui::canvas(
+            |_, _, _| {},
+            move |_, (), window, _| {
+                window.on_mouse_event({
+                    let press = press.clone();
+                    move |event: &MouseMoveEvent, phase, window, _| {
+                        if phase == DispatchPhase::Bubble {
+                            press.moved(event, window);
+                        }
+                    }
+                });
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, _, _| {
+                    if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
+                        press.released();
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_0()
+    }
+}
+
+pub fn frame_window_drag(this: gpui::Div) -> gpui::Div {
+    this.on_mouse_down(MouseButton::Left, |_, window, _| {
+        move_window_natively(window)
+    })
 }
 
 pub fn frame_drag_strips(
     strips: Vec<crate::window::layout::FrameDragStrip>,
 ) -> Vec<gpui::AnyElement> {
-    let native = native_drag_areas(ardia_state::shortcuts::Platform::current());
     strips
         .into_iter()
         .map(|strip| {
             let id = strip.id;
-            let base = if native {
-                native_window_drag(div())
-            } else {
-                window_drag(div())
-            };
-            base.id(id)
+            frame_window_drag(div())
+                .id(id)
                 .debug_selector(move || id.into())
-                .window_control_area(gpui::WindowControlArea::Drag)
                 .absolute()
                 .left(px(strip.rect.x))
                 .top(px(strip.rect.y))
@@ -1006,14 +1076,6 @@ mod tests {
         let (_, step) = nav_buttons_fitting(190.0, true, false);
         let back = nav_last_center(190.0) - step;
         assert_eq!(nav_plate(step, Some(back - TOOLS_TOGGLE_X)), 30.25);
-    }
-
-    #[test]
-    fn only_windows_leaves_frame_drags_and_their_double_clicks_to_the_system_caption() {
-        use ardia_state::shortcuts::Platform;
-        assert!(native_drag_areas(Platform::Windows));
-        assert!(!native_drag_areas(Platform::Linux));
-        assert!(!native_drag_areas(Platform::Mac));
     }
 
     #[test]
