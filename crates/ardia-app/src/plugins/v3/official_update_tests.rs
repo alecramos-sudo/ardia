@@ -156,7 +156,8 @@ fn a_late_folder_event_after_a_manual_update_does_not_restart_the_new_copy() {
     assert_eq!(running.manifest.version, "1.1.0");
     assert!(hot.idle(WAIT));
     assert!(
-        hot.rescan("cli").is_none_or(|plan| !plan.restarts_runtime()),
+        hot.rescan("cli")
+            .is_none_or(|plan| !plan.restarts_runtime()),
         "a late folder event only rechecks the new copy's programs"
     );
 

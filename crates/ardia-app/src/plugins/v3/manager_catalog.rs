@@ -136,13 +136,13 @@ impl Manager {
     fn reviewed_access(&self, id: &str, manifest: &ManifestV3) -> String {
         let official = manifest.official || self.shown.seen().receipts.contains_key(id);
         let files = (self.programs.pins_here() && pins_files(manifest, official))
-        .then(|| {
-            self.plugins
-                .lock()
-                .get(id)
-                .and_then(|entry| entry.review.as_ref().map(|review| review.files.clone()))
-        })
-        .flatten();
+            .then(|| {
+                self.plugins
+                    .lock()
+                    .get(id)
+                    .and_then(|entry| entry.review.as_ref().map(|review| review.files.clone()))
+            })
+            .flatten();
         reviewed(&manifest.capability_hash(), files.as_deref())
     }
 
