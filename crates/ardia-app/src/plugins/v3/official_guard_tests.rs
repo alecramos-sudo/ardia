@@ -157,8 +157,7 @@ fn startup_sweeps_the_v2_commands_of_an_official_plugin_the_catalog_no_longer_li
     bench.manager.shutdown();
 }
 
-#[test]
-fn startup_keeps_the_v2_command_of_an_official_plugin_whose_approval_it_migrates() {
+fn migrated_in_safe_mode() -> (Bench, PathBuf) {
     let bench = bench();
     let good = archive("1.0.0", "");
     bench.manager.set_official_catalog(vec![entry(&good, None)]);
@@ -175,6 +174,40 @@ fn startup_keeps_the_v2_command_of_an_official_plugin_whose_approval_it_migrates
     assert!(
         std::fs::symlink_metadata(&v2[0]).is_ok(),
         "the v2 command the migrated official takes over stays until its handoff"
+    );
+    (bench, v2[0].clone())
+}
+
+#[test]
+fn startup_keeps_the_v2_command_of_an_official_plugin_whose_approval_it_migrates() {
+    let (bench, _) = migrated_in_safe_mode();
+    bench.manager.shutdown();
+}
+
+#[test]
+fn a_migrated_official_that_fails_verification_takes_its_v2_command_off_path() {
+    let (bench, v2) = migrated_in_safe_mode();
+    std::fs::write(
+        bench.manager.official_root().join("cli/bin/ardia"),
+        "#!/bin/sh\necho tampered\n",
+    )
+    .unwrap();
+    let _ = bench.manager.exit_safe_mode();
+    assert!(!bench.manager.is_running("cli"));
+    assert!(
+        std::fs::symlink_metadata(&v2).is_err(),
+        "a package launch verification refuses hands no v2 command over"
+    );
+    bench.manager.shutdown();
+}
+
+#[test]
+fn uninstalling_a_migrated_official_in_safe_mode_takes_its_v2_command_off_path() {
+    let (bench, v2) = migrated_in_safe_mode();
+    bench.manager.uninstall_official("cli").unwrap();
+    assert!(
+        std::fs::symlink_metadata(&v2).is_err(),
+        "an uninstalled official hands no v2 command over"
     );
     bench.manager.shutdown();
 }

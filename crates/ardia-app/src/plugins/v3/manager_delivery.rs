@@ -403,6 +403,7 @@ impl Manager {
             ));
         }
         self.unlink_programs(name, true);
+        self.programs.withdraw_retired_of(name);
         let legacy_store = crate::plugins::official::Store::new(
             self.config
                 .data_dir

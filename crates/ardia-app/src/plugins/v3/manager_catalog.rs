@@ -170,6 +170,7 @@ impl Manager {
         let Some((manifest, pinned, settled)) = self.verified_official(id, dir) else {
             self.invalidate_intact(id);
             self.unlink_programs(id, false);
+            self.programs.withdraw_retired_of(id);
             return Err(TAMPERED_OFFICIAL.to_owned());
         };
         Ok((

@@ -564,6 +564,13 @@ impl Linker {
         }
     }
 
+    pub fn withdraw_retired_of(&self, id: &str) {
+        let _serial = self.serial.lock();
+        if let Ok(places) = self.places() {
+            programs::withdraw_retired(&places, |owner, _| owner == id);
+        }
+    }
+
     pub fn reconcile(
         &self,
         eligible: &BTreeSet<String>,
