@@ -485,6 +485,7 @@ struct Recorded {
     native_display_picker: bool,
     display_sources_calls: usize,
     display_thumbnails_calls: usize,
+    recording_requests: usize,
 }
 
 pub struct MockUiHost {
@@ -811,6 +812,10 @@ impl MockUiHost {
         self.recorded.lock().display_thumbnails_calls
     }
 
+    pub fn recording_requests(&self) -> usize {
+        self.recorded.lock().recording_requests
+    }
+
     pub fn set_share_bar(
         &self,
         tab: &TabId,
@@ -1074,6 +1079,13 @@ impl MockUiHost {
     pub fn commit_document(&self, window: WindowId, tab: TabId) {
         self.recorded.lock().pages_to_refocus.push((window, tab));
         self.signal.emit(HostTopics::PAGE);
+    }
+
+    pub fn allow_several_main_windows(&self) {
+        let _ = self.store.dispatch(Action::UpdateSettings {
+            patch: ardia_state::settings::SettingsPatch::new().set("singleMainWindow", false),
+            from_sync: false,
+        });
     }
 
     pub fn open_window(&self, kind: WindowKind, url: Option<&str>) -> Option<WindowId> {
@@ -1758,9 +1770,8 @@ impl UiHost for MockUiHost {
     fn screen_share_command(&self, command: crate::host::ScreenShareCommand) {
         use crate::host::ScreenShareCommand;
         match command {
-            ScreenShareCommand::RequestRecording
-            | ScreenShareCommand::StopSharing { .. }
-            | ScreenShareCommand::ShareInstead { .. } => {}
+            ScreenShareCommand::RequestRecording => self.recorded.lock().recording_requests += 1,
+            ScreenShareCommand::StopSharing { .. } | ScreenShareCommand::ShareInstead { .. } => {}
             ScreenShareCommand::DismissBar { tab, .. } => {
                 if let Some((_, share)) = self.shares.lock().get_mut(&tab) {
                     share.dismissed.insert(tab);

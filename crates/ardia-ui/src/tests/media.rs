@@ -646,7 +646,7 @@ fn closing_a_selected_window_never_lets_enter_confirm_or_double_click_share_anot
     assert!(super::a11y_scenes_browser::press(
         cx,
         browser.handle.into(),
-        gpui::accesskit::Role::Button,
+        gpui::accesskit::Role::RadioButton,
         "Windows"
     ));
     browser.present(cx);
@@ -722,7 +722,7 @@ fn scrolling_a_card_under_the_pointer_never_lets_double_click_share_it_before_di
     assert!(super::a11y_scenes_browser::press(
         cx,
         browser.handle.into(),
-        gpui::accesskit::Role::Button,
+        gpui::accesskit::Role::RadioButton,
         "Windows"
     ));
     browser.present(cx);
@@ -968,6 +968,7 @@ fn focused_native_page_and_checkbox_focus_keep_the_share_picker_working(cx: &mut
         .update(cx, |view, window, cx| {
             window.focus(&view.share_focus, cx);
             window.focus_next(cx);
+            window.focus_next(cx);
             view.share_focus.contains_focused(window, cx) && !view.share_focus.is_focused(window)
         })
         .expect("window");
@@ -1017,12 +1018,16 @@ fn focused_native_page_and_checkbox_focus_keep_the_share_picker_working(cx: &mut
         "Enter is reserved ahead of the focused native page and approves the share picker"
     );
     cx.run_until_parked();
-    assert!(browser.host.calls().contains(&HostCall::ShareTabWith {
-        tab: tab.clone(),
-        request: "req-1".into(),
-        shared: other,
-        audio: false,
-    }));
+    let calls = browser.host.calls();
+    assert!(
+        calls.contains(&HostCall::ShareTabWith {
+            tab: tab.clone(),
+            request: "req-1".into(),
+            shared: other,
+            audio: false,
+        }),
+        "{calls:?}"
+    );
 
     assert!(browser.host.display_request(&tab).is_none());
     browser.present(cx);
@@ -1064,6 +1069,7 @@ fn held_key_repeat_never_approves_the_share_picker_or_toggles_audio(cx: &mut Tes
         .handle
         .update(cx, |view, window, cx| {
             window.focus(&view.share_focus, cx);
+            window.focus_next(cx);
             window.focus_next(cx);
             view.share_focus.contains_focused(window, cx) && !view.share_focus.is_focused(window)
         })
@@ -1160,7 +1166,7 @@ fn mouse_down_before_presentation_and_mouse_up_after_presentation_never_approves
     assert!(super::a11y_scenes_browser::press(
         cx,
         browser.handle.into(),
-        gpui::accesskit::Role::Button,
+        gpui::accesskit::Role::RadioButton,
         "Windows"
     ));
     present_deferred(cx);
@@ -1534,10 +1540,10 @@ fn native_display_picker_offers_window_and_screen_cards_without_screen_recording
         window: Some("application".into()),
     });
     browser.host.set_display_request(&tab, request.clone());
-    browser.redraw(cx);
+    browser.present(cx);
 
     click_share_segment(&browser, cx, 1);
-    browser.redraw(cx);
+    browser.present(cx);
     assert!(browser.bounds(cx, "share-card:window:pick").is_some());
     assert!(browser.bounds(cx, "share-open-settings").is_none());
     assert_eq!(browser.host.display_sources_calls(), 0);
@@ -1553,9 +1559,9 @@ fn native_display_picker_offers_window_and_screen_cards_without_screen_recording
 
     request.id = "req-2".into();
     browser.host.set_display_request(&tab, request);
-    browser.redraw(cx);
+    browser.present(cx);
     click_share_segment(&browser, cx, 2);
-    browser.redraw(cx);
+    browser.present(cx);
     assert!(browser.bounds(cx, "share-card:screen:pick").is_some());
     assert!(browser.bounds(cx, "share-open-settings").is_none());
     assert_eq!(browser.host.display_sources_calls(), 0);
@@ -1577,17 +1583,32 @@ fn without_native_display_picker_windows_and_screen_show_permission_notice(
     let tab = browser.active();
     browser.host.set_native_display_picker(false);
     browser.host.set_display_request(&tab, display_request());
-    browser.redraw(cx);
+    browser.present(cx);
 
     click_share_segment(&browser, cx, 1);
-    browser.redraw(cx);
+    browser.present(cx);
     assert!(browser.bounds(cx, "share-open-settings").is_some());
     assert!(browser.bounds(cx, "share-card:window:pick").is_none());
 
     click_share_segment(&browser, cx, 2);
-    browser.redraw(cx);
+    browser.present(cx);
     assert!(browser.bounds(cx, "share-open-settings").is_some());
     assert!(browser.bounds(cx, "share-card:screen:pick").is_none());
+}
+
+#[gpui::test]
+fn a_mouse_click_on_open_system_settings_asks_for_screen_recording(cx: &mut TestAppContext) {
+    let browser = Browser::open(cx);
+    let tab = browser.active();
+    browser.host.set_native_display_picker(false);
+    browser.host.set_display_request(&tab, display_request());
+    browser.present(cx);
+    click_share_segment(&browser, cx, 1);
+    browser.present(cx);
+    let link = browser.drawn(cx, "share-open-settings");
+    browser.click_at(cx, link.center());
+    browser.present(cx);
+    assert_eq!(browser.host.recording_requests(), 1);
 }
 
 fn scratch_dir(tag: &str) -> std::path::PathBuf {

@@ -274,6 +274,7 @@ fn desktop_quit_settings_and_command_bar_shortcuts_on_windows_and_linux(cx: &mut
         );
 
         let b = Browser::open_on(cx, platform);
+        b.host.allow_several_main_windows();
         b.host.take_calls();
         b.keys(cx, "ctrl-,");
         assert!(

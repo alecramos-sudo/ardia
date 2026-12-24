@@ -271,7 +271,11 @@ fn a_folded_pinned_section_keeps_the_active_tab_of_a_pinned_group(cx: &mut TestA
     pins.fold_group(cx, false);
     assert_eq!(pins.shown(cx), [true, true], "group open");
     pins.fold_group(cx, true);
-    assert_eq!(pins.shown(cx), [false, true], "group folded");
+    assert_eq!(
+        pins.shown(cx),
+        [true, true],
+        "a folded pinned group keeps every open tab under its header"
+    );
 }
 
 #[gpui::test]
@@ -283,12 +287,17 @@ fn a_folded_pinned_section_keeps_the_last_used_tab_of_a_pinned_group_after_switc
     pins.fold_group(cx, false);
     assert_eq!(pins.shown(cx), [true, true], "group open");
     pins.fold_group(cx, true);
-    assert_eq!(pins.shown(cx), [false, true], "group folded");
+    assert_eq!(
+        pins.shown(cx),
+        [true, true],
+        "a folded pinned group keeps every open tab under its header"
+    );
 }
 
 fn top_apps_held_by_an_earlier_window(cx: &mut TestAppContext) -> (Browser, [TabId; 2]) {
     cx.update(crate::bind_global_keybindings);
     let host = crate::mock::MockUiHost::fresh();
+    host.allow_several_main_windows();
     let holder = host
         .open_window(WindowKind::Main, Some("https://front.example/"))
         .expect("the first window");

@@ -213,7 +213,7 @@ static void SwitchingTabsKeepsTheBrowserKey(NSString *kind, BOOL pressed) {
   }
   if (pressed) gPressedWindow = pip;
   Focus(YES, pip, NSWindowDidBecomeKeyNotification, pip);
-  ardia_pip::TabChangedPictureInPicture(tab, @{@"active" : @YES, @"kind" : kind});
+  ardia_pip::TabChangedPictureInPicture(tab, @{@"active" : @YES, @"kind" : kind, @"window" : pip});
   printf("%-8s entry=%-9s key=%s\n", kind.UTF8String, pressed ? "press" : "automatic",
          NSApp.keyWindow == browser ? "browser" : NSApp.keyWindow == pip ? "PiP" : "other");
   Expect(NSApp.keyWindow == (pressed ? pip : browser),
@@ -401,7 +401,7 @@ static void PipTheUserOpenedStaysOpenOnReturn(NSString *kind, BOOL appAsked) {
     [pip.contentView.subviews.firstObject removeFromSuperview];
     pip.hasShadow = YES;
   }
-  ardia_pip::TabChangedPictureInPicture(tab, @{@"active" : @YES, @"kind" : kind});
+  ardia_pip::TabChangedPictureInPicture(tab, @{@"active" : @YES, @"kind" : kind, @"window" : pip});
   if (!appAsked) ardia_pip::NoteHostShown(tab, NO);
   TakeCalls();
   ardia_pip::NoteHostShown(tab, YES);
@@ -441,7 +441,7 @@ static void ReturnToTabAfterEntryWhileAway(NSString *kind, BOOL autoOn, NSString
       [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
   }
   NSWindow *pip = PipWindowOf(kind);
-  ardia_pip::TabChangedPictureInPicture(tab, @{@"active" : @YES, @"kind" : kind});
+  ardia_pip::TabChangedPictureInPicture(tab, @{@"active" : @YES, @"kind" : kind, @"window" : pip});
   TakeCalls();
   ardia_pip::NoteHostShown(tab, YES);
   printf("%-8s auto=%s request=%s\n", kind.UTF8String, autoOn ? "on" : "off", request.length ? request.UTF8String : "none");
@@ -466,7 +466,7 @@ static void RequestInSightThenEntryAfterTabSwitch(NSString *kind, BOOL autoOn) {
   ardia_pip::NoteHostShown(tab, NO);
   NSWindow *pip = PipWindowOf(kind);
   Focus(YES, pip, NSWindowDidBecomeKeyNotification, pip);
-  ardia_pip::TabChangedPictureInPicture(tab, @{@"active" : @YES, @"kind" : kind, @"auto" : @(autoOn)});
+  ardia_pip::TabChangedPictureInPicture(tab, @{@"active" : @YES, @"kind" : kind, @"auto" : @(autoOn), @"window" : pip});
   TakeCalls();
   printf("%-8s auto=%s request=in-sight key=%s\n", kind.UTF8String, autoOn ? "on" : "off",
          NSApp.keyWindow == browser ? "browser" : NSApp.keyWindow == pip ? "PiP" : "other");

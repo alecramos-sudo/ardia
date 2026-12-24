@@ -85,6 +85,7 @@ fn moving_the_focused_tab_to_another_window_hands_keyboard_focus_to_the_next_pag
     cx: &mut TestAppContext,
 ) {
     let (browser, tabs) = pages_with_views(cx, 3);
+    browser.host.allow_several_main_windows();
     let other = browser
         .host
         .open_window(WindowKind::Main, Some("https://elsewhere.test/page"))

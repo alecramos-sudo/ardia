@@ -1044,8 +1044,11 @@ pub fn share_picker(
             .child(
                 div()
                     .flex()
-                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                        cx.stop_propagation();
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .capture_any_mouse_down(move |event, window, _| {
+                        if event.button != MouseButton::Left {
+                            return;
+                        }
                         let pressed = ready_picker(window, &settings_down_window, &settings_down_tab)
                             .filter(|shown| {
                                 shown.request == settings_down_request && shown.needs_access
@@ -1057,6 +1060,7 @@ pub fn share_picker(
                     })
                     .child(
                         PushButton::new("share-open-settings", crate::i18n::t("Open System Settings"), p)
+                            .selector("share-open-settings")
                             .kind(ButtonKind::Link)
                             .on_click(move |event, window, _| {
                         let pressed = take_pressed(&settings_window);
@@ -1133,8 +1137,11 @@ pub fn share_picker(
             let checked = audio_state.get(&kind).copied().unwrap_or(false);
             div()
                 .debug_selector(|| "share-audio".into())
-                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                    cx.stop_propagation();
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .capture_any_mouse_down(move |event, window, _| {
+                    if event.button != MouseButton::Left {
+                        return;
+                    }
                     let pressed = ready_picker(window, &audio_down_window, &down_tab)
                         .filter(|shown| audio_matches(shown, &down_id, segment, kind, checked))
                         .map(|_| PressedTarget::Audio {
@@ -1251,8 +1258,11 @@ pub fn share_picker(
                 .px(px(panel::INSET))
                 .mt(px(space::XS))
                 .mb(px(space::M))
-                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                    cx.stop_propagation();
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .capture_any_mouse_down(move |event, window, _| {
+                    if event.button != MouseButton::Left {
+                        return;
+                    }
                     let pressed = ready_picker(window, &segment_down_window, &segment_down_tab)
                         .filter(|shown| {
                             shown.request == segment_down_request && shown.segment == segment
@@ -1341,8 +1351,11 @@ pub fn share_picker(
                 .child(
                     div()
                         .debug_selector(|| "share-cancel".into())
-                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                            cx.stop_propagation();
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .capture_any_mouse_down(move |event, window, _| {
+                            if event.button != MouseButton::Left {
+                                return;
+                            }
                             let pressed =
                                 ready_picker(window, &cancel_down_window, &cancel_down_tab)
                                     .filter(|shown| shown.request == cancel_down_request)
@@ -1382,8 +1395,11 @@ pub fn share_picker(
                     div()
                         .debug_selector(|| "share-confirm".into())
                         .when(share_pick.is_none(), |this| this.opacity(0.4))
-                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                            cx.stop_propagation();
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .capture_any_mouse_down(move |event, window, _| {
+                            if event.button != MouseButton::Left {
+                                return;
+                            }
                             let pressed = share_down_pick
                                 .as_ref()
                                 .and_then(|_| {

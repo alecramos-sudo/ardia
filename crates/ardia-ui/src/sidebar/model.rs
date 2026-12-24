@@ -452,8 +452,10 @@ mod tests {
 
     impl World {
         fn new() -> World {
+            let mut session = SessionData::fresh(LoadOptions::default());
+            session.settings.single_main_window = false;
             World {
-                state: BrowserState::from_session(SessionData::fresh(LoadOptions::default()), 0),
+                state: BrowserState::from_session(session, 0),
                 ids: IdGen::with_launch("model"),
                 now: 1_000,
             }

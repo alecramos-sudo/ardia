@@ -84,6 +84,7 @@ fn a_row_dragged_inside_the_auto_hidden_sidebar_stays_a_sidebar_drag(cx: &mut Te
 fn once_the_floating_sidebar_closes_mid_drag_its_old_band_is_page_again(cx: &mut TestAppContext) {
     cx.update(|cx| cx.set_reduce_motion(true));
     let (browser, tabs) = peeking_sidebar(cx);
+    browser.host.allow_several_main_windows();
     let from = browser.drawn(cx, row_selector(&tabs[0]));
     let page = browser.drawn(cx, "page");
     let window = browser.window.as_str().to_owned();

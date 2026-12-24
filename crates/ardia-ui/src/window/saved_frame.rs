@@ -448,6 +448,7 @@ mod tests {
     #[gpui::test]
     fn a_fresh_window_opens_like_the_last_one_that_closed(cx: &mut TestAppContext) {
         let browser = crate::tests::support::Browser::open(cx);
+        browser.host.allow_several_main_windows();
         let host: Arc<dyn UiHost> = browser.host.clone();
         let frame = Frame::new(40.0, 60.0, 1100.0, 700.0);
         note(&host, &browser.window, (frame, true));

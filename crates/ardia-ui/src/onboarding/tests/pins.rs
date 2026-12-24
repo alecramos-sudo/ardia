@@ -368,6 +368,7 @@ fn history_update_before_repaint_does_not_reverse_first_click_or_drop_second(
 #[gpui::test]
 fn invalidated_target_between_resolve_and_pin_errors_and_retries_cleanly(cx: &mut TestAppContext) {
     let host = MockUiHost::fresh();
+    host.allow_several_main_windows();
     let first = host.open_window(WindowKind::Main, None).unwrap();
     let second = host.open_window(WindowKind::Main, None).unwrap();
     let setup = Setup::at_pins(cx, host, SetupMode::Quick);
@@ -645,6 +646,7 @@ fn two_window_cross_host_rewrite_survives_closing_original_window_without_duplic
     cx: &mut TestAppContext,
 ) {
     let host = MockUiHost::fresh();
+    host.allow_several_main_windows();
     let first = host.open_window(WindowKind::Main, None).unwrap();
     let second = host.open_window(WindowKind::Main, None).unwrap();
     host.rewrite_new_tab_url(OUTLOOK, Some(OUTLOOK_REWRITTEN.into()));
@@ -993,6 +995,7 @@ fn rewrite_to_earlier_selected_site_does_not_duplicate_tile(cx: &mut TestAppCont
 #[gpui::test]
 fn redo_cancel_leaves_the_replacement_window_layout_alone(cx: &mut TestAppContext) {
     let host = MockUiHost::fresh();
+    host.allow_several_main_windows();
     host.save_onboarding(OnboardingRecord {
         completed: true,
         ..Default::default()
@@ -1090,6 +1093,7 @@ fn redo_cancel_restores_a_window_that_appeared_after_the_first_preview(cx: &mut 
 #[gpui::test]
 fn a_setup_code_layout_releases_the_previewed_window(cx: &mut TestAppContext) {
     let host = MockUiHost::fresh();
+    host.allow_several_main_windows();
     host.save_onboarding(OnboardingRecord {
         completed: true,
         ..Default::default()

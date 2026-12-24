@@ -64,6 +64,7 @@ fn tick(browser: &Browser, tab: &TabId, at: usize) {
 
 fn open_with_tabs(cx: &mut TestAppContext) -> Browser {
     let browser = Browser::open(cx);
+    browser.host.allow_several_main_windows();
     for i in 1..TABS {
         browser.host.dispatch(Action::NewTab {
             window: browser.window.clone(),

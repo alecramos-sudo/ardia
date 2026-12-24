@@ -618,12 +618,12 @@ fn sidebar_address_field_keeps_url_clickable_on_left_and_reveals_capped_actions_
     point_at(&browser, cx, "arc-address-actions");
     assert!(browser.bounds(cx, "field-site-trailing").is_some());
     assert!(
-        browser.bounds(cx, "toolbar-extensions").is_some(),
-        "excess pinned extensions collapse into the single overflow button"
+        browser.bounds(cx, "sidebar-field-extensions").is_none(),
+        "pinned extensions sit in their own row, never inside the field"
     );
     assert!(
-        browser.bounds(cx, "toolbar-action:a").is_none(),
-        "default 190 pt sidebar keeps at most one extension/overflow slot"
+        browser.bounds(cx, "sidebar-extension-row").is_some(),
+        "the pinned extensions show in the row under the field"
     );
     let text = browser.drawn(cx, "arc-address-text");
     assert!(

@@ -72,7 +72,7 @@ const LAYOUTS: &[Layout] = &[
             ("Go Back", Some("back")),
             ("Refresh", Some("reload")),
             ("Site Controls", None),
-            ("Copy URL", Some("copyUrl")),
+            ("Bookmark This Page", Some("bookmarkPage")),
             ("Alpha", None),
             ("Bravo", None),
             ("Charlie", None),

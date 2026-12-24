@@ -244,6 +244,7 @@ mod tests {
         use ardia_state::windows::WindowKind;
 
         let source = Browser::open(cx);
+        source.host.allow_several_main_windows();
         let tab = source.active();
         let other = source.host.open_window(WindowKind::Main, None).unwrap();
         for (window, asks) in [(source.window.clone(), true), (other, false)] {
@@ -267,6 +268,7 @@ mod tests {
         use ardia_state::windows::WindowKind;
 
         let source = Browser::open(cx);
+        source.host.allow_several_main_windows();
         let first = source.active();
         let tab = source.new_tab(cx, "https://moved.test/");
         let other = source.host.open_window(WindowKind::Main, None).unwrap();

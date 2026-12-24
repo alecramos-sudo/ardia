@@ -1055,6 +1055,7 @@ fn new_and_torn_off_windows_reveal_their_own_auto_hidden_sidebar(cx: &mut TestAp
     let _clock = SteppedClock::start();
     for tear_off in [false, true] {
         let first = Browser::open(cx);
+        first.host.allow_several_main_windows();
         if tear_off {
             first.new_tab(cx, "https://second.test/");
             hide_sidebar(&first, cx);

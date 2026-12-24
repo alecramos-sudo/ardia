@@ -182,7 +182,7 @@ mod tests {
             0,
         );
         let uri = "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='16' height='16'><circle cx='8' cy='8' r='7' fill='red'/></svg>".to_owned();
-        tab.favicon = Some(uri.clone());
+        tab.custom_icon = Some(uri.clone());
         let seen = std::rc::Rc::new(Cell::new(0));
         let count = seen.clone();
         cx.update(|cx| start_data_uri_decoder(cx, move |_, _| count.set(count.get() + 1)));

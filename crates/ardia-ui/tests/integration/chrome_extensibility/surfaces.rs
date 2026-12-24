@@ -111,6 +111,7 @@ fn both_switcher_layouts_expose_the_same_slot(cx: &mut TestAppContext) {
 fn check_thumbnail(cx: &mut TestAppContext, kind: WindowKind, allowed: bool, visible: bool) {
     let opened = Opened::open_kind(cx, kind, |_| {});
     let tab = opened.active();
+    opened.host.allow_several_main_windows();
     let other = opened
         .host
         .open_window(WindowKind::Main, Some("https://example.com/other"))

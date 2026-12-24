@@ -353,7 +353,7 @@ static void CheckFingersRestingOnVideo() {
   gChromeWindow = window;
   [window orderFront:nil];
   ArdiaCoreTab *tab = (ArdiaCoreTab *)[ACFakeTab new];
-  ardia_pip::TabChangedPictureInPicture(tab, @{@"active" : @YES, @"kind" : @"video"});
+  ardia_pip::TabChangedPictureInPicture(tab, @{@"active" : @YES, @"kind" : @"video", @"window" : window});
   Expect([ArdiaPiPZoom zooms:window], "a video window that nobody has moved can be pinched");
   const NSInteger before = ardia_pip::gActivations;
   Expect(!SendScroll(window, kCGScrollPhaseMayBegin), "fingers resting on the video are not a move");
@@ -402,7 +402,7 @@ static void CheckVideoCaptions() {
   [window.contentView addSubview:controls];
   window.hasShadow = YES;
   ArdiaCoreTab *tab = (ArdiaCoreTab *)[ACFakeTab new];
-  ardia_pip::TabChangedPictureInPicture(tab, @{@"active" : @YES, @"kind" : @"video"});
+  ardia_pip::TabChangedPictureInPicture(tab, @{@"active" : @YES, @"kind" : @"video", @"window" : window});
   ACFakeTab *fake = (ACFakeTab *)tab;
   ACPiPSource *source = [ACPiPSource existingForTab:tab];
   NSString *session = fake.command[@"session"];

@@ -113,13 +113,18 @@ fn the_extensions_menu_shows_logos_and_keeps_extension_order(cx: &mut TestAppCon
         bravo.icon = Some(blue.clone());
         let mut alpha = extension("a", "Alpha", true);
         alpha.icon = Some(red.clone());
-        host.set_extensions(vec![
+        let mut extensions = vec![
             bravo,
             alpha,
             extension("c", "Charlie", true),
             extension("d", "Delta", true),
             extension("e", "Echo", true),
-        ]);
+        ];
+        extensions.extend(
+            ["f", "g", "h", "i", "j", "k", "l", "m"]
+                .map(|id| extension(id, &id.to_uppercase(), true)),
+        );
+        host.set_extensions(extensions);
         host.dispatch(Action::UpdateSettings {
             patch: SettingsPatch::new()
                 .set("addressBar", "sidebar")

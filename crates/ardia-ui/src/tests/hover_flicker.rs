@@ -58,7 +58,7 @@ const SIDEBAR: Bar = Bar {
     setting: "sidebar",
     field: "arc-address",
     copy: "field-copy",
-    site_controls: "field-site",
+    site_controls: "field-site-trailing",
     field_left: (16.0, 16.0),
     watch: &["sidebar-extension-row"],
     extensions: 1,
@@ -810,7 +810,7 @@ fn escape_while_pointer_rests_on_search_bar_never_bounces(cx: &mut TestAppContex
     visual.simulate_click(btn_center, Modifiers::none());
     visual.run_until_parked();
     assert_eq!(popover(&browser), Some(Popover::SiteControls));
-    let watched = ["field-site", "url-trail-shown"];
+    let watched = ["field-site-trailing", "url-trail-shown"];
     let mut film = Film {
         browser: &browser,
         spec: FlickerSpec {
