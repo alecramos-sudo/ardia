@@ -710,7 +710,7 @@ fn moving_a_split_with_another_tab_between_its_panes_keeps_them_side_by_side() {
     });
     let work = work_profile(&mut w);
     w.act(Action::MoveTabsToProfile {
-        tabs: vec![a.clone(), between, b.clone()],
+        tabs: vec![a.clone(), between, b],
         profile: work.clone(),
         before: None,
         background: true,

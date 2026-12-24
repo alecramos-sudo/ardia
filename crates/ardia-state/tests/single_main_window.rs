@@ -278,7 +278,7 @@ fn opening_a_container_in_a_new_window_reuses_the_single_main_window() {
     let home = w.default_profile();
     let container = w.state.profiles[&home].containers[0].id.clone();
     let out = w.act(Action::OpenInContainer {
-        profile: home.clone(),
+        profile: home,
         container: Some(container.clone()),
         window: None,
         url: Some("https://contained.example/".into()),
