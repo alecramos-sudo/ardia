@@ -421,7 +421,8 @@ impl AppCoordinator {
 
     fn resync_page_requests(&self) {
         for (tab, page, frame, page_id) in self.page_requests() {
-            let reached = page.is_some_and(|page| self.acknowledge_page_request(page, &frame, page_id));
+            let reached =
+                page.is_some_and(|page| self.acknowledge_page_request(page, &frame, page_id));
             if !reached {
                 self.forget_page_request(&tab, &frame, page_id);
             }
@@ -565,11 +566,9 @@ impl AppCoordinator {
                 if let Some(stale) = stale {
                     self.answer_page(tab, &stale, None, false);
                 }
-                let acknowledged = popup
-                    .or_else(|| self.engine_tab(tab))
-                    .is_some_and(|page| {
-                        self.acknowledge_page_request(page, &message.frame_id, page_id)
-                    });
+                let acknowledged = popup.or_else(|| self.engine_tab(tab)).is_some_and(|page| {
+                    self.acknowledge_page_request(page, &message.frame_id, page_id)
+                });
                 if !acknowledged {
                     self.forget_page_request(tab, &message.frame_id, page_id);
                     return;
@@ -745,7 +744,11 @@ impl AppCoordinator {
         let (webkit, cached) = {
             let bridge = self.bridge.lock();
             (
-                bridge.share.requests.get(tab).is_some_and(|p| p.webkit.is_some()),
+                bridge
+                    .share
+                    .requests
+                    .get(tab)
+                    .is_some_and(|p| p.webkit.is_some()),
                 bridge.share.native_picker,
             )
         };
@@ -866,7 +869,6 @@ mod tests {
             .collect()
     }
 
-
     #[test]
     fn a_new_document_drops_the_request_its_old_page_left_waiting() {
         let lab = crate::race_lab::Lab::new(crate::race_lab::LabOptions::default());
@@ -937,7 +939,8 @@ mod tests {
             .display_request_for(&tab)
             .expect("the cleanup for the old page leaves the new picker")
             .id;
-        lab.app.answer_display_request(&tab, Some(&next), None, false);
+        lab.app
+            .answer_display_request(&tab, Some(&next), None, false);
         assert_eq!(
             *decided.borrow(),
             vec![("first", DISPLAY_DENY), ("second", DISPLAY_DENY)]
