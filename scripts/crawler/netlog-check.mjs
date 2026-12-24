@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
+
 import { fileURLToPath } from "node:url";
 import { createCrawlerMatcher } from "../../packages/ardiacore/scripts/crawler-rules.mjs";
 
@@ -144,4 +144,4 @@ function main(argv) {
   return result.verdict.pass ? 0 : 1;
 }
 
-if (resolve(process.argv[1] ?? "") === fileURLToPath(import.meta.url)) process.exitCode = main(process.argv.slice(2));
+if (process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) process.exitCode = main(process.argv.slice(2));

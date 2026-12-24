@@ -605,27 +605,27 @@
         "windows": "supported"
       }
     },
-    "grantUserActivation": {
-      "rustSource": "TabCommand::GrantUserActivation",
-      "wireOp": "grantUserActivation",
+    "grantMediaPlay": {
+      "rustSource": "TabCommand::GrantMediaPlay",
+      "wireOp": "grantMediaPlay",
       "desktop": {
         "verb": "tab.op",
-        "wireOp": "grantUserActivation",
+        "wireOp": "grantMediaPlay",
         "payloadKeys": [
           "frame"
         ]
       },
       "macos": {
         "dispatch": "TabOps",
-        "wireOp": "grantUserActivation",
+        "wireOp": "grantMediaPlay",
         "payloadKeys": [
           "frame"
         ]
       },
       "platforms": {
         "macos": "supported",
-        "linux": "tracked",
-        "windows": "tracked"
+        "linux": "macOS-only",
+        "windows": "macOS-only"
       }
     },
     "hasLiveFrame": {

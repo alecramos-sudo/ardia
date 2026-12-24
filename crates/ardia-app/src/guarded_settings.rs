@@ -12,7 +12,7 @@ use crate::coordinator::AppCoordinator;
 use crate::secrets::{SecretRead, SecretStore};
 
 pub const GRANTS_ACCOUNT: &str = "settingGrants";
-pub const ENFORCED: bool = cfg!(target_os = "macos");
+pub const ENFORCED: bool = ardia_platform::OsKind::current().is_mac();
 pub const KEEP_OFF: &str = "Keep Off";
 pub const TURN_ON: &str = "Turn On";
 

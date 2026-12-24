@@ -20,7 +20,7 @@ unix-only-test-module crates/ardia-app/src/plugins/folders.rs 1 existing Unix-on
 unix-only-test-module crates/ardia-app/src/plugins/legacy_install.rs 1 existing Unix-only test module predates the rule; split its Unix-only tests out under #12476
 unix-only-test-module crates/ardia-app/src/plugins/mod.rs 1 existing Unix-only test module predates the rule; split its Unix-only tests out under #12476
 unix-only-test-module crates/ardia-app/src/plugins/official.rs 1 existing Unix-only test module predates the rule; split its Unix-only tests out under #12476
-unix-only-test-module crates/ardia-app/src/plugins/v3/mod.rs 4 existing Unix-only test module predates the rule; split its Unix-only tests out under #12476
+unix-only-test-module crates/ardia-app/src/plugins/v3/mod.rs 5 existing Unix-only test module predates the rule; split its Unix-only tests out under #12476 (the fork adds its program-pinning tests)
 unix-only-test-module crates/ardia-app/src/private_folder.rs 1 existing Unix-only test module predates the rule; split its Unix-only tests out under #12476
 unix-only-test-module crates/ardia-app/src/relaunch/mod.rs 1 existing Unix-only test module predates the rule; split its Unix-only tests out under #12476
 unix-only-test-module crates/ardia-app/src/shared_folders.rs 2 existing Unix-only test module predates the rule; split its Unix-only tests out under #12476
@@ -28,3 +28,8 @@ unix-only-test-module crates/ardia-app/src/shared_folders/bindings.rs 1 existing
 unix-only-test-module crates/ardia-app/src/sync_engine/actions.rs 1 existing Unix-only test module predates the rule; split its Unix-only tests out under #12476
 unix-only-test-module crates/ardia-app/src/webui_import.rs 1 existing Unix-only test module predates the rule; split its Unix-only tests out under #12476
 unix-only-test-module crates/ardia-fs/src/opened_file.rs 1 existing Unix-only test module predates the rule; split its Unix-only tests out under #12476
+unix-only-test-module crates/ardia-app/src/scratch_dir.rs 1 the fork's scratch-folder guard tests use symlinks and Unix sockets throughout; split them when the fork ports the guard to Windows
+navigation-hold-outside-book crates/ardia-app/src/crawler/lifecycle.rs 2 the fork's crawler mode holds its own scratch profile's navigations until its rulesets load; route it through the blocker book in a fork follow-up
+engine-reply-block crates/ardia-app/src/crawler/lifecycle.rs 1 the fork's crawler mode loads its extension from the control socket's worker; move it to an awaited reply in a fork follow-up
+no-local-control crates/ardia-ui/src/media/share.rs 1 the fork's screen-share picker source cards, whose presses must match the shown request; move them to a shared tile control in a fork follow-up
+profile-menu-colors crates/ardia-ui/src/popovers/menu_items.rs 1 the fork's Little Ardia Open in <profile> menu; build it with profile_menu_rows in a fork follow-up

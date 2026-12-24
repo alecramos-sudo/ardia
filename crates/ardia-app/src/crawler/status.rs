@@ -93,9 +93,11 @@ pub fn write_atomically(data_dir: &Path, bytes: &[u8]) -> std::io::Result<()> {
 pub fn write_atomically(data_dir: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let folder = data_dir.join(FOLDER);
     std::fs::create_dir_all(&folder)?;
-    let staged = folder.join(format!("{FILE}.{}.tmp", std::process::id()));
-    std::fs::write(&staged, bytes)?;
-    std::fs::rename(&staged, folder.join(FILE))
+    ardia_fs::durable::replace(
+        &folder.join(FILE),
+        bytes,
+        ardia_fs::durable::Options::PLAIN.private(),
+    )
 }
 
 #[cfg(test)]

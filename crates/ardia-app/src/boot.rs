@@ -529,6 +529,13 @@ pub fn hosted_coordinator(
     })
 }
 
+pub(crate) fn refused_scratch_launch(config: &LaunchConfig) -> Option<i32> {
+    let refusal =
+        crate::scratch_dir::chromium_refusal(config, &crate::scratch_dir::installed_data_dir())?;
+    eprintln!("{refusal}");
+    Some(crate::scratch_dir::REFUSED_EXIT)
+}
+
 fn run_standalone(
     config: LaunchConfig,
     engine: Arc<dyn BrowserEngine>,
@@ -536,11 +543,8 @@ fn run_standalone(
 ) -> anyhow::Result<i32> {
     platform::install_background_guard(&config)?;
     if !engine.is_started() {
-        if let Some(refusal) =
-            crate::scratch_dir::chromium_refusal(&config, &crate::scratch_dir::installed_data_dir())
-        {
-            eprintln!("{refusal}");
-            return Ok(crate::scratch_dir::REFUSED_EXIT);
+        if let Some(exit) = refused_scratch_launch(&config) {
+            return Ok(exit);
         }
         crate::content_blocker::migrate_legacy_storage(&config.chromium_data_dir());
         engine.run_with_args(&config.launch_options().to_args())?;

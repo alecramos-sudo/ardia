@@ -126,7 +126,7 @@ fn physical_path(path: &Path) -> Option<PathBuf> {
 }
 
 fn same_name(a: &Path, b: &Path) -> bool {
-    if cfg!(target_os = "macos") {
+    if ardia_platform::OsKind::current().is_mac() {
         a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
     } else {
         a == b

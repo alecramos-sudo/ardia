@@ -25,8 +25,8 @@ const DESKTOP_HOSTS_ONLY_OPS = new Map([
 const ALLOWED_DESKTOP_VERBS = new Set(["tab.op", "tab.call", "tab.close", "tab.show"]);
 const ALLOWED_MACOS_DISPATCHES = new Set(["TabOps", "tabAsync", "ffi", "alias"]);
 const OUT_OF_SCOPE_TAB_HANDLERS = {
-  macTabOps: new Set(["info", "pageWindowDragDocumentCurrent", "popupFeatures"]),
-  macTabAsync: new Set(["captureFrame", "pageWindowDragHit"]),
+  macTabOps: new Set(["info", "mediaSessionFrame", "pageWindowDragDocumentCurrent", "popupFeatures"]),
+  macTabAsync: new Set(["captureFrame", "downloadArtwork", "downloadImage", "pageWindowDragHit"]),
   sharedTabCalls: new Set(["setFrozen"]),
   winMethods: new Set([
     "clearSiteData",

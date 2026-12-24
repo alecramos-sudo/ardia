@@ -152,6 +152,9 @@ for key in (
 ):
     if key in assets_registry:
         assets_registry[key]["off"] = True
+if "curben-phishing" not in assets_registry:
+    sys.exit("ubo.sh: assets.json no longer lists curben-phishing")
+assets_registry["curben-phishing"].pop("off", None)
 with open(assets_path, "w", encoding="utf-8", newline="\n") as handle:
     json.dump(assets_registry, handle, indent=2, ensure_ascii=False)
     handle.write("\n")
@@ -163,6 +166,9 @@ def patch(rel, old, new):
         sys.exit(f"ubo.sh: {rel} no longer has exactly one {old.strip().splitlines()[0]!r}")
     with open(path, "w", encoding="utf-8", newline="\n") as handle:
         handle.write(source.replace(old, new))
+with open(os.path.join(ext, "assets/assets.json"), encoding="utf-8") as handle:
+    if json.load(handle)["curben-phishing"].get("off"):
+        sys.exit("ubo.sh: the phishing list is still off in assets.json")
 patch("js/cachestorage.js",
       "        select(api) {",
       """        async seedFilteringEngines(storage) {

@@ -272,11 +272,8 @@ fn run(config: LaunchConfig, engine: Arc<MacEngine>, adopts: bool) -> anyhow::Re
             }
         });
     }
-    if let Some(refusal) =
-        crate::scratch_dir::chromium_refusal(&config, &crate::scratch_dir::installed_data_dir())
-    {
-        eprintln!("{refusal}");
-        return Ok(crate::scratch_dir::REFUSED_EXIT);
+    if let Some(exit) = super::refused_scratch_launch(&config) {
+        return Ok(exit);
     }
     crate::launch_journey::mark_chromium();
     let exit = engine.launch(&crate::middle_click_autoscroll::launch_options(&config));

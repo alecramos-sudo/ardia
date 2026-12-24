@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { execFileSync } from "node:child_process";
-import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { createServer as createHttpServer } from "node:http";
 import { createServer } from "node:https";
 import { createServer as createNetServer } from "node:net";
@@ -221,7 +221,7 @@ export async function startFixtureServer({ dir, log = join(dir, "fixture-request
   };
 }
 
-if (resolve(process.argv[1] ?? "") === fileURLToPath(import.meta.url)) {
+if (process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {
   const dir = process.argv[2];
   if (!dir || dir === "-h" || dir === "--help") {
     process.stdout.write("usage: scripts/crawler/fixture-server.mjs <dir>  serves the crawler fixture on 127.0.0.1 (HTTPS, random port), logs to <dir>/fixture-requests.jsonl, prints {port, log, switches}\n");

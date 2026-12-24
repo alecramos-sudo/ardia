@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -26,7 +26,7 @@ export function checkBundledUbo(extensionDir) {
   }
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+if (process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {
   const [dir] = process.argv.slice(2);
   if (!dir || dir === "--help" || dir === "-h") {
     console.log("usage: ubo-phishing.mjs <uBlock Origin extension folder>\nExits 1 unless its assets.json turns the phishing list on by default.");

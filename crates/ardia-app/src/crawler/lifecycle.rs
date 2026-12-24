@@ -342,7 +342,7 @@ impl AppCoordinator {
         log::logger().flush();
         match exit {
             Some(exit) => exit(NOT_READY_EXIT),
-            None => unsafe { libc::_exit(NOT_READY_EXIT) },
+            None => crate::platform::ending::end_process(NOT_READY_EXIT),
         }
     }
 

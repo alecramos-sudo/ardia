@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
+
 import { fileURLToPath } from "node:url";
 
 const USAGE = `usage: scripts/crawler/launch-status.mjs <status.json> <pid> <started ms>
@@ -40,7 +40,7 @@ export function verdict(status, pid, startedMs) {
   return { settled, ready: notReady.length === 0, stale: false, why: notReady.length ? "not ready" : null, notReady };
 }
 
-if (resolve(process.argv[1] ?? "") === fileURLToPath(import.meta.url)) {
+if (process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {
   const [path, pid, started] = process.argv.slice(2);
   if (!path || path === "-h" || path === "--help") {
     process.stdout.write(`${USAGE}\n`);

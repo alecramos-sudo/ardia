@@ -72,6 +72,10 @@
       "issue": 13139,
       "reason": "Device chooser selection op is not wired in LinuxAppHost::DispatchEngineOp"
     },
+    "engine.setBlocksAutoplayEverywhere": {
+      "status": "macOS-only",
+      "reason": "the fork's Block autoplay everywhere is enforced in Blink by chromium-autoplay-policy.patch, a Mac patch"
+    },
     "engine.setPageScript": {
       "status": "tracked",
       "issue": 13138,
@@ -190,10 +194,9 @@
       "issue": 13138,
       "reason": "Frame-targeted executeJavaScript falls through to tab.op executeJavaScript which is not wired in DispatchDesktopTabOp"
     },
-    "tab.grantUserActivation": {
-      "status": "tracked",
-      "issue": 13138,
-      "reason": "Frame user-activation grant op is not wired in DispatchDesktopTabOp"
+    "tab.grantMediaPlay": {
+      "status": "macOS-only",
+      "reason": "the fork's media-play grant marks a frame asked for chromium-autoplay-policy.patch, a Mac patch"
     },
     "tab.noteInShownSlot": {
       "status": "macOS-only",
@@ -353,6 +356,10 @@
       "status": "tracked",
       "issue": 13139,
       "reason": "Device chooser selection op is not wired in Windows Host::DispatchEngineOp"
+    },
+    "engine.setBlocksAutoplayEverywhere": {
+      "status": "macOS-only",
+      "reason": "the fork's Block autoplay everywhere is enforced in Blink by chromium-autoplay-policy.patch, a Mac patch"
     },
     "engine.setPageScript": {
       "status": "tracked",
@@ -529,10 +536,9 @@
       "issue": 13138,
       "reason": "Frame-targeted executeJavaScript falls through to tab.op executeJavaScript which is not wired in DispatchDesktopTabOp"
     },
-    "tab.grantUserActivation": {
-      "status": "tracked",
-      "issue": 13138,
-      "reason": "Frame user-activation grant op is not wired in DispatchDesktopTabOp"
+    "tab.grantMediaPlay": {
+      "status": "macOS-only",
+      "reason": "the fork's media-play grant marks a frame asked for chromium-autoplay-policy.patch, a Mac patch"
     },
     "tab.nativeView": {
       "status": "tracked",

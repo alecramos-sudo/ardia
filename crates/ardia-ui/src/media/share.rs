@@ -17,7 +17,7 @@ use crate::host::UiHost;
 use crate::icon_picker::symbols::{SymbolWeight, symbol};
 use crate::popovers::panel::{header, pill, primary_pill, surface};
 use crate::primitives::a11y::Accessible;
-use crate::primitives::controls::{BadgeTone, Checkbox, Segmented, badge};
+use crate::primitives::controls::{BadgeTone, ButtonKind, Checkbox, PushButton, Segmented, badge};
 use crate::primitives::favicon::render_favicon;
 use crate::primitives::presence::Presence;
 use crate::scale::px;
@@ -1043,13 +1043,7 @@ pub fn share_picker(
             )
             .child(
                 div()
-                    .id("share-open-settings")
-                    .a11y_button("Open System Settings")
-                    .text_size(px(TypeSize::Small.points()))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(p.accent)
-                    .cursor_pointer()
-                    .hover(|s| s.underline())
+                    .flex()
                     .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                         cx.stop_propagation();
                         let pressed = ready_picker(window, &settings_down_window, &settings_down_tab)
@@ -1061,7 +1055,10 @@ pub fn share_picker(
                             });
                         set_pressed(&settings_down_window, pressed);
                     })
-                    .on_click(move |event, window, _| {
+                    .child(
+                        PushButton::new("share-open-settings", crate::i18n::t("Open System Settings"), p)
+                            .kind(ButtonKind::Link)
+                            .on_click(move |event, window, _| {
                         let pressed = take_pressed(&settings_window);
                         if !matches!(event, gpui::ClickEvent::Keyboard(_))
                             && pressed
@@ -1078,8 +1075,8 @@ pub fn share_picker(
                         }
                         ardia_telemetry::counts::count("share_picker_screen_recording_asked");
                         host.screen_share_command(crate::host::ScreenShareCommand::RequestRecording)
-                    })
-                    .child(crate::i18n::t("Open System Settings")),
+                    }),
+                    ),
             )
             .into_any_element()
     } else if cards.is_empty() {
