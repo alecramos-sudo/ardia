@@ -274,7 +274,6 @@ impl Manager {
             .collect();
         self.pillar_shared.reconcile_orphans(keep);
         self.pillar_shared.set_safe(self.refuses_in_safe_mode());
-        self.reconcile_programs_at_start();
         self.migrate_at_start();
         for id in self.ids() {
             if self.refuses_in_safe_mode()
@@ -289,6 +288,7 @@ impl Manager {
             }
         }
         self.look_at_officials();
+        self.reconcile_programs_at_start();
         self.watch_folders();
         self.start_hot_reload();
         self.env.changed();

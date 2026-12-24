@@ -23,6 +23,7 @@ fn engine_made_window(h: &Harness, profile: EngineProfileId) -> (EngineWindowId,
 #[test]
 fn closing_targets_in_engine_made_windows_closes_those_windows_without_new_pages() {
     let h = Harness::new("engine-made-windows");
+    h.settings(ardia_state::settings::SettingsPatch::new().set("singleMainWindow", false));
     let main = h.window();
     let opener = h.open(&main, "https://opener.example/");
     let profile = h

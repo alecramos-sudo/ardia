@@ -335,7 +335,7 @@ mod tests {
     fn update_launch_follows_foreground_notes_without_losing_an_earlier_paint() {
         use ardia_state::{Action, NewTab, windows::WindowKind};
         let store =
-            crate::test_fixtures::fresh_store(ardia_state::ids::IdGen::with_launch("update"));
+            crate::test_fixtures::separate_window_store(ardia_state::ids::IdGen::with_launch("update"));
         let open = || {
             store
                 .dispatch(Action::OpenWindow {

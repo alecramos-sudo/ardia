@@ -27,6 +27,21 @@ pub(crate) fn fresh_store(ids: IdGen) -> BrowserStore {
     )
 }
 
+pub(crate) fn separate_windows(store: &BrowserStore) {
+    store
+        .dispatch(ardia_state::Action::UpdateSettings {
+            patch: ardia_state::settings::SettingsPatch::new().set("singleMainWindow", false),
+            from_sync: false,
+        })
+        .expect("singleMainWindow turns off");
+}
+
+pub(crate) fn separate_window_store(ids: IdGen) -> BrowserStore {
+    let store = fresh_store(ids);
+    separate_windows(&store);
+    store
+}
+
 pub(crate) fn link_brings_ardia_forward(
     app: &crate::AppCoordinator,
     engine: &ardia_engine::MockBrowserEngine,

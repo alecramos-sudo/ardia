@@ -50,6 +50,7 @@ fn terminate_requested(attempt: Option<&str>) -> EngineEvent {
 fn system_quit_behind_a_stuck_save(attempt: Option<&str>) -> StuckSave {
     let dir = tempfile::tempdir().unwrap();
     let (store, _) = BrowserStore::open(DataDir::new(dir.path()), LoadOptions::default()).unwrap();
+    crate::test_fixtures::separate_windows(&store);
     let store = Arc::new(store);
     let mock = Arc::new(MockBrowserEngine::started());
     let app = AppCoordinator::new(store.clone(), mock.clone(), CoordinatorConfig::default());
@@ -289,6 +290,7 @@ fn an_approval_still_waiting_to_be_saved_is_on_disk_before_a_system_quit_is_answ
 fn a_session_that_may_end_saves_even_if_windows_asks_while_the_main_thread_holds_the_app_lock() {
     let dir = tempfile::tempdir().unwrap();
     let (store, _) = BrowserStore::open(DataDir::new(dir.path()), LoadOptions::default()).unwrap();
+    crate::test_fixtures::separate_windows(&store);
     let store = Arc::new(store);
     let engine = Arc::new(MockBrowserEngine::started());
     let app = AppCoordinator::new(store.clone(), engine, CoordinatorConfig::default());
@@ -350,6 +352,7 @@ fn a_sign_out_takes_the_start_off_the_launch_guards_count_until_it_is_cancelled(
     let dir = tempfile::tempdir().unwrap();
     let starts = dir.path().join("launch-starts.txt");
     let (store, _) = BrowserStore::open(DataDir::new(dir.path()), LoadOptions::default()).unwrap();
+    crate::test_fixtures::separate_windows(&store);
     let store = Arc::new(store);
     let config = CoordinatorConfig {
         data_dir: Some(dir.path().to_path_buf()),

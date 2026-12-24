@@ -581,6 +581,7 @@ mod tests {
     #[test]
     fn links_match_the_live_page_of_a_local_pin_but_not_the_opener_or_another_container() {
         let mut s = state();
+        std::sync::Arc::make_mut(&mut s.settings).single_main_window = false;
         let (first, profile) = open_window(&mut s, WindowKind::Main);
         let (second, _) = open_window(&mut s, WindowKind::Main);
         let ids = IdGen::with_launch("link-pin");
@@ -1458,6 +1459,7 @@ mod tests {
             ] {
                 let app = app(tabs_in_main_windows()
                     .set("shareTabsAcrossWindows", false)
+                    .set("singleMainWindow", false)
                     .set("switchToExistingTab", mode));
                 let url = "https://docs.test/page";
                 app.open_url(url);

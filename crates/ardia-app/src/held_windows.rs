@@ -229,6 +229,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let data = DataDir::new(dir.path());
             let (store, _) = BrowserStore::open(data.clone(), Default::default()).unwrap();
+            crate::test_fixtures::separate_windows(&store);
             for url in ["https://first.test/", "https://second.test/"] {
                 let window = store.dispatch(open(WindowKind::Main, Some(url)));
                 let window = window.unwrap().window.unwrap();
@@ -241,7 +242,8 @@ mod tests {
             }
             let patch = ardia_state::settings::SettingsPatch::new()
                 .set("cleanUpInactiveTabsAfterMinutes", 1)
-                .set("restoreSession", !start_fresh);
+                .set("restoreSession", !start_fresh)
+                .set("singleMainWindow", false);
             let from_sync = false;
             store
                 .dispatch(Action::UpdateSettings { patch, from_sync })

@@ -418,6 +418,8 @@ fn assert_mirrored_pins_converge(left: PinEdit, right: PinEdit) {
     let folder = Folder::default();
     let mut a = Device::base("devZ", "a", "https://a.example/", false);
     let mut b = Device::base("devB", "b", "https://b.example/", false);
+    a.set_setting("singleMainWindow", false);
+    b.set_setting("singleMainWindow", false);
     let mut expected = Vec::new();
     if matches!(left, PinEdit::Join) {
         a.add_regular("a", "seed", "https://seed.example/");

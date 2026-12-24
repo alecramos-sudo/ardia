@@ -41,6 +41,12 @@ impl Shared {
         let engine = Arc::new(MockBrowserEngine::started());
         let shared: Arc<dyn BrowserEngine> = engine.clone();
         let store = Arc::new(fresh_store("hand-over"));
+        store
+            .dispatch(ardia_state::Action::UpdateSettings {
+                patch: ardia_state::settings::SettingsPatch::new().set("singleMainWindow", false),
+                from_sync: false,
+            })
+            .expect("singleMainWindow turns off");
         let app = AppCoordinator::new(store, shared, CoordinatorConfig::default());
         let began = Instant::now();
         app.set_clock(move || began);

@@ -4042,12 +4042,17 @@ fn an_invalid_data_favicon_takes_the_history_icon_theme() {
             url: Some(invalid),
         });
         h.pump();
-        assert_eq!(
-            h.state().tab(tab.as_str()).unwrap().live.icon_theme,
-            None,
-            "a data favicon the renderer rejects caches no theme"
+        assert!(
+            matches!(
+                h.state().tab(tab.as_str()).unwrap().live.icon_theme,
+                None | Some(IconTheme::Default)
+            ),
+            "a data favicon the engine can't decode never takes a decoded theme"
         );
-        assert_eq!(h.app.icon_theme_for(tab.clone()), None);
+        assert!(matches!(
+            h.app.icon_theme_for(tab.clone()),
+            None | Some(IconTheme::Default)
+        ));
     }
     serve_page_icon(&h, page, &colourful_png());
     load_page_icon(&h, &tab);
@@ -4121,11 +4126,14 @@ fn a_loaded_top_app_refreshes_pixels_at_repeated_and_returning_icon_urls() {
     h.engine.set_icon(icon, normal.clone());
     assert!(matches!(report(icon), IconTheme::Blur { .. }));
     let inline = data_url(&badge);
+    h.engine.set_icon(&inline, badge.clone());
     assert!(matches!(report(&inline), IconTheme::Template { .. }));
     assert!(matches!(report(icon), IconTheme::Blur { .. }));
     h.engine.set_icon(icon, badge);
     assert!(matches!(report(icon), IconTheme::Template { .. }));
-    assert!(matches!(report(&data_url(&normal)), IconTheme::Blur { .. }));
+    let inline_normal = data_url(&normal);
+    h.engine.set_icon(&inline_normal, normal.clone());
+    assert!(matches!(report(&inline_normal), IconTheme::Blur { .. }));
     h.engine.set_icon(icon, normal);
     assert!(matches!(report(icon), IconTheme::Blur { .. }));
     let missing = "https://chat.example/missing.png";

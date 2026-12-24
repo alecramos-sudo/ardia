@@ -134,8 +134,8 @@ impl Manager {
     }
 
     fn reviewed_access(&self, id: &str, manifest: &ManifestV3) -> String {
-        let files = (self.programs.pins_here()
-            && pins_files(manifest, self.pins(id, manifest.official)))
+        let official = manifest.official || self.shown.seen().receipts.contains_key(id);
+        let files = (self.programs.pins_here() && pins_files(manifest, official))
         .then(|| {
             self.plugins
                 .lock()
@@ -216,15 +216,17 @@ impl Manager {
     }
 
     fn official_handoffs(&self, eligible: &BTreeSet<String>) -> BTreeMap<String, BTreeSet<String>> {
-        let catalog = self.official_catalog();
         let receipts = official::read_receipts(&self.config.data_dir);
         eligible
             .iter()
             .filter_map(|id| {
-                let dir = self
-                    .folder(id)
+                self.folder(id)
                     .filter(|dir| *dir == self.official_root().join(id))?;
-                let verified = official::verified_manifest(&catalog, &receipts, id, &dir)?;
+                let receipt = receipts.get(id)?;
+                if !self.intact_cached(id, receipt) {
+                    return None;
+                }
+                let verified = self.manifest(id)?;
                 let names = verified
                     .contributions
                     .programs

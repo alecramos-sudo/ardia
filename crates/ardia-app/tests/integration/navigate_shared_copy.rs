@@ -21,6 +21,7 @@ struct Shared {
 
 fn page_loaded_elsewhere_while_a_blank_copy_is_on_screen() -> Shared {
     let h = Harness::new("navigate-copy");
+    h.settings(ardia_state::settings::SettingsPatch::new().set("singleMainWindow", false));
     let first = h.window();
     let new = Action::NewTab {
         window: first,

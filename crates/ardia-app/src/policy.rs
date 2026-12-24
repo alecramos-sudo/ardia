@@ -947,6 +947,7 @@ mod tests {
     fn a_popup_passes_over_an_attaching_front_window_and_a_new_browser_does_not() {
         let _scope = crate::control_scope::ControlScope::isolated();
         let (app, window) = started_app("attaching-front-window");
+        crate::test_fixtures::separate_windows(app.store());
         app.dispatch_action(ardia_state::Action::NewTab {
             window: window.clone(),
             tab: ardia_state::actions::NewTab {

@@ -30,6 +30,7 @@ pub(crate) fn world_on(
         ),
         ardia_state::ids::IdGen::with_launch("extension-windows"),
     ));
+    crate::test_fixtures::separate_windows(&store);
     let engine = Arc::new(MockBrowserEngine::started().reporting(backend));
     engine.set_presents_extension_windows(presents);
     let app = AppCoordinator::new(

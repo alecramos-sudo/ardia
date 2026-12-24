@@ -174,7 +174,23 @@ mod tests {
     fn listed_and_unlisted_methods_match_the_wire_contract() {
         use sha2::{Digest, Sha256};
 
-        let listed = crate::control_protocol::catalog();
+        let fork_only: Vec<&str> = super::super::crawler::METHODS
+            .iter()
+            .map(|method| method.name)
+            .collect();
+        let all = crate::control_protocol::catalog();
+        let rows = all.as_array().expect("the catalog is a list");
+        for name in &fork_only {
+            assert!(
+                rows.iter().any(|row| row["name"] == *name),
+                "{name} is listed"
+            );
+        }
+        let listed: Vec<serde_json::Value> = rows
+            .iter()
+            .filter(|row| !fork_only.iter().any(|name| row["name"] == *name))
+            .cloned()
+            .collect();
         let unlisted: Vec<_> = methods()
             .filter(|method| super::super::menus::UNLISTED.contains(&method.name))
             .map(SocketMethod::catalog_row)

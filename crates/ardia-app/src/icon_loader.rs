@@ -650,6 +650,7 @@ pub(crate) mod tests {
             "a page's own data icon is decoded out of process, never here"
         );
         assert_eq!(app.bridge.lock().data_icon_themes.len(), 0);
+        ardia_ui::primitives::favicon::prime_data_uri(&icon);
         app.store
             .dispatch(Action::SetTabIcon {
                 tab: tab.clone(),

@@ -3206,7 +3206,7 @@ mod little_frame_tests {
     fn coordinator_with_backend(
         backend: EngineBackend,
     ) -> (Arc<AppCoordinator>, Arc<ardia_engine::MockBrowserEngine>) {
-        let store = Arc::new(crate::test_fixtures::fresh_store(
+        let store = Arc::new(crate::test_fixtures::separate_window_store(
             ardia_state::ids::IdGen::with_launch("reconcile"),
         ));
         let engine = Arc::new(ardia_engine::MockBrowserEngine::started().reporting(backend));
@@ -5168,7 +5168,7 @@ mod tests {
             let engine: Arc<dyn BrowserEngine> =
                 Arc::new(DesktopEngine::new(SharedTransport(transport.clone())).unwrap());
             engine.run_with_args(&[]).unwrap();
-            let store = Arc::new(crate::test_fixtures::fresh_store(
+            let store = Arc::new(crate::test_fixtures::separate_window_store(
                 ardia_state::ids::IdGen::with_launch("slot-reconcile"),
             ));
             let app = AppCoordinator::new(

@@ -1036,6 +1036,7 @@ mod tests {
         APP_PRESENT_FOR_TESTS.with(|present| present.set(Some(true)));
         let world = crate::tab_lifecycle::tests::World::new(0);
         let app = &world.app;
+        crate::test_fixtures::separate_windows(app.store());
         let first = app.window_of(&world.front).expect("a window");
         let work = app
             .dispatch_action(Action::CreateProfile {
@@ -1085,6 +1086,7 @@ mod tests {
         APP_PRESENT_FOR_TESTS.with(|present| present.set(Some(true)));
         let world = crate::tab_lifecycle::tests::World::new(0);
         let app = &world.app;
+        crate::test_fixtures::separate_windows(app.store());
         let first = app.window_of(&world.front).expect("a window");
         let work = app
             .dispatch_action(Action::CreateProfile {

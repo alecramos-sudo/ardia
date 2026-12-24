@@ -272,7 +272,7 @@ fn a_second_launch_link_keeps_the_first_links_token_until_the_window_opens(
     use ardia_engine::{LinkActivation, MockBrowserEngine};
 
     let _scope = crate::control_scope::ControlScope::isolated();
-    let store = Arc::new(crate::test_fixtures::fresh_store(
+    let store = Arc::new(crate::test_fixtures::separate_window_store(
         ardia_state::ids::IdGen::with_launch("pending-activation"),
     ));
     let app = crate::AppCoordinator::new(

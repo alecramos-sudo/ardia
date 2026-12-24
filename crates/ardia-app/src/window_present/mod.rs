@@ -100,7 +100,7 @@ mod tests {
             }
         }
 
-        let store = Arc::new(crate::test_fixtures::fresh_store(
+        let store = Arc::new(crate::test_fixtures::separate_window_store(
             ardia_state::ids::IdGen::with_launch("w9301-present"),
         ));
         let mock = Arc::new(MockBrowserEngine::started());

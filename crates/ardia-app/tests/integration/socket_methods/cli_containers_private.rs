@@ -70,6 +70,12 @@ fn profiles_containers_lists_only_the_named_profile_s_containers() {
 #[test]
 fn windows_create_opens_its_first_tab_in_a_container_named_by_id_or_name() {
     let r = running();
+    r.app
+        .dispatch_action(ardia_state::Action::UpdateSettings {
+            patch: ardia_state::settings::SettingsPatch::new().set("singleMainWindow", false),
+            from_sync: false,
+        })
+        .expect("singleMainWindow turns off");
     let profile = default_profile(&r);
     let work = format!("{profile}-work");
     let banking_id = format!("{profile}-banking");

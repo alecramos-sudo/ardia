@@ -368,6 +368,7 @@ mod tests {
             ),
             IdGen::with_launch("pin-link"),
         ));
+        crate::test_fixtures::separate_windows(&store);
         let open = || {
             store
                 .dispatch(Action::OpenWindow {

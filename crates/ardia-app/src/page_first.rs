@@ -168,7 +168,7 @@ mod tests {
     use crate::coordinator::ShellEffect;
 
     fn started_app(launch: &str) -> (Arc<AppCoordinator>, Arc<MockBrowserEngine>) {
-        let store = Arc::new(crate::test_fixtures::fresh_store(
+        let store = Arc::new(crate::test_fixtures::separate_window_store(
             ardia_state::ids::IdGen::with_launch(launch),
         ));
         let mock = Arc::new(MockBrowserEngine::started());

@@ -7,6 +7,7 @@ use crate::common::Harness;
 
 fn asked_from_another_window(reason: &str) -> (Harness, WindowId, WindowId) {
     let h = Harness::new("extension-activation");
+    h.settings(ardia_state::settings::SettingsPatch::new().set("singleMainWindow", false));
     let back = h.window();
     let target = h.open(&back, "https://target.example/");
     let browsing = h.open_active("https://browsing.example/");

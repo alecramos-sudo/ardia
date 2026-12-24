@@ -356,7 +356,7 @@ impl AppCoordinator {
     }
 
     fn page_requests(&self) -> Vec<(TabId, Option<EngineTabId>, String, u32)> {
-        let held: Vec<(TabId, Option<EngineTabId>, String, u32)> = self
+        let mut held: Vec<(TabId, Option<EngineTabId>, String, u32)> = self
             .bridge
             .lock()
             .share
@@ -365,21 +365,23 @@ impl AppCoordinator {
             .filter(|(_, held)| held.webkit.is_none())
             .map(|(tab, held)| (tab.clone(), held.popup, held.frame.clone(), held.page_id))
             .collect();
-        held.into_iter()
-            .map(|(tab, popup, frame, page_id)| {
-                let page = popup.or_else(|| self.engine_tab(&tab));
-                (tab, page, frame, page_id)
-            })
-            .collect()
+        for (tab, page, _, _) in &mut held {
+            if page.is_none() {
+                *page = self.engine_tab(tab);
+            }
+        }
+        held
     }
 
     fn forget_page_request(&self, tab: &TabId, frame: &str, page_id: u32) {
-        let dropped = {
-            let mut bridge = self.bridge.lock();
-            bridge.share.requests.get(tab).is_some_and(|held| {
-                held.webkit.is_none() && held.frame == frame && held.page_id == page_id
-            }) && bridge.share.requests.remove(tab).is_some()
-        };
+        let dropped = !self
+            .take_requests(|held_tab, held| {
+                held_tab == tab
+                    && held.webkit.is_none()
+                    && held.frame == frame
+                    && held.page_id == page_id
+            })
+            .is_empty();
         if dropped {
             ardia_telemetry::counts::count(REQUESTS_DROPPED_WITH_PAGE);
             self.signal.emit(HostTopics::PAGE);
@@ -395,15 +397,11 @@ impl AppCoordinator {
     }
 
     fn drop_page_request(&self, tab: &TabId) {
-        let dropped = {
-            let mut bridge = self.bridge.lock();
-            bridge
-                .share
-                .requests
-                .get(tab)
-                .is_some_and(|held| held.webkit.is_none() && held.popup.is_none())
-                && bridge.share.requests.remove(tab).is_some()
-        };
+        let dropped = !self
+            .take_requests(|held_tab, held| {
+                held_tab == tab && held.webkit.is_none() && held.popup.is_none()
+            })
+            .is_empty();
         if dropped {
             ardia_telemetry::counts::count(REQUESTS_DROPPED_WITH_PAGE);
             self.signal.emit(HostTopics::PAGE);

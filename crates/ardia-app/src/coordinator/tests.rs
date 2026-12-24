@@ -714,6 +714,7 @@ fn launch_warms_a_spare_renderer_for_the_restored_page_once_its_window_shows() {
 #[test]
 fn a_window_the_engine_asks_for_after_launch_starts_its_page_in_the_pass_that_opens_it() {
     let (app, mock) = unstarted_app("unit-later-window");
+    crate::test_fixtures::separate_windows(app.store());
     app.show_windows_before_tabs();
     open_window(&app, WindowKind::Main, None, Some("https://first.example/"));
     app.start();

@@ -1119,6 +1119,7 @@ mod tests {
             BrowserState::default(),
             ardia_state::IdGen::with_launch("tab-watch"),
         );
+        crate::test_fixtures::separate_windows(&store);
         let open = || {
             store
                 .dispatch(Action::OpenWindow {

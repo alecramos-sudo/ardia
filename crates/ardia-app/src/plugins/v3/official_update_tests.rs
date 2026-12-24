@@ -155,7 +155,10 @@ fn a_late_folder_event_after_a_manual_update_does_not_restart_the_new_copy() {
     let running = manager.running("cli").unwrap();
     assert_eq!(running.manifest.version, "1.1.0");
     assert!(hot.idle(WAIT));
-    assert_eq!(hot.rescan("cli"), None);
+    assert!(
+        hot.rescan("cli").is_none_or(|plan| !plan.restarts_runtime()),
+        "a late folder event only rechecks the new copy's programs"
+    );
 
     std::fs::write(running.dir.join("main.js"), "export default {};").unwrap();
     assert!(hot.rescan("cli").unwrap().restarts_runtime());

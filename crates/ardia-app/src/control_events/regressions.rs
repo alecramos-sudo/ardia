@@ -88,6 +88,7 @@ impl Fixture {
         .expect("approvals");
         let mut session = SessionData::fresh(LoadOptions::default());
         session.settings.cli_control = false;
+        session.settings.single_main_window = false;
         let store = Arc::new(ardia_state::BrowserStore::in_memory(
             BrowserState::from_session(session, 1_795_000_000_000),
             IdGen::with_launch("fcli"),

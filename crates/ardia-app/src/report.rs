@@ -1632,7 +1632,7 @@ mod tests {
     #[test]
     fn closing_the_recorded_window_stops_the_recording_and_keeps_it() {
         let dir = tempfile::tempdir().expect("dir");
-        let store = Arc::new(crate::test_fixtures::fresh_store(
+        let store = Arc::new(crate::test_fixtures::separate_window_store(
             ardia_state::ids::IdGen::with_launch("report-window"),
         ));
         let open = || {

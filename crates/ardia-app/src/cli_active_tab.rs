@@ -219,6 +219,7 @@ mod tests {
     fn the_last_focused_normal_window_names_its_tab_and_a_private_window_is_passed_over() {
         let _scope = crate::control_scope::ControlScope::isolated();
         let world = World::new(0);
+        crate::test_fixtures::separate_windows(world.app.store());
         let first = world.app.store().snapshot().window_order[0].clone();
         assert_eq!(reported(&world), [json!(chrome_tab(&world, &world.front))]);
         let second = open_window(&world, WindowKind::Main, "https://second.example/");
