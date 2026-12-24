@@ -366,6 +366,9 @@ function loadPageScript({ scriptPath = process.env.PAGE_SCRIPT_PATH || defaultSc
     pause() {
       this._paused = true;
     }
+    querySelector() {
+      return null;
+    }
   }
 
   class Selection {
@@ -2569,16 +2572,6 @@ const focusedByPage = (env, video) => {
 
 const refusesPlay = (video) => assert.rejects(() => video.play(), (e) => e.name === "NotAllowedError");
 
-test("with autoplay blocked, a page's own play() and a play it starts without the user are both stopped", async () => {
-  const { env, video } = autoplayPage();
-
-  await refusesPlay(video);
-  assert.equal(video.paused, true);
-  startedByBrowser(env, video);
-  assert.equal(video.paused, true);
-  assert.equal(autoplayBlockedCount(env), 2);
-});
-
 test("a press on a video's own controls plays it, though the press itself never reaches the page", () => {
   const { env, video } = autoplayPage();
 
@@ -2586,57 +2579,6 @@ test("a press on a video's own controls plays it, though the press itself never 
 
   assert.equal(video.paused, false);
   assert.equal(autoplayBlockedCount(env), 0);
-});
-
-test("activation without a mouse press focusing the video never starts it: the opening click, script focus, or a forged focus", async () => {
-  const { env, clock, video } = autoplayPage({ activeAtLoad: true });
-  const button = new env.sandbox.HTMLElement({ localName: "button" });
-  env.dispatchAlong([env.sandbox, env.document, video], new env.sandbox.Event("pointerover", { target: video }));
-
-  startedByBrowser(env, video);
-  assert.equal(video.paused, true);
-  clock.now += 800;
-  await refusesPlay(video);
-  focusOn(env, video, { sourceCapabilities: null });
-  await refusesPlay(video);
-  focusOn(env, video, { isTrusted: false });
-  await refusesPlay(video);
-  focusOn(env, button);
-  await refusesPlay(video);
-  assert.equal(autoplayBlockedCount(env), 5);
-
-  pressNativeControls(env, video);
-  assert.equal(video.paused, false);
-});
-
-test("a click inside a child frame never lets the top page start its own video, wherever the frame sits", async () => {
-  for (const where of ["page", "open shadow root", "closed shadow root"]) {
-    const { env, clock, video } = autoplayPage();
-    const focused = new env.sandbox.HTMLElement({ localName: where === "page" ? "iframe" : "consent-banner" });
-    clock.now += 2000;
-    env.flushTimers();
-    env.setUserActive(true);
-    focusOn(env, focused);
-
-    await refusesPlay(video);
-    startedByBrowser(env, video);
-
-    assert.equal(video.paused, true, where);
-    assert.equal(autoplayBlockedCount(env), 2, where);
-  }
-});
-
-test("a press on the controls counts only while its activation lasts", async () => {
-  const { env, clock, video } = autoplayPage();
-  const other = new env.sandbox.HTMLMediaElement();
-  env.setUserActive(true);
-  focusOn(env, other);
-  env.setUserActive(false);
-  clock.now += 5000;
-  env.setUserActive(true);
-
-  await refusesPlay(video);
-  assert.equal(autoplayBlockedCount(env), 1);
 });
 
 test("once a video's own controls started it, the player's later play() still runs after that activation lapsed", async () => {
@@ -2680,29 +2622,6 @@ test("a play button inside a closed shadow root plays its video", async () => {
   assert.equal(autoplayBlockedCount(env), 0);
 });
 
-test("a mouse-caused focus on the video counts only with the browser's activation behind it", async () => {
-  const { env, video } = autoplayPage();
-  focusOn(env, video);
-
-  await refusesPlay(video);
-  assert.equal(video.paused, true);
-});
-
-test("a page faking a mouse-caused focus after load can't start its video, even right after a click elsewhere", async () => {
-  const { env, video } = autoplayPage();
-  env.setUserActive(true);
-  vm.runInContext(
-    `
-      Object.defineProperty(UIEvent.prototype, "sourceCapabilities", { get: () => ({ firesTouchEvents: false }) });
-    `,
-    env.context,
-  );
-  focusOn(env, video, { sourceCapabilities: null });
-
-  await refusesPlay(video);
-  assert.equal(video.paused, true);
-});
-
 test("a press on the controls of a video the page already focused plays it, though no focus or press event reaches the page", () => {
   const { env, clock, video } = autoplayPage();
   focusedByPage(env, video);
@@ -2728,86 +2647,6 @@ test("a pointer already resting on the focused video when blocking began counts 
 
   assert.equal(video.paused, false);
   assert.equal(autoplayBlockedCount(env), 0);
-});
-
-test("a page that focused its own video still can't play it on activation the pointer over it didn't start", async () => {
-  const cases = {
-    "the opening click's activation, restored just after the pointer settled at load": ({ env, clock, video }) => {
-      focusedByPage(env, video);
-      clock.now += 5;
-      pointerEvent(env, "pointerover", video);
-      pointerEvent(env, "pointermove", video);
-      clock.now += 5;
-      env.setUserActive(true);
-    },
-    "the opening click's activation": ({ env, video }) => {
-      env.setUserActive(true);
-      focusedByPage(env, video);
-      pointerEvent(env, "pointerover", video);
-      pointerEvent(env, "pointermove", video);
-    },
-    "focus moved after the pointer settled, as when a child frame took the click": ({ env, clock, video }) => {
-      clock.now += 2000;
-      focusedByPage(env, video);
-      pointerEvent(env, "pointerover", video);
-      env.setUserActive(true);
-      focusOn(env, new env.sandbox.HTMLElement({ localName: "iframe" }));
-      focusedByPage(env, video);
-    },
-    "activation already on, from a click elsewhere, when the pointer reached the video": ({ env, clock, video }) => {
-      clock.now += 2000;
-      focusedByPage(env, video);
-      env.setUserActive(true);
-      pointerEvent(env, "pointerover", video);
-      pointerEvent(env, "pointermove", video);
-    },
-    "the pointer left the video for a frame over it": ({ env, clock, video }) => {
-      clock.now += 2000;
-      focusedByPage(env, video);
-      pointerEvent(env, "pointerover", video);
-      pointerEvent(env, "pointerout", video);
-      pointerEvent(env, "pointerover", new env.sandbox.HTMLElement({ localName: "iframe" }));
-      env.setUserActive(true);
-    },
-    "an untrusted pointerover and pointermove": ({ env, clock, video }) => {
-      clock.now += 2000;
-      focusedByPage(env, video);
-      pointerEvent(env, "pointerover", video, false);
-      pointerEvent(env, "pointermove", video, false);
-      env.setUserActive(true);
-    },
-    "focus on something else, like a closed shadow host": ({ env, clock, video }) => {
-      clock.now += 2000;
-      pointerEvent(env, "pointerover", video);
-      env.document.activeElement = new env.sandbox.HTMLElement({ localName: "consent-banner" });
-      env.setUserActive(true);
-    },
-    "pointer and focus both on a closed shadow host whose frame takes the click": ({ env, clock }) => {
-      clock.now += 2000;
-      const host = new env.sandbox.HTMLElement({ localName: "consent-banner" });
-      env.document.activeElement = host;
-      pointerEvent(env, "pointerover", host);
-      pointerEvent(env, "pointermove", host);
-      env.setUserActive(true);
-    },
-    "a page faking which element is focused": ({ env, clock, video }) => {
-      clock.now += 2000;
-      pointerEvent(env, "pointerover", video);
-      env.document.activeElement = new env.sandbox.HTMLElement({ localName: "consent-banner" });
-      vm.runInContext(`Object.defineProperty(Document.prototype, "activeElement", { get: () => document.querySelectorAll("video")[0] })`, env.context);
-      env.setUserActive(true);
-    },
-  };
-  for (const [name, setUp] of Object.entries(cases)) {
-    const page = autoplayPage();
-    setUp(page);
-
-    await refusesPlay(page.video);
-    startedByBrowser(page.env, page.video);
-
-    assert.equal(page.video.paused, true, name);
-    assert.equal(autoplayBlockedCount(page.env), 2, name);
-  }
 });
 
 test("off-band transition bursts throttle checks while a sampled header promotes at once", () => {

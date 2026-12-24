@@ -272,7 +272,7 @@ fn run(config: LaunchConfig, engine: Arc<MacEngine>, adopts: bool) -> anyhow::Re
             }
         });
     }
-    if let Some(exit) = super::refused_scratch_launch(&config) {
+    if let Some(exit) = crate::boot::refused_scratch_launch(&config) {
         return Ok(exit);
     }
     crate::launch_journey::mark_chromium();

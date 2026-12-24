@@ -74,7 +74,7 @@ fn close_and_reopen(mut world: World, window: &WindowId, last: bool, n: u32) -> 
 }
 
 fn walk(unloaded: bool, steps: [usize; 3]) {
-    let mut world = World::new();
+    let mut world = World::multi_window();
     world.set_setting("restoreSession", true);
     let window = world.open();
     for url in PAGES {

@@ -139,7 +139,7 @@ fn whole_layout() -> SavedLayout {
 
 #[test]
 fn a_whole_layout_comes_back_in_one_step_and_reads_back_the_same() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let win = w.open();
     let starter = w.order(&win);
     let layout = whole_layout();
@@ -169,7 +169,7 @@ fn a_whole_layout_comes_back_in_one_step_and_reads_back_the_same() {
 
 #[test]
 fn restored_tabs_come_back_asleep_with_their_saved_titles_and_icons() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let win = w.open();
     let made = restore(&mut w, &win, whole_layout(), true)
         .layout
@@ -361,7 +361,7 @@ fn a_layout_that_cannot_be_placed_changes_nothing() {
         ),
     ];
     for (what, layout) in broken {
-        let mut w = World::new();
+        let mut w = World::multi_window();
         let win = w.open();
         w.open_tab(&win, "kept.example");
         let before = w.state.session_json();
@@ -379,7 +379,7 @@ fn a_layout_that_cannot_be_placed_changes_nothing() {
 
 #[test]
 fn pins_already_in_the_window_are_reused_instead_of_doubled() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let win = w.open();
     let tile = w.open_tab(&win, "a.example");
     let row = w.open_tab(&win, "b.example");
@@ -414,7 +414,7 @@ fn pins_already_in_the_window_are_reused_instead_of_doubled() {
 
 #[test]
 fn a_layout_saved_in_one_window_reuses_the_pins_mirrored_into_another() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let first = w.open();
     let tile = w.open_tab(&first, "a.example");
     w.set_pin(&tile, Some(TabPin::TILE));
@@ -431,7 +431,7 @@ fn a_layout_saved_in_one_window_reuses_the_pins_mirrored_into_another() {
 
 #[test]
 fn a_pin_in_a_pinned_group_is_reused_only_by_a_grouped_entry() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let first = w.open();
     let member = w.open_tab(&first, "a.example");
     w.set_pin(&member, Some(TabPin::Row));
@@ -470,7 +470,7 @@ fn a_pin_in_a_pinned_group_is_reused_only_by_a_grouped_entry() {
 
 #[test]
 fn private_windows_take_plain_tabs_but_no_pins() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     w.open();
     let private = w
         .act(Action::OpenWindow {
@@ -516,7 +516,7 @@ fn private_windows_take_plain_tabs_but_no_pins() {
 
 #[test]
 fn closing_others_leaves_the_window_s_other_profiles_alone() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let win = w.open();
     let other = w.create_profile("Other");
     let elsewhere = w
@@ -559,7 +559,7 @@ fn folder_names(w: &World, window: &WindowId) -> Vec<(String, String)> {
 
 #[test]
 fn restoring_a_folder_s_old_name_renames_the_whole_folder() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let win = w.open();
     let tile = |w: &mut World, site: &str| {
         let tab = w.open_tab(&win, site);
@@ -618,7 +618,7 @@ fn restoring_a_folder_s_old_name_renames_the_whole_folder() {
 
 #[test]
 fn a_restored_pinned_group_keeps_its_identity_in_every_window() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let first = w.open();
     let member = w.open_tab(&first, "a.example");
     w.set_pin(&member, Some(TabPin::Row));
@@ -655,7 +655,7 @@ fn pin_count(w: &World, window: &WindowId) -> usize {
 
 #[test]
 fn restoring_the_same_layout_twice_reuses_the_pin_it_recreated() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let win = w.open();
     let tile = w.open_tab(&win, "a.example");
     w.set_pin(&tile, Some(TabPin::TILE));
@@ -677,7 +677,7 @@ fn restoring_the_same_layout_twice_reuses_the_pin_it_recreated() {
 
 #[test]
 fn a_reused_pin_without_a_named_home_takes_the_layout_url() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let win = w.open();
     let tile = w.open_tab(&win, "a.example");
     w.set_pin(&tile, Some(TabPin::TILE));
@@ -748,9 +748,9 @@ fn a_reused_sleeping_pin_drops_its_saved_page_when_its_address_changes() {
             .pending_restore()
             .map(str::to_owned)
     };
-    let mut w = World::new();
+    let mut w = World::multi_window();
     assert_eq!(wake_for(&mut w, "https://other.example/"), None);
-    let mut w = World::new();
+    let mut w = World::multi_window();
     assert!(
         wake_for(&mut w, "").is_some(),
         "the same address keeps its saved page"
@@ -759,7 +759,7 @@ fn a_reused_sleeping_pin_drops_its_saved_page_when_its_address_changes() {
 
 #[test]
 fn a_restored_blank_front_tab_stays_the_only_tab_after_closing_others() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let win = w.open();
     w.set_setting("newTabOpens", "commandBar");
     w.open_tab(&win, "https://a.example/");
@@ -782,7 +782,7 @@ fn a_restored_blank_front_tab_stays_the_only_tab_after_closing_others() {
 
 #[test]
 fn a_pinned_group_restored_into_another_window_keeps_that_window_s_mirror() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let first = w.open();
     let member = w.open_tab(&first, "a.example");
     w.set_pin(&member, Some(TabPin::Row));
@@ -811,7 +811,7 @@ fn a_pinned_group_restored_into_another_window_keeps_that_window_s_mirror() {
 
 #[test]
 fn a_tab_s_container_and_custom_title_come_back() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let first = w.open();
     let tab = w.open_tab(&first, "a.example");
     let profile = w.default_profile();
@@ -847,7 +847,7 @@ fn a_tab_s_container_and_custom_title_come_back() {
 
 #[test]
 fn reusing_one_pin_of_an_automatic_pinned_group_is_refused_and_changes_nothing() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let win = w.open();
     w.set_setting("cmdClickCreatesTabGroup", true);
     let opener = w.open_tab(&win, "https://a.example/");
@@ -895,7 +895,7 @@ fn reusing_one_pin_of_an_automatic_pinned_group_is_refused_and_changes_nothing()
 
 #[test]
 fn a_restored_pin_answers_with_the_tab_that_holds_its_page_here() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let first = w.open();
     let tile = w.open_tab(&first, "https://a.example/");
     w.set_pin(&tile, Some(TabPin::TILE));
@@ -928,7 +928,7 @@ fn a_restored_pin_answers_with_the_tab_that_holds_its_page_here() {
 
 #[test]
 fn a_loaded_pin_in_another_container_is_refused() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let win = w.open();
     let tile = w.open_tab(&win, "https://a.example/");
     w.set_pin(&tile, Some(TabPin::TILE));
@@ -963,7 +963,7 @@ fn a_loaded_pin_in_another_container_is_refused() {
 
 #[test]
 fn a_folder_id_from_another_profile_is_not_reused() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let win = w.open();
     let tiles: Vec<TabId> = ["https://a.example/", "https://b.example/"]
         .iter()
@@ -1031,7 +1031,7 @@ fn a_folder_id_from_another_profile_is_not_reused() {
 
 #[test]
 fn a_named_group_keeps_its_id_ahead_of_a_membership_match() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let win = w.open();
     let member = w.open_tab(&win, "https://a.example/");
     w.set_pin(&member, Some(TabPin::Row));
@@ -1081,7 +1081,7 @@ fn a_named_group_keeps_its_id_ahead_of_a_membership_match() {
 
 #[test]
 fn state_refusals_name_the_entry() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let win = w.open();
     let refusal = |w: &mut World, layout: SavedLayout| {
         w.try_act(Action::RestoreLayout {
@@ -1211,7 +1211,7 @@ fn a_split_of_a_loose_tab_and_a_tab_from_the_middle_of_a_group_keeps_the_group_w
             vec![vec![2, 3]],
         ),
     ] {
-        let mut w = World::new();
+        let mut w = World::multi_window();
         let win = w.open();
         let mut groups = vec![LayoutGroup::default()];
         if tabs.iter().any(|&(_, group)| group == Some(1)) {
@@ -1270,7 +1270,7 @@ fn a_split_of_a_loose_tab_and_a_tab_from_the_middle_of_a_group_keeps_the_group_w
 
 #[test]
 fn reordering_again_leaves_splits_on_two_groups_where_they_are() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let win = w.open();
     let mut tabs = vec![pinned("pin.example", LayoutPin::Row)];
     for (name, group) in [

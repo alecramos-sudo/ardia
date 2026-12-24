@@ -5,7 +5,13 @@ use ardia_ui::host_data::HostTopics;
 use ardia_ui::media::share::DisplayRequest;
 
 impl AppCoordinator {
-    pub(crate) fn webkit_display_request(&self, tab: &TabId, origin: String, frame_origin: String) {
+    pub(crate) fn webkit_display_request(
+        &self,
+        tab: &TabId,
+        held: u64,
+        origin: String,
+        frame_origin: String,
+    ) {
         let request = Pending {
             view: DisplayRequest {
                 id: uuid::Uuid::new_v4().to_string(),
@@ -17,7 +23,7 @@ impl AppCoordinator {
             frame: String::new(),
             page_id: 0,
             page_url: String::new(),
-            webkit: true,
+            webkit: Some(held),
             popup: None,
         };
         let stale = self

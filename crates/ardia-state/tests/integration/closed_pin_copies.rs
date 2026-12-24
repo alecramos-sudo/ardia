@@ -17,7 +17,7 @@ struct Copies {
 
 impl Copies {
     fn of(count: usize) -> Copies {
-        let mut w = World::new();
+        let mut w = World::multi_window();
         let first = w.open();
         let blank = w.order(&first)[0].clone();
         let group = w
@@ -410,7 +410,7 @@ fn moving_a_group_to_another_profile_records_only_the_page_that_stays_behind() {
 
 #[test]
 fn a_large_group_keeps_every_page_its_copies_held() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let first = w.open();
     let tabs: Vec<_> = (0..MAX_CLOSED_TABS + 10)
         .map(|n| w.open_tab(&first, &format!("https://first{n}.example/")))
@@ -450,7 +450,7 @@ fn a_large_group_keeps_every_page_its_copies_held() {
 
 #[test]
 fn pinning_a_tab_onto_a_pin_with_its_key_records_the_page_it_gives_up() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let window = w.open();
     let profile = w.default_profile();
     let pin = w.tab_in(&window, &profile, X);

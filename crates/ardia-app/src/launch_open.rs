@@ -761,6 +761,7 @@ mod tests {
                   "rewrite": [{ "match": "*://a.test/*", "to": "https://rewritten.test/" }] }
             ] }),
         );
+        separate_windows(&app);
         let before = windows(&app, WindowKind::Main).len();
         let private = ["https://b.test/", "https://a.test/"];
         app.answer_control("open_window", &json!({ "private": true, "urls": private }))
@@ -821,7 +822,7 @@ mod tests {
         use crate::coordinator::ShellEffect;
 
         let _scope = crate::control_scope::ControlScope::isolated();
-        let app = app(links_first());
+        let app = app(links_first().set("singleMainWindow", false));
         let before = windows(&app, WindowKind::Main).len();
         for urls in [
             vec!["ardia://settings"],
@@ -971,6 +972,7 @@ mod tests {
         let engine: Arc<dyn BrowserEngine> = mock.clone();
         let app = AppCoordinator::new(store, engine, CoordinatorConfig::default());
         app.start();
+        separate_windows(&app);
         settle(&app);
         let main_before = windows(&app, WindowKind::Main);
         let _ = ardia_telemetry::counts::take(ardia_telemetry::consent_now().as_ref());
@@ -1118,6 +1120,14 @@ mod tests {
         ] {
             assert_eq!(launch_window_switch(&switches), asked, "{switches:?}");
         }
+    }
+
+    fn separate_windows(app: &AppCoordinator) {
+        app.dispatch_action(ardia_state::actions::Action::UpdateSettings {
+            patch: SettingsPatch::new().set("singleMainWindow", false),
+            from_sync: false,
+        })
+        .unwrap();
     }
 
     fn app_with_hooks(dir: &std::path::Path, hooks: serde_json::Value) -> Arc<AppCoordinator> {
@@ -1319,7 +1329,7 @@ mod tests {
         use crate::coordinator::ShellEffect;
 
         let _scope = crate::control_scope::ControlScope::isolated();
-        let app = app(links_first());
+        let app = app(links_first().set("singleMainWindow", false));
         let before = windows(&app, WindowKind::Main).len();
         app.take_launch(
             &["--new-window".to_owned()],
@@ -1369,7 +1379,7 @@ mod tests {
     #[test]
     fn a_launch_window_opens_every_link_past_the_socket_cap() {
         let _scope = crate::control_scope::ControlScope::isolated();
-        let app = app(links_first());
+        let app = app(links_first().set("singleMainWindow", false));
         let links: Vec<String> = (0..super::LAUNCH_URLS + 6)
             .map(|index| format!("https://many.test/{index}"))
             .collect();
@@ -1391,6 +1401,7 @@ mod tests {
                 { "name": "Block", "on": "tab.opening", "match": ["*://b.test/*"], "cancel": true }
             ] }),
         );
+        separate_windows(&app);
         let _ = switch_windows_counted();
         let before = windows(&app, WindowKind::Main).len();
         app.open_switch_window(
@@ -1446,6 +1457,7 @@ mod tests {
                 {"name":"Block","on":"tab.opening","match":["*://home.test/*"],"cancel":true}
             ]}),
         );
+        separate_windows(&app);
         app.dispatch_action(ardia_state::actions::Action::UpdateSettings {
             patch: SettingsPatch::new().set("newTabUrl", "https://home.test/"),
             from_sync: false,
@@ -1476,6 +1488,7 @@ mod tests {
                 { "name": "NoHome", "on": "tab.opening", "match": ["*://home.test/*"], "cancel": true }
             ] }),
         );
+        separate_windows(&app);
         app.dispatch_action(ardia_state::actions::Action::UpdateSettings {
             patch: SettingsPatch::new().set("newTabUrl", "https://home.test/"),
             from_sync: false,
@@ -1526,6 +1539,7 @@ mod tests {
             { "name": "Ask", "on": "tab.opening", "run": ["/bin/cat"] }
         ] });
         let app = app_with_hooks(dir.path(), hooks.clone());
+        separate_windows(&app);
         let runner = Runner::serve(&app, &hooks, 9_389_001);
         let _ = switch_windows_counted();
         let before = windows(&app, WindowKind::Main).len();
@@ -1555,6 +1569,7 @@ mod tests {
                 {"name":"Block","on":"link.opening","match":["*://b.test/*"],"drop":true}
             ]}),
         );
+        separate_windows(&app);
         let before = windows(&app, WindowKind::Main).len();
         let urls = ["https://b.test/", "https://a.test/", "https://b.test/"];
         assert_eq!(
@@ -1596,7 +1611,7 @@ mod tests {
     fn continued_launch_keeps_one_window_and_cannot_switch_privacy_or_replay() {
         let _scope = crate::control_scope::ControlScope::isolated();
         for (private, kind) in [(true, WindowKind::Incognito), (false, WindowKind::Main)] {
-            let app = app(links_first());
+            let app = app(links_first().set("singleMainWindow", false));
             let before = windows(&app, kind).len();
             let links: Vec<_> = (0..65).map(|i| format!("https://a.test/{i}")).collect();
             let first = forwarded(
@@ -1627,6 +1642,7 @@ mod tests {
             dir.path(),
             json!({"hooks":[{"name":"Block","on":"tab.opening","match":["*://b.test/*"],"cancel":true}]}),
         );
+        separate_windows(&app);
         let before = windows(&app, WindowKind::Main).len();
         let first = forwarded(&app,json!({"private":false,"more":true,"urls":["https://b.test/","ardia://settings","data:text/html,x"]})).unwrap();
         assert_eq!(first["accepted"], json!([1]));
@@ -1656,6 +1672,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let hooks = json!({"hooks":[{"name":"Ask","on":"tab.opening","run":["/bin/cat"]}]});
         let app = app_with_hooks(dir.path(), hooks.clone());
+        separate_windows(&app);
         let runner = Runner::serve(&app, &hooks, 9389002);
         let before = windows(&app, WindowKind::Main).len();
         let (tx, rx) = std::sync::mpsc::channel();

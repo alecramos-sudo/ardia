@@ -219,7 +219,7 @@ fn world(count: usize, layout: Layout) -> (World, Vec<WindowId>) {
 }
 
 fn world_sharing(count: usize, layout: Layout, shared: bool) -> (World, Vec<WindowId>) {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let ids: Vec<WindowId> = (0..count).map(|_| w.open()).collect();
     w.set_setting("shareTabsAcrossWindows", shared);
     w.open_tab(&ids[0], "one.com");
@@ -444,7 +444,7 @@ fn assert_pages_kept(before: &BrowserState, w: &World, why: &str) {
 
 #[test]
 fn a_tab_dropped_first_in_a_background_window_stays_first() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let a = w.open();
     let b = w.open();
     w.set_setting("shareTabsAcrossWindows", true);
@@ -858,7 +858,7 @@ fn merging_a_window_with_a_pinned_split_brings_its_pages() {
 fn a_pin_dropped_last_in_a_window_with_only_pins_ends_up_last_everywhere() {
     for focused in 0..2 {
         for bulk in [false, true] {
-            let mut w = World::new();
+            let mut w = World::multi_window();
             let ids = [w.open(), w.open()];
             for url in ["one.com", "two.com", "three.com"] {
                 let tab = w.open_tab(&ids[0], url);

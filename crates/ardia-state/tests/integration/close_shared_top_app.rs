@@ -79,7 +79,7 @@ fn live_pages(w: &World, key: &str) -> usize {
 
 impl Shared {
     fn new(pin: TabPin, across_windows: bool) -> Shared {
-        let mut w = World::new();
+        let mut w = World::multi_window();
         w.set_setting("shareTabsAcrossWindows", across_windows);
         let first = w.open();
         let front = w.open_tab(&first, "https://front.example/");

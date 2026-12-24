@@ -58,7 +58,7 @@ impl AppCoordinator {
         window: bool,
         share_audio: bool,
     ) {
-        let Some(engine) = self.engine().filter(|_| !request.webkit) else {
+        let Some(engine) = self.engine().filter(|_| request.webkit.is_none()) else {
             self.answer_with(&tab, request, None, false, None);
             return;
         };

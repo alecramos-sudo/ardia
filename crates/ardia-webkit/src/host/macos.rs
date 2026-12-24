@@ -8,7 +8,7 @@ pub trait PageHost: Send + Sync {
     fn search_engine(&self) -> (String, String);
     fn load_answers(&self, profile: String, origin: String, done: Box<dyn FnOnce() + Send>);
     fn load_policy(&self, profile: String, origin: String, done: Box<dyn FnOnce() + Send>);
-    fn display(&self, tab: TabId, origin: String, frame_origin: String);
+    fn display(&self, tab: TabId, held: u64, origin: String, frame_origin: String);
     fn drop_capture(&self, tab: TabId, ids: Vec<String>);
 }
 

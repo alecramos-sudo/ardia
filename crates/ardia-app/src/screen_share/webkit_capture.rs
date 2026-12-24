@@ -6,7 +6,10 @@ impl AppCoordinator {
     pub(crate) fn webkit_capture_dropped(&self, tab: &TabId, request_ids: Vec<String>) {
         {
             let mut bridge = self.bridge.lock();
-            if bridge.share.requests.get(tab).is_some_and(|r| r.webkit) {
+            if bridge.share.requests.get(tab).is_some_and(|r| {
+                r.webkit
+                    .is_some_and(|held| !crate::webkit::permissions::display_held(tab, held))
+            }) {
                 bridge.share.requests.remove(tab);
                 let idle = bridge.share.clear_previews_if_idle();
                 drop(bridge);

@@ -72,7 +72,7 @@ fn set_page(w: &mut World, id: &TabId, page: TabPage) {
 
 #[test]
 fn a_pinned_tab_on_another_hash_route_goes_back_to_its_pinned_url_when_closed() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let (_, p) = pinned_at(&mut w, HOME, AWAY);
     let counts = close(&mut w, &p);
     let tile = &w.state.tabs[&p];
@@ -86,7 +86,7 @@ fn a_pinned_tab_on_another_hash_route_goes_back_to_its_pinned_url_when_closed() 
 
 #[test]
 fn with_reopen_at_pinned_url_off_a_closed_pinned_tab_keeps_the_page_it_showed() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let (_, p) = pinned_at(&mut w, HOME, AWAY);
     reopen_setting(&mut w, false);
     let counts = close(&mut w, &p);
@@ -103,14 +103,14 @@ fn with_reopen_at_pinned_url_off_a_closed_pinned_tab_keeps_the_page_it_showed() 
 
 #[test]
 fn a_pinned_close_at_home_counts_neither_choice() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let (_, p) = pinned_at(&mut w, HOME, HOME);
     assert!(close(&mut w, &p).is_empty());
 }
 
 #[test]
 fn one_pinned_tabs_own_choice_wins_over_the_setting_both_ways() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let (_, p) = pinned_at(&mut w, HOME, AWAY);
     let out = w.act(Action::ToggleReopenAtPinnedUrl { tab: p.clone() });
     assert_eq!(out.counts, [("pinned_reopen_choices_changed", 1)]);
@@ -120,7 +120,7 @@ fn one_pinned_tabs_own_choice_wins_over_the_setting_both_ways() {
         "kept its last page although the setting is on"
     );
 
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let (_, p) = pinned_at(&mut w, HOME, AWAY);
     reopen_setting(&mut w, false);
     w.act(Action::ToggleReopenAtPinnedUrl { tab: p.clone() });
@@ -133,7 +133,7 @@ fn one_pinned_tabs_own_choice_wins_over_the_setting_both_ways() {
 
 #[test]
 fn a_regular_tab_has_no_reopen_choice() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let win = w.open();
     let t = w.open_tab(&win, "https://a.com/");
     assert!(
@@ -144,7 +144,7 @@ fn a_regular_tab_has_no_reopen_choice() {
 
 #[test]
 fn a_second_windows_copy_of_the_pinned_tab_carries_its_choice() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let (_, p) = pinned_at(&mut w, HOME, AWAY);
     w.act(Action::ToggleReopenAtPinnedUrl { tab: p });
     let n = w.open();
@@ -215,12 +215,12 @@ fn a_pinned_tab_at_a_page_anchor_still_goes_home_or_keeps_that_page_when_closed(
     let home = "https://en.wikipedia.org/wiki/Cat";
     let anchor = "https://en.wikipedia.org/wiki/Cat#Diet";
 
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let (_, p) = pinned_at(&mut w, home, anchor);
     assert_eq!(close(&mut w, &p), [("pinned_closes_back_to_pinned_url", 1)]);
     assert_eq!(w.state.tabs[&p].url, home);
 
-    let mut w = World::new();
+    let mut w = World::multi_window();
     reopen_setting(&mut w, false);
     let (_, p) = pinned_at(&mut w, home, anchor);
     assert!(keeps_last_page(&w.state.settings, &w.state.tabs[&p]));
@@ -244,7 +244,7 @@ fn two_pins(w: &mut World) -> (WindowId, TabId) {
 #[test]
 fn with_it_off_closing_the_pins_last_window_parks_it_on_its_last_page_and_the_next_window_gets_it()
 {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     reopen_setting(&mut w, false);
     let (win, _) = two_pins(&mut w);
     w.act(Action::CloseWindow { window: win });
@@ -255,7 +255,7 @@ fn with_it_off_closing_the_pins_last_window_parks_it_on_its_last_page_and_the_ne
 
 #[test]
 fn with_it_on_parking_still_takes_the_pin_home_hash_routes_included() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let (win, _) = two_pins(&mut w);
     w.act(Action::CloseWindow { window: win });
     let n = w.open();
@@ -283,7 +283,7 @@ fn with_it_off_a_sleeping_copy_in_a_second_window_takes_the_kept_route() {
 
 #[test]
 fn with_it_off_closing_again_at_the_pinned_url_brings_the_sleeping_copy_home_too() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let (first, _) = pinned_at(&mut w, HOME, AWAY);
     reopen_setting(&mut w, false);
     let p = copy_in(&w, &first, HOME).unwrap();
@@ -304,7 +304,7 @@ fn with_it_off_closing_again_at_the_pinned_url_brings_the_sleeping_copy_home_too
 #[test]
 fn a_window_opened_after_the_close_starts_its_copy_on_the_page_the_choice_keeps() {
     for off in [true, false] {
-        let mut w = World::new();
+        let mut w = World::multi_window();
         let (_, p) = pinned_at(&mut w, HOME, AWAY);
         if off {
             reopen_setting(&mut w, false);
@@ -345,7 +345,7 @@ fn a_sleeping_copy_that_takes_the_kept_page_drops_the_history_it_would_have_rest
 
 #[test]
 fn a_hash_only_pinned_url_edit_navigates_and_moves_a_sleeping_copy_dropping_its_history() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let (_, p) = pinned_at(&mut w, HOME, HOME);
     let second = w.open();
     let copy = copy_in(&w, &second, HOME).unwrap();
@@ -378,7 +378,7 @@ fn a_hash_only_pinned_url_edit_navigates_and_moves_a_sleeping_copy_dropping_its_
 
 #[test]
 fn the_reopen_choice_survives_a_session_round_trip() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let (_, p) = pinned_at(&mut w, HOME, AWAY);
     w.act(Action::ToggleReopenAtPinnedUrl { tab: p.clone() });
     let again = common::reloaded(&w.state, w.now);
@@ -392,7 +392,7 @@ fn the_reopen_choice_survives_a_session_round_trip() {
 
 #[test]
 fn unloading_a_frozen_copy_unloads_the_live_page_its_holder_shows() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let (first, _) = pinned_at(&mut w, HOME, AWAY);
     let p = copy_in(&w, &first, HOME).unwrap();
     let second = w.open();
@@ -417,7 +417,7 @@ fn unloading_a_frozen_copy_unloads_the_live_page_its_holder_shows() {
 
 #[test]
 fn parking_a_kept_pin_keeps_its_pending_restore_for_the_next_window() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     reopen_setting(&mut w, false);
     let (win, p) = two_pins(&mut w);
     set_page(
@@ -441,7 +441,7 @@ fn parking_a_kept_pin_keeps_its_pending_restore_for_the_next_window() {
 
 #[test]
 fn popping_out_a_shared_top_app_keeps_the_tile_and_page_independent() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let current = "https://app.example.com/settings";
     let (first, live) = pinned_at(&mut w, HOME, current);
     w.act(Action::ToggleReopenAtPinnedUrl { tab: live.clone() });
@@ -478,7 +478,7 @@ fn popping_out_a_shared_top_app_keeps_the_tile_and_page_independent() {
 
 #[test]
 fn popping_out_a_top_app_keeps_the_tabs_it_opened_on_its_page() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let current = "https://app.example.com/settings";
     let (window, live) = pinned_at(&mut w, HOME, current);
     let child = w.open_child(&window, &live, "https://child.example.com/", true);
@@ -492,7 +492,7 @@ fn popping_out_a_top_app_keeps_the_tabs_it_opened_on_its_page() {
 
 #[test]
 fn a_shared_list_copy_keeps_the_tabs_own_reopen_choice() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let (_, p) = pinned_at(&mut w, HOME, AWAY);
     w.act(Action::ToggleReopenAtPinnedUrl { tab: p.clone() });
     w.set_pin(&p, None);
@@ -508,7 +508,7 @@ fn a_shared_list_copy_keeps_the_tabs_own_reopen_choice() {
 
 #[test]
 fn closing_back_to_the_pinned_url_takes_the_home_pages_title_from_history() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let (win, p) = pinned_at(&mut w, HOME, HOME);
     let profile = w.state.windows[&win].profile_id.clone();
     w.act(Action::RecordVisit {
@@ -526,7 +526,7 @@ fn closing_back_to_the_pinned_url_takes_the_home_pages_title_from_history() {
 
 #[test]
 fn a_parked_pin_never_takes_a_restore_key_another_open_tab_holds() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     reopen_setting(&mut w, false);
     let little = w
         .act(Action::OpenWindow {
@@ -569,7 +569,7 @@ fn a_parked_pin_never_takes_a_restore_key_another_open_tab_holds() {
 
 #[test]
 fn parking_a_pin_sent_home_takes_the_home_title_from_history_ignoring_a_trailing_slash() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let home = "https://app.example.com/docs/#/home";
     let win = window_at(&mut w, "https://a.com/");
     let p = w.open_tab(&win, home);

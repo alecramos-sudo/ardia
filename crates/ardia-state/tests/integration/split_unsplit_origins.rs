@@ -73,7 +73,7 @@ fn group_id_of(w: &World, tab: &TabId) -> Option<GroupId> {
 
 #[test]
 fn unsplitting_sole_tab_pinned_folder_onto_unpinned_tab_preserves_folder_and_locations() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let win = window_at(&mut w, "https://home.test/");
     let lead_pin = open_bg(&mut w, &win, "https://p1.test/");
     let sole = open_bg(&mut w, &win, "https://docs.test/");
@@ -125,7 +125,7 @@ fn unsplitting_sole_tab_pinned_folder_onto_unpinned_tab_preserves_folder_and_loc
 
 #[test]
 fn unsplitting_unpinned_tab_onto_sole_tab_pinned_folder_restores_both_locations() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let win = window_at(&mut w, "https://home.test/");
     let sole = open_bg(&mut w, &win, "https://docs.test/");
     let u1 = open_bg(&mut w, &win, "https://u1.test/");
@@ -158,7 +158,7 @@ fn unsplitting_unpinned_tab_onto_sole_tab_pinned_folder_restores_both_locations(
 
 #[test]
 fn unsplitting_tabs_from_two_different_folders_restores_both_folders() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let win = window_at(&mut w, "https://home.test/");
     let a = open_bg(&mut w, &win, "https://a.test/");
     let b = open_bg(&mut w, &win, "https://b.test/");
@@ -199,7 +199,7 @@ fn unsplitting_tabs_from_two_different_folders_restores_both_folders() {
 
 #[test]
 fn unsplitting_nested_sole_member_folder_restores_full_ancestry() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let win = window_at(&mut w, "https://home.test/");
     let deep = open_bg(&mut w, &win, "https://deep.test/");
     let loose = open_bg(&mut w, &win, "https://loose.test/");
@@ -243,7 +243,7 @@ fn unsplitting_nested_sole_member_folder_restores_full_ancestry() {
 
 #[test]
 fn remove_from_split_restores_origins_for_two_and_three_pane_splits() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let win = window_at(&mut w, "https://home.test/");
     let a = open_bg(&mut w, &win, "https://a.test/");
     let b = open_bg(&mut w, &win, "https://b.test/");
@@ -275,7 +275,7 @@ fn remove_from_split_restores_origins_for_two_and_three_pane_splits() {
 
 #[test]
 fn closing_partner_pane_restores_surviving_panes_original_folder() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let win = window_at(&mut w, "https://home.test/");
     let sole = open_bg(&mut w, &win, "https://docs.test/");
     let loose = open_bg(&mut w, &win, "https://loose.test/");
@@ -299,7 +299,7 @@ fn closing_partner_pane_restores_surviving_panes_original_folder() {
 
 #[test]
 fn unsplitting_pinned_row_and_unpinned_tab_restores_pin_states() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let win = window_at(&mut w, "https://home.test/");
     let row = open_bg(&mut w, &win, "https://row.test/");
     let loose = open_bg(&mut w, &win, "https://loose.test/");
@@ -340,7 +340,7 @@ fn unsplitting_pinned_row_and_unpinned_tab_restores_pin_states() {
 
 #[test]
 fn moving_a_group_to_another_window_does_not_restore_the_old_row_pin() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let source = w.open();
     let lead = open_bg(&mut w, &source, "https://lead.test/");
     let row = open_bg(&mut w, &source, "https://row.test/");
@@ -363,7 +363,7 @@ fn moving_a_group_to_another_window_does_not_restore_the_old_row_pin() {
 
 #[test]
 fn origins_survive_session_reload_before_unsplit() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let win = window_at(&mut w, "https://home.test/");
     let sole = open_bg(&mut w, &win, "https://docs.test/");
     let loose = open_bg(&mut w, &win, "https://loose.test/");
@@ -397,7 +397,7 @@ fn origins_survive_session_reload_before_unsplit() {
 
 #[test]
 fn unpinning_a_group_only_pane_preserves_its_original_folder_and_home() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let win = window_at(&mut w, "https://home.test/");
     let a = open_bg(&mut w, &win, "https://a.test/");
     let b = open_bg(&mut w, &win, "https://b.test/");
@@ -423,7 +423,7 @@ fn unpinning_a_group_only_pane_preserves_its_original_folder_and_home() {
 
 #[test]
 fn explicit_unpin_while_split_overrides_saved_origin() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let win = window_at(&mut w, "https://home.test/");
     let row = open_bg(&mut w, &win, "https://row.test/");
     let loose = open_bg(&mut w, &win, "https://loose.test/");
@@ -447,7 +447,7 @@ fn explicit_unpin_while_split_overrides_saved_origin() {
 
 #[test]
 fn moving_pane_to_another_split_preserves_original_folder() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let win = window_at(&mut w, "https://home.test/");
     let sole = open_bg(&mut w, &win, "https://docs.test/");
     let b = open_bg(&mut w, &win, "https://b.test/");
@@ -476,7 +476,7 @@ fn moving_pane_to_another_split_preserves_original_folder() {
 
 #[test]
 fn put_tab_in_pane_restores_ejected_panes_folder_and_tracks_incoming() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let win = window_at(&mut w, "https://home.test/");
     let a = open_bg(&mut w, &win, "https://a.test/");
     let b = open_bg(&mut w, &win, "https://b.test/");
@@ -506,7 +506,7 @@ fn put_tab_in_pane_restores_ejected_panes_folder_and_tracks_incoming() {
 
 #[test]
 fn multi_window_pinned_folder_survives_split_and_unsplit() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let w1 = window_at(&mut w, "https://home.test/");
     let sole = open_bg(&mut w, &w1, "https://docs.test/");
     let loose = open_bg(&mut w, &w1, "https://loose.test/");
@@ -538,7 +538,7 @@ fn multi_window_pinned_folder_survives_split_and_unsplit() {
 
 #[test]
 fn split_tabs_carries_existing_lead_pane_origin_into_new_split() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let win = window_at(&mut w, "https://home.test/");
     let a = open_bg(&mut w, &win, "https://a.test/");
     let b = open_bg(&mut w, &win, "https://b.test/");
@@ -563,7 +563,7 @@ fn split_tabs_carries_existing_lead_pane_origin_into_new_split() {
 
 #[test]
 fn tile_anchored_join_preserves_carried_folder_origin() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let win = window_at(&mut w, "https://home.test/");
     let tile = open_bg(&mut w, &win, "https://tile.test/");
     w.set_pin(&tile, Some(TabPin::TILE));
@@ -591,7 +591,7 @@ fn tile_anchored_join_preserves_carried_folder_origin() {
 
 #[test]
 fn moving_split_pane_to_another_window_restores_saved_pin_metadata() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let w1 = window_at(&mut w, "https://home.test/");
     let w2 = window_at(&mut w, "https://other.test/");
     w.act(Action::FocusWindow { window: w1.clone() });
@@ -620,7 +620,7 @@ fn moving_split_pane_to_another_window_restores_saved_pin_metadata() {
 
 #[test]
 fn three_pane_redock_preserves_moved_panes_folder_origin() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let win = window_at(&mut w, "https://home.test/");
     let a = open_bg(&mut w, &win, "https://a.test/");
     let b = open_bg(&mut w, &win, "https://b.test/");
@@ -646,7 +646,7 @@ fn three_pane_redock_preserves_moved_panes_folder_origin() {
 
 #[test]
 fn mirrored_split_flip_in_other_window_preserves_local_origins() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let w1 = window_at(&mut w, "https://home.test/");
     let a = open_bg(&mut w, &w1, "https://a.test/");
     w.set_pin(&a, Some(TabPin::Row));
@@ -693,7 +693,7 @@ fn split_between_pinned_folders(w: &mut World, win: &WindowId) -> (TabId, GroupI
 
 #[test]
 fn remote_unsplit_restores_the_local_folder_and_mirrors_it_back() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let w1 = window_at(&mut w, "https://home.test/");
     let (b, folder) = split_between_pinned_folders(&mut w, &w1);
     let w2 = window_at(&mut w, "https://other.test/");
@@ -720,7 +720,7 @@ fn remote_unsplit_restores_the_local_folder_and_mirrors_it_back() {
 
 #[test]
 fn recreated_subfolder_returns_between_its_siblings_in_a_surviving_parent() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let win = window_at(&mut w, "https://home.test/");
     let x = open_bg(&mut w, &win, "https://x.test/");
     let b = open_bg(&mut w, &win, "https://b.test/");
@@ -752,7 +752,7 @@ fn recreated_subfolder_returns_between_its_siblings_in_a_surviving_parent() {
 
 #[test]
 fn editing_a_split_panes_pinned_url_survives_unsplit() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let win = window_at(&mut w, "https://home.test/");
     let (b, folder) = split_between_pinned_folders(&mut w, &win);
     let edited = "https://edited.test/";
@@ -773,7 +773,7 @@ fn editing_a_split_panes_pinned_url_survives_unsplit() {
 
 #[test]
 fn remote_pin_edit_and_unsplit_reach_the_origin_with_another_mirror_open() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let w1 = window_at(&mut w, "https://home.test/");
     let (b, folder) = split_between_pinned_folders(&mut w, &w1);
     let other = window_at(&mut w, "https://other.test/");
@@ -809,7 +809,7 @@ fn remote_pin_edit_and_unsplit_reach_the_origin_with_another_mirror_open() {
 
 #[test]
 fn unsplitting_a_tab_pulled_from_down_the_list_returns_it_to_its_place() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let win = window_at(&mut w, "https://home.test/");
     let a = open_bg(&mut w, &win, "https://a.test/");
     let b = open_bg(&mut w, &win, "https://b.test/");
@@ -830,7 +830,7 @@ fn unsplitting_a_tab_pulled_from_down_the_list_returns_it_to_its_place() {
 
 #[test]
 fn unsplitting_two_tabs_of_an_auto_ungrouping_group_keeps_the_group() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let win = window_at(&mut w, "https://home.test/");
     let a = open_bg(&mut w, &win, "https://a.test/");
     let b = open_bg(&mut w, &win, "https://b.test/");

@@ -364,7 +364,7 @@ fn mirrored(s: &BrowserState) -> bool {
 }
 
 fn seed(n: usize) -> World {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let win = w.act(open(WindowKind::Main)).window.unwrap();
     for url in ["https://b.test/", "https://c.test/", "https://d.test/"]
         .into_iter()

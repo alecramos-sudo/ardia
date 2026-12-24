@@ -270,3 +270,97 @@ fn enabling_single_main_window_and_loading_a_multi_window_session_merge_into_one
     assert!(live_urls.contains(&"https://work-only.example/"));
     check_invariants(&w.state);
 }
+
+#[test]
+fn opening_a_container_in_a_new_window_reuses_the_single_main_window() {
+    let mut w = World::new();
+    let main = w.open();
+    let home = w.default_profile();
+    let container = w.state.profiles[&home].containers[0].id.clone();
+    let out = w.act(Action::OpenInContainer {
+        profile: home.clone(),
+        container: Some(container.clone()),
+        window: None,
+        url: Some("https://contained.example/".into()),
+        new_window: true,
+    });
+    assert_eq!(main_windows(&w), vec![main.clone()]);
+    assert_eq!(out.window.as_ref(), Some(&main));
+    let tab = w.state.windows[&main]
+        .active_tab()
+        .cloned()
+        .expect("an active tab");
+    assert_eq!(w.state.tabs[&tab].url, "https://contained.example/");
+    assert_eq!(w.state.tabs[&tab].container_id.as_ref(), Some(&container));
+    assert_eq!(counted(&out, "single_main_window_reuses"), 1);
+    check_invariants(&w.state);
+}
+
+#[test]
+fn a_background_main_window_request_adds_a_background_tab_without_taking_focus() {
+    let mut w = World::new();
+    let main = w.open();
+    let home = w.default_profile();
+    let shown = w.open_tab(&main, "https://shown.example/");
+    let private = w
+        .act(Action::OpenWindow {
+            kind: WindowKind::Incognito,
+            profile: None,
+            url: None,
+            frame: None,
+        })
+        .window
+        .expect("a private window");
+    assert_eq!(w.state.focus_order[0], private);
+    let out = w.act(Action::OpenBackgroundWindow {
+        kind: WindowKind::Main,
+        profile: home,
+        url: "https://later.example/".into(),
+    });
+    assert_eq!(main_windows(&w), vec![main.clone()]);
+    assert_eq!(out.window.as_ref(), Some(&main));
+    assert_eq!(w.state.focus_order[0], private);
+    assert_eq!(w.state.windows[&main].active_tab(), Some(&shown));
+    assert!(w.urls(&main).iter().any(|u| u == "https://later.example/"));
+    check_invariants(&w.state);
+}
+
+#[test]
+fn reopening_a_grouped_window_into_the_single_main_window_keeps_its_chromium_group() {
+    let mut w = World::multi_window();
+    let main = w.open();
+    w.open_tab(&main, "https://keep.example/");
+    let second = w.open();
+    let a = w.open_tab(&second, "https://a.example/");
+    let b = w.open_tab(&second, "https://b.example/");
+    let group = w
+        .act(Action::GroupTabs {
+            tabs: vec![a, b],
+            name: "Saved".into(),
+            pinned: false,
+        })
+        .group
+        .expect("a group");
+    w.act(Action::UpdateGroup {
+        group,
+        patch: ardia_state::GroupPatch {
+            chromium_group_id: Some("token".into()),
+            ..Default::default()
+        },
+    });
+    w.act(Action::CloseWindow { window: second });
+    w.act(Action::UpdateSettings {
+        patch: SettingsPatch::new().set("singleMainWindow", true),
+        from_sync: false,
+    });
+    let reopen = w.act(Action::ReopenClosed { window: None });
+    assert_eq!(reopen.window.as_ref(), Some(&main));
+    let restored = w
+        .state
+        .groups
+        .values()
+        .find(|g| g.name == "Saved")
+        .expect("the reopened group");
+    assert_eq!(restored.chromium_group_id(), Some("token"));
+    check_invariants(&w.state);
+}

@@ -194,7 +194,9 @@ mod tests {
 
     #[test]
     fn conflicting_sidebar_edits_across_windows_reject_the_whole_batch() {
-        let store = BrowserStore::in_memory(BrowserState::default(), IdGen::with_launch("batch"));
+        let mut state = BrowserState::default();
+        Arc::make_mut(&mut state.settings).single_main_window = false;
+        let store = BrowserStore::in_memory(state, IdGen::with_launch("batch"));
         let first = open_window(&store);
         let second = open_window(&store);
         let snapshot = store.snapshot();

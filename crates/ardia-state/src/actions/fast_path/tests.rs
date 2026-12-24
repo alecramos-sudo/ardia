@@ -3,7 +3,9 @@ use crate::persistence::session::{LoadOptions, SessionData};
 use proptest::prelude::*;
 
 fn fixture(flags: u8) -> BrowserState {
-    let mut state = BrowserState::from_session(SessionData::fresh(LoadOptions::default()), 0);
+    let mut session = SessionData::fresh(LoadOptions::default());
+    session.settings.single_main_window = false;
+    let mut state = BrowserState::from_session(session, 0);
     let ids = IdGen::with_launch("fixture");
     let mut now = 0;
     let mut run = |action| {

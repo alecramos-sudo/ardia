@@ -24,6 +24,7 @@ impl Tx<'_> {
         }
         for view in &kept_splits {
             self.restore_splits(std::slice::from_ref(view), &view.window_id);
+            self.reorder_window(&view.window_id);
         }
         if let Some(last) = &last {
             self.out.tab = Some(last.clone());

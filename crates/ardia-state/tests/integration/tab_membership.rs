@@ -57,6 +57,7 @@ fn moves_keep_first_occurrences_and_append_when_the_anchor_moves() {
 #[test]
 fn hydration_repairs_membership_and_order_and_counts_each_loss() {
     let mut data = SessionData::default();
+    data.settings.single_main_window = false;
     let first = add_window(&mut data, "a", 5);
     let second = add_window(&mut data, "b", 1);
     let profile = ProfileId::default_profile();

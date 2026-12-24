@@ -1017,7 +1017,7 @@ impl Tx<'_> {
             && self.s.settings.single_main_window
             && let Some(existing) = self.s.main_window_for(profile.as_ref()).cloned()
         {
-            return self.reuse_main_window(&existing, profile, url);
+            return self.reuse_main_window(&existing, profile, url, focus);
         }
         let blank_little =
             kind == WindowKind::LittleArdia && url.as_deref().is_none_or(str::is_empty);
@@ -1052,10 +1052,21 @@ impl Tx<'_> {
         existing: &WindowId,
         profile: Option<ProfileId>,
         url: Option<String>,
+        focus: bool,
     ) -> Result<WindowId, ActionError> {
         let target_profile = profile.filter(|p| self.s.profiles.contains_key(p));
         let has_url = url.as_deref().is_some_and(|u| !u.is_empty());
-        if has_url {
+        if !focus {
+            self.new_tab(
+                existing,
+                NewTab {
+                    url,
+                    profile: target_profile,
+                    background: true,
+                    ..NewTab::default()
+                },
+            )?;
+        } else if has_url {
             let tab = self.new_tab(
                 existing,
                 NewTab {
@@ -1081,7 +1092,9 @@ impl Tx<'_> {
             )?;
             self.activate(&tab);
         }
-        self.focus_window(existing)?;
+        if focus {
+            self.focus_window(existing)?;
+        }
         self.out.window = Some(existing.clone());
         self.out.counts.push(("single_main_window_reuses", 1));
         Ok(existing.clone())

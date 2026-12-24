@@ -6,7 +6,7 @@ fn selection_follows_surviving_rows() {
     for moving in [false, true] {
         for selected in 1..8 {
             for gone in 1..8 {
-                let mut w = World::new();
+                let mut w = World::multi_window();
                 let source = w.open();
                 let target = w.open();
                 let rows = ["https://a.test", "https://b.test", "https://c.test"]
@@ -50,7 +50,7 @@ fn pane_close_clears_stale_focus_cast_and_peek() {
     for active in 0..3 {
         for gone in 1u8..8 {
             for disposition in 0..4 {
-                let mut w = World::new();
+                let mut w = World::multi_window();
                 let window = w.open();
                 let tabs = ["https://a.test", "https://b.test", "https://c.test"]
                     .map(|url| w.open_tab(&window, url));
@@ -122,7 +122,7 @@ fn pane_close_clears_stale_focus_cast_and_peek() {
 fn little_promotion_reuses_matching_main_and_preserves_identity() {
     for present in 0u8..4 {
         for reverse in [false, true] {
-            let mut w = World::new();
+            let mut w = World::multi_window();
             let profiles = [w.default_profile(), w.create_profile("Work")];
             let mut expected = None;
             for i in [usize::from(reverse), usize::from(!reverse)] {
@@ -172,7 +172,7 @@ fn little_promotion_reuses_matching_main_and_preserves_identity() {
 #[test]
 fn refused_group_drops_preserve_the_tree_and_rows() {
     for collapsed in 0..4 {
-        let mut w = World::new();
+        let mut w = World::multi_window();
         let window = w.open();
         let root = w.act(group(&w.order(&window), false)).group.unwrap();
         w.act(Action::NewNestedGroup {

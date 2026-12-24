@@ -24,7 +24,8 @@ fn load(doc: Value) -> (BrowserState, usize) {
     let Value::Object(doc) = doc else {
         panic!("a session is an object");
     };
-    let (data, dropped) = session_from_doc(doc, LoadOptions::default());
+    let (mut data, dropped) = session_from_doc(doc, LoadOptions::default());
+    data.settings.single_main_window = false;
     let (state, repaired) = BrowserState::hydrate(data, T0);
     (state, dropped + repaired)
 }

@@ -34,7 +34,7 @@ fn copy_beside(w: &World, anchor: &TabId, original: &TabId) -> TabId {
 
 #[test]
 fn a_split_tile_updates_the_home_icon_of_its_sleeping_copy_without_sharing_the_page() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let first = w.open();
     let mail = top_app(&mut w, &first, "https://mail.test/");
     let chat = top_app(&mut w, &first, "https://chat.test/");
@@ -67,7 +67,7 @@ fn a_split_tile_updates_the_home_icon_of_its_sleeping_copy_without_sharing_the_p
 
 #[test]
 fn a_top_app_dropped_into_split_view_splits_a_copy_and_stays_pinned() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let win = w.open();
     let mail = top_app(&mut w, &win, "https://mail.test/inbox");
     let page = w.open_tab(&win, "https://reading.test/");
@@ -93,7 +93,7 @@ fn a_top_app_dropped_into_split_view_splits_a_copy_and_stays_pinned() {
 
 #[test]
 fn an_unloaded_top_app_dropped_into_split_view_splits_a_copy_and_stays_asleep() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let win = w.open();
     let mail = top_app(&mut w, &win, "https://mail.test/inbox");
     let page = w.open_tab(&win, "https://reading.test/");
@@ -120,7 +120,7 @@ fn an_unloaded_top_app_dropped_into_split_view_splits_a_copy_and_stays_asleep() 
 
 #[test]
 fn a_top_app_dropped_into_a_split_that_already_holds_one_adds_a_copy_pane() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let win = w.open();
     let mail = top_app(&mut w, &win, "https://mail.test/inbox");
     let page = w.open_tab(&win, "https://reading.test/");
@@ -144,7 +144,7 @@ fn a_top_app_dropped_into_a_split_that_already_holds_one_adds_a_copy_pane() {
 
 #[test]
 fn a_full_split_refuses_a_top_app_without_leaving_a_stray_copy() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let win = w.open();
     let mail = top_app(&mut w, &win, "https://mail.test/inbox");
     let panes: Vec<TabId> = (0..ardia_state::splits::MAX_SPLIT_PANES)
@@ -167,7 +167,7 @@ fn a_full_split_refuses_a_top_app_without_leaving_a_stray_copy() {
 
 #[test]
 fn a_top_app_dropped_on_another_top_app_still_splits_the_tiles_themselves() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let win = w.open();
     let mail = top_app(&mut w, &win, "https://mail.test/");
     let chat = top_app(&mut w, &win, "https://chat.test/");
@@ -188,7 +188,7 @@ fn a_top_app_dropped_on_another_top_app_still_splits_the_tiles_themselves() {
 
 #[test]
 fn a_top_app_picked_for_an_empty_pane_fills_it_with_a_copy() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let win = w.open();
     let mail = top_app(&mut w, &win, "https://mail.test/inbox");
     let page = w.open_tab(&win, "https://reading.test/");
@@ -214,7 +214,7 @@ fn a_top_app_picked_for_an_empty_pane_fills_it_with_a_copy() {
 
 #[test]
 fn a_regular_tab_dropped_into_split_view_still_moves_itself() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let win = w.open();
     let page = w.open_tab(&win, "https://reading.test/");
     let other = w.open_tab(&win, "https://other.test/");
@@ -251,7 +251,7 @@ fn reopen_at_pinned_url(w: &mut World, on: bool) {
 
 #[test]
 fn a_top_app_beside_a_lone_pinned_row_splits_an_unpinned_copy_like_a_fresh_pane() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let win = w.open();
     let mail = top_app(&mut w, &win, "https://mail.test/inbox");
     let row = w.open_tab(&win, "https://row.test/");
@@ -267,7 +267,7 @@ fn a_top_app_beside_a_lone_pinned_row_splits_an_unpinned_copy_like_a_fresh_pane(
     assert!(is_tile(&w, &mail));
     check_invariants(&w.state);
 
-    let mut fresh = World::new();
+    let mut fresh = World::multi_window();
     let win = fresh.open();
     let row = fresh.open_tab(&win, "https://row.test/");
     pin_row(&mut fresh, &row);
@@ -286,7 +286,7 @@ fn a_top_app_beside_a_lone_pinned_row_splits_an_unpinned_copy_like_a_fresh_pane(
 
 #[test]
 fn a_top_app_dropped_into_a_pinned_split_joins_its_pinned_lane_like_a_fresh_pane() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let win = w.open();
     let mail = top_app(&mut w, &win, "https://mail.test/inbox");
     let a = w.open_tab(&win, "https://a.test/");
@@ -320,7 +320,7 @@ fn a_top_app_dropped_into_a_pinned_split_joins_its_pinned_lane_like_a_fresh_pane
 
 #[test]
 fn a_loaded_top_app_away_from_home_splits_a_copy_at_its_current_page() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let win = w.open();
     let mail = top_app(&mut w, &win, "https://mail.test/inbox");
     visit(&mut w, &mail, "https://mail.test/thread/7");
@@ -345,7 +345,7 @@ fn an_unloaded_top_app_splits_a_copy_where_waking_it_would_land() {
         (true, "https://mail.test/inbox"),
         (false, "https://mail.test/thread/7"),
     ] {
-        let mut w = World::new();
+        let mut w = World::multi_window();
         let win = w.open();
         reopen_at_pinned_url(&mut w, reopen);
         let mail = top_app(&mut w, &win, "https://mail.test/inbox");

@@ -9,7 +9,7 @@ const C: &str = "https://c.test/";
 const AFTER_CLOSING: [&str; 3] = ["previouslyActive", "tabAbove", "tabBelow"];
 
 fn sharing(windows: usize) -> (World, Vec<WindowId>) {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let ids: Vec<WindowId> = (0..windows).map(|_| w.open()).collect();
     w.set_setting("shareTabsAcrossWindows", true);
     for url in [A, B, C] {

@@ -953,6 +953,7 @@ pub(crate) mod tests {
         use crate::persistence::session::{LoadOptions, session_from_doc};
 
         let mut s = two_windows();
+        Arc::make_mut(&mut s.settings).single_main_window = false;
         let (a, b) = (TabId::new("a"), TabId::new("b"));
         let tabs = Arc::make_mut(&mut s.tabs);
         let holder = Arc::make_mut(tabs.get_mut(&a).unwrap());

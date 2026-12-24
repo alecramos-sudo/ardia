@@ -26,7 +26,7 @@ fn framed(window: &WindowId, frame: Frame, fitted: bool) -> Action {
 
 #[test]
 fn a_reported_frame_is_saved_and_comes_back_after_a_relaunch() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let win = w.open();
     let frame = Frame::new(100.0, 162.0, 1100.0, 700.0);
     let out = w.act(framed(&win, frame, false));
@@ -45,7 +45,7 @@ fn a_reported_frame_is_saved_and_comes_back_after_a_relaunch() {
 
 #[test]
 fn the_same_frame_twice_changes_nothing() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let win = w.open();
     let frame = Frame::new(10.0, 20.0, 900.0, 700.0);
     w.act(framed(&win, frame, false));
@@ -55,7 +55,7 @@ fn the_same_frame_twice_changes_nothing() {
 
 #[test]
 fn an_unusable_frame_is_dropped() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let win = w.open();
     w.act(framed(&win, Frame::new(0.0, 0.0, 0.0, 700.0), false));
     assert_eq!(w.state.windows[&win].frame, None);
@@ -63,7 +63,7 @@ fn an_unusable_frame_is_dropped() {
 
 #[test]
 fn resizing_little_ardia_by_hand_becomes_its_size_for_next_time() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     w.open();
     let small = little(&mut w);
     let out = w.act(framed(
@@ -87,7 +87,7 @@ fn resizing_little_ardia_by_hand_becomes_its_size_for_next_time() {
 
 #[test]
 fn a_little_ardia_size_the_app_fitted_isnt_remembered() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     w.open();
     let small = little(&mut w);
     let out = w.act(framed(&small, Frame::new(300.0, 200.0, 640.0, 480.0), true));
@@ -101,7 +101,7 @@ fn a_little_ardia_size_the_app_fitted_isnt_remembered() {
 
 #[test]
 fn resizing_a_main_window_leaves_the_little_ardia_size_alone() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let win = w.open();
     w.act(framed(&win, Frame::new(0.0, 0.0, 700.0, 500.0), false));
     assert_eq!(w.state.settings.little_ardia_size, [900.0, 640.0]);
@@ -123,7 +123,7 @@ fn maximized(w: &mut World, window: &WindowId) -> WindowPlacement {
 
 #[test]
 fn closing_a_last_window_with_only_a_new_tab_keeps_its_placement() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let win = w.open();
     let placement = maximized(&mut w, &win);
     w.act(Action::CloseWindow { window: win });
@@ -134,7 +134,7 @@ fn closing_a_last_window_with_only_a_new_tab_keeps_its_placement() {
 
 #[test]
 fn starting_fresh_keeps_the_placement_of_the_window_left_open() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let win = w.open();
     let placement = maximized(&mut w, &win);
     w.set_setting("restoreSession", false);
@@ -145,7 +145,7 @@ fn starting_fresh_keeps_the_placement_of_the_window_left_open() {
 
 #[test]
 fn only_the_last_window_to_close_sets_the_placement() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let first = w.open();
     let second = w.open();
     maximized(&mut w, &first);

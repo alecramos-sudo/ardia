@@ -93,7 +93,7 @@ fn parked_urls<'a>(state: &'a BrowserState, profile: &ProfileId) -> Vec<&'a str>
 }
 
 fn hydrate_session(patch: Value) -> BrowserState {
-    let mut doc = World::new().state.to_session_value();
+    let mut doc = World::multi_window().state.to_session_value();
     doc["windowOrder"] = json!(["w1"]);
     doc["focusedWindowId"] = json!("w1");
     for (k, v) in patch.as_object().unwrap() {
@@ -132,13 +132,13 @@ struct Harness {
 
 impl Harness {
     fn plain() -> Self {
-        let mut w = World::new();
+        let mut w = World::multi_window();
         let (win, work) = (w.open(), w.default_profile());
         Self { w, win, work }
     }
 
     fn work(switch: bool) -> Self {
-        let mut w = World::new();
+        let mut w = World::multi_window();
         let (work, win) = (w.create_profile("Work"), w.open());
         let mut h = Self { w, win, work };
         if switch {
@@ -476,7 +476,7 @@ fn closing_the_last_window_parks_the_pinned_tree_and_the_next_window_takes_it_ba
 
 #[test]
 fn a_parked_split_naming_one_pin_twice_does_not_come_back() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let profile = w.default_profile();
     let tabs = [row("p1", "a.com"), row("p2", "b.com")];
     let sp = [("horizontal", &["p1", "p1"][..])];

@@ -52,7 +52,7 @@ fn go_to(w: &mut World, tab: &TabId, url: &str) {
 }
 
 fn closed_tab() -> (Step, TabId) {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let window = w.open();
     let tab = w.open_tab(&window, PAGE);
     w.open_tab(&window, FRONT);
@@ -64,7 +64,7 @@ fn closed_tab() -> (Step, TabId) {
 }
 
 fn deleted_group() -> (Step, TabId) {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let window = w.open();
     let tab = w.open_tab(&window, PAGE);
     w.open_tab(&window, FRONT);
@@ -82,7 +82,7 @@ fn pin_on_two_pages() -> (World, WindowId, WindowId, TabId, TabId) {
 }
 
 fn pin_on(first: &str) -> (World, WindowId, WindowId, TabId, TabId) {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let one = w.open();
     let pin = w.open_tab(&one, HOME);
     w.set_pin(&pin, Some(TabPin::Row));

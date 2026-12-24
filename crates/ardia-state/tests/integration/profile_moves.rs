@@ -696,3 +696,26 @@ fn deleting_the_only_profile_is_refused_even_when_the_order_repeats_it() {
     assert!(refused.is_err(), "the only profile can't be deleted");
     assert!(w.state.profiles.contains_key(&home));
 }
+
+#[test]
+fn moving_a_split_with_another_tab_between_its_panes_keeps_them_side_by_side() {
+    let mut w = World::new();
+    let win = w.open();
+    let a = w.open_tab(&win, "https://a.test/");
+    let b = w.open_tab(&win, "https://b.test/");
+    let between = w.open_tab(&win, "https://between.test/");
+    w.act(Action::SplitTabs {
+        tabs: vec![a.clone(), b.clone()],
+        orientation: Orientation::Horizontal,
+    });
+    let work = work_profile(&mut w);
+    w.act(Action::MoveTabsToProfile {
+        tabs: vec![a.clone(), between, b.clone()],
+        profile: work.clone(),
+        before: None,
+        background: true,
+    });
+    assert_eq!(w.state.tabs[&a].profile_id, work);
+    assert!(w.state.split_of(a.as_str()).is_some());
+    check_invariants(&w.state);
+}

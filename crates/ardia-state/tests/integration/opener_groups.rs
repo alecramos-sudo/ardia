@@ -10,7 +10,7 @@ fn cmd_click_groups(w: &mut World) {
 
 #[test]
 fn a_background_link_groups_with_its_opener_only_when_asked() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let window = w.open();
     let opener = w.open_tab(&window, "https://a.example");
     let plain = w.open_child(&window, &opener, "https://b.example", true);
@@ -30,7 +30,7 @@ fn a_background_link_groups_with_its_opener_only_when_asked() {
 
 #[test]
 fn a_link_from_a_grouped_tab_joins_its_group_even_in_front() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let window = w.open();
     let opener = w.open_tab(&window, "https://a.example");
     let sibling = w.open_tab(&window, "https://b.example");
@@ -50,7 +50,7 @@ fn a_link_from_a_grouped_tab_joins_its_group_even_in_front() {
 
 #[test]
 fn a_pinned_opener_gathers_its_background_links_into_one_group() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let window = w.open();
     let pinned = w.open_tab(&window, "https://mail.example");
     w.set_pin(&pinned, Some(TabPin::Row));
@@ -70,7 +70,7 @@ fn a_pinned_opener_gathers_its_background_links_into_one_group() {
 
 #[test]
 fn a_pinned_openers_links_gather_in_its_own_window_after_their_group_moved_away() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let first = w.open();
     let pinned = w.open_tab(&first, "https://mail.example");
     w.set_pin(&pinned, Some(TabPin::Row));
@@ -127,7 +127,7 @@ fn call_and_duplicate(w: &mut World) -> (WindowId, TabId, TabId, GroupId) {
 
 #[test]
 fn a_pinned_self_dissolving_group_keeps_its_last_tab_when_one_is_taken_out() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let (_, call, duplicate, group) = call_and_duplicate(&mut w);
     w.act(Action::UpdateGroup {
         group: group.clone(),
@@ -152,7 +152,7 @@ fn a_pinned_self_dissolving_group_keeps_its_last_tab_when_one_is_taken_out() {
 
 #[test]
 fn reopening_a_tab_from_a_dissolved_self_dissolving_group_leaves_it_ungrouped() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let (window, call, duplicate, group) = call_and_duplicate(&mut w);
     w.close(&[&duplicate]);
     assert!(!w.state.groups.contains_key(&group));
@@ -170,7 +170,7 @@ fn reopening_a_tab_from_a_dissolved_self_dissolving_group_leaves_it_ungrouped() 
 
 #[test]
 fn unsplitting_a_tab_from_a_dissolved_self_dissolving_group_leaves_it_ungrouped() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let (window, call, duplicate, group) = call_and_duplicate(&mut w);
     let loose = w.open_tab(&window, "https://notes.example");
     w.act(Action::DropIntoSplit {
@@ -215,7 +215,7 @@ fn no_lone_self_dissolving_group(w: &World) {
 
 #[test]
 fn unsplitting_both_members_of_a_self_dissolving_group_restores_it() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let (window, call, duplicate, _) = call_and_duplicate(&mut w);
     let loose = w.open_tab(&window, "https://notes.example");
     let split = w
@@ -237,7 +237,7 @@ fn unsplitting_both_members_of_a_self_dissolving_group_restores_it() {
 
 #[test]
 fn unsplitting_into_an_unpinned_parent_never_rebuilds_a_lone_self_dissolving_child() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let window = w.open();
     let agenda = w.open_tab(&window, "https://docs.example/agenda");
     let call = w.open_tab(&window, "https://meet.google.com/abc-defg-hij");
@@ -271,7 +271,7 @@ fn unsplitting_into_an_unpinned_parent_never_rebuilds_a_lone_self_dissolving_chi
 
 #[test]
 fn unpinning_a_self_dissolving_group_left_with_one_tab_dissolves_it() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let (_, call, duplicate, group) = call_and_duplicate(&mut w);
     set_pinned(&mut w, &group, true);
     w.act(Action::RemoveFromGroups {
@@ -295,7 +295,7 @@ fn drag_unpinned(w: &mut World, group: &GroupId) {
 
 #[test]
 fn dragging_a_lone_pinned_self_dissolving_group_into_unpinned_tabs_dissolves_it() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let (_, call, duplicate, group) = call_and_duplicate(&mut w);
     set_pinned(&mut w, &group, true);
     w.act(Action::RemoveFromGroups {
@@ -310,7 +310,7 @@ fn dragging_a_lone_pinned_self_dissolving_group_into_unpinned_tabs_dissolves_it(
 
 #[test]
 fn dragging_a_pinned_group_into_unpinned_tabs_dissolves_its_lone_self_dissolving_child() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let window = w.open();
     let agenda = w.open_tab(&window, "https://docs.example/agenda");
     let call = w.open_tab(&window, "https://meet.google.com/abc-defg-hij");

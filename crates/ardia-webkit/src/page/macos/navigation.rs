@@ -356,16 +356,16 @@ pub(super) fn ask_display(
         return;
     };
     let answer = crate::answer::Answer::new(deny, move |decision| handler.call((decision,)));
-    if crate::permissions::hold_display(&tab, Box::new(move |decision| answer.give(decision)))
-        .is_err()
-    {
+    let Ok(held) =
+        crate::permissions::hold_display(&tab, Box::new(move |decision| answer.give(decision)))
+    else {
         return;
-    }
+    };
     crate::telemetry::note_webkit_count("screenShareRequest");
     let frame_origin = security_site(origin).unwrap_or_default();
     let page_origin =
         crate::site_settings::origin_of(&current_url(web)).unwrap_or_else(|| frame_origin.clone());
-    coordinator.display(tab, page_origin, frame_origin);
+    coordinator.display(tab, held, page_origin, frame_origin);
 }
 
 pub(super) fn drop_capture_requests(tab: &TabId) {

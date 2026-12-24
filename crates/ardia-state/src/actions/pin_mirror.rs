@@ -1424,10 +1424,9 @@ mod tests {
     #[test]
     fn the_pinned_icon_follows_a_redirected_tile_into_asleep_and_frozen_copies() {
         let ids = IdGen::new(0);
-        let mut s = BrowserState::from_session(
-            crate::persistence::session::SessionData::fresh(Default::default()),
-            0,
-        );
+        let mut session = crate::persistence::session::SessionData::fresh(Default::default());
+        session.settings.single_main_window = false;
+        let mut s = BrowserState::from_session(session, 0);
         let first = open(&mut s, &ids);
         let home = "https://mail.example/";
         let mail = pin(&mut s, &ids, &first, home);

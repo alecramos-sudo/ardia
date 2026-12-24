@@ -180,11 +180,26 @@ impl Tx<'_> {
                 .window(id.as_str())
                 .is_some_and(|w| w.kind == WindowKind::Main)
         });
+        let reuse = !new_window || self.s.settings.single_main_window;
         let existing = asked
             .or_else(|| self.s.main_window_for(Some(profile)).cloned())
-            .filter(|_| !new_window);
+            .or_else(|| {
+                self.s
+                    .settings
+                    .single_main_window
+                    .then(|| self.s.main_window_for(None).cloned())
+                    .flatten()
+            })
+            .filter(|_| reuse);
         let window = match existing {
-            Some(window) => window,
+            Some(window) => {
+                if new_window {
+                    self.focus_window(&window)?;
+                    self.out.window = Some(window.clone());
+                    self.out.counts.push(("single_main_window_reuses", 1));
+                }
+                window
+            }
             None => {
                 let (window, _) =
                     self.open_bare_window(WindowKind::Main, Some(profile.clone()), None, true);

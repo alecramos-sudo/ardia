@@ -313,7 +313,7 @@ fn assert_block(w: &World, window: &WindowId, block: &[TabId], shown: &str, what
 fn moving_a_whole_group_to_any_window_by_any_route_keeps_it_and_its_nested_groups() {
     let mut walked = 0;
     for case in cases() {
-        let mut w = World::new();
+        let mut w = World::multi_window();
         let Some(built) = build(&mut w, case) else {
             continue;
         };
@@ -393,7 +393,7 @@ fn moving_a_whole_group_to_any_window_by_any_route_keeps_it_and_its_nested_group
 
 #[test]
 fn moving_part_of_a_group_leaves_the_rest_grouped_at_home() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let source = w.open();
     let a = w.open_tab(&source, "a.com");
     let b = w.open_tab(&source, "b.com");
@@ -421,7 +421,7 @@ fn moving_part_of_a_group_leaves_the_rest_grouped_at_home() {
 
 #[test]
 fn tabs_from_two_windows_never_move_together() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let one = w.open();
     let a = w.open_tab(&one, "a.com");
     let two = w.open();

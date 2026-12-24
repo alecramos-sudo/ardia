@@ -44,8 +44,8 @@ impl PageHost for AppCoordinator {
         self.post(move |c| c.load_webkit_policy(&profile, &origin, done));
     }
 
-    fn display(&self, tab: TabId, origin: String, frame_origin: String) {
-        self.post(move |c| c.webkit_display_request(&tab, origin, frame_origin));
+    fn display(&self, tab: TabId, held: u64, origin: String, frame_origin: String) {
+        self.post(move |c| c.webkit_display_request(&tab, held, origin, frame_origin));
     }
 
     fn drop_capture(&self, tab: TabId, ids: Vec<String>) {

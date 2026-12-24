@@ -95,7 +95,7 @@ fn base_patch(after: AfterClosingTab, new_tab_opens: &str, share: bool) -> Setti
 }
 
 fn world_with(patch: Option<SettingsPatch>) -> (World, WindowId, TabId) {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     if let Some(patch) = patch {
         w.act(Action::UpdateSettings {
             patch,
@@ -770,7 +770,7 @@ fn leaves_empty_window_matches_reducer_for_cold_top_app() {
 #[test]
 fn a_private_window_follows_the_normal_window_rule_for_its_last_tab() {
     for bar in [true, false] {
-        let mut w = World::new();
+        let mut w = World::multi_window();
         if bar {
             w.set_setting("newTabOpens", "commandBar");
         }

@@ -38,7 +38,7 @@ impl AppCoordinator {
             .requests
             .get(tab)
             .filter(|held| shown.is_none_or(|id| held.view.id == id))
-            .map(|p| (p.view.origin.clone(), p.webkit))
+            .map(|p| (p.view.origin.clone(), p.webkit.is_some()))
         else {
             return;
         };

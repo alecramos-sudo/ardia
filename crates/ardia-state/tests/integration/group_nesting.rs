@@ -22,7 +22,7 @@ fn group(w: &mut World, tabs: &[&ardia_state::TabId], name: &str) -> ardia_state
 
 #[test]
 fn grouping_a_child_groups_tab_with_its_parents_tab_nests_in_the_parent() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let win = w.open();
     let a = w.open_tab(&win, "a.com");
     let b = w.open_tab(&win, "b.com");
@@ -48,7 +48,7 @@ fn grouping_a_child_groups_tab_with_its_parents_tab_nests_in_the_parent() {
 
 #[test]
 fn grouping_across_a_sibling_child_takes_the_tab_out_of_that_child() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let win = w.open();
     let a = w.open_tab(&win, "a.com");
     let b = w.open_tab(&win, "b.com");
@@ -69,7 +69,7 @@ fn grouping_across_a_sibling_child_takes_the_tab_out_of_that_child() {
 
 #[test]
 fn grouping_inside_a_pinned_group_nests_and_stays_pinned() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let win = w.open();
     let a = w.open_tab(&win, "a.com");
     let b = w.open_tab(&win, "b.com");
@@ -90,7 +90,7 @@ fn grouping_inside_a_pinned_group_nests_and_stays_pinned() {
 
 #[test]
 fn a_link_opened_from_a_nested_groups_tab_sits_next_to_its_opener() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let win = w.open();
     let a = w.open_tab(&win, "a.com");
     let b = w.open_tab(&win, "b.com");
@@ -121,7 +121,7 @@ fn a_link_opened_from_a_nested_groups_tab_sits_next_to_its_opener() {
 
 #[test]
 fn grouping_a_tab_inside_a_collapsed_group_keeps_it_tucked_away() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let win = w.open();
     let a = w.open_tab(&win, "a.com");
     let outer = group(&mut w, &[&a], "Outer");
@@ -144,7 +144,7 @@ fn grouping_a_tab_inside_a_collapsed_group_keeps_it_tucked_away() {
 }
 
 fn chained_session(depth: usize) -> (serde_json::Map<String, serde_json::Value>, Vec<String>) {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let win = w.open();
     let tab = w.open_tab(&win, "deep.test");
     let other = w.open_tab(&win, "other.test");
@@ -227,7 +227,7 @@ fn a_ten_thousand_deep_chain_restores_quickly_within_the_nesting_limit() {
 #[test]
 fn a_reopened_tab_takes_its_old_place_in_a_nested_group_and_its_parents() {
     for closed in 1..=2 {
-        let mut w = World::new();
+        let mut w = World::multi_window();
         let win = w.open();
         let a = w.open_tab(&win, "a.com");
         let b = w.open_tab(&win, "b.com");
@@ -276,7 +276,7 @@ fn a_reopened_tab_takes_its_old_place_in_a_nested_group_and_its_parents() {
 
 #[test]
 fn a_group_never_nests_past_the_limit() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let win = w.open();
     let tabs: Vec<ardia_state::TabId> = (0..=ardia_state::groups::MAX_GROUP_DEPTH + 1)
         .map(|i| w.open_tab(&win, &format!("t{i}.test")))
@@ -330,7 +330,7 @@ fn a_group_never_nests_past_the_limit() {
 
 #[test]
 fn a_restored_group_lists_its_members_in_the_windows_tab_order() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let win = w.open();
     let a = w.open_tab(&win, "a.test");
     let b = w.open_tab(&win, "b.test");
@@ -358,7 +358,7 @@ fn a_restored_group_lists_its_members_in_the_windows_tab_order() {
 #[test]
 fn chromium_group_tokens_survive_closing_and_reopening_a_group_or_window() {
     for close_window in [false, true] {
-        let mut w = World::new();
+        let mut w = World::multi_window();
         let other = w.open();
         let win = w.open();
         let a = w.open_tab(&win, "a.test");
@@ -396,7 +396,7 @@ fn chromium_group_tokens_survive_closing_and_reopening_a_group_or_window() {
 #[test]
 fn reopening_an_older_copy_keeps_the_live_chromium_group_as_import_target() {
     for close_window in [false, true] {
-        let mut w = World::new();
+        let mut w = World::multi_window();
         let other = w.open();
         let win = w.open();
         let imported = |w: &mut World, window: &ardia_state::WindowId, name: &str| {

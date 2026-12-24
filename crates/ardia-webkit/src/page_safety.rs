@@ -4731,12 +4731,12 @@ mod challenge_tests {
             let tab = TabId::new("drain-off-main");
             let shown = Rc::new(std::cell::Cell::new(-1));
             let answer = shown.clone();
-            assert!(
-                crate::permissions::hold_display(&tab, Box::new(move |d| answer.set(d))).is_ok()
-            );
+            let held = crate::permissions::hold_display(&tab, Box::new(move |d| answer.set(d)))
+                .ok()
+                .unwrap();
             drain_on_exit();
             assert_eq!(shown.get(), -1);
-            assert!(crate::permissions::answer_display(&tab, None));
+            assert!(crate::permissions::answer_display(&tab, held, None));
             assert_eq!(shown.get(), crate::permissions::DISPLAY_DENY);
         })
         .join()

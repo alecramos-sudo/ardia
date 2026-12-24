@@ -94,7 +94,7 @@ impl Case {
     }
 
     fn build(self) -> (World, WindowId, TabId) {
-        let mut w = World::new();
+        let mut w = World::multi_window();
         let mut window = w.open();
         let beside = w.open_tab(&window, "https://beside.example/");
         let front = w.open_tab(&window, "https://front.example/");
@@ -324,7 +324,7 @@ fn clear_keeps_every_pane_of_a_split_whose_hidden_pane_is_in_use() {
 
 #[test]
 fn a_tab_only_a_little_ardia_window_shows_is_shown() {
-    let mut w = World::new();
+    let mut w = World::multi_window();
     let window = w
         .act(Action::OpenWindow {
             kind: WindowKind::LittleArdia,
