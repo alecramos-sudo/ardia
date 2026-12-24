@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use crate::primitives::tokens::typography::TextRole;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -6,73 +6,53 @@ use std::sync::Arc;
 use crate::primitives::a11y::Accessible;
 use crate::scale::px;
 use ardia_engine::DownloadCommand;
-use ardia_state::downloads::{Download, DownloadList, DownloadState, FileIdentity, TrashRequest};
+use ardia_state::downloads::{Download, DownloadList, DownloadState, TrashRequest};
 use ardia_state::windows::WindowKind;
-use ardia_state::{Action, BrowserState, DownloadId, TabId, WindowId};
+use ardia_state::{Action, BrowserState, TabId, WindowId};
 use ardia_theme::layout::panel;
+use ardia_theme::tokens::icon_button;
 use gpui::{
-    AnyElement, App, ClickEvent, ElementId, Entity, FontWeight, IntoElement, MouseButton,
-    ObjectFit, ParentElement, Pixels, Point, RenderOnce, SharedString, Styled, Window, anchored,
-    deferred, div, img, prelude::*,
+    AnyElement, App, ClickEvent, ElementId, Entity, IntoElement, MouseButton, ObjectFit,
+    ParentElement, Pixels, Point, RenderOnce, SharedString, Styled, Window, anchored, deferred,
+    div, img, prelude::*,
 };
 
 use super::history_model::{host_label, matches_query};
 use super::links::{OpenMode, open_url};
-use super::shell::{PAGE_WIDTH, empty_state, page_frame_with, page_header};
-use crate::host::{NativeMenuItem, UiHost};
+use super::shell::{PAGE_WIDTH, page_frame_with, page_header};
+use crate::host::{HostCommand, NativeMenuItem, UiHost};
 use crate::look::Palette;
-
 use crate::primitives::controls::{
-    ButtonKind, IconButton, MenuRow, PushButton, popover, progress_bar, separator,
+    ButtonKind, IconButton, MenuRow, PushButton, popover, progress_bar, search_field_box, separator,
 };
 use crate::primitives::icons::{Icon, icon};
+use crate::primitives::list::{self, ListRow, group_frame};
 use crate::primitives::text_input::{InputEvent, InputStyle, TextInput};
 use crate::primitives::virtual_list::{self, VirtualItem, virtual_list};
 use crate::window::chrome::Chrome;
 
-pub const CARD_GAP: f32 = 16.0;
-pub const CARD_PAD: f32 = 16.0;
+pub const CARD_GAP: f32 = ardia_theme::tokens::space::XL;
+pub const CARD_PAD: f32 = ardia_theme::tokens::space::XL;
 pub const CARD_ICON: f32 = 36.0;
-pub const CARD_TEXT_GAP: f32 = 4.0;
-pub const PROGRESS_HEIGHT: f32 = 3.0;
+pub const CARD_TEXT_GAP: f32 = ardia_theme::tokens::space::XS;
+pub const PROGRESS_HEIGHT: f32 = crate::primitives::shapes::PROGRESS_TRACK_HEIGHT;
 pub const PROGRESS_TOP: f32 = 3.0;
 pub const PROGRESS_MIN: f64 = 0.03;
-pub const LIST_GAP: f32 = 8.0;
+pub const LIST_GAP: f32 = ardia_theme::tokens::space::M;
 pub const LIST_END_PAD: f32 = 40.0;
 pub const MENU_WIDTH: f32 = 220.0;
 pub const FILE_ICON_GLYPH_SHARE: f32 = 0.62;
 pub const CARD_HEIGHT: f32 = 86.0;
 
-pub const TRASH: &str = if cfg!(target_os = "windows") {
-    "Recycle Bin"
-} else {
-    "Trash"
-};
+pub const TRASH: &str = crate::platform_copy::TRASH_NOUN;
 
 pub const FILE_MANAGER: &str = crate::platform_copy::FILE_MANAGER;
 
-pub fn awaits_keep(download: &Download) -> bool {
-    download.state == DownloadState::Downloading && download.dangerous == Some(true)
-}
+pub use crate::popovers::downloads::{
+    awaits_keep, human_bytes as format_bytes, status_line as download_status,
+};
 
-pub fn format_bytes(bytes: f64) -> String {
-    if bytes < 0.0 || !bytes.is_finite() {
-        return String::new();
-    }
-    let units = ["B", "KB", "MB", "GB", "TB"];
-    let (mut value, mut unit) = (bytes, 0);
-    while value >= 1000.0 && unit < units.len() - 1 {
-        value /= 1000.0;
-        unit += 1;
-    }
-    if value < 10.0 && unit > 0 {
-        format!("{value:.1} {}", units[unit])
-    } else {
-        format!("{} {}", value.round(), units[unit])
-    }
-}
-
-fn format_duration(seconds: f64) -> String {
+pub(crate) fn format_duration(seconds: f64) -> String {
     if seconds < 60.0 {
         format!("{} sec left", seconds.round().max(1.0))
     } else if seconds < 3600.0 {
@@ -83,51 +63,7 @@ fn format_duration(seconds: f64) -> String {
 }
 
 pub fn danger_warning(download: &Download) -> &'static str {
-    if download.url.starts_with("http:") {
-        "Insecure download blocked"
-    } else {
-        "This type of file can harm your computer"
-    }
-}
-
-pub fn download_status(download: &Download, exists: bool) -> String {
-    match download.state {
-        DownloadState::Finished if exists => format_bytes(if download.total > 0.0 {
-            download.total
-        } else {
-            download.received
-        }),
-        DownloadState::Finished => "Deleted".into(),
-        DownloadState::Failed => "Failed to Download".into(),
-        DownloadState::Cancelled => "Cancelled".into(),
-        DownloadState::Downloading if awaits_keep(download) => danger_warning(download).into(),
-        DownloadState::Downloading => {
-            let progress = if download.total > 0.0 {
-                format!(
-                    "{} of {}",
-                    format_bytes(download.received),
-                    format_bytes(download.total)
-                )
-            } else {
-                format_bytes(download.received)
-            };
-            if download.paused {
-                return format!("{progress} — Paused");
-            }
-            if download.speed <= 0.0 {
-                return progress;
-            }
-            let with_speed = format!("{progress}, {}/s", format_bytes(download.speed));
-            if download.total > 0.0 {
-                format!(
-                    "{with_speed} — {}",
-                    format_duration((download.total - download.received) / download.speed)
-                )
-            } else {
-                with_speed
-            }
-        }
-    }
+    crate::popovers::downloads::danger_warning(download, false)
 }
 
 pub use ardia_state::downloads::download_visible_in;
@@ -151,6 +87,7 @@ fn window_scope(state: &BrowserState, window: &WindowId) -> Option<WindowScope> 
 
 #[derive(Clone)]
 pub struct ShownDownloads {
+    pub held: bool,
     pub items: Rc<[Download]>,
     pub keys: Rc<[SharedString]>,
     pub revision: u64,
@@ -162,22 +99,8 @@ struct ShownMemo {
     shown: ShownDownloads,
 }
 
-thread_local! {
-    static SHOWN: RefCell<HashMap<WindowId, ShownMemo>> = RefCell::new(HashMap::new());
-    static EXISTS: RefCell<HashMap<String, Option<FileIdentity>>> = RefCell::new(HashMap::new());
-    static FINISHED: RefCell<Vec<(DownloadId, String)>> = const { RefCell::new(Vec::new()) };
-}
-
-pub(crate) fn forget_window(window: &WindowId) {
-    SHOWN.with(|cell| cell.borrow_mut().remove(window));
-}
-
-#[cfg(test)]
-pub(crate) fn kept_for(window: &WindowId) -> Vec<(&'static str, usize)> {
-    vec![(
-        "pages::downloads::SHOWN",
-        SHOWN.with(|cell| usize::from(cell.borrow().contains_key(window))),
-    )]
+crate::window::forget::window_state! {
+    static SHOWN: HashMap<WindowId, ShownMemo>;
 }
 
 pub fn shown_downloads(state: &BrowserState, window: &WindowId) -> ShownDownloads {
@@ -206,6 +129,7 @@ pub fn shown_downloads(state: &BrowserState, window: &WindowId) -> ShownDownload
             .map(|download| SharedString::from(download.id.to_string()))
             .collect();
         let shown = ShownDownloads {
+            held: items.iter().any(awaits_keep),
             items,
             keys,
             revision: virtual_list::next_revision(),
@@ -215,6 +139,9 @@ pub fn shown_downloads(state: &BrowserState, window: &WindowId) -> ShownDownload
             .is_none_or(|memo| !Arc::ptr_eq(&memo.list, &state.downloads))
         {
             recheck_when_finished_changed(&state.downloads);
+        }
+        for download in shown.items.iter() {
+            known_file(download);
         }
         memos.retain(|id, _| state.window(id.as_str()).is_some());
         memos.insert(
@@ -229,9 +156,11 @@ pub fn shown_downloads(state: &BrowserState, window: &WindowId) -> ShownDownload
     })
 }
 
-pub fn downloads_in(state: &BrowserState, window: &WindowId) -> Rc<[Download]> {
-    shown_downloads(state, window).items
-}
+pub use super::download_files::{
+    MenuScope, after_file_probe, file_exists, forget_menu_requests, probe_files_after_draw,
+    recheck_file, recheck_files, trash_request,
+};
+use super::download_files::{known_file, recheck_when_finished_changed};
 
 pub fn newest_draggable_download(state: &BrowserState, window: &WindowId) -> Option<Download> {
     shown_downloads(state, window)
@@ -241,71 +170,20 @@ pub fn newest_draggable_download(state: &BrowserState, window: &WindowId) -> Opt
         .cloned()
 }
 
-pub fn recheck_files() {
-    EXISTS.with(|cell| cell.borrow_mut().clear());
-    crate::primitives::file_drag::forget_verdicts();
-}
-
-fn recheck_when_finished_changed(list: &DownloadList) {
-    let finished: Vec<(DownloadId, String)> = list
-        .items()
-        .iter()
-        .filter(|download| download.state == DownloadState::Finished)
-        .map(|download| (download.id.clone(), download.path.clone()))
-        .collect();
-    let changed = FINISHED.with(|cell| {
-        let mut known = cell.borrow_mut();
-        let changed = *known != finished;
-        if changed {
-            *known = finished;
-        }
-        changed
-    });
-    if changed {
-        recheck_files();
-    }
-}
-
-pub fn recheck_file(path: &str) {
-    EXISTS.with(|cell| cell.borrow_mut().remove(path));
-    crate::primitives::file_drag::forget_verdict(std::path::Path::new(path));
-}
-
-pub fn file_exists(download: &Download) -> bool {
-    download.state != DownloadState::Finished || seen_file(download).is_some()
-}
-
-fn seen_file(download: &Download) -> Option<FileIdentity> {
-    if download.state != DownloadState::Finished || download.path.is_empty() {
-        return None;
-    }
-    EXISTS.with(|cell| {
-        if let Some(found) = cell.borrow().get(&download.path) {
-            return *found;
-        }
-        let seen = FileIdentity::of(&download.path);
-        cell.borrow_mut().insert(download.path.clone(), seen);
-        seen
-    })
-}
-
-pub fn trash_request(download: &Download) -> Option<TrashRequest> {
-    seen_file(download).map(|_| TrashRequest {
-        download: download.clone(),
-    })
-}
-
 pub fn trash_download(host: &dyn UiHost, request: TrashRequest, cx: &mut App) {
     let answer = host.move_to_trash(request.clone());
-    let store = Arc::clone(host.store());
+    let dispatch_if = host.conditional_dispatch();
     cx.spawn(async move |_: &mut gpui::AsyncApp| {
         let moved = answer.await == Ok(true);
         recheck_file(request.path());
         if moved {
             let id = request.download.id.to_string();
-            let _ = store.dispatch_if(Action::RemoveDownload { id }, |state| {
-                request.still_names(state.downloads.get(request.download.id.as_str()))
-            });
+            dispatch_if(
+                Action::RemoveDownload { id },
+                Box::new(move |state| {
+                    request.still_names(state.downloads.get(request.download.id.as_str()))
+                }),
+            );
         }
     })
     .detach();
@@ -459,7 +337,8 @@ struct Ctx {
 
 impl Ctx {
     fn command(&self, id: &str, command: DownloadCommand) {
-        self.host.download_command(id.to_owned(), command);
+        self.host
+            .send(HostCommand::Download(id.to_owned(), command));
     }
 
     fn remove(&self, id: &str) {
@@ -468,6 +347,7 @@ impl Ctx {
     }
 
     fn close_menu(&self, cx: &mut App) {
+        forget_menu_requests(MenuScope::Page);
         self.ui.update(cx, |ui, cx| {
             ui.menu = None;
             cx.notify();
@@ -478,7 +358,9 @@ impl Ctx {
         self.close_menu(cx);
         let id = download.id.as_str();
         match item {
-            DownloadMenuItem::WhenDone => self.host.toggle_open_when_done(id.to_owned()),
+            DownloadMenuItem::WhenDone => self
+                .host
+                .send(HostCommand::ToggleOpenWhenDone(id.to_owned())),
             DownloadMenuItem::Trash => {
                 if let Some(request) = trash_request(download) {
                     trash_download(self.host.as_ref(), request, cx);
@@ -490,8 +372,12 @@ impl Ctx {
             }
             DownloadMenuItem::Pause => self.command(id, DownloadCommand::Pause),
             DownloadMenuItem::Resume => self.command(id, DownloadCommand::Resume),
-            DownloadMenuItem::Open => self.host.open_download(download.path.clone()),
-            DownloadMenuItem::Reveal => self.host.reveal_path(download.path.clone()),
+            DownloadMenuItem::Open => self
+                .host
+                .send(HostCommand::OpenDownload(download.path.clone())),
+            DownloadMenuItem::Reveal => self
+                .host
+                .send(HostCommand::RevealPath(download.path.clone())),
             DownloadMenuItem::CopyLink => {
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(download.url.clone()));
                 ardia_telemetry::counts::count("url_copies_uncleaned");
@@ -533,14 +419,7 @@ impl RenderOnce for DownloadsPage {
             move |_, cx| {
                 virtual_list::forget(&forget_key);
                 recheck_files();
-                let style = InputStyle {
-                    text: p.text,
-                    placeholder: p.placeholder,
-                    caret: p.caret,
-                    selection: p.selection,
-                    font_size: crate::primitives::tokens::type_size::body(),
-                    weight: FontWeight::NORMAL,
-                };
+                let style = InputStyle::palette(&p);
                 let search = cx.new(|cx| {
                     let mut input = TextInput::new("Search downloads", cx);
                     input.set_style(style, cx);
@@ -577,33 +456,36 @@ impl RenderOnce for DownloadsPage {
                 filtered.clearable,
             )
         });
-        let clear_all = clearable.then(|| {
+        let action = clearable.then(|| {
             let clear = ctx.clone();
             let all = Rc::clone(&self.downloads.items);
             div()
                 .debug_selector(|| "downloads-clear-all".into())
                 .child(
-                    PushButton::new("downloads-clear-all", "Clear All", &p).on_click(
-                        move |_, _, _| {
+                    PushButton::new("downloads-clear-all", "Clear All", &p)
+                        .kind(ButtonKind::Destructive)
+                        .on_click(move |_, _, _| {
                             for download in all.iter().filter(|download| !download.is_active()) {
                                 clear.remove(download.id.as_str());
                             }
-                        },
-                    ),
+                        }),
                 )
                 .into_any_element()
         });
-        let header = page_header("Downloads", Some(search.into_any_element()), clear_all, &p);
+        let header = page_header("Downloads", Some(search_field_box(&search, &p)), action, &p);
         let body = if indices.is_empty() {
-            empty_state(
+            list::empty_state(
                 Icon::ArrowDownCircle,
                 if query.is_empty() {
                     "Files you download appear here"
                 } else {
                     "No search results found"
                 },
+                None,
                 &p,
             )
+            .size_full()
+            .into_any_element()
         } else {
             let handle = virtual_list::scroll_handle(key.clone());
             let all = Rc::clone(&self.downloads.items);
@@ -620,7 +502,7 @@ impl RenderOnce for DownloadsPage {
                 .child(
                     div()
                         .w_full()
-                        .pt(px(8.))
+                        .pt(px(ardia_theme::tokens::space::M))
                         .pb(px(LIST_END_PAD))
                         .flex()
                         .flex_col()
@@ -637,6 +519,7 @@ impl RenderOnce for DownloadsPage {
                 .find(|download| download.id.as_str() == id)?;
             Some(download_menu_popover(&ctx, download, at))
         });
+        probe_files_after_draw(cx);
         page_frame_with("downloads-page", header, body, menu)
     }
 }
@@ -649,14 +532,12 @@ fn download_card(ctx: &Ctx, download: &Download) -> AnyElement {
     let downloading = download.state == DownloadState::Downloading;
     let progress = download.progress().unwrap_or(0.0).max(PROGRESS_MIN);
     let id = download.id.to_string();
-    let path = download.path.clone();
     let name = if download.filename.is_empty() {
-        "Preparing…".to_owned()
+        SharedString::new_static("Preparing…")
     } else {
-        download.filename.clone()
+        SharedString::from(download.filename.clone())
     };
     let opened = ctx.clone();
-    let opener_ctx = ctx.clone();
     let source = download.url.clone();
     let file_icon = ctx.host.file_icon(
         if download.path.is_empty() {
@@ -672,7 +553,6 @@ fn download_card(ctx: &Ctx, download: &Download) -> AnyElement {
     );
     let menu_download = download.clone();
     let menu = ctx.clone();
-    let menu_id = id.clone();
     let mut buttons: Vec<AnyElement> = Vec::new();
     if blocked {
         let keep = ctx.clone();
@@ -733,14 +613,18 @@ fn download_card(ctx: &Ctx, download: &Download) -> AnyElement {
         );
     } else if done {
         let reveal = ctx.clone();
-        let reveal_path = path.clone();
+        let reveal_path = download.path.clone();
         buttons.push(
             PushButton::new(
                 SharedString::from(format!("download-reveal:{id}")),
                 format!("Show in {FILE_MANAGER}"),
                 &p,
             )
-            .on_click(move |_, _, _| reveal.host.reveal_path(reveal_path.clone()))
+            .on_click(move |_, _, _| {
+                reveal
+                    .host
+                    .send(HostCommand::RevealPath(reveal_path.clone()))
+            })
             .into_any_element(),
         );
     }
@@ -752,35 +636,44 @@ fn download_card(ctx: &Ctx, download: &Download) -> AnyElement {
             Icon::XMark,
             &p,
         )
-        .square(26., 6.)
-        .glyph(11.)
+        .size(icon_button::L)
+        .glyph(icon_button::M.glyph)
         .tooltip("Remove from List", &p)
         .on_click(move |_, _, _| remove.remove(&remove_id))
     });
-    let drag_icon = done
-        .then(|| {
-            ctx.host
-                .file_icon(&path, crate::primitives::file_drag::FILE_DRAG_ICON)
+    let name_id = SharedString::from(format!("download-name:{id}"));
+    let filename = if done {
+        let path = download.path.clone();
+        let host = ctx.host.clone();
+        PushButton::link(name_id, name.clone(), move |_, _, _| {
+            host.send(HostCommand::OpenDownload(path.clone()))
         })
-        .flatten();
-    div()
-        .id(SharedString::from(format!("download-card:{id}")))
-        .a11y(crate::primitives::a11y::Role::Group, name.clone())
+    } else {
+        div().id(name_id).child(name.clone())
+    };
+    let bar_fill = if download.paused {
+        p.text_tertiary
+    } else {
+        p.accent
+    };
+    let status_ink = if blocked {
+        p.destructive
+    } else {
+        p.text_secondary
+    };
+    let row = ListRow::new(SharedString::from(format!("download-card:{id}")), &p)
+        .interactive(false)
+        .padding(CARD_PAD, CARD_PAD)
+        .corner(ardia_theme::tokens::radius::card())
+        .a11y(crate::primitives::a11y::Role::Group, name)
         .debug_selector(|| "download-card".into())
         .when(done, |this| {
-            crate::primitives::file_drag::drags_file(this, &path, download.file, drag_icon)
+            let drag_icon = ctx
+                .host
+                .file_icon(&download.path, crate::primitives::file_drag::FILE_DRAG_ICON);
+            crate::primitives::file_drag::drags_file(this, &download.path, download.file, drag_icon)
         })
-        .w_full()
-        .flex_none()
-        .flex()
-        .items_center()
         .gap(px(CARD_GAP))
-        .p(px(CARD_PAD))
-        .rounded(px(panel::RADIUS))
-        .bg(p.group_box)
-        .border(px(0.5))
-        .border_color(p.group_stroke)
-        .hover(move |style| style.bg(p.row_hover))
         .child(
             div()
                 .flex_none()
@@ -788,7 +681,9 @@ fn download_card(ctx: &Ctx, download: &Download) -> AnyElement {
                 .flex()
                 .items_center()
                 .justify_center()
-                .when(!exists, |this| this.opacity(0.4))
+                .when(!exists, |this| {
+                    this.opacity(ardia_theme::tokens::opacity::DIMMED)
+                })
                 .child(match file_icon {
                     Some(image) => img(image)
                         .size(px(CARD_ICON))
@@ -806,31 +701,18 @@ fn download_card(ctx: &Ctx, download: &Download) -> AnyElement {
                 .flex_col()
                 .gap(px(CARD_TEXT_GAP))
                 .child(
-                    div()
-                        .id(SharedString::from(format!("download-name:{id}")))
-                        .truncate()
-                        .text_size(px(crate::primitives::tokens::type_size::body()))
-                        .line_height(px(crate::primitives::tokens::line_height::body()))
-                        .font_weight(FontWeight::MEDIUM)
+                    TextRole::BodyEmphasis
+                        .apply(div())
                         .text_color(if exists { p.text } else { p.text_secondary })
                         .when(!exists, |this| this.line_through())
-                        .when(done, |this| {
-                            let path = path.clone();
-                            let opener = opener_ctx.clone();
-                            this.cursor_pointer()
-                                .on_click(move |_, _, _| opener.host.open_download(path.clone()))
-                        })
-                        .child(SharedString::from(name)),
+                        .child(filename.truncate()),
                 )
                 .child(
-                    div()
-                        .id(SharedString::from(format!("download-source:{id}")))
-                        .truncate()
-                        .cursor_pointer()
-                        .text_size(px(crate::primitives::tokens::type_size::small()))
-                        .line_height(px(crate::primitives::tokens::line_height::small()))
-                        .text_color(p.text_tertiary)
-                        .on_click(move |_, _, _| {
+                    PushButton::subtle_link(
+                        SharedString::from(format!("download-source:{id}")),
+                        SharedString::from(host_label(&download.url)),
+                        &p,
+                        move |_, _, _| {
                             open_url(
                                 &opened.host,
                                 &opened.window,
@@ -838,67 +720,92 @@ fn download_card(ctx: &Ctx, download: &Download) -> AnyElement {
                                 &source,
                                 OpenMode::Foreground,
                             )
-                        })
-                        .child(SharedString::from(host_label(&download.url))),
+                        },
+                    )
+                    .truncate(),
                 )
                 .when(downloading && !blocked, |this| {
-                    this.child(div().mt(px(PROGRESS_TOP)).h(px(PROGRESS_HEIGHT)).child(
-                        progress_bar(
-                            progress as f32,
-                            p.progress_track.opacity(0.4),
-                            if download.paused {
-                                p.text_tertiary
-                            } else {
-                                p.accent
-                            },
-                        ),
-                    ))
+                    this.child(
+                        div()
+                            .mt(px(PROGRESS_TOP))
+                            .h(px(PROGRESS_HEIGHT))
+                            .child(progress_bar(
+                                progress as f32,
+                                p.progress_track
+                                    .opacity(ardia_theme::tokens::opacity::DIMMED),
+                                bar_fill,
+                            )),
+                    )
                 })
                 .child(
-                    div()
+                    TextRole::Supporting
+                        .apply(div())
                         .truncate()
-                        .text_size(px(crate::primitives::tokens::type_size::small()))
-                        .line_height(px(crate::primitives::tokens::line_height::small()))
-                        .text_color(if blocked {
-                            p.destructive
-                        } else {
-                            p.text_secondary
-                        })
+                        .text_color(status_ink)
                         .child(download_status(download, exists)),
                 ),
         )
         .children(buttons)
         .child(
             div()
-                .debug_selector({
-                    let id = id.clone();
-                    move || format!("download-more-{id}")
-                })
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(ardia_theme::tokens::space::XS))
                 .child(
-                    IconButton::new(
-                        SharedString::from(format!("download-more:{id}")),
-                        Icon::Ellipsis,
-                        &p,
-                    )
-                    .square(26., 6.)
-                    .glyph(13.)
-                    .tooltip("More actions", &p)
-                    .on_click(move |event: &ClickEvent, window, cx| {
-                        let at = event
-                            .mouse_position()
-                            .unwrap_or_else(|| window.mouse_position());
-                        let id = menu_id.clone();
-                        open_download_menu(&menu, &menu_download, at, cx);
-                        let _ = id;
-                    }),
-                ),
-        )
-        .children(remove)
+                    div()
+                        .debug_selector({
+                            let id = id.clone();
+                            move || format!("download-more-{id}")
+                        })
+                        .child(
+                            IconButton::new(
+                                SharedString::from(format!("download-more:{id}")),
+                                Icon::Ellipsis,
+                                &p,
+                            )
+                            .size(icon_button::L)
+                            .glyph(crate::primitives::controls::ROW_GLYPH)
+                            .tooltip("More actions", &p)
+                            .on_click(
+                                move |event: &ClickEvent, window, cx| {
+                                    let at = event
+                                        .mouse_position()
+                                        .unwrap_or_else(|| window.mouse_position());
+                                    open_download_menu(&menu, &menu_download, at, cx);
+                                },
+                            ),
+                        ),
+                )
+                .children(remove),
+        );
+    group_frame(&p, true, true)
+        .w_full()
+        .child(row)
         .into_any_element()
 }
 
 fn open_download_menu(ctx: &Ctx, download: &Download, at: Point<Pixels>, cx: &mut App) {
-    recheck_file(&download.path);
+    let ctx = ctx.clone();
+    let shown = download.clone();
+    after_file_probe(download, MenuScope::Page, cx, move |cx| {
+        let still_here = ctx
+            .host
+            .store()
+            .snapshot()
+            .active_tab(ctx.window.as_str())
+            .is_some_and(|tab| {
+                tab.id == ctx.tab
+                    && super::InternalPage::of(&tab.url)
+                        .is_some_and(|page| page.kind() == super::PageKind::Downloads)
+            });
+        if still_here {
+            show_download_menu(&ctx, &shown, at, cx)
+        }
+    });
+}
+
+fn show_download_menu(ctx: &Ctx, download: &Download, at: Point<Pixels>, cx: &mut App) {
     let items = download_menu(
         download,
         file_exists(download),
@@ -990,7 +897,7 @@ fn download_menu_popover(ctx: &Ctx, download: &Download, at: Point<Pixels>) -> A
             deferred(
                 anchored()
                     .position(at)
-                    .snap_to_window_with_margin(px(8.))
+                    .snap_to_window_with_margin(px(panel::POPOVER_MARGIN))
                     .child(
                         popover("download-menu", p.glass, MENU_WIDTH, &p)
                             .debug_selector(|| "download-menu".into())
@@ -1006,6 +913,7 @@ fn download_menu_popover(ctx: &Ctx, download: &Download, at: Point<Pixels>) -> A
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pages::download_files::settle_file_probes_now;
     use ardia_state::DownloadId;
 
     fn download(state: DownloadState) -> Download {
@@ -1015,6 +923,7 @@ mod tests {
             filename: "a.zip".into(),
             path: "/nowhere/a.zip".into(),
             state,
+            failure_reason: None,
             paused: false,
             dangerous: None,
             received: 2_500_000.0,
@@ -1026,8 +935,16 @@ mod tests {
             staging: None,
             start_time: None,
             file: None,
+            tab: None,
             extra: Default::default(),
         }
+    }
+
+    #[test]
+    fn failed_downloads_show_the_reason_even_without_a_file() {
+        let mut failed = download(DownloadState::Failed);
+        failed.failure_reason = Some(ardia_state::downloads::DownloadFailureReason::PathTooLong);
+        assert_eq!(download_status(&failed, false), "Failed — Path too long");
     }
 
     #[test]
@@ -1079,11 +996,7 @@ mod tests {
         let kept = download_menu(&done, true, false);
         assert_eq!(
             kept.last().unwrap().title,
-            if cfg!(target_os = "windows") {
-                "Move to Recycle Bin"
-            } else {
-                "Move to Trash"
-            }
+            crate::platform_copy::MOVE_TO_TRASH
         );
     }
 
@@ -1104,11 +1017,15 @@ mod tests {
         );
         state.downloads = Arc::new(DownloadList::from_saved(vec![done.clone(), active.clone()]));
         shown_downloads(&state, &window);
+        file_exists(&done);
+        settle_file_probes_now();
         assert!(!file_exists(&done));
         std::fs::write(&path, b"x").expect("the file");
         active.received += 1.0;
         state.downloads = Arc::new(DownloadList::from_saved(vec![done.clone(), active.clone()]));
         shown_downloads(&state, &window);
+        file_exists(&done);
+        settle_file_probes_now();
         assert!(
             !file_exists(&done),
             "a progress tick doesn't look at the disk again"
@@ -1118,10 +1035,47 @@ mod tests {
         state.downloads = Arc::new(DownloadList::from_saved(vec![done.clone(), active, second]));
         shown_downloads(&state, &window);
         assert!(
+            !file_exists(&done),
+            "the row keeps what it knew while the disk is looked at off the UI thread"
+        );
+        settle_file_probes_now();
+        assert!(
             file_exists(&done),
             "a newly finished download checks the files again"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn drawing_a_finished_download_never_looks_at_the_disk() {
+        let mut gone = download(DownloadState::Finished);
+        gone.id = DownloadId::new("gone");
+        gone.path = std::env::temp_dir()
+            .join(format!("ardia-never-there-{}.zip", std::process::id()))
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            file_exists(&gone),
+            "a file nobody has looked for yet draws as present"
+        );
+        assert_eq!(
+            download_status(&gone, file_exists(&gone)),
+            format_bytes(gone.total)
+        );
+        assert!(trash_request(&gone).is_some());
+        settle_file_probes_now();
+        assert!(
+            !file_exists(&gone),
+            "the background probe strikes a missing file through"
+        );
+        assert_eq!(download_status(&gone, file_exists(&gone)), "Deleted");
+        assert!(trash_request(&gone).is_none());
+        let mut nowhere = gone;
+        nowhere.path.clear();
+        assert!(
+            !file_exists(&nowhere),
+            "a finished download without a path has no file"
+        );
     }
 
     #[test]
@@ -1168,6 +1122,51 @@ mod tests {
         let saved = shown_downloads(&state, &window);
         let saved_names: Vec<&str> = saved.items.iter().map(|d| d.filename.as_str()).collect();
         assert_eq!(saved_names, ["newest.zip", "newer.zip", "oldest.zip"]);
+    }
+
+    #[gpui::test]
+    fn only_present_finished_downloads_expose_an_openable_filename(cx: &mut gpui::TestAppContext) {
+        use crate::tests::support::InWindow;
+        use gpui::accesskit::{Action as AxAction, Role};
+
+        let browser = crate::tests::support::Browser::open(cx);
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+        for (name, state, file) in [
+            ("saved.zip", DownloadState::Finished, path),
+            ("missing.zip", DownloadState::Finished, ""),
+            ("pending.zip", DownloadState::Downloading, path),
+        ] {
+            let mut item = download(state);
+            item.id = DownloadId::new(name);
+            item.filename = name.into();
+            item.path = file.into();
+            browser.upsert_download(cx, item);
+        }
+        browser.new_tab(cx, "ardia://downloads");
+        browser.update(cx, |_, window, _| window.activate_a11y_for_tests());
+        browser.redraw(cx);
+        cx.in_window(browser.handle.into(), |_, window, cx| {
+            let tree = window.a11y_tree_for_tests().expect("downloads tree");
+            for label in ["saved.zip", "missing.zip", "pending.zip"] {
+                assert!(
+                    tree.nodes.iter().any(|(_, node)| {
+                        node.role() == Role::Group && node.label() == Some(label)
+                    }),
+                    "missing download card {label}"
+                );
+            }
+            let mut links = tree.nodes.iter().filter(|(_, node)| {
+                node.role() == Role::Link && node.label().is_some_and(|name| name.ends_with(".zip"))
+            });
+            let (id, link) = links.next().expect("finished file link");
+            assert_eq!(link.label(), Some("saved.zip"));
+            assert!(links.next().is_none());
+            window.perform_a11y_action_for_tests(*id, AxAction::Click, cx);
+        });
+        cx.run_until_parked();
+        assert!(browser.host.calls().iter().any(|call| {
+            matches!(call, crate::mock::HostCall::OpenDownload(opened) if opened == path)
+        }));
     }
 
     #[gpui::test]

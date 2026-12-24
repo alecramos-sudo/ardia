@@ -4,6 +4,7 @@ included (content::ArdiaFrameHasLiveConnection, from the frame's back/forward ca
 a page's WebSocket (DisconnectWebSocketOnBFCache acts on any freeze), so a chat or mail tab left in the background
 would lose its connection at every freeze. Every other freezing rule, and the unfreeze interval, is Chrome's.
 
+diff --git a/components/performance_manager/freezing/freezing_policy.cc b/components/performance_manager/freezing/freezing_policy.cc
 --- a/components/performance_manager/freezing/freezing_policy.cc
 +++ b/components/performance_manager/freezing/freezing_policy.cc
 @@ -33,6 +33,9 @@
@@ -16,7 +17,7 @@ would lose its connection at every freeze. Every other freezing rule, and the un
  #include "content/public/common/url_constants.h"
  #include "services/metrics/public/cpp/metrics_utils.h"
  #include "services/metrics/public/cpp/ukm_builders.h"
-@@ -109,6 +112,19 @@
+@@ -109,6 +112,19 @@ bool IsPageCapturingDisplay(const PageNode* page_node) {
        ->IsCapturingDisplay();
  }
  
@@ -36,7 +37,7 @@ would lose its connection at every freeze. Every other freezing rule, and the un
  }  // namespace
  
  struct FreezingPolicy::PageFreezingState
-@@ -457,6 +473,7 @@
+@@ -457,6 +473,7 @@ void FreezingPolicy::UpdateFrozenState(
    bool eligible_for_freezing_on_battery_saver = false;
    bool is_in_periodic_unfreeze = false;
    bool all_pages_have_freeze_vote = true;
@@ -44,7 +45,7 @@ would lose its connection at every freeze. Every other freezing rule, and the un
  
    const double high_cpu_proportion = features::kFreezingHighCPUProportion.Get();
  
-@@ -471,6 +488,8 @@
+@@ -471,6 +488,8 @@ void FreezingPolicy::UpdateFrozenState(
        all_pages_have_freeze_vote = false;
      }
  
@@ -53,7 +54,7 @@ would lose its connection at every freeze. Every other freezing rule, and the un
      if (is_periodic_unfreezing_active &&
          page_freezing_state.IsInUnfreezePeriod(now)) {
        is_in_periodic_unfreeze = true;
-@@ -501,7 +520,7 @@
+@@ -501,7 +520,7 @@ void FreezingPolicy::UpdateFrozenState(
    } else if (is_freezing_enabled_by_user_ &&
               can_freeze_per_type_tracker.CanFreeze(
                   FreezingType::kInfiniteTabs) &&
@@ -64,7 +65,7 @@ would lose its connection at every freeze. Every other freezing rule, and the un
      should_be_frozen = true;
 --- a/content/browser/BUILD.gn
 +++ b/content/browser/BUILD.gn
-@@ -1634,6 +1634,7 @@
+@@ -1634,6 +1634,7 @@ source_set("browser") {
      "quota/quota_manager_host.cc",
      "quota/quota_manager_host.h",
      "renderer_host/agent_scheduling_group_host.cc",
@@ -74,7 +75,7 @@ would lose its connection at every freeze. Every other freezing rule, and the un
      "renderer_host/ancestor_throttle.cc",
 --- a/content/public/browser/BUILD.gn
 +++ b/content/public/browser/BUILD.gn
-@@ -33,6 +33,7 @@
+@@ -33,6 +33,7 @@ source_set("browser_sources") {
      "allow_service_worker_result.cc",
      "allow_service_worker_result.h",
      "anchor_element_preconnect_delegate.h",

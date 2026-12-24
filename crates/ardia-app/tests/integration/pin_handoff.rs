@@ -1,21 +1,21 @@
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use ardia_app::control_scope::ControlScope;
 use ardia_app::{AppCoordinator, CoordinatorConfig};
 use ardia_engine::{BrowserEngine, MockBrowserEngine};
 use ardia_state::actions::Action;
 use ardia_state::ids::IdGen;
 use ardia_state::model::{PageKind, TabPage, TabPin};
-use ardia_state::persistence::session::{LoadOptions, SessionData};
 use ardia_state::tabs::Tab;
 use ardia_state::windows::{BrowserWindow, WindowKind};
 use ardia_state::{BrowserState, BrowserStore, TabId, WindowId};
 use ardia_ui::UiHost;
 
-fn shared_pin_state() -> (BrowserState, WindowId, WindowId) {
-    let mut s = BrowserState::from_session(
-        SessionData::fresh(LoadOptions::default()),
-        1_795_000_000_000,
-    );
+use crate::common::fresh_state;
+
+pub(super) fn shared_pin_state() -> (BrowserState, WindowId, WindowId) {
+    let mut s = fresh_state();
     let ids = IdGen::with_launch("seed");
     let w1 = s
         .apply(
@@ -90,11 +90,14 @@ fn pump(app: &AppCoordinator) {
 
 #[test]
 fn activating_a_pinned_copy_moves_the_live_page_and_freezes_the_other_window() {
+    let _scope = ControlScope::isolated();
     let (state, w1, w2) = shared_pin_state();
     let store = Arc::new(BrowserStore::in_memory(state, IdGen::with_launch("pin")));
     let engine = Arc::new(MockBrowserEngine::started());
-    let shared: Arc<dyn BrowserEngine> = engine;
+    let shared: Arc<dyn BrowserEngine> = engine.clone();
     let app = AppCoordinator::new(store, shared, CoordinatorConfig::default());
+    let clicked = Instant::now();
+    app.set_clock(move || clicked);
     app.set_waker(|| {});
     app.start();
     pump(&app);
@@ -127,6 +130,22 @@ fn activating_a_pinned_copy_moves_the_live_page_and_freezes_the_other_window() {
         "a frozen copy never opens its own page"
     );
     assert!(app.frozen_picture(&w2).is_none());
+
+    let window = app.engine_window(&w2).unwrap();
+    let previous = app.engine_tab(&TabId::new("plain")).unwrap();
+    assert_eq!(engine.active_tab(window), Some(live));
+    app.set_clock(move || clicked + Duration::from_millis(35));
+    engine.activate_tab(window, previous).unwrap();
+    pump(&app);
+    assert_eq!(
+        app.store()
+            .snapshot()
+            .active_tab(w2.as_str())
+            .map(|t| t.id.as_str()),
+        Some("pin-a"),
+        "a late selection must not undo the switch to the live pin"
+    );
+    assert_eq!(engine.active_tab(window), Some(live));
 }
 
 #[test]

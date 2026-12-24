@@ -1,5 +1,3 @@
-//! Composites platform views beneath a window's GPUI content.
-//!
 //! GPUI's focus decides which view receives keyboard input: the window's first
 //! responder is the native view whose handle GPUI has focused, and GPUI's own
 //! view otherwise. The overrides here keep AppKit from moving it anywhere else,
@@ -11,7 +9,7 @@
 
 use super::{
     MacWindowState,
-    composited_groups::{CompositedLayout, PreparedGroup},
+    composited_groups::{CompositedLayout, PreparedGroup, ShownSurfaces},
     convert_mouse_position, current_capslock, current_modifiers,
     gesture_forwarding::GestureMonitor,
     layout_writes::{self, Writer},
@@ -44,6 +42,18 @@ use std::{
     rc::{Rc, Weak},
     sync::OnceLock,
 };
+
+mod first_responder;
+mod mesh;
+mod staging;
+mod warp_sheet;
+
+use first_responder::{
+    FIRST_RESPONDER_REQUESTS, Responder, holder_of, input_target_for_focus, may_take_input,
+    reclaims_before_key_down,
+};
+
+pub(super) use staging::{cancel_pending, try_adopt};
 
 type HitTestCallback = Box<dyn FnMut(Point<Pixels>) -> Option<NativeViewId>>;
 type NativeViewInputObserver = fn(Option<&NSView>, &AnyObject);
@@ -126,7 +136,9 @@ pub(super) struct NativeViews {
     /// AppKit delivers it again as a key press, which must not reach GPUI twice.
     passed_up_key_equivalent: Option<Retained<AnyObject>>,
     stacked: Vec<*const NSView>,
-    last_material_order: Vec<(MaterialUnit, [f64; 4])>,
+    promoted: Vec<NativeViewId>,
+    last_material_order: Rc<[(MaterialUnit, [f64; 4])]>,
+    cached_layout: std::cell::Cell<Option<Layout>>,
     /// The color the window was last given behind its native views.
     pub(super) background: Option<Rgba>,
     pub(super) hit_test_callback: Option<HitTestCallback>,
@@ -141,14 +153,161 @@ struct AttachedView {
     container: Retained<NSView>,
     /// Where the view was last placed, or `None` while it is hidden.
     placement: Option<Placement>,
+    background: Option<Rgba>,
     /// Whether the last placement was applied while the view was outside its
     /// container, which leaves the view itself to be placed once it returns.
     placed_while_away: bool,
     warming: bool,
     corner_radii: [f64; 4],
     corners: CornerShape,
+    responder: Option<*const AnyObject>,
+    warp: WarpState,
     /// Keeps gestures over attached views reaching GPUI while any view is attached.
     _gesture_monitor: Option<Rc<GestureMonitor>>,
+}
+
+#[derive(Default)]
+struct WarpState {
+    wanted: Option<gpui::NativeViewWarp>,
+    dirty: bool,
+    shown: bool,
+    image: Option<usize>,
+}
+
+enum WarpJob {
+    Keep,
+    Apply(gpui::NativeViewWarp, bool),
+    Clear,
+}
+
+pub(super) fn warp_available() -> bool {
+    mesh::available()
+}
+
+pub(super) fn set_warp(
+    window_state: &Rc<Mutex<MacWindowState>>,
+    id: NativeViewId,
+    warp: Option<gpui::NativeViewWarp>,
+) {
+    let mut lock = window_state.lock();
+    if let Some(attached) = lock
+        .native_views
+        .views
+        .iter_mut()
+        .find(|attached| attached.id == id)
+        && attached.warp.wanted != warp
+    {
+        attached.warp.wanted = warp;
+        attached.warp.dirty = true;
+    }
+}
+
+fn page_space(placement: &Placement, top_down: bool) -> warp_sheet::LayerSpace {
+    let [container_x, container_y, _, _] = placement.container;
+    let [view_x, view_y, view_width, view_height] = placement.view;
+    warp_sheet::LayerSpace {
+        origin: [container_x + view_x, container_y + view_y],
+        size: [view_width, view_height],
+        top_down,
+    }
+}
+
+fn warp_vertices(
+    placement: &Placement,
+    warp: &gpui::NativeViewWarp,
+    gpui_frame: [f64; 4],
+    top_down: bool,
+) -> Vec<mesh::MeshVertex> {
+    warp_sheet::grid_vertices(
+        &page_space(placement, top_down),
+        gpui_frame,
+        &warp.to,
+        warp.rows,
+        warp.columns,
+    )
+}
+
+fn layer_is_top_down(view: &NSView) -> bool {
+    let flipped = view.isFlipped();
+    let Some(child) = view.subviews().firstObject() else {
+        return flipped;
+    };
+    let child_layer: *mut AnyObject = unsafe { msg_send![&*child, layer] };
+    if child_layer.is_null() {
+        return flipped;
+    }
+    let layer_frame: NSRect = unsafe { msg_send![child_layer, frame] };
+    let frame = child.frame();
+    let height = view.bounds().size.height;
+    let as_view = (layer_frame.origin.y - frame.origin.y).abs();
+    let as_flipped = (layer_frame.origin.y - (height - frame.origin.y - frame.size.height)).abs();
+    if as_view <= as_flipped {
+        flipped
+    } else {
+        !flipped
+    }
+}
+
+fn clear_view_warp(view: &NSView) {
+    let layer: *mut AnyObject = unsafe { msg_send![view, layer] };
+    let container = unsafe { view.superview() };
+    with_disabled_actions(|| {
+        mesh::clear(layer);
+        if let Some(container) = container {
+            warp_sheet::remove(unsafe { msg_send![&*container, layer] });
+        }
+    });
+    if view.alphaValue() != 1. {
+        view.setAlphaValue(1.);
+    }
+}
+
+fn apply_warp_job(
+    view: &NSView,
+    container: &NSView,
+    placement: &Placement,
+    job: WarpJob,
+    gpui_frame: [f64; 4],
+) {
+    match job {
+        WarpJob::Keep => {}
+        WarpJob::Apply(..) if !is_in_container(view, container) => {}
+        WarpJob::Clear => {
+            clear_view_warp(view);
+            with_disabled_actions(|| warp_sheet::remove(unsafe { msg_send![container, layer] }));
+        }
+        WarpJob::Apply(warp, image_changed) => {
+            let layer: *mut AnyObject = unsafe { msg_send![view, layer] };
+            let vertices = warp_vertices(placement, &warp, gpui_frame, layer_is_top_down(view));
+            let container_layer: *mut AnyObject = unsafe { msg_send![container, layer] };
+            let alpha = f64::from(warp.opacity).clamp(0., 1.);
+            with_disabled_actions(|| {
+                match warp.underlay.as_ref() {
+                    Some(underlay) => warp_sheet::place(
+                        container_layer,
+                        warp_sheet::SheetUnderlay {
+                            underlay,
+                            container: warp_sheet::LayerSpace {
+                                origin: [placement.container[0], placement.container[1]],
+                                size: placement.bounds,
+                                top_down: layer_is_top_down(container),
+                            },
+                            gpui_frame,
+                            rows: warp.rows,
+                            columns: warp.columns,
+                            opacity: alpha,
+                            image_changed,
+                        },
+                    ),
+                    None => warp_sheet::remove(container_layer),
+                }
+                mesh::apply(layer, &vertices, warp.rows, warp.columns)
+            });
+            if view.alphaValue() != alpha {
+                view.setAlphaValue(alpha);
+            }
+        }
+    }
 }
 
 /// Where a native view is shown, as `[x, y, width, height]` frames in points.
@@ -208,6 +367,70 @@ unsafe impl objc2::Encode for LayerTransform {
 }
 
 impl Placement {
+    const HIDDEN: Self = Self {
+        container: [0.; 4],
+        bounds: [0.; 2],
+        view: [0.; 4],
+        alpha: 0.,
+        layer: None,
+        round_visible_clip: false,
+    };
+
+    fn warped(
+        native_view: &PaintNativeView,
+        stage: Bounds<Pixels>,
+        scale_factor: f64,
+        gpui_frame: [f64; 4],
+    ) -> Option<Self> {
+        if !scale_factor.is_finite()
+            || scale_factor <= 0.
+            || !gpui_frame.iter().all(|value| value.is_finite())
+        {
+            return None;
+        }
+        let [gpui_x, gpui_y, _, gpui_height] = gpui_frame;
+        let stage = [
+            f64::from(f32::from(stage.origin.x)),
+            f64::from(f32::from(stage.origin.y)),
+            f64::from(f32::from(stage.size.width)),
+            f64::from(f32::from(stage.size.height)),
+        ];
+        let container = [
+            gpui_x + stage[0],
+            gpui_y + gpui_height - stage[1] - stage[3],
+            stage[2],
+            stage[3],
+        ];
+        let to_points = |value: ScaledPixels| f64::from(value) / scale_factor;
+        let bounds = native_view.bounds;
+        let height = to_points(bounds.size.height);
+        let view = [
+            gpui_x + to_points(bounds.origin.x) - container[0],
+            gpui_y + gpui_height - to_points(bounds.origin.y) - height - container[1],
+            to_points(bounds.size.width),
+            height,
+        ];
+        if !container
+            .iter()
+            .chain(view.iter())
+            .all(|value| value.is_finite())
+            || container[2] <= 0.
+            || container[3] <= 0.
+            || view[2] <= 0.
+            || view[3] <= 0.
+        {
+            return None;
+        }
+        Some(Self {
+            container,
+            bounds: [container[2], container[3]],
+            view,
+            alpha: 1.,
+            layer: None,
+            round_visible_clip: false,
+        })
+    }
+
     /// Places a view with the bounds and clip of `native_view`, both in
     /// device pixels from the top left of the GPUI view, whose frame is
     /// `gpui_frame`. Returns `None` if the clip leaves none of the view visible.
@@ -375,7 +598,7 @@ impl Placement {
 
     /// Scales the container's bounds and fades it, or resets both to exactly
     /// none.
-    fn transform_container(&self, container: &NSView) {
+    fn transform_container(&self, container: &NSView, had_transform: bool) {
         let [width, height] = self.bounds;
         let bounds = container.bounds();
         if bounds.size.width != width || bounds.size.height != height {
@@ -387,7 +610,9 @@ impl Placement {
         if container.alphaValue() != self.alpha {
             container.setAlphaValue(self.alpha);
         }
-        self.transform_sublayers(container);
+        if had_transform || self.layer.is_some() {
+            self.transform_sublayers(container);
+        }
     }
 
     fn transform_sublayers(&self, container: &NSView) {
@@ -416,12 +641,9 @@ impl Placement {
         };
         let current: LayerTransform = unsafe { msg_send![layer, sublayerTransform] };
         if current != wanted {
-            unsafe {
-                let _: () = msg_send![class!(CATransaction), begin];
-                let _: () = msg_send![class!(CATransaction), setDisableActions: Bool::YES];
+            with_disabled_actions(|| unsafe {
                 let _: () = msg_send![layer, setSublayerTransform: wanted];
-                let _: () = msg_send![class!(CATransaction), commit];
-            }
+            });
         }
     }
 }
@@ -430,6 +652,7 @@ impl NativeViews {
     pub(super) fn detach_all(&mut self) -> Vec<Retained<NSView>> {
         self.focused = None;
         self.stacked.clear();
+        self.promoted.clear();
         self.views
             .drain(..)
             .map(|attached| attached.container)
@@ -442,6 +665,63 @@ impl NativeViews {
         self.views
             .iter()
             .find(|attached| attached.id == id && attached.is_reachable())
+    }
+
+    fn keep_responder(&mut self, id: NativeViewId, responder: *mut AnyObject) {
+        if let Some(attached) = self.views.iter_mut().find(|attached| attached.id == id) {
+            attached.responder = (!responder.is_null()).then_some(responder.cast_const());
+        }
+    }
+
+    fn forget_kept_responder(&mut self, id: NativeViewId, declined: *mut AnyObject) -> bool {
+        let Some(attached) = self.views.iter_mut().find(|attached| attached.id == id) else {
+            return false;
+        };
+        let kept = attached.responder == Some(declined.cast_const());
+        if kept {
+            attached.responder = None;
+        }
+        kept
+    }
+
+    fn input_responder(&self, id: NativeViewId) -> Option<Retained<NSView>> {
+        let attached = self.shown(id)?;
+        let kept = attached
+            .responder
+            .and_then(|responder| live_subview(&attached.view, responder))
+            .filter(|responder| {
+                let field_editor: bool =
+                    unsafe { msg_send![&**responder, isKindOfClass: class!(NSText)] };
+                !field_editor
+            });
+        Some(kept.unwrap_or_else(|| attached.view.clone()))
+    }
+
+    fn input_move_for_focus(&self, current: InputHolder) -> Option<InputMove> {
+        match input_target_for_focus(self.focused(), current)? {
+            InputTarget::NativeView(id) => self.input_responder(id).map(InputMove::ToView),
+            InputTarget::GpuiView => Some(InputMove::ToGpuiView),
+        }
+    }
+
+    fn note_input_request(
+        &mut self,
+        requested: NativeViewId,
+        responder: *mut AnyObject,
+        now: *mut AnyObject,
+    ) -> bool {
+        let took_input = self.containing(now) == Some(requested);
+        if !took_input {
+            if !self.forget_kept_responder(requested, responder) {
+                self.declined = Some(requested);
+            }
+        } else {
+            self.keep_responder(requested, now);
+            if self.declined == Some(requested) {
+                self.declined = None;
+            }
+        }
+        took_input
     }
 
     fn focused(&self) -> Option<FocusedNativeView> {
@@ -477,15 +757,19 @@ impl NativeViews {
         native_window: *mut AnyObject,
         gpui_view: *mut AnyObject,
     ) -> InputHolder {
-        if responder.is_null() || responder == native_window {
-            InputHolder::Window
+        holder_of(if responder.is_null() {
+            Responder::Nothing
+        } else if responder == native_window {
+            Responder::Window
         } else if responder == gpui_view {
-            InputHolder::GpuiView
+            Responder::GpuiView
         } else if let Some(id) = self.containing(responder) {
-            InputHolder::NativeView(id)
+            Responder::InsideNativeView(id)
+        } else if encloses_gpui_view(responder, gpui_view) {
+            Responder::EnclosingGpuiView
         } else {
-            InputHolder::Other
-        }
+            Responder::Unrelated
+        })
     }
 
     /// The attached view that contains `responder`, if it is a view inside one.
@@ -511,6 +795,16 @@ impl NativeViews {
     }
 }
 
+fn encloses_gpui_view(responder: *mut AnyObject, gpui_view: *mut AnyObject) -> bool {
+    if responder.is_null() || gpui_view.is_null() {
+        return false;
+    }
+    unsafe {
+        let is_view: bool = msg_send![responder, isKindOfClass: class!(NSView)];
+        is_view && msg_send![gpui_view, isDescendantOf: responder]
+    }
+}
+
 struct Attachment {
     window_state: Weak<Mutex<MacWindowState>>,
     id: NativeViewId,
@@ -521,7 +815,7 @@ impl Drop for Attachment {
         let Some(window_state) = self.window_state.upgrade() else {
             return;
         };
-        let (attached, native_window, gpui_view) = {
+        let (attached, native_window, gpui_view, foreground_executor, closed) = {
             let mut lock = window_state.lock();
             let Some(index) = lock
                 .native_views
@@ -534,10 +828,45 @@ impl Drop for Attachment {
             if lock.native_views.focused == Some(self.id) {
                 lock.native_views.focused = None;
             }
+            lock.native_views.promoted.retain(|id| *id != self.id);
             let attached = lock.native_views.views.remove(index);
-            (attached, lock.native_window, lock.native_view.as_ptr())
+            (
+                attached,
+                lock.native_window,
+                lock.native_view.as_ptr(),
+                lock.foreground_executor.clone(),
+                lock.closed.clone(),
+            )
         };
         note_native_view_hiding(&attached.view);
+        if attached.warp.shown {
+            clear_view_warp(&attached.view);
+        }
+        if layout_writes::in_layout_or_display_callback() {
+            let window = unsafe { Retained::retain(native_window.cast::<NSWindow>()) };
+            let gpui_view = unsafe { Retained::retain(gpui_view.cast::<NSView>()) };
+            foreground_executor
+                .spawn(async move {
+                    layout_writes::after_callbacks().await;
+                    layout_writes::record_in_view(Writer::PageView, &attached.container);
+                    unsafe {
+                        if !closed.load(std::sync::atomic::Ordering::Acquire)
+                            && is_in_container(&attached.view, &attached.container)
+                            && let (Some(window), Some(gpui_view)) = (window, gpui_view)
+                        {
+                            give_up_first_responder(
+                                Retained::as_ptr(&window).cast_mut().cast(),
+                                Retained::as_ptr(&gpui_view).cast_mut().cast(),
+                                &attached.view,
+                            );
+                        }
+                        detach_view(&attached.container, &attached.view);
+                    }
+                })
+                .detach();
+            return;
+        }
+        layout_writes::record_in_view(Writer::PageView, &attached.container);
         unsafe {
             give_up_first_responder(native_window, gpui_view, &attached.view);
             detach_view(&attached.container, &attached.view);
@@ -545,29 +874,89 @@ impl Drop for Attachment {
     }
 }
 
-/// Adds `view` beneath the window's GPUI view, hidden until a scene shows it.
-///
-/// # Safety
-///
-/// `view` must point to a live `NSView` that is not in another view hierarchy,
-/// and this must be called on the main thread.
+fn mount_container(
+    container: &NSView,
+    gpui_view: *mut AnyObject,
+    placeholders: &[Retained<NSView>],
+    held_elsewhere: bool,
+) {
+    unsafe {
+        if container.superview().is_some() {
+            return;
+        }
+        let content_view: *mut AnyObject = msg_send![gpui_view, superview];
+        if content_view.is_null() {
+            return;
+        }
+        let _: () = msg_send![
+            content_view,
+            addSubview: container,
+            positioned: NSWindowOrderingMode::Below,
+            relativeTo: gpui_view
+        ];
+        if held_elsewhere {
+            register_placeholders(placeholders, container.window().as_deref());
+        }
+    }
+}
+
+fn mount_attached_container(
+    window_state: &Rc<Mutex<MacWindowState>>,
+    id: NativeViewId,
+    placeholders: Vec<Retained<NSView>>,
+    held_elsewhere: bool,
+) {
+    let (container, gpui_view) = {
+        let lock = window_state.lock();
+        let Some(attached) = lock
+            .native_views
+            .views
+            .iter()
+            .find(|attached| attached.id == id)
+        else {
+            return;
+        };
+        layout_writes::record_in_window(Writer::PageView, lock.native_window());
+        (attached.container.clone(), lock.native_view.as_ptr())
+    };
+    mount_container(&container, gpui_view, &placeholders, held_elsewhere);
+}
+
+fn new_container() -> Retained<NSView> {
+    let container: Retained<NSView> = unsafe { msg_send![container_class(), new] };
+    unsafe {
+        let _: () = msg_send![&*container, setClipsToBounds: true];
+        let _: () = msg_send![&*container, setAutoresizesSubviews: Bool::NO];
+    }
+    CornerShape::Square.apply(&container);
+    anchor_to_metal(&container, true);
+    container
+}
+
 pub(super) unsafe fn attach(
     window_state: &Rc<Mutex<MacWindowState>>,
     id: NativeViewId,
     view: NonNull<c_void>,
 ) -> Option<Box<dyn Any>> {
-    // SAFETY: The caller guarantees `view` is a live `NSView`.
     let view = unsafe { Retained::retain(view.as_ptr().cast::<NSView>()) }?;
+    if unsafe { view.superview() }.is_some_and(|parent| ptr::eq(parent.class(), container_class()))
+    {
+        return try_adopt(window_state, id, NonNull::from(&*view).cast())
+            .ok()
+            .flatten();
+    }
     let placeholders = take_held_placeholders(&view);
     let held_elsewhere = !placeholders.is_empty() && unsafe { view.superview() }.is_some();
-    let gpui_view = window_state.lock().native_view.as_ptr();
-    // SAFETY: The GPUI view is live and in the window's content view, and this
-    // runs on the main thread. The window state is unlocked because AppKit calls
-    // back into the window as its view hierarchy changes.
-    let container = unsafe {
-        let container: Retained<NSView> = msg_send![container_class(), new];
-        let _: () = msg_send![&*container, setClipsToBounds: true];
-        let _: () = msg_send![&*container, setAutoresizesSubviews: Bool::NO];
+    let defer_mount = layout_writes::in_layout_or_display_callback();
+    let gpui_view = {
+        let lock = window_state.lock();
+        if !defer_mount {
+            layout_writes::record_in_window(Writer::PageView, lock.native_window());
+        }
+        lock.native_view.as_ptr()
+    };
+    let container = {
+        let container = new_container();
         container.setHidden(true);
         if held_elsewhere {
             for placeholder in &placeholders {
@@ -577,39 +966,56 @@ pub(super) unsafe fn attach(
             container.addSubview(&view);
             fit_render_widget_layers(&view);
         }
-        let content_view: *mut AnyObject = msg_send![gpui_view, superview];
-        let _: () = msg_send![
-            content_view,
-            addSubview: &*container,
-            positioned: NSWindowOrderingMode::Below,
-            relativeTo: gpui_view
-        ];
-        if held_elsewhere {
-            register_placeholders(&placeholders, container.window().as_deref());
+        if !defer_mount {
+            mount_container(&container, gpui_view, &placeholders, held_elsewhere);
         }
         container
     };
-    window_state.lock().native_views.views.push(AttachedView {
+    let attachment = register_attachment(window_state, id, view, container, false);
+    if defer_mount {
+        super::after_window_callbacks(window_state, move |state| {
+            mount_attached_container(state, id, placeholders, held_elsewhere);
+        });
+    }
+    Some(attachment)
+}
+
+fn register_attachment(
+    window_state: &Rc<Mutex<MacWindowState>>,
+    id: NativeViewId,
+    view: Retained<NSView>,
+    container: Retained<NSView>,
+    warming: bool,
+) -> Box<dyn Any> {
+    clear_view_warp(&view);
+    let attached = AttachedView {
         id,
         view,
         container,
         placement: None,
+        background: None,
         placed_while_away: false,
-        warming: false,
+        warming,
         corner_radii: [0.; 4],
         corners: CornerShape::Square,
+        responder: None,
+        warp: WarpState::default(),
         _gesture_monitor: GestureMonitor::acquire(),
-    });
-    Some(Box::new(Attachment {
+    };
+    let mut lock = window_state.lock();
+    lock.native_views.stacked.clear();
+    lock.native_views.views.push(attached);
+    Box::new(Attachment {
         window_state: Rc::downgrade(window_state),
         id,
-    }))
+    })
 }
 
 /// The class of the view each native view is put inside.
-fn container_class() -> &'static AnyClass {
+pub(crate) fn container_class() -> &'static AnyClass {
     static CONTAINER_CLASS: OnceLock<&'static AnyClass> = OnceLock::new();
     CONTAINER_CLASS.get_or_init(|| {
+        super::ensure_classes();
         let name = c"GPUINativeViewContainer";
         let Some(mut decl) = ClassBuilder::new(name, class!(NSView)) else {
             // Another copy of GPUI in this process has registered the class.
@@ -618,12 +1024,43 @@ fn container_class() -> &'static AnyClass {
         // SAFETY: The function signature matches the selector's Objective-C signature.
         unsafe {
             decl.add_method(
+                sel!(hitTest:),
+                container_hit_test as extern "C" fn(_, Sel, NSPoint) -> *mut AnyObject,
+            );
+            decl.add_method(
                 sel!(performKeyEquivalent:),
                 container_perform_key_equivalent as extern "C" fn(_, Sel, *mut AnyObject) -> Bool,
             );
         }
+        staging::register(&mut decl);
         decl.register()
     })
+}
+
+extern "C" fn container_hit_test(this: &NSView, _: Sel, point: NSPoint) -> *mut AnyObject {
+    if !this.isHidden()
+        && let Some(superview) = unsafe { this.superview() }
+        && let Some(gpui_view) = superview
+            .subviews()
+            .iter()
+            .take_while(|sibling| !ptr::eq(&**sibling, this))
+            .find(|sibling| sibling.isKindOfClass(class!(GPUIView)))
+        && let Some(state) = unsafe { window_state_if_set(&gpui_view) }
+    {
+        let position_in_window = superview.convertPoint_toView(point, None);
+        let covers = state.try_lock().is_some_and(|lock| {
+            lock.native_views.views.iter().any(|attached| {
+                ptr::eq(&*attached.container, this) && attached.covers(position_in_window)
+            })
+        });
+        if covers
+            && let Some((container, view)) = native_hit_target(&state, position_in_window)
+            && ptr::eq(&*container, this)
+        {
+            return hit_test_container(&container, &view, point);
+        }
+    }
+    ptr::null_mut()
 }
 
 /// Keeps a key equivalent from the native view inside, which AppKit would
@@ -695,6 +1132,9 @@ fn has_overlapping_restack(
     previous: &[(MaterialUnit, [f64; 4])],
     current: &[(MaterialUnit, [f64; 4])],
 ) -> bool {
+    if previous == current {
+        return false;
+    }
     for (idx_a, (unit_a, rect_a)) in current.iter().enumerate() {
         for (unit_b, rect_b) in &current[idx_a + 1..] {
             if !rects_overlap(*rect_a, *rect_b) {
@@ -712,24 +1152,117 @@ fn has_overlapping_restack(
     false
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct MaterialView {
+    id: NativeViewId,
+    order: DrawOrder,
+    visible: Bounds<ScaledPixels>,
+    covered: bool,
+}
+
+fn material_views(scene: &Scene) -> impl Iterator<Item = MaterialView> {
+    scene.attached_native_views().map(|view| {
+        let visible = view.bounds.intersect(&view.content_mask.bounds);
+        MaterialView {
+            id: view.id,
+            order: view.order,
+            visible,
+            covered: has_overlay_above(scene, view.order, visible),
+        }
+    })
+}
+
+struct Materials {
+    appearance: gpui::BackdropAppearance,
+    backdrop: bool,
+    glass: Vec<gpui::LiquidGlassRegion>,
+    effects: Vec<gpui::VisualEffectRegion>,
+    holes: Vec<(DrawOrder, Bounds<ScaledPixels>)>,
+    backings: Vec<(u64, Rgba, Bounds<ScaledPixels>)>,
+    views: Vec<MaterialView>,
+    attachments: Vec<(NativeViewId, [f64; 4], bool)>,
+}
+
+fn glass_backings(scene: &Scene) -> impl Iterator<Item = (u64, Rgba, Bounds<ScaledPixels>)> {
+    scene.liquid_glass_regions.iter().filter_map(|region| {
+        let (color, bounds) = scene.glass_backing(region)?;
+        Some((region.id, color, bounds))
+    })
+}
+
+impl Materials {
+    fn matches_scene(&self, scene: &Scene, appearance: gpui::BackdropAppearance) -> bool {
+        self.appearance == appearance
+            && self.glass == scene.liquid_glass_regions
+            && self.effects == scene.visual_effect_regions
+            && self.holes == scene.native_holes
+            && self.backings.iter().copied().eq(glass_backings(scene))
+            && self.views.iter().copied().eq(material_views(scene))
+    }
+
+    fn matches_views(
+        &self,
+        state: &MacWindowState,
+        scene: &Scene,
+        scale: f64,
+        frame: [f64; 4],
+    ) -> bool {
+        self.backdrop == state.backdrop.is_some()
+            && self.attachments.len() == state.native_views.views.len()
+            && self
+                .attachments
+                .iter()
+                .zip(&state.native_views.views)
+                .all(|(key, attached)| {
+                    if *key
+                        != (
+                            attached.id,
+                            attached.corner_radii,
+                            attached.is_in_container(),
+                        )
+                    {
+                        return false;
+                    }
+                    let placement = scene
+                        .attached_native_views()
+                        .find(|view| view.id == attached.id)
+                        .and_then(|view| Placement::new(view, scale, frame).map(|p| (view, p)));
+                    let background = placement.and_then(|(view, _)| {
+                        let color = Rgba::from(view.background);
+                        (color.a > 0.).then_some(color)
+                    });
+                    !attached.needs_placement(placement.map(|(_, p)| p))
+                        && attached.background == background
+                })
+    }
+}
+
 /// What a scene changes about the window's attached views.
 #[derive(Default)]
 pub(super) struct Layout {
-    placements: Vec<(NativeViewId, Option<Placement>)>,
+    materials: Option<Materials>,
+    material_order: std::cell::OnceCell<Rc<[(MaterialUnit, [f64; 4])]>>,
+    placements: Vec<(NativeViewId, Option<Placement>, Option<Rgba>)>,
     shown: Vec<(DrawOrder, NativeViewId)>,
     shown_rects: Vec<(DrawOrder, NativeViewId, [f64; 4])>,
+    backdrop_holes: Vec<[f64; 4]>,
+    promoted: Vec<NativeViewId>,
     glass: GlassLayout,
     effects: EffectLayout,
     composited: CompositedLayout,
+    surfaces: ShownSurfaces,
+    reuse_surfaces: bool,
+    has_groups: bool,
     scale_factor: f64,
     gpui_frame: [f64; 4],
-    pub(super) gesture_started: Option<f64>,
+    pub(super) deferred_gesture: Option<crate::DeferredGesture>,
+    pub(super) deferred_input: Option<crate::DeferredInput>,
     pub(super) traffic_light: Option<TrafficLightRequest>,
     idle: bool,
 }
 
 impl Layout {
-    fn material_order(&self) -> Vec<(MaterialUnit, [f64; 4])> {
+    fn material_order(&self) -> Rc<[(MaterialUnit, [f64; 4])]> {
         let mut entries = self
             .glass
             .order_entries()
@@ -756,6 +1289,10 @@ impl Layout {
             .collect()
     }
 
+    fn forget_placement(&mut self, id: NativeViewId) {
+        self.placements.retain(|(placed, _, _)| *placed != id);
+    }
+
     pub(super) fn set_traffic_light(&mut self, request: Option<TrafficLightRequest>) {
         self.traffic_light = request;
         if request.is_some() {
@@ -763,12 +1300,19 @@ impl Layout {
         }
     }
 
-    pub(super) fn changes_shown_materials(&self, state: &MacWindowState, scene: &Scene) -> bool {
-        if !self.placements.is_empty()
+    pub(super) fn changes_composited_groups(&self, state: &MacWindowState) -> bool {
+        !self.reuse_surfaces && (!state.composited_groups.is_idle() || self.has_groups)
+    }
+
+    pub(super) fn changes_shown_materials(&self, state: &MacWindowState) -> bool {
+        if self.promoted != state.native_views.promoted
+            || state
+                .backdrop
+                .as_ref()
+                .is_some_and(|backdrop| backdrop.holes_changed(&self.backdrop_holes))
+            || !self.placements.is_empty()
             || self.traffic_light.is_some()
-            || !self.composited.is_empty()
-            || !state.composited_groups.is_idle()
-            || !scene.composited_groups().is_empty()
+            || self.changes_composited_groups(state)
         {
             return true;
         }
@@ -787,7 +1331,7 @@ impl Layout {
             || effects
             || has_overlapping_restack(
                 &state.native_views.last_material_order,
-                &self.material_order(),
+                self.material_order.get_or_init(|| self.material_order()),
             )
     }
 
@@ -795,13 +1339,26 @@ impl Layout {
         &mut self,
         state: &MacWindowState,
         scene: &Scene,
-        composited: &[PreparedGroup],
+        composited: Vec<PreparedGroup>,
     ) {
+        if self.reuse_surfaces {
+            let shown = &state.composited_groups.surfaces.groups;
+            if shown
+                .iter()
+                .map(|g| (g.group.key, g.pixels))
+                .eq(composited.iter().map(|g| (g.group.key, g.pixels)))
+            {
+                return;
+            }
+            self.materials = None;
+            self.reuse_surfaces = false;
+            self.idle = false;
+        }
         if composited.is_empty() {
             return;
         }
         let containers = CompositedLayout::new(
-            composited,
+            &composited,
             self.scale_factor,
             self.gpui_frame,
             state.composited_groups.preparations(),
@@ -819,7 +1376,13 @@ impl Layout {
             },
         );
         let effects = std::mem::take(&mut self.effects);
-        self.effects = effects.composited(composited, &containers, &scene.visual_effect_regions);
+        self.material_order.take();
+        self.effects = effects.composited(&composited, &containers, &scene.visual_effect_regions);
+        self.surfaces = ShownSurfaces {
+            groups: composited,
+            scale: self.scale_factor,
+            frame: self.gpui_frame,
+        };
         self.composited = containers;
         self.idle = false;
     }
@@ -830,12 +1393,12 @@ impl super::deferred_presents::Supersedes for Layout {
         let mut placements = older
             .placements
             .into_iter()
-            .filter(|(id, _)| !self.placements.iter().any(|(newer, _)| newer == id))
+            .filter(|(id, _, _)| !self.placements.iter().any(|(newer, _, _)| newer == id))
             .collect::<Vec<_>>();
         placements.append(&mut self.placements);
         Layout {
             placements,
-            gesture_started: self.gesture_started.or(older.gesture_started),
+            deferred_input: crate::DeferredInput::merge(self.deferred_input, older.deferred_input),
             traffic_light: TrafficLightRequest::newer(self.traffic_light, older.traffic_light),
             idle: self.idle && older.idle,
             ..self
@@ -843,13 +1406,50 @@ impl super::deferred_presents::Supersedes for Layout {
     }
 }
 
+fn backdrop_hole([x, y, w, h]: [f64; 4], [tl, tr, br, bl]: [f64; 4]) -> Option<[f64; 4]> {
+    let left = (x + tl.max(bl).ceil()).ceil();
+    let right = (x + w - tr.max(br).ceil()).floor();
+    let bottom = (y + bl.max(br).ceil()).ceil();
+    let top = (y + h - tl.max(tr).ceil()).floor();
+    (right > left && top > bottom).then_some([left, bottom, right - left, top - bottom])
+}
+
+fn has_overlay_above(scene: &Scene, order: DrawOrder, bounds: Bounds<ScaledPixels>) -> bool {
+    scene.paints_above(order, bounds)
+        || scene
+            .liquid_glass_regions
+            .iter()
+            .any(|region| region.order > order && region.visible_bounds().intersects(&bounds))
+        || scene
+            .visual_effect_regions
+            .iter()
+            .any(|region| region.order > order && region.visible_bounds().intersects(&bounds))
+        || scene.attached_native_views().any(|view| {
+            view.order > order
+                && view
+                    .bounds
+                    .intersect(&view.content_mask.bounds)
+                    .intersects(&bounds)
+        })
+}
+
+pub(super) fn anchor_to_metal(view: &NSView, in_host: bool) {
+    use objc2_app_kit::NSAutoresizingMaskOptions;
+    view.setAutoresizingMask(if in_host {
+        NSAutoresizingMaskOptions::ViewMinYMargin
+    } else {
+        NSAutoresizingMaskOptions::empty()
+    });
+}
+
 /// Works out which attached views the scene moves, shows, hides, or restacks.
 pub(super) fn plan_layout(
     state: &MacWindowState,
     scene: &Scene,
     places_every_view: bool,
-    composited: &[PreparedGroup],
+    groups: &[gpui::CompositedGroup],
 ) -> Layout {
+    super::frame_drawable::prefetch(state, groups);
     let scale_factor = state.scale_factor() as f64;
     // SAFETY: The GPUI view is live for as long as the window state.
     let gpui_frame: NSRect = unsafe { msg_send![state.native_view.as_ptr(), frame] };
@@ -859,49 +1459,68 @@ pub(super) fn plan_layout(
         gpui_frame.size.width,
         gpui_frame.size.height,
     ];
-    let underlay = Underlay::over_window(scene, state.unpainted_base());
+    let has_groups = !groups.is_empty();
+    let reuse_surfaces = has_groups
+        && !places_every_view
+        && !state
+            .composited_groups
+            .surfaces
+            .changes(groups, scale_factor, gpui_frame);
+    let appearance = state.glass_appearance();
+    let cacheable = !places_every_view
+        && (reuse_surfaces || !has_groups && state.composited_groups.is_idle())
+        && (!state.native_views.views.is_empty()
+            || !scene.liquid_glass_regions.is_empty()
+            || !scene.visual_effect_regions.is_empty())
+        && scene.liquid_glass_regions.iter().all(|r| r.alpha >= 1.)
+        && scene.visual_effect_regions.iter().all(|r| r.alpha >= 1.)
+        && scene.attached_native_views().all(|view| view.opacity >= 1.);
+    if let Some(mut layout) = state.native_views.cached_layout.take()
+        && cacheable
+        && layout.scale_factor == scale_factor
+        && layout.gpui_frame == gpui_frame
+        && layout.materials.as_ref().is_some_and(|materials| {
+            materials.matches_scene(scene, appearance)
+                && materials.matches_views(state, scene, scale_factor, gpui_frame)
+        })
+    {
+        layout.has_groups = has_groups;
+        layout.reuse_surfaces = reuse_surfaces;
+        layout.composited.planned_after = state.composited_groups.preparations();
+        return layout;
+    }
+    let underlay = Underlay::for_layout(scene, || state.unpainted_base());
+    let backings = underlay.glass_backings(&scene.liquid_glass_regions);
     let glass = GlassLayout::new(
-        &underlay.glass(&scene.liquid_glass_regions),
+        underlay
+            .adjusted_glass()
+            .as_deref()
+            .unwrap_or(&scene.liquid_glass_regions),
         glass_occluders(scene),
         scale_factor,
         gpui_frame,
-        state.glass_appearance(),
+        appearance,
     )
     .with_holes(&scene.native_holes, scale_factor, gpui_frame)
-    .with_backings(
-        &underlay.glass_backings(&scene.liquid_glass_regions),
-        scale_factor,
-        gpui_frame,
-    );
+    .with_backings(&backings, scale_factor, gpui_frame)
+    .join_pointers(scale_factor);
     let glass_idle = state
         .liquid_glass
         .as_ref()
         .is_none_or(|glass| glass.is_idle());
     let effects = EffectLayout::new(
-        &underlay.effects(&scene.visual_effect_regions),
+        underlay
+            .adjusted_effects()
+            .as_deref()
+            .unwrap_or(&scene.visual_effect_regions),
         scale_factor,
         gpui_frame,
     )
     .with_holes(&scene.native_holes, scale_factor, gpui_frame);
-    let containers = CompositedLayout::new(
-        composited,
-        scale_factor,
-        gpui_frame,
-        state.composited_groups.preparations(),
-        |[x, y, width, height]| {
-            let rect = NSRect::new(NSPoint::new(x, y), NSSize::new(width, height));
-            let gpui_view = unsafe { &*state.native_view.as_ptr().cast::<NSView>() };
-            let host = unsafe { gpui_view.superview() };
-            let converted = gpui_view.convertRect_toView(rect, host.as_deref());
-            [
-                converted.origin.x,
-                converted.origin.y,
-                converted.size.width,
-                converted.size.height,
-            ]
-        },
-    );
-    let effects = effects.composited(composited, &containers, &scene.visual_effect_regions);
+    let containers = CompositedLayout {
+        planned_after: state.composited_groups.preparations(),
+        ..Default::default()
+    };
     let effects_idle = state
         .visual_effects
         .as_ref()
@@ -911,21 +1530,40 @@ pub(super) fn plan_layout(
         && glass_idle
         && effects.is_empty()
         && effects_idle
-        && containers.is_empty()
-        && state.composited_groups.is_idle()
+        && (reuse_surfaces || state.composited_groups.is_idle())
     {
         return Layout {
             scale_factor,
             gpui_frame,
             idle: true,
+            reuse_surfaces,
+            has_groups,
             ..Layout::default()
         };
     }
+    let materials = cacheable.then(|| Materials {
+        appearance,
+        backdrop: state.backdrop.is_some(),
+        glass: scene.liquid_glass_regions.clone(),
+        effects: scene.visual_effect_regions.clone(),
+        holes: scene.native_holes.clone(),
+        backings,
+        views: material_views(scene).collect(),
+        attachments: state
+            .native_views
+            .views
+            .iter()
+            .map(|v| (v.id, v.corner_radii, v.is_in_container()))
+            .collect(),
+    });
     if state.native_views.views.is_empty() {
         return Layout {
+            materials,
             glass,
             effects,
             composited: containers,
+            reuse_surfaces,
+            has_groups,
             scale_factor,
             gpui_frame,
             ..Layout::default()
@@ -934,20 +1572,63 @@ pub(super) fn plan_layout(
 
     let mut placements = Vec::new();
     let mut shown_rects: Vec<(DrawOrder, NativeViewId, [f64; 4])> = Vec::new();
+    let mut backdrop_holes = Vec::new();
+    let mut promoted = Vec::new();
     for attached in &state.native_views.views {
+        let warp = attached.warp.wanted.as_ref();
         let placement = scene
             .attached_native_views()
             .find(|native_view| native_view.id == attached.id)
             .and_then(|native_view| {
-                Placement::new(&underlay.native_view(native_view), scale_factor, gpui_frame)
-                    .map(|placement| (native_view.order, placement))
+                match warp {
+                    Some(warp) => {
+                        Placement::warped(native_view, warp.stage, scale_factor, gpui_frame)
+                    }
+                    None => {
+                        Placement::new(&underlay.native_view(native_view), scale_factor, gpui_frame)
+                    }
+                }
+                .map(|placement| (native_view, placement))
             });
-        if let Some((order, placement)) = placement {
-            shown_rects.push((order, attached.id, placement.container));
+        let background = match warp {
+            Some(warp) if placement.is_some() => Some(Rgba::from(warp.backdrop)),
+            _ => placement.as_ref().and_then(|(view, _)| {
+                let color = Rgba::from(view.background);
+                (color.a > 0.).then_some(color)
+            }),
+        };
+        if let Some((view, placement)) = placement {
+            shown_rects.push((view.order, attached.id, placement.container));
+            if placement.alpha >= 1.
+                && view.opacity >= 1.
+                && placement.layer.is_none()
+                && warp.is_none()
+                && attached.is_in_container()
+            {
+                let scale = (placement.container[2] / placement.bounds[0])
+                    .max(placement.container[3] / placement.bounds[1]);
+                if state.backdrop.is_some()
+                    && background.is_some_and(|color| color.a >= 1.)
+                    && let Some(hole) = backdrop_hole(
+                        placement.container,
+                        attached.corner_radii.map(|radius| radius * scale),
+                    )
+                {
+                    backdrop_holes.push(hole);
+                }
+                let bounds = view.bounds.intersect(&view.content_mask.bounds);
+                if !has_overlay_above(scene, view.order, bounds) {
+                    promoted.push(attached.id);
+                }
+            }
         }
         let placement = placement.map(|(_, placement)| placement);
-        if places_every_view || attached.needs_placement(placement) {
-            placements.push((attached.id, placement));
+        if places_every_view
+            || attached.needs_placement(placement)
+            || attached.background != background
+            || attached.warp.dirty
+        {
+            placements.push((attached.id, placement, background));
         }
     }
 
@@ -960,21 +1641,32 @@ pub(super) fn plan_layout(
         }
     }
     Layout {
+        materials,
+        material_order: Default::default(),
         placements,
         shown,
         shown_rects,
+        backdrop_holes,
+        promoted,
         glass,
         effects,
         composited: containers,
+        reuse_surfaces,
+        has_groups,
+        surfaces: ShownSurfaces::default(),
         scale_factor,
         gpui_frame,
-        gesture_started: None,
+        deferred_gesture: None,
+        deferred_input: None,
         traffic_light: None,
         idle: false,
     }
 }
 
 fn glass_occluders(scene: &Scene) -> Vec<(DrawOrder, Bounds<ScaledPixels>)> {
+    if scene.liquid_glass_regions.is_empty() {
+        return Vec::new();
+    }
     let mut occluders = scene
         .attached_native_views()
         .map(|native_view| {
@@ -999,43 +1691,120 @@ fn glass_occluders(scene: &Scene) -> Vec<(DrawOrder, Bounds<ScaledPixels>)> {
 /// Applies a planned layout. The window state must be unlocked, because AppKit
 /// calls back into it when a view's frame or first responder changes.
 pub(super) fn apply_layout(window_state: &Rc<Mutex<MacWindowState>>, layout: Layout) {
+    with_disabled_actions(|| apply_frame_layout(window_state, layout));
+}
+
+pub(super) fn with_backdrop(
+    window_state: &Rc<Mutex<MacWindowState>>,
+    apply: impl FnOnce(&mut super::backdrop::Backdrop, &NSView, bool),
+) {
+    let backdrop = {
+        let mut state = window_state.lock();
+        state.backdrop.take().map(|backdrop| {
+            (
+                backdrop,
+                state.host_view(),
+                super::backdrop_looks_key_window(state.native_window()),
+            )
+        })
+    };
+    if let Some((mut backdrop, host, looks_key)) = backdrop {
+        if let Some(host) = host {
+            apply(&mut backdrop, &host, looks_key);
+        }
+        let stale = window_state.lock().backdrop.replace(backdrop);
+        if let Some(stale) = stale {
+            stale.remove();
+        }
+    }
+}
+
+fn apply_frame_layout(window_state: &Rc<Mutex<MacWindowState>>, mut layout: Layout) {
+    with_backdrop(window_state, |backdrop, host, looks_key| {
+        if layout.materials.is_none() || layout.backdrop_holes.is_empty() {
+            backdrop.set_holes(host, std::mem::take(&mut layout.backdrop_holes), looks_key);
+        } else if backdrop.holes_changed(&layout.backdrop_holes) {
+            backdrop.set_holes(host, layout.backdrop_holes.clone(), looks_key);
+        }
+        backdrop.relayout(host.bounds().size, layout.scale_factor, looks_key);
+    });
     if layout.idle {
+        return;
+    }
+    if layout_writes::in_layout_or_display_callback() {
+        super::after_window_callbacks(window_state, move |state| apply_layout(state, layout));
         return;
     }
     if let Some(request) = layout.traffic_light {
         window_state.lock().apply_traffic_light_request(request);
     }
-    let material_order = layout.material_order();
+    let mut layout = layout;
+    let material_order = layout
+        .material_order
+        .get_or_init(|| layout.material_order())
+        .clone();
     let (native_window, gpui_view, placements, shown, glass, effects) = {
         let mut lock = window_state.lock();
         if !layout.placements.is_empty() {
             lock.native_views.drew_since_pointer_check = true;
         }
         let mut placements = Vec::new();
-        for (id, placement) in layout.placements {
+        for (id, placement, background) in layout.placements.drain(..) {
             if let Some(attached) = lock
                 .native_views
                 .views
                 .iter_mut()
                 .find(|attached| attached.id == id)
             {
+                let had_transform = attached.placement.is_none_or(|old| old.layer.is_some());
                 attached.placement = placement;
+                attached.background = background;
                 attached.placed_while_away = !attached.is_in_container();
                 let was_warming = attached.warming;
                 attached.warming = still_warming(was_warming, placement.as_ref());
                 let woke = was_warming && !attached.warming;
+                let warped = attached.warp.wanted.is_some();
+                let radii = if warped {
+                    [0.; 4]
+                } else {
+                    attached.corner_radii
+                };
                 let corners = placement
-                    .map(|placement| CornerShape::new(&placement, attached.corner_radii))
+                    .map(|placement| CornerShape::new(&placement, radii))
                     .filter(|corners| *corners != attached.corners);
                 if let Some(corners) = corners {
                     attached.corners = corners;
                 }
+                let square = attached.corners == CornerShape::Square;
+                let job = match (&attached.warp.wanted, placement) {
+                    (Some(warp), Some(_)) => {
+                        attached.warp.shown = true;
+                        let image = warp
+                            .underlay
+                            .as_ref()
+                            .map(|underlay| std::sync::Arc::as_ptr(&underlay.image) as usize);
+                        let image_changed = attached.warp.image != image;
+                        attached.warp.image = image;
+                        WarpJob::Apply(warp.clone(), image_changed)
+                    }
+                    _ if attached.warp.shown => {
+                        attached.warp.shown = false;
+                        attached.warp.image = None;
+                        WarpJob::Clear
+                    }
+                    _ => WarpJob::Keep,
+                };
+                attached.warp.dirty = false;
                 placements.push((
                     attached.view.clone(),
                     attached.container.clone(),
                     placement,
+                    background,
                     corners,
+                    square,
                     woke,
+                    had_transform,
+                    job,
                 ));
             }
         }
@@ -1057,19 +1826,34 @@ pub(super) fn apply_layout(window_state: &Rc<Mutex<MacWindowState>>, layout: Lay
         )
     };
     let placed_any = !placements.is_empty();
-    for (view, container, placement, corners, woke) in placements {
+    let gpui_frame = layout.gpui_frame;
+    for (view, container, placement, background, corners, square, woke, had_transform, job) in
+        placements
+    {
         if woke {
             set_accessibility_hidden(&container, false);
         }
         match placement {
             Some(placement) => {
-                place_view(&view, &container, &placement);
+                if unsafe { container.superview() }.is_none() {
+                    mount_container(&container, gpui_view, &[], false);
+                }
+                place_in_window(
+                    &view,
+                    &container,
+                    &placement,
+                    Some(unsafe { &*native_window.cast::<NSWindow>() }),
+                    had_transform,
+                );
                 if let Some(corners) = corners {
                     with_disabled_actions(|| corners.apply(&container));
                 }
+                apply_container_background(&container, background, square);
+                apply_warp_job(&view, &container, &placement, job, gpui_frame);
                 container.setHidden(false);
             }
             None => {
+                apply_warp_job(&view, &container, &Placement::HIDDEN, job, gpui_frame);
                 if !container.isHidden() {
                     note_native_view_hiding(&view);
                 }
@@ -1086,12 +1870,10 @@ pub(super) fn apply_layout(window_state: &Rc<Mutex<MacWindowState>>, layout: Lay
         }
         glass => glass,
     };
-    let host = glass
-        .as_ref()
-        .and_then(|_| unsafe { gpui_ns_view.superview() });
-    let glass_units = match (host, glass) {
+    let host = unsafe { gpui_ns_view.superview() };
+    let glass_units = match (host.as_deref(), glass) {
         (Some(host), Some(mut glass)) => {
-            let units = with_disabled_actions(|| glass.sync(&layout.glass, &host, gpui_ns_view));
+            let units = with_disabled_actions(|| glass.sync(&layout.glass, host, gpui_ns_view));
             window_state.lock().liquid_glass = Some(glass);
             units
         }
@@ -1103,16 +1885,22 @@ pub(super) fn apply_layout(window_state: &Rc<Mutex<MacWindowState>>, layout: Lay
         }
     };
     let mut composited = std::mem::take(&mut window_state.lock().composited_groups);
-    let composited_before = composited.placed_keys();
-    let effect_units = match (unsafe { gpui_ns_view.superview() }, effects) {
+    let composited_before = (!layout.reuse_surfaces).then(|| composited.placed_keys());
+    let effect_units = match (host, effects) {
         (Some(host), Some(mut effects))
-            if !(layout.effects.is_empty() && effects.is_idle() && composited.is_idle()) =>
+            if !(layout.effects.is_empty()
+                && effects.is_idle()
+                && (layout.reuse_surfaces || composited.is_idle())) =>
         {
             let units = with_disabled_actions(|| {
+                if layout.reuse_surfaces {
+                    return effects.sync(&layout.effects, &host, gpui_ns_view, &[]);
+                }
                 let containers = composited.place(&layout.composited, &host, gpui_ns_view);
                 let units = effects.sync(&layout.effects, &host, gpui_ns_view, &containers);
                 drop(containers);
                 composited.retire_unplaced(&layout.composited);
+                composited.surfaces = std::mem::take(&mut layout.surfaces);
                 units
             });
             super::restore_visual_effects(window_state, Some(effects));
@@ -1125,7 +1913,8 @@ pub(super) fn apply_layout(window_state: &Rc<Mutex<MacWindowState>>, layout: Lay
             Vec::new()
         }
     };
-    let composited_changed = composited.placed_keys() != composited_before;
+    let composited_changed =
+        composited_before.is_some_and(|before| composited.placed_keys() != before);
     window_state.lock().composited_groups = composited;
     if composited_changed {
         window_state.lock().native_views.stacked.clear();
@@ -1138,7 +1927,10 @@ pub(super) fn apply_layout(window_state: &Rc<Mutex<MacWindowState>>, layout: Lay
     let stacking = {
         let mut lock = window_state.lock();
         lock.native_views.last_material_order = material_order;
-        (lock.native_views.stacked != stacked).then(|| {
+        let changed =
+            lock.native_views.stacked != stacked || lock.native_views.promoted != layout.promoted;
+        changed.then(|| {
+            lock.native_views.promoted.clone_from(&layout.promoted);
             lock.native_views.stacked = stacked.clone();
             let mut attached = lock
                 .native_views
@@ -1153,7 +1945,15 @@ pub(super) fn apply_layout(window_state: &Rc<Mutex<MacWindowState>>, layout: Lay
                 attached.extend(effects.owned_views().map(Retained::as_ptr));
             }
             Stacking {
+                ranks: Default::default(),
                 gpui_view: gpui_view.cast_const().cast(),
+                promoted: lock
+                    .native_views
+                    .views
+                    .iter()
+                    .filter(|view| lock.native_views.promoted.contains(&view.id))
+                    .map(|view| Retained::as_ptr(&view.container))
+                    .collect(),
                 front_to_back: stacked.iter().rev().copied().collect(),
                 attached,
                 back_layers: lock.back_layers(),
@@ -1161,10 +1961,18 @@ pub(super) fn apply_layout(window_state: &Rc<Mutex<MacWindowState>>, layout: Lay
             }
         })
     };
+    if layout.materials.is_some() {
+        layout.traffic_light = None;
+        layout.deferred_gesture = None;
+        layout.deferred_input = None;
+        window_state
+            .lock()
+            .native_views
+            .cached_layout
+            .set(Some(layout));
+    }
     let restacked = stacking.is_some();
-    if let Some(mut stacking) = stacking
-        && stacking.front_to_back.len() > 1
-    {
+    if let Some(mut stacking) = stacking {
         // SAFETY: The GPUI view is live and in the content view, the comparison
         // function only reads `stacking`, which outlives the call, and sorting
         // reorders the subviews in place, so none of them leaves the window.
@@ -1175,6 +1983,12 @@ pub(super) fn apply_layout(window_state: &Rc<Mutex<MacWindowState>>, layout: Lay
                     .subviews()
                     .iter()
                     .map(|subview| Retained::as_ptr(&subview))
+                    .collect();
+                stacking.ranks = stacking
+                    .current
+                    .iter()
+                    .copied()
+                    .map(|view| (view, stacking.rank(view)))
                     .collect();
                 if subviews_need_sort(&stacking) {
                     content_view.sortSubviewsUsingFunction_context(
@@ -1229,14 +2043,12 @@ pub(super) fn wake_behind(
     id: NativeViewId,
     behind: NativeViewId,
 ) -> bool {
-    if id == behind {
+    if id == behind || layout_writes::in_layout_or_display_callback() {
         return false;
     }
     let prepared = {
         let mut lock = window_state.lock();
-        if lock.closed.load(std::sync::atomic::Ordering::Acquire)
-            || !lock.deferred_presents.is_empty()
-        {
+        if lock.closed.load(std::sync::atomic::Ordering::Acquire) {
             return false;
         }
         let Some((mut placement, behind_ptr)) = lock
@@ -1277,6 +2089,8 @@ pub(super) fn wake_behind(
         let gpui_view = lock.native_view.as_ptr();
         lock.native_views.stacked.clear();
         lock.native_views.drew_since_pointer_check = true;
+        lock.deferred_presents
+            .revise_layouts(|layout| layout.forget_placement(id));
         (gpui_view, view, container, behind_ptr, placement, corners)
     };
     let (gpui_view, view, container, behind_ptr, placement, corners) = prepared;
@@ -1315,6 +2129,86 @@ pub(super) fn wake_behind(
     true
 }
 
+pub(super) fn reveal(window_state: &Rc<Mutex<MacWindowState>>, id: NativeViewId) -> bool {
+    if layout_writes::in_layout_or_display_callback() {
+        return false;
+    }
+    let prepared = {
+        let mut lock = window_state.lock();
+        if lock.closed.load(std::sync::atomic::Ordering::Acquire)
+            || !lock.deferred_presents.is_empty()
+        {
+            return false;
+        }
+        let siblings: Vec<*const NSView> = lock
+            .native_views
+            .views
+            .iter()
+            .filter(|attached| attached.id != id)
+            .map(|attached| Retained::as_ptr(&attached.container))
+            .collect();
+        let Some(target) = lock
+            .native_views
+            .views
+            .iter_mut()
+            .find(|attached| attached.id == id)
+            .filter(|attached| attached.is_in_container())
+        else {
+            return false;
+        };
+        let Some(mut placement) = target
+            .placement
+            .filter(|placement| placement.layer.is_none())
+        else {
+            return false;
+        };
+        placement.alpha = 1.0;
+        target.placement = Some(placement);
+        target.warming = false;
+        let view = target.view.clone();
+        let container = target.container.clone();
+        let gpui_view = lock.native_view.as_ptr();
+        lock.native_views.stacked.clear();
+        lock.native_views.drew_since_pointer_check = true;
+        (gpui_view, view, container, siblings, placement)
+    };
+    let (gpui_view, view, container, siblings, placement) = prepared;
+    unsafe {
+        let content_view: *mut NSView = msg_send![gpui_view, superview];
+        if let Some(content_view) = content_view.as_ref() {
+            let current: Vec<*const NSView> = content_view
+                .subviews()
+                .iter()
+                .map(|subview| Retained::as_ptr(&subview))
+                .collect();
+            let target_ptr = Retained::as_ptr(&container);
+            let top_sibling = current.iter().rposition(|view| siblings.contains(view));
+            if let (Some(target_pos), Some(top_pos)) = (
+                current.iter().position(|view| *view == target_ptr),
+                top_sibling,
+            ) && target_pos < top_pos
+            {
+                let mut order = PlaceBehind {
+                    target: target_ptr,
+                    behind_pos: top_pos + 1,
+                    current,
+                };
+                content_view.sortSubviewsUsingFunction_context(
+                    compare_place_behind,
+                    (&raw mut order).cast(),
+                );
+            }
+        }
+    }
+    with_disabled_actions(|| {
+        place_view(&view, &container, &placement);
+        container.setAlphaValue(1.0);
+    });
+    set_accessibility_hidden(&container, false);
+    container.setHidden(false);
+    true
+}
+
 fn still_warming(was_warming: bool, placement: Option<&Placement>) -> bool {
     was_warming && placement.is_some_and(|placement| placement.alpha <= 0.0)
 }
@@ -1336,38 +2230,81 @@ fn is_in_container(view: &NSView, container: &NSView) -> bool {
 /// full screen placeholder, is given the view's frame, so that the view comes
 /// back at the size GPUI has since laid out.
 fn place_view(view: &NSView, container: &NSView, placement: &Placement) -> bool {
+    place_in_window(view, container, placement, None, true)
+}
+
+fn apply_container_background(container: &NSView, background: Option<Rgba>, square: bool) {
+    container.setWantsLayer(true);
+    let layer: Option<Retained<AnyObject>> = unsafe { msg_send![container, layer] };
+    let Some(layer) = layer else {
+        return;
+    };
+    let opaque = square && background.is_some_and(|color| color.a >= 1.);
+    let color = background.map(|Rgba { r, g, b, a }| {
+        NSColor::colorWithSRGBRed_green_blue_alpha(
+            f64::from(r),
+            f64::from(g),
+            f64::from(b),
+            f64::from(a).clamp(0., 1.),
+        )
+    });
+    with_disabled_actions(|| unsafe {
+        set_layer_color(&layer, color.as_deref());
+        let _: () = msg_send![&*layer, setOpaque: Bool::new(opaque)];
+    });
+}
+
+fn place_in_window(
+    view: &NSView,
+    container: &NSView,
+    placement: &Placement,
+    window: Option<&NSWindow>,
+    had_transform: bool,
+) -> bool {
+    let record = |target: &NSView| {
+        if let Some(window) = window {
+            layout_writes::record_in_window(Writer::PageView, window);
+        } else {
+            layout_writes::record_in_view(Writer::PageView, target);
+        }
+    };
     let to_rect = |[x, y, width, height]: [f64; 4]| {
         NSRect::new(NSPoint::new(x, y), NSSize::new(width, height))
     };
     let in_container = is_in_container(view, container);
-    if in_container {
-        fit_render_widget_layers(view);
-    }
     let container_frame = to_rect(placement.container);
+    let frame = to_rect(placement.view);
+    let resized = in_container && view.frame().size != frame.size;
+    let widgets = if resized {
+        fit_render_widget_layers(view)
+    } else {
+        Default::default()
+    };
     if container.frame() != container_frame {
-        layout_writes::record_in_view(Writer::PageView, container);
+        record(container);
         container.setFrame(container_frame);
     }
-    placement.transform_container(container);
-    let frame = to_rect(placement.view);
+    placement.transform_container(container, had_transform);
     if in_container {
         if view.frame() != frame {
-            layout_writes::record_in_view(Writer::PageView, view);
+            record(view);
             view.setFrame(frame);
         }
-        fit_render_widget_layers(view);
+        for layer in widgets {
+            fit_full_size_sublayers(&layer);
+        }
         return true;
     }
     for placeholder in container.subviews().iter() {
         if placeholder.frame() != frame {
-            layout_writes::record_in_view(Writer::PageView, &placeholder);
+            record(&placeholder);
             placeholder.setFrame(frame);
         }
     }
     false
 }
 
-const K_CALAYER_FULL_SIZE: u32 = (1 << 1) | (1 << 4);
+pub(super) const K_CALAYER_FULL_SIZE: u32 = (1 << 1) | (1 << 4);
 const MAX_AUTORESIZING_DRIFT: f64 = 4.0;
 
 thread_local! {
@@ -1438,13 +2375,13 @@ fn is_full_bounds_sublayer(sublayer: &AnyObject, parent_bounds: NSRect) -> bool 
     matches_parent
 }
 
-fn full_bounds_mark_key() -> Retained<NSString> {
-    NSString::from_str("gpuiFitsParentBounds")
+fn full_bounds_mark_key() -> &'static NSString {
+    objc2_foundation::ns_string!("gpuiFitsParentBounds")
 }
 
 fn is_marked_full_bounds(sublayer: &AnyObject) -> bool {
     let key = full_bounds_mark_key();
-    let value: *mut AnyObject = unsafe { msg_send![sublayer, valueForKey: &*key] };
+    let value: *mut AnyObject = unsafe { msg_send![sublayer, valueForKey: key] };
     let Some(value) = (unsafe { value.as_ref() }) else {
         return false;
     };
@@ -1456,7 +2393,7 @@ fn mark_full_bounds(sublayer: &AnyObject) {
     let key = full_bounds_mark_key();
     unsafe {
         let yes: Retained<AnyObject> = msg_send![class!(NSNumber), numberWithBool: Bool::YES];
-        let _: () = msg_send![sublayer, setValue: &*yes, forKey: &*key];
+        let _: () = msg_send![sublayer, setValue: &*yes, forKey: key];
     }
 }
 
@@ -1484,7 +2421,7 @@ fn fit_full_size_sublayers(layer: &AnyObject) {
     }
 }
 
-fn install_full_size_sublayer_fit(layer: &AnyObject) {
+fn install_full_size_sublayer_fit(layer: &AnyObject) -> bool {
     let manager = widget_layer_fit_manager();
     let current: *mut AnyObject = unsafe { msg_send![layer, layoutManager] };
     if current.is_null() {
@@ -1492,35 +2429,40 @@ fn install_full_size_sublayer_fit(layer: &AnyObject) {
             let _: () = msg_send![layer, setLayoutManager: &*manager];
         }
     } else if !ptr::eq(current, Retained::as_ptr(&manager)) {
-        return;
+        return false;
     }
     fit_full_size_sublayers(layer);
+    true
 }
 
-fn fit_render_widget_layers(root: &NSView) {
-    let Some(widget_class) = AnyClass::get(c"RenderWidgetHostViewCocoa") else {
-        return;
+fn fit_render_widget_layers(root: &NSView) -> smallvec::SmallVec<[Retained<AnyObject>; 2]> {
+    static WIDGET: OnceLock<&'static AnyClass> = OnceLock::new();
+    let mut layers = smallvec::SmallVec::new();
+    let Some(widget_class) = WIDGET.get().copied().or_else(|| {
+        let class = AnyClass::get(c"RenderWidgetHostViewCocoa")?;
+        Some(*WIDGET.get_or_init(|| class))
+    }) else {
+        return layers;
     };
-    let Some(root) = (unsafe { Retained::retain(root as *const NSView as *mut NSView) }) else {
-        return;
-    };
-    let mut queue: Vec<Retained<NSView>> = vec![root];
-    let mut index = 0;
-    while index < queue.len() {
-        let view = queue[index].clone();
-        index += 1;
-        let is_widget: Bool = unsafe { msg_send![&*view, isKindOfClass: widget_class] };
-        if is_widget.as_bool() {
-            let layer: Option<Retained<AnyObject>> = unsafe { msg_send![&*view, layer] };
-            if let Some(layer) = layer {
-                install_full_size_sublayer_fit(&layer);
+    let mut stack = smallvec::SmallVec::<[Retained<NSView>; 8]>::new();
+    let mut visit = |view: &NSView, stack: &mut smallvec::SmallVec<[Retained<NSView>; 8]>| {
+        let widget: Bool = unsafe { msg_send![view, isKindOfClass: widget_class] };
+        if widget.as_bool() {
+            let layer: Option<Retained<AnyObject>> = unsafe { msg_send![view, layer] };
+            if let Some(layer) = layer
+                && install_full_size_sublayer_fit(&layer)
+            {
+                layers.push(layer);
             }
-            continue;
+        } else {
+            stack.extend(view.subviews().iter());
         }
-        for subview in view.subviews().iter() {
-            queue.push(subview);
-        }
+    };
+    visit(root, &mut stack);
+    while let Some(view) = stack.pop() {
+        visit(&view, &mut stack);
     }
+    layers
 }
 
 impl MacWindowState {
@@ -1745,8 +2687,9 @@ impl CornerShape {
         let Some(layer) = layer else {
             return;
         };
-        let continuous = NSString::from_str("continuous");
+        let continuous = objc2_foundation::ns_string!("continuous");
         unsafe {
+            let _: () = msg_send![&*layer, setOpaque: Bool::new(self == Self::Square)];
             let (radius, corners, mask) = match self {
                 Self::Square => (0., 15, None),
                 Self::Rounded { radius, corners } => (radius, corners, None),
@@ -1755,12 +2698,12 @@ impl CornerShape {
                     radius,
                     corners,
                 } => {
-                    let mask = new_layer();
+                    let mask = super::liquid_glass::mask_layer(&layer, false);
                     let [x, y, width, height] = frame;
                     let frame = NSRect::new(NSPoint::new(x, y), NSSize::new(width, height));
                     let _: () = msg_send![&*mask, setFrame: frame];
                     let _: () = msg_send![&*mask, setCornerRadius: radius];
-                    let _: () = msg_send![&*mask, setCornerCurve: &*continuous];
+                    let _: () = msg_send![&*mask, setCornerCurve: continuous];
                     let _: () = msg_send![&*mask, setMaskedCorners: corners];
                     set_layer_color(&mask, Some(&NSColor::blackColor()));
                     (0., 15, Some(mask))
@@ -1770,7 +2713,7 @@ impl CornerShape {
                     frame,
                     radii,
                 } => {
-                    let mask: Retained<AnyObject> = msg_send![class!(CAShapeLayer), layer];
+                    let mask = super::liquid_glass::mask_layer(&layer, true);
                     let bounds = NSRect::new(NSPoint::new(0., 0.), NSSize::new(width, height));
                     let _: () = msg_send![&*mask, setFrame: bounds];
                     set_rounded_path(&mask, frame, radii);
@@ -1795,7 +2738,7 @@ impl CornerShape {
                 }
             };
             let _: () = msg_send![&*layer, setCornerRadius: radius];
-            let _: () = msg_send![&*layer, setCornerCurve: &*continuous];
+            let _: () = msg_send![&*layer, setCornerCurve: continuous];
             let _: () = msg_send![&*layer, setMaskedCorners: corners];
             if radius > 0. {
                 let _: () = msg_send![&*layer, setMasksToBounds: Bool::YES];
@@ -1810,16 +2753,26 @@ fn clamped_radii(radii: [f64; 4], width: f64, height: f64) -> [f64; 4] {
     radii.map(|radius| radius.max(0.).min(limit))
 }
 
-pub(super) unsafe fn set_rounded_path(
+pub(super) unsafe fn set_rounded_path(mask: &AnyObject, frame: [f64; 4], radii: [f64; 4]) {
+    unsafe { set_panel_path(mask, frame, radii, None) }
+}
+
+pub(super) unsafe fn set_panel_path(
     mask: &AnyObject,
     [left, bottom, width, height]: [f64; 4],
     [top_left, top_right, bottom_right, bottom_left]: [f64; 4],
+    pointer: Option<[[f64; 2]; 3]>,
 ) {
     let (right, top) = (left + width, bottom + height);
     let path = CGMutablePath::new();
     let no_transform = ptr::null();
     unsafe {
         CGMutablePath::move_to_point(Some(&path), no_transform, left + top_left, top);
+        if let Some(points) = pointer.filter(|p| p[1][1] > top) {
+            for [x, y] in points {
+                CGMutablePath::add_line_to_point(Some(&path), no_transform, x, y);
+            }
+        }
         CGMutablePath::add_arc_to_point(
             Some(&path),
             no_transform,
@@ -1838,6 +2791,11 @@ pub(super) unsafe fn set_rounded_path(
             bottom,
             bottom_right,
         );
+        if let Some(points) = pointer.filter(|p| p[1][1] < bottom) {
+            for [x, y] in points.into_iter().rev() {
+                CGMutablePath::add_line_to_point(Some(&path), no_transform, x, y);
+            }
+        }
         CGMutablePath::add_arc_to_point(
             Some(&path),
             no_transform,
@@ -1899,7 +2857,9 @@ impl AttachedView {
     }
 
     fn needs_placement(&self, placement: Option<Placement>) -> bool {
-        self.placement != placement || (self.placed_while_away && self.is_in_container())
+        self.placement != placement
+            || (self.warming && placement.is_none())
+            || (self.placed_while_away && self.is_in_container())
     }
 
     fn covers(&self, position_in_window: NSPoint) -> bool {
@@ -1923,6 +2883,14 @@ pub(super) fn set_corner_radius(
     id: NativeViewId,
     radii: gpui::Corners<Pixels>,
 ) {
+    update_corner_radius(window_state, id, Some(radii));
+}
+
+fn update_corner_radius(
+    window_state: &Rc<Mutex<MacWindowState>>,
+    id: NativeViewId,
+    radii: Option<gpui::Corners<Pixels>>,
+) {
     let change = {
         let mut lock = window_state.lock();
         let Some(attached) = lock
@@ -1933,13 +2901,22 @@ pub(super) fn set_corner_radius(
         else {
             return;
         };
-        attached.corner_radii = [
-            radii.top_left,
-            radii.top_right,
-            radii.bottom_right,
-            radii.bottom_left,
-        ]
-        .map(|radius| radius.to_f64().max(0.));
+        if let Some(radii) = radii {
+            attached.corner_radii = [
+                radii.top_left,
+                radii.top_right,
+                radii.bottom_right,
+                radii.bottom_left,
+            ]
+            .map(|radius| radius.to_f64().max(0.));
+        }
+        if layout_writes::in_layout_or_display_callback() {
+            drop(lock);
+            super::after_window_callbacks(window_state, move |state| {
+                update_corner_radius(state, id, None)
+            });
+            return;
+        }
         let corners = attached.placement.map_or(CornerShape::Square, |placement| {
             CornerShape::new(&placement, attached.corner_radii)
         });
@@ -1949,12 +2926,14 @@ pub(super) fn set_corner_radius(
         })
     };
     if let Some((container, corners)) = change {
+        window_state.lock().native_views.drew_since_pointer_check = true;
         with_disabled_actions(|| corners.apply(&container));
     }
 }
 
 /// The order to give the content view's subviews.
 struct Stacking {
+    promoted: Vec<*const NSView>,
     gpui_view: *const NSView,
     /// The containers of the views the scene shows, starting with the one painted last.
     front_to_back: Vec<*const NSView>,
@@ -1964,24 +2943,31 @@ struct Stacking {
     /// native views keep their places among themselves and their side of the
     /// GPUI view.
     current: Vec<*const NSView>,
+    ranks: collections::FxHashMap<*const NSView, (u8, usize)>,
 }
 
 impl Stacking {
     /// How far forward a subview belongs, with greater values in front.
     fn rank(&self, view: *const NSView) -> (u8, usize) {
+        if let Some(rank) = self.ranks.get(&view) {
+            return *rank;
+        }
         let place = |view| self.current.iter().position(|current| *current == view);
         if view == self.gpui_view {
             (3, 0)
         } else if let Some(index) = self.front_to_back.iter().position(|shown| *shown == view) {
             // Shown views sit above hidden ones, in the scene's order.
-            (2, self.front_to_back.len() - index)
+            (
+                if self.promoted.contains(&view) { 4 } else { 2 },
+                self.front_to_back.len() - index,
+            )
         } else if self.attached.contains(&view) {
             (1, 0)
         } else if let Some(index) = self.back_layers.iter().position(|layer| *layer == view) {
             (0, index)
         } else if place(view) > place(self.gpui_view) {
             // A view the app put in front of GPUI's content stays there.
-            (4, place(view).unwrap_or_default())
+            (5, place(view).unwrap_or_default())
         } else {
             (0, self.back_layers.len() + place(view).unwrap_or_default())
         }
@@ -2012,91 +2998,24 @@ unsafe extern "C-unwind" fn compare_stacking(
     }
 }
 
-/// What has, or is asking for, a window's keyboard input.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum InputHolder {
-    /// The window itself, which has it when no view does.
-    Window,
-    /// The view GPUI draws its own content in.
-    GpuiView,
-    /// An attached native view, or a view inside it.
-    NativeView(NativeViewId),
-    /// A view GPUI didn't attach, such as a control the app or AppKit put in
-    /// the titlebar. GPUI's focus says nothing about those.
-    Other,
+type InputHolder = first_responder::InputHolder<NativeViewId>;
+type FocusedNativeView = first_responder::FocusedNativeView<NativeViewId>;
+type InputTarget = first_responder::InputTarget<NativeViewId>;
+
+#[derive(Debug, PartialEq)]
+enum InputMove {
+    ToView(Retained<NSView>),
+    ToGpuiView,
 }
 
-/// The native view GPUI has focused.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct FocusedNativeView {
-    id: NativeViewId,
-    /// Whether it is on screen. A view can be focused before it is shown, and
-    /// stays focused when it is hidden.
-    shown: bool,
-    /// Whether it was asked to take keyboard input and didn't.
-    declined: bool,
-}
-
-/// A view keyboard input is moved to so that it matches GPUI's focus.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum InputTarget {
-    GpuiView,
-    NativeView(NativeViewId),
-}
-
-/// Where keyboard input should move so that it matches GPUI's focus, or `None`
-/// to leave it with `current`.
-fn input_target_for_focus(
-    focused: Option<FocusedNativeView>,
-    current: InputHolder,
-) -> Option<InputTarget> {
-    let (target, holder) = match focused {
-        Some(FocusedNativeView {
-            id,
-            shown: true,
-            declined: false,
-        }) => (InputTarget::NativeView(id), InputHolder::NativeView(id)),
-        // A hidden view can't take keyboard input until it is shown, and a view
-        // that declined it would only decline again.
-        Some(_) | None => (InputTarget::GpuiView, InputHolder::GpuiView),
-    };
-    (current != InputHolder::Other && current != holder).then_some(target)
-}
-
-/// Whether `requested` may take keyboard input from `current` when AppKit or
-/// the view itself asks.
-///
-/// `clicked` is the native view a mouse press is being delivered to.
-/// `voice_over_reaches_it` is whether VoiceOver is on and `requested` is a
-/// native view on screen, which is where its cursor can go. A hidden view
-/// asking for keyboard input is a page script, VoiceOver or not.
-fn may_take_input(
-    requested: InputHolder,
-    current: InputHolder,
-    focused: Option<FocusedNativeView>,
-    clicked: Option<NativeViewId>,
-    voice_over_reaches_it: bool,
-) -> bool {
-    match requested {
-        // AppKit offers the GPUI view keyboard input on every press inside it.
-        // While GPUI's focus stays on a native view, taking it and handing it
-        // straight back would make the native view lose and regain keyboard
-        // input, so it is refused. A press that moves GPUI's focus does so
-        // first, and is accepted.
-        InputHolder::GpuiView => !matches!(
-            focused,
-            Some(FocusedNativeView { id, shown: true, .. }) if current == InputHolder::NativeView(id)
-        ),
-        // Web views ask for keyboard input on their own, such as when a page
-        // script focuses its window. Only GPUI's focus, a click, or VoiceOver's
-        // cursor may move it.
-        InputHolder::NativeView(requested) => {
-            focused.is_some_and(|focused| focused.id == requested)
-                || clicked == Some(requested)
-                || voice_over_reaches_it
+fn live_subview(view: &NSView, wanted: *const AnyObject) -> Option<Retained<NSView>> {
+    view.subviews().iter().find_map(|subview| {
+        if ptr::eq(Retained::as_ptr(&subview).cast::<AnyObject>(), wanted) {
+            Some(subview)
+        } else {
+            live_subview(&subview, wanted)
         }
-        InputHolder::Window | InputHolder::Other => true,
-    }
+    })
 }
 
 /// Records the view GPUI has focused and gives it keyboard input.
@@ -2117,16 +3036,14 @@ pub(super) fn set_focused(window_state: &Rc<Mutex<MacWindowState>>, id: Option<N
 /// A responder that is neither the window, the GPUI view, nor inside an
 /// attached view is left with keyboard input, such as a control the app or
 /// AppKit put in the titlebar. GPUI's focus says nothing about those.
+
 pub(super) fn reconcile_first_responder(window_state: &Rc<Mutex<MacWindowState>>) {
     // The window is asked to move first responder, and reconciles again as it
     // does. This call sees to whatever those requests leave.
     if std::mem::replace(&mut window_state.lock().native_views.reconciling, true) {
         return;
     }
-    // One request gives keyboard input to the view GPUI has focused, and a
-    // second returns it to the GPUI view if that view declined. Nothing takes
-    // a third, so a responder that never settles can't keep this going.
-    for _ in 0..2 {
+    for _ in 0..FIRST_RESPONDER_REQUESTS {
         if !request_first_responder_for_focus(window_state) {
             break;
         }
@@ -2148,15 +3065,12 @@ fn request_first_responder_for_focus(window_state: &Rc<Mutex<MacWindowState>>) -
             let current: *mut AnyObject = msg_send![native_window, firstResponder];
             let views = &lock.native_views;
             let current = views.holder(current, native_window, gpui_view);
-            let target = match input_target_for_focus(views.focused(), current) {
-                Some(InputTarget::NativeView(id)) => match views.shown(id) {
-                    Some(attached) => Some(attached.view.clone()),
-                    None => return false,
-                },
-                Some(InputTarget::GpuiView) => None,
+            let target = match views.input_move_for_focus(current) {
+                Some(InputMove::ToView(responder)) => Ok(responder),
+                Some(InputMove::ToGpuiView) => Err(gpui_view),
                 None => return false,
             };
-            (native_window, target.ok_or(gpui_view))
+            (native_window, target)
         };
         let _: Bool = match &target {
             Ok(view) => msg_send![native_window, makeFirstResponder: &**view],
@@ -2255,9 +3169,9 @@ pub(super) fn hit_test_native_view(
     let mut lock = window_state.lock();
     lock.native_views.hit_test_callback = Some(callback);
     id.filter(|id| {
-        lock.native_views
-            .shown(*id)
-            .is_some_and(|attached| attached.covers(position_in_window))
+        lock.native_views.shown(*id).is_some_and(|attached| {
+            !attached.container.isHidden() && attached.covers(position_in_window)
+        })
     })
 }
 
@@ -2267,7 +3181,8 @@ pub(super) fn hit_test_native_view(
 /// the native view itself.
 fn hit_test_container(container: &NSView, view: &NSView, point: NSPoint) -> *mut AnyObject {
     // SAFETY: The container is a live view.
-    let hit: *mut AnyObject = unsafe { msg_send![container, hitTest: point] };
+    let hit: *mut AnyObject =
+        unsafe { msg_send![super(container, class!(NSView)), hitTest: point] };
     if !hit.is_null() {
         return hit;
     }
@@ -2284,12 +3199,23 @@ fn hit_test_container(container: &NSView, view: &NSView, point: NSPoint) -> *mut
         inside(point.y, frame.origin.y, frame.size.height),
     );
     // SAFETY: The container is a live view.
-    let hit: *mut AnyObject = unsafe { msg_send![container, hitTest: inner] };
+    let hit: *mut AnyObject =
+        unsafe { msg_send![super(container, class!(NSView)), hitTest: inner] };
     if hit.is_null() {
         view as *const NSView as *mut AnyObject
     } else {
         hit
     }
+}
+
+fn native_hit_target(
+    window_state: &Rc<Mutex<MacWindowState>>,
+    position_in_window: NSPoint,
+) -> Option<(Retained<NSView>, Retained<NSView>)> {
+    let id = hit_test_native_view(window_state, position_in_window)?;
+    let lock = window_state.try_lock()?;
+    let attached = lock.native_views.shown(id)?;
+    Some((attached.container.clone(), attached.view.clone()))
 }
 
 /// The container of the native view GPUI routes a point in window coordinates
@@ -2298,12 +3224,7 @@ pub(super) fn native_view_hit_at(
     window_state: &Rc<Mutex<MacWindowState>>,
     position_in_window: NSPoint,
 ) -> Option<(Retained<NSView>, Retained<NSView>)> {
-    let id = hit_test_native_view(window_state, position_in_window)?;
-    let (container, view) = {
-        let lock = window_state.try_lock()?;
-        let attached = lock.native_views.shown(id)?;
-        (attached.container.clone(), attached.view.clone())
-    };
+    let (container, view) = native_hit_target(window_state, position_in_window)?;
     let superview = unsafe { container.superview() }?;
     let point = superview.convertPoint_fromView(position_in_window, None);
     let hit = hit_test_container(&container, &view, point);
@@ -2312,32 +3233,22 @@ pub(super) fn native_view_hit_at(
 }
 
 /// Lets mouse events that GPUI routes to a native view fall through to it.
-extern "C" fn hit_test(this: &AnyObject, _: Sel, point: NSPoint) -> *mut AnyObject {
-    // SAFETY: `this` is the live GPUI view, whose state outlives it.
-    unsafe {
-        // AppKit can ask while the view is being torn down, after its state
-        // has gone and it has left its superview.
-        let superview: *mut AnyObject = msg_send![this, superview];
-        if let Some(window_state) = window_state_if_set(this)
-            && !superview.is_null()
+extern "C" fn hit_test(this: &NSView, _: Sel, point: NSPoint) -> *mut AnyObject {
+    if let Some(state) = unsafe { window_state_if_set(this) }
+        && let Some(superview) = unsafe { this.superview() }
+        && let Some((container, view)) =
+            native_hit_target(&state, superview.convertPoint_toView(point, None))
+    {
+        let siblings = superview.subviews();
+        let gpui_index = siblings.indexOfObjectIdenticalTo(this);
+        if gpui_index != super::NSNotFound as usize
+            && siblings.indexOfObjectIdenticalTo(&container) < gpui_index
         {
-            let position_in_window: NSPoint =
-                msg_send![superview, convertPoint: point, toView: ptr::null::<AnyObject>()];
-            if let Some(id) = hit_test_native_view(&window_state, position_in_window) {
-                // AppKit would pass the point to the frontmost sibling, which
-                // takes it even where its rounded corners show the view behind.
-                let shown = window_state.try_lock().and_then(|lock| {
-                    lock.native_views
-                        .shown(id)
-                        .map(|attached| (attached.container.clone(), attached.view.clone()))
-                });
-                return shown.map_or(ptr::null_mut(), |(container, view)| {
-                    hit_test_container(&container, &view, point)
-                });
-            }
+            return hit_test_container(&container, &view, point);
         }
-        msg_send![super(this, class!(NSView)), hitTest: point]
+        return ptr::null_mut();
     }
+    unsafe { msg_send![super(this, class!(NSView)), hitTest: point] }
 }
 
 /// Notes which native view a mouse-down is headed for while AppKit delivers it,
@@ -2369,9 +3280,12 @@ pub(super) unsafe fn route_send_event(
         let Some(window_state) = window_state else {
             return call_super();
         };
+        reclaim_root_input_before_key_down(&window_state, this, event);
         if let Some(key_down) = key_down_for_native_view(&window_state, this, event) {
             let key_code: u16 = msg_send![event, keyCode];
-            if offer_key_down_before_native_view(&window_state, key_down) {
+            if native_editor_accepts_option(this, &key_down) {
+                pass_input_to_gpui(&window_state, PlatformInput::KeySequenceInterrupted);
+            } else if offer_key_down_before_native_view(&window_state, key_down) {
                 note_key_taken_before_view(&window_state, key_code, true);
                 return;
             }
@@ -2408,12 +3322,8 @@ pub(super) unsafe fn route_send_event(
             }
         }
         if event_type == NSEventType::FlagsChanged {
-            // The view with keyboard input is sent the change, and GPUI isn't,
-            // though what GPUI draws can depend on the modifiers held.
             call_super();
-            if let Some(modifiers_changed) =
-                modifiers_changed_beside_view(&window_state, this, event)
-            {
+            if let Some(modifiers_changed) = undelivered_modifier_change(&window_state, event) {
                 pass_input_to_gpui(&window_state, modifiers_changed);
             }
             return;
@@ -2625,10 +3535,6 @@ pub(super) unsafe fn route_make_first_responder(
         let Some(lock) = window_state.try_lock() else {
             return call_super();
         };
-        if lock.native_views.views.is_empty() {
-            drop(lock);
-            return call_super();
-        }
         let views = &lock.native_views;
         let gpui_view = lock.native_view.as_ptr();
         let native_window = lock.native_window;
@@ -2659,14 +3565,8 @@ pub(super) unsafe fn route_make_first_responder(
             let took_input = {
                 let mut lock = window_state.lock();
                 let current: *mut AnyObject = msg_send![this, firstResponder];
-                let views = &mut lock.native_views;
-                let took_input = views.containing(current) == Some(requested);
-                if !took_input {
-                    views.declined = Some(requested);
-                } else if views.declined == Some(requested) {
-                    views.declined = None;
-                }
-                took_input
+                lock.native_views
+                    .note_input_request(requested, responder, current)
             };
             if took_input && focused.is_none_or(|focused| focused.id != requested) {
                 let callback = window_state.lock().native_views.focused_callback.take();
@@ -2690,6 +3590,33 @@ pub(super) unsafe fn route_make_first_responder(
 
 /// Returns the key press `event` describes, if a native view would receive it.
 ///
+unsafe fn reclaim_root_input_before_key_down(
+    window_state: &Rc<Mutex<MacWindowState>>,
+    window: &AnyObject,
+    event: *mut AnyObject,
+) {
+    unsafe {
+        let event_type: NSEventType = msg_send![event, type];
+        if event_type != NSEventType::KeyDown {
+            return;
+        }
+        let root_holds_input = {
+            let Some(lock) = window_state.try_lock() else {
+                return;
+            };
+            let first_responder: *mut AnyObject = msg_send![window, firstResponder];
+            reclaims_before_key_down(lock.native_views.holder(
+                first_responder,
+                lock.native_window,
+                lock.native_view.as_ptr(),
+            ))
+        };
+        if root_holds_input {
+            reconcile_first_responder(window_state);
+        }
+    }
+}
+
 /// # Safety
 ///
 /// `window` must be a live GPUI window and `event` a live `NSEvent`.
@@ -2731,6 +3658,22 @@ unsafe fn key_down_for_native_view(
     }
 }
 
+fn native_editor_accepts_option(window: &AnyObject, event: &KeyDownEvent) -> bool {
+    let key = &event.keystroke;
+    if !key.modifiers.alt || !crate::fast::ime_key::printable(key) {
+        return false;
+    }
+    unsafe {
+        let responder: *mut AnyObject = msg_send![window, firstResponder];
+        let responds: Bool = msg_send![responder, respondsToSelector: sel!(inputContext)];
+        if !responds.as_bool() {
+            return false;
+        }
+        let context: *mut AnyObject = msg_send![responder, inputContext];
+        !context.is_null()
+    }
+}
+
 /// Records whether GPUI took the press of a key ahead of the native view,
 /// which decides where the key's release goes.
 fn note_key_taken_before_view(
@@ -2746,25 +3689,13 @@ fn note_key_taken_before_view(
     }
 }
 
-/// Returns a change of modifiers for GPUI to hear of, if a native view has
-/// keyboard input and GPUI hasn't heard of this change.
-///
-/// # Safety
-///
-/// `window` must be a live GPUI window and `event` a live `NSEvent`.
-unsafe fn modifiers_changed_beside_view(
+unsafe fn undelivered_modifier_change(
     window_state: &Rc<Mutex<MacWindowState>>,
-    window: &AnyObject,
     event: *mut AnyObject,
 ) -> Option<PlatformInput> {
-    // SAFETY: The caller guarantees that `window` and `event` are live.
     unsafe {
         let mut lock = window_state.try_lock()?;
-        if lock.native_views.views.is_empty() {
-            return None;
-        }
-        let first_responder: *mut AnyObject = msg_send![window, firstResponder];
-        lock.native_views.containing(first_responder)?;
+        lock.event_callback.as_ref()?;
         let input = platform_input_from_native(event, None)?;
         let PlatformInput::ModifiersChanged(current) = &input else {
             return None;
@@ -2853,7 +3784,9 @@ pub(super) unsafe fn route_perform_key_equivalent(
             return call_super();
         };
         let delivering_key_down = window_state.lock().native_views.delivering_key_down;
+        let editing = native_editor_accepts_option(this, &key_down);
         if !delivering_key_down
+            && !editing
             && offer_key_down_before_native_view(&window_state, key_down.clone())
         {
             let key_code: u16 = msg_send![event, keyCode];
@@ -2872,8 +3805,15 @@ pub(super) unsafe fn route_perform_key_equivalent(
             performed = call_super();
         }
         window_state.lock().native_views.routing_key_equivalent = false;
+        if editing && performed.as_bool() && !delivering_key_down {
+            pass_input_to_gpui(&window_state, PlatformInput::KeySequenceInterrupted);
+        }
         if performed.as_bool() || delivering_key_down {
             return performed;
+        }
+        if editing {
+            let _: () = msg_send![this, sendEvent: event];
+            return Bool::YES;
         }
 
         // No view performed it. For a web view that means the page has already
@@ -2990,39 +3930,47 @@ extern "C" fn become_first_responder(this: &AnyObject, _: Sel) -> Bool {
         if !accepted.as_bool() || lock.native_views.views.is_empty() {
             return accepted;
         }
-        // A native first responder consumes modifier changes, so GPUI may have missed
-        // some. GPUI can be in the middle of an update here, so report them afterwards.
-        let executor = lock.foreground_executor.clone();
         drop(lock);
         update_accessibility_focus(&window_state, true);
-        executor
-            .spawn(async move {
-                let event = PlatformInput::ModifiersChanged(ModifiersChangedEvent {
-                    modifiers: current_modifiers(),
-                    capslock: current_capslock(),
-                });
-                let mut lock = window_state.lock();
-                let unchanged = matches!(
-                    (&lock.previous_modifiers_changed_event, &event),
-                    (
-                        Some(PlatformInput::ModifiersChanged(previous)),
-                        PlatformInput::ModifiersChanged(current),
-                    ) if previous.modifiers == current.modifiers
-                        && previous.capslock == current.capslock
-                );
-                if unchanged {
-                    return;
-                }
-                lock.previous_modifiers_changed_event = Some(event.clone());
-                if let Some(mut callback) = lock.event_callback.take() {
-                    drop(lock);
-                    callback(event);
-                    window_state.lock().event_callback = Some(callback);
-                }
-            })
-            .detach();
+        report_held_modifiers_later(window_state);
         accepted
     }
+}
+
+pub(super) fn report_held_modifiers_later(window_state: Rc<Mutex<MacWindowState>>) {
+    let Some(executor) = window_state
+        .try_lock()
+        .map(|lock| lock.foreground_executor.clone())
+    else {
+        return;
+    };
+    executor
+        .spawn(async move {
+            let event = PlatformInput::ModifiersChanged(ModifiersChangedEvent {
+                modifiers: current_modifiers(),
+                capslock: current_capslock(),
+            });
+            let mut lock = window_state.lock();
+            let unchanged = matches!(
+                (&lock.previous_modifiers_changed_event, &event),
+                (
+                    Some(PlatformInput::ModifiersChanged(previous)),
+                    PlatformInput::ModifiersChanged(current),
+                ) if previous.modifiers == current.modifiers
+                    && previous.capslock == current.capslock
+            );
+            if unchanged {
+                return;
+            }
+            let Some(mut callback) = lock.event_callback.take() else {
+                return;
+            };
+            lock.previous_modifiers_changed_event = Some(event.clone());
+            drop(lock);
+            callback(event);
+            window_state.lock().event_callback = Some(callback);
+        })
+        .detach();
 }
 
 extern "C" fn resign_first_responder(this: &AnyObject, _: Sel) -> Bool {
@@ -3051,6 +3999,134 @@ extern "C" fn resign_first_responder(this: &AnyObject, _: Sel) -> Bool {
 mod tests {
     use super::*;
     use gpui::{point, size};
+
+    #[test]
+    fn backdrop_holes_keep_each_rounded_corner_in_window_points() {
+        let pane = [10., 20., 200., 100.];
+        assert_eq!(backdrop_hole(pane, [0.; 4]), Some(pane));
+        assert_eq!(
+            backdrop_hole(pane, [8.2, 4., 6.1, 3.]),
+            Some([19., 27., 184., 84.])
+        );
+        assert_eq!(
+            backdrop_hole([0.5, 0.5, 100., 50.], [1.; 4]),
+            Some([2., 2., 97., 47.])
+        );
+        assert_eq!(backdrop_hole(pane, [50.; 4]), None);
+    }
+
+    #[test]
+    fn unchanged_materials_reject_moved_views_holes_appearance_and_new_paint() {
+        let bounds = Bounds {
+            origin: point(ScaledPixels(20.), ScaledPixels(20.)),
+            size: size(ScaledPixels(60.), ScaledPixels(40.)),
+        };
+        let mut scene = Scene::default();
+        scene.native_views.push(native_view(bounds, bounds));
+        let appearance = gpui::BackdropAppearance::Dark;
+        let materials = Materials {
+            appearance,
+            backdrop: false,
+            glass: vec![],
+            effects: vec![],
+            holes: vec![],
+            backings: vec![],
+            attachments: vec![],
+            views: material_views(&scene).collect(),
+        };
+        assert!(materials.matches_scene(&scene, appearance));
+        assert!(!materials.matches_scene(&scene, gpui::BackdropAppearance::Light));
+        scene.native_holes.push((1, bounds));
+        assert!(!materials.matches_scene(&scene, appearance));
+        scene.native_holes.clear();
+        scene.native_views[0].bounds.size.width = ScaledPixels(55.);
+        assert!(!materials.matches_scene(&scene, appearance));
+        scene.native_views[0].bounds = bounds;
+        assert!(materials.matches_scene(&scene, appearance));
+        scene.quads.push(gpui::Quad {
+            order: 5,
+            bounds,
+            background: gpui::white().into(),
+            content_mask: gpui::ContentMask { bounds },
+            ..Default::default()
+        });
+        assert!(!materials.matches_scene(&scene, appearance));
+    }
+
+    #[test]
+    fn page_promotion_tracks_clipped_overlays_and_native_siblings() {
+        let rect = |x, y, w, h| Bounds {
+            origin: point(ScaledPixels(x), ScaledPixels(y)),
+            size: size(ScaledPixels(w), ScaledPixels(h)),
+        };
+        let page = rect(100., 30., 700., 570.);
+        let mut scene = Scene::default();
+        let mut quad = gpui::Quad {
+            order: 2,
+            bounds: page,
+            background: gpui::white().into(),
+            content_mask: gpui::ContentMask { bounds: page },
+            ..Default::default()
+        };
+        scene.quads.push(quad);
+        assert!(!has_overlay_above(&scene, 2, page));
+        quad.order = 3;
+        for (name, bounds) in [
+            ("command bar", rect(200., 80., 400., 300.)),
+            ("find bar", rect(550., 30., 250., 40.)),
+            ("popover", rect(90., 20., 230., 80.)),
+            ("hover card", rect(60., 100., 160., 120.)),
+            ("toast", rect(300., 550., 200., 40.)),
+            ("floating sidebar", rect(0., 0., 200., 600.)),
+        ] {
+            scene.quads[0] = gpui::Quad { bounds, ..quad };
+            assert!(has_overlay_above(&scene, 2, page), "{name}");
+        }
+        scene.quads[0].content_mask.bounds = rect(0., 0., 100., 600.);
+        assert!(!has_overlay_above(&scene, 2, page));
+        let mut sibling = native_view(page, page);
+        sibling.order = 3;
+        scene.native_views.push(sibling);
+        assert!(has_overlay_above(&scene, 2, page));
+        let mut grouped = Scene::default();
+        grouped.insert_primitive(native_view(page, page));
+        grouped.push_group(0.5);
+        grouped.insert_primitive(quad);
+        grouped.pop_group();
+        grouped.finish();
+        let order = grouped.attached_native_views().next().unwrap().order;
+        assert!(has_overlay_above(&grouped, order, page));
+        let materials = glass_and_material_scene(180.);
+        assert!(has_overlay_above(&materials, 1, rect(200., 45., 20., 20.)));
+        assert!(has_overlay_above(&materials, 2, page));
+        assert!(!has_overlay_above(&materials, 3, page));
+    }
+
+    #[test]
+    fn promoted_pages_leave_edge_hit_routing_to_gpui() {
+        unsafe {
+            let frame = NSRect::new(NSPoint::new(0., 0.), NSSize::new(200., 100.));
+            let make = |class: &'static AnyClass| -> Retained<NSView> {
+                msg_send![msg_send![class, alloc], initWithFrame: frame]
+            };
+            let host = make(class!(NSView));
+            let gpui = make(class!(NSView));
+            let container = make(container_class());
+            let page = make(class!(NSView));
+            container.addSubview(&page);
+            host.addSubview(&gpui);
+            host.addSubview(&container);
+            for x in [1., 100., 199.] {
+                let point = NSPoint::new(x, 50.);
+                let hit: *const NSView = msg_send![&*host, hitTest: point];
+                assert_eq!(hit, Retained::as_ptr(&gpui));
+                assert_eq!(
+                    hit_test_container(&container, &page, point).cast_const(),
+                    Retained::as_ptr(&page).cast()
+                );
+            }
+        }
+    }
 
     #[test]
     fn placement_clips_a_view_to_its_content_mask() {
@@ -3106,7 +4182,7 @@ mod tests {
 
     #[test]
     fn keyboard_input_follows_gpui_focus_except_from_views_gpui_did_not_attach() {
-        use InputHolder::{GpuiView, NativeView, Other, Window};
+        use first_responder::InputHolder::{GpuiView, NativeView, Other, Window};
         let shown = focused(1, true);
         let hidden = focused(1, false);
         let to_view = Some(InputTarget::NativeView(id(1)));
@@ -3138,7 +4214,7 @@ mod tests {
 
     #[test]
     fn views_take_keyboard_input_only_when_gpui_focus_a_click_or_voice_over_allows() {
-        use InputHolder::{GpuiView, NativeView, Other};
+        use first_responder::InputHolder::{GpuiView, NativeView, Other};
         let (view, view_2) = (NativeView(id(1)), NativeView(id(2)));
         let (shown, hidden) = (focused(1, true), focused(1, false));
         let (click, click_2) = (Some(id(1)), Some(id(2)));
@@ -3170,7 +4246,7 @@ mod tests {
 
     #[test]
     fn a_view_that_declines_keyboard_input_leaves_it_with_the_gpui_view() {
-        use InputHolder::{GpuiView, NativeView, Window};
+        use first_responder::InputHolder::{GpuiView, NativeView, Window};
         let declined = Some(FocusedNativeView {
             id: id(1),
             shown: true,
@@ -3215,6 +4291,8 @@ mod tests {
         // AppKit draws later subviews in front, and sorts ascending.
         let mut back_to_front = [front, behind, gpui_view, hidden, above, back];
         let mut stacking = Stacking {
+            promoted: Vec::new(),
+            ranks: Default::default(),
             gpui_view: gpui_view.as_ptr(),
             front_to_back: vec![front.as_ptr(), back.as_ptr()],
             attached: vec![hidden.as_ptr(), back.as_ptr(), front.as_ptr()],
@@ -3239,6 +4317,18 @@ mod tests {
             back_to_front,
             [behind, hidden, back, front, gpui_view, above]
         );
+        stacking.promoted.push(front.as_ptr());
+        back_to_front.sort_by_key(|view| stacking.rank(view.as_ptr()));
+        assert_eq!(
+            back_to_front,
+            [behind, hidden, back, gpui_view, front, above]
+        );
+        stacking.promoted.clear();
+        back_to_front.sort_by_key(|view| stacking.rank(view.as_ptr()));
+        assert_eq!(
+            back_to_front,
+            [behind, hidden, back, front, gpui_view, above]
+        );
     }
 
     #[test]
@@ -3248,6 +4338,8 @@ mod tests {
             [0, 1, 2, 3, 4, 5, 6].map(|index| NonNull::from(&views[index]).cast::<NSView>());
         let mut back_to_front = [web, gpui_view, glass, stray, overlay, spare, blur];
         let mut stacking = Stacking {
+            promoted: Vec::new(),
+            ranks: Default::default(),
             gpui_view: gpui_view.as_ptr(),
             front_to_back: vec![glass.as_ptr(), web.as_ptr()],
             attached: vec![web.as_ptr(), glass.as_ptr(), spare.as_ptr()],
@@ -3299,6 +4391,7 @@ mod tests {
             order: 0,
             bounds: panel,
             content_mask: window,
+            continuous: false,
             corner_radii: gpui::Corners::default(),
             material: gpui::VisualEffectMaterial::Raw(29),
             blending: gpui::VisualEffectBlending::BehindWindow,
@@ -3348,7 +4441,7 @@ mod tests {
             glass_occluders(&scene),
             2.,
             [0., 0., 400., 300.],
-            None,
+            gpui::BackdropAppearance::Dark,
         );
         let effects = EffectLayout::new(&scene.visual_effect_regions, 2., [0., 0., 400., 300.]);
         assert!(!effects.is_empty());
@@ -3401,6 +4494,7 @@ mod tests {
             order: 2,
             bounds: rect(material_x),
             content_mask: window,
+            continuous: false,
             corner_radii: gpui::Corners::default(),
             material: gpui::VisualEffectMaterial::HudWindow,
             blending: gpui::VisualEffectBlending::WithinWindow,
@@ -3420,7 +4514,7 @@ mod tests {
             glass_occluders(scene),
             2.,
             [0., 0., 800., 600.],
-            None,
+            gpui::BackdropAppearance::Dark,
             true,
         );
         let glass = layout.units(&["glass a", "glass b"], &["first group", "second group"]);
@@ -3543,7 +4637,7 @@ mod tests {
             content.addSubview(&lower);
             content.addSubview(&upper);
             let corner = NSPoint::new(61., 99.);
-            let appkit: *mut AnyObject = msg_send![&*content, hitTest: corner];
+            let appkit: *mut AnyObject = msg_send![super(&*upper, class!(NSView)), hitTest: corner];
             assert_eq!(
                 appkit,
                 Retained::as_ptr(&upper_inner) as *mut AnyObject,
@@ -3560,7 +4654,8 @@ mod tests {
                 NSPoint::new(40., 100.),
                 NSPoint::new(40., 0.),
             ] {
-                let lower_edge: *mut AnyObject = msg_send![&*lower, hitTest: edge];
+                let lower_edge: *mut AnyObject =
+                    msg_send![super(&*lower, class!(NSView)), hitTest: edge];
                 missed += usize::from(lower_edge.is_null());
                 assert_eq!(
                     hit_test_container(&lower, &lower_inner, edge),
@@ -3597,6 +4692,56 @@ mod tests {
             gpui::ContentMask { bounds: mask },
             gpui::Hsla::default(),
         )
+    }
+
+    #[test]
+    fn a_view_left_warped_by_an_earlier_attachment_joins_flat_and_opaque() {
+        unsafe {
+            let page: Retained<NSView> = msg_send![class!(NSView), new];
+            page.setWantsLayer(true);
+            page.setAlphaValue(0.4);
+            clear_view_warp(&page);
+            assert_eq!(page.alphaValue(), 1.);
+        }
+    }
+
+    #[test]
+    fn a_warp_is_cleared_even_after_the_page_leaves_its_container() {
+        unsafe {
+            let container = new_container();
+            let page: Retained<NSView> = msg_send![class!(NSView), new];
+            page.setWantsLayer(true);
+            page.setAlphaValue(0.3);
+            apply_warp_job(
+                &page,
+                &container,
+                &Placement::HIDDEN,
+                WarpJob::Clear,
+                [0.; 4],
+            );
+            assert_eq!(page.alphaValue(), 1.);
+            page.setAlphaValue(0.3);
+            let warp = gpui::NativeViewWarp {
+                stage: gpui::Bounds::new(
+                    point(gpui::px(0.), gpui::px(0.)),
+                    size(gpui::px(10.), gpui::px(10.)),
+                ),
+                backdrop: gpui::Hsla::default(),
+                opacity: 0.5,
+                rows: 1,
+                columns: 1,
+                to: vec![point(gpui::px(0.), gpui::px(0.)); 4],
+                underlay: None,
+            };
+            apply_warp_job(
+                &page,
+                &container,
+                &Placement::HIDDEN,
+                WarpJob::Apply(warp, true),
+                [0.; 4],
+            );
+            assert_eq!(page.alphaValue(), 0.3);
+        }
     }
 
     #[test]
@@ -3960,7 +5105,7 @@ mod tests {
             NSRect::new(NSPoint::new(x, y), NSSize::new(width, height))
         };
         container.setFrame(to_rect(placement.container));
-        placement.transform_container(container);
+        placement.transform_container(container, true);
         page.setFrame(to_rect(placement.view));
     }
 
@@ -4096,10 +5241,13 @@ mod tests {
                 view: page.clone(),
                 container: container.clone(),
                 placement: None,
+                background: None,
                 placed_while_away: false,
                 warming: false,
                 corner_radii: [0.; 4],
                 corners: CornerShape::Square,
+                responder: None,
+                warp: WarpState::default(),
                 _gesture_monitor: None,
             };
             assert!(attached.needs_placement(Some(windowed)));
@@ -4386,10 +5534,13 @@ mod tests {
                     view: page.clone(),
                     container: container.clone(),
                     placement: Some(placed_at(0.)),
+                    background: None,
                     placed_while_away: false,
                     warming: true,
                     corner_radii: [0.; 4],
                     corners: CornerShape::Square,
+                    responder: None,
+                    warp: WarpState::default(),
                     _gesture_monitor: None,
                 }],
                 ..NativeViews::default()
@@ -4402,6 +5553,192 @@ mod tests {
             views.views[0].warming = false;
             assert!(views.shown(id(1)).is_some());
             assert!(views.is_showing_any());
+        }
+    }
+
+    #[test]
+    fn a_shown_page_gets_keyboard_input_back_on_the_responder_inside_it_that_last_took_it() {
+        let shown = Placement {
+            container: [0., 0., 400., 300.],
+            bounds: [400., 300.],
+            view: [0., 0., 400., 300.],
+            alpha: 1.,
+            layer: None,
+            round_visible_clip: false,
+        };
+        unsafe {
+            let content: Retained<NSView> = msg_send![class!(NSView), new];
+            let container: Retained<NSView> = msg_send![container_class(), new];
+            let page: Retained<NSView> = msg_send![class!(NSView), new];
+            let widget: Retained<NSView> = msg_send![class!(NSView), new];
+            page.addSubview(&widget);
+            container.addSubview(&page);
+            content.addSubview(&container);
+            let mut views = NativeViews {
+                views: vec![AttachedView {
+                    id: id(1),
+                    view: page.clone(),
+                    container: container.clone(),
+                    placement: None,
+                    background: None,
+                    placed_while_away: false,
+                    warming: false,
+                    corner_radii: [0.; 4],
+                    corners: CornerShape::Square,
+                    responder: None,
+                    warp: WarpState::default(),
+                    _gesture_monitor: None,
+                }],
+                ..NativeViews::default()
+            };
+            let widget_ptr = Retained::as_ptr(&widget) as *mut AnyObject;
+            views.keep_responder(id(1), widget_ptr);
+            assert!(
+                views.input_responder(id(1)).is_none(),
+                "a page still hidden by a tab switch takes no keyboard input yet"
+            );
+
+            views.views[0].placement = Some(shown);
+            assert_eq!(
+                views.input_responder(id(1)).as_deref(),
+                Some(&*widget),
+                "once shown, the page's own widget takes keyboard input back, not the page's container view"
+            );
+
+            views.keep_responder(id(2), Retained::as_ptr(&page) as *mut AnyObject);
+            assert_eq!(views.input_responder(id(1)).as_deref(), Some(&*widget));
+
+            assert!(
+                !views.forget_kept_responder(id(1), Retained::as_ptr(&page) as *mut AnyObject),
+                "the page itself declining is not the kept widget declining"
+            );
+            assert_eq!(views.input_responder(id(1)).as_deref(), Some(&*widget));
+            assert!(views.forget_kept_responder(id(1), widget_ptr));
+            assert_eq!(
+                views.input_responder(id(1)).as_deref(),
+                Some(&*page),
+                "a widget that declined keyboard input is forgotten, and the page itself is asked next"
+            );
+
+            views.keep_responder(id(1), widget_ptr);
+            widget.removeFromSuperview();
+            assert_eq!(
+                views.input_responder(id(1)).as_deref(),
+                Some(&*page),
+                "a widget that left the page is not given keyboard input"
+            );
+
+            page.addSubview(&widget);
+            views.keep_responder(id(1), widget_ptr);
+            widget.removeFromSuperview();
+            drop(widget);
+            assert_eq!(views.input_responder(id(1)).as_deref(), Some(&*page));
+
+            let field_editor: Retained<NSView> = msg_send![class!(NSTextView), new];
+            page.addSubview(&field_editor);
+            views.keep_responder(id(1), Retained::as_ptr(&field_editor) as *mut AnyObject);
+            assert_eq!(
+                views.input_responder(id(1)).as_deref(),
+                Some(&*page),
+                "a field editor is reached through its control, never made first responder itself"
+            );
+        }
+    }
+
+    fn settle_page_focus(
+        views: &mut NativeViews,
+        takes_input: impl Fn(&NSView) -> bool,
+    ) -> (InputHolder, Vec<Retained<NSView>>) {
+        let mut current = InputHolder::Window;
+        let mut asked = Vec::new();
+        for _ in 0..FIRST_RESPONDER_REQUESTS {
+            match views.input_move_for_focus(current) {
+                None => break,
+                Some(InputMove::ToGpuiView) => current = InputHolder::GpuiView,
+                Some(InputMove::ToView(view)) => {
+                    let pointer = Retained::as_ptr(&view) as *mut AnyObject;
+                    let now = if takes_input(&view) {
+                        pointer
+                    } else {
+                        ptr::null_mut()
+                    };
+                    if views.note_input_request(id(1), pointer, now) {
+                        current = InputHolder::NativeView(id(1));
+                    }
+                    asked.push(view);
+                }
+            }
+        }
+        (current, asked)
+    }
+
+    #[test]
+    fn reconcile_ends_on_the_gpui_view_when_a_page_and_its_kept_widget_both_decline() {
+        let shown = Placement {
+            container: [0., 0., 400., 300.],
+            bounds: [400., 300.],
+            view: [0., 0., 400., 300.],
+            alpha: 1.,
+            layer: None,
+            round_visible_clip: false,
+        };
+        unsafe {
+            let content: Retained<NSView> = msg_send![class!(NSView), new];
+            let container: Retained<NSView> = msg_send![container_class(), new];
+            let page: Retained<NSView> = msg_send![class!(NSView), new];
+            let widget: Retained<NSView> = msg_send![class!(NSView), new];
+            page.addSubview(&widget);
+            container.addSubview(&page);
+            content.addSubview(&container);
+            let attached = || NativeViews {
+                views: vec![AttachedView {
+                    id: id(1),
+                    view: page.clone(),
+                    container: container.clone(),
+                    placement: Some(shown),
+                    background: None,
+                    placed_while_away: false,
+                    warming: false,
+                    corner_radii: [0.; 4],
+                    corners: CornerShape::Square,
+                    responder: None,
+                    warp: WarpState::default(),
+                    _gesture_monitor: None,
+                }],
+                focused: Some(id(1)),
+                ..NativeViews::default()
+            };
+            let widget_pointer = Retained::as_ptr(&widget) as *mut AnyObject;
+
+            let mut views = attached();
+            views.keep_responder(id(1), widget_pointer);
+            let (holder, asked) = settle_page_focus(&mut views, |_| false);
+            assert_eq!(asked, vec![widget.clone(), page.clone()]);
+            assert_eq!(
+                holder,
+                InputHolder::GpuiView,
+                "the GPUI view takes keyboard input once the kept widget and then the page decline it"
+            );
+            assert_eq!(views.declined, Some(id(1)));
+
+            let mut views = attached();
+            views.keep_responder(id(1), widget_pointer);
+            let (holder, asked) = settle_page_focus(&mut views, |_| true);
+            assert_eq!(asked, vec![widget.clone()]);
+            assert_eq!(holder, InputHolder::NativeView(id(1)));
+            assert_eq!(views.input_responder(id(1)), Some(widget.clone()));
+
+            let mut views = attached();
+            views.keep_responder(id(1), widget_pointer);
+            let (holder, asked) = settle_page_focus(&mut views, |view| *view == *page);
+            assert_eq!(asked, vec![widget.clone(), page.clone()]);
+            assert_eq!(holder, InputHolder::NativeView(id(1)));
+            assert_eq!(views.declined, None);
+
+            let mut views = attached();
+            let (holder, asked) = settle_page_focus(&mut views, |_| false);
+            assert_eq!(asked, vec![page.clone()]);
+            assert_eq!(holder, InputHolder::GpuiView);
         }
     }
 

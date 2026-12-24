@@ -1,11 +1,11 @@
 import { windowFor, type RangeKey } from "../../lib/range";
 import { compareVersions, isNightly } from "../../lib/versions";
 import { num, query, str } from "../clickhouse";
-import { APP_SOURCE, prop, since } from "../sql";
+import { OTEL_APP_SOURCE, otelDateSpan, otelLogs } from "../sql";
 
-export const LAUNCH_KIND = `multiIf(properties['first_of_version'] = 'true' AND properties['cold'] = 'true', 'first-cold', properties['first_of_version'] = 'true', 'first', properties['cold'] = 'true', 'cold', 'warm')`;
-export const PROFILES = `multiIf(toUInt32OrZero(properties['profiles']) <= 3, properties['profiles'], toUInt32OrZero(properties['profiles']) <= 5, '4–5', toUInt32OrZero(properties['profiles']) <= 9, '6–9', '10+')`;
-export const TABS = `multiIf(toUInt32OrZero(properties['tabs']) = 0, '0', toUInt32OrZero(properties['tabs']) <= 5, '1–5', toUInt32OrZero(properties['tabs']) <= 20, '6–20', toUInt32OrZero(properties['tabs']) <= 50, '21–50', '51+')`;
+export const LAUNCH_KIND = `multiIf(LogAttributes['first_of_version'] = 'true' AND LogAttributes['cold'] = 'true', 'first-cold', LogAttributes['first_of_version'] = 'true', 'first', LogAttributes['cold'] = 'true', 'cold', 'warm')`;
+export const PROFILES = `multiIf(toUInt32OrZero(LogAttributes['profiles']) <= 3, LogAttributes['profiles'], toUInt32OrZero(LogAttributes['profiles']) <= 5, '4–5', toUInt32OrZero(LogAttributes['profiles']) <= 9, '6–9', '10+')`;
+export const TABS = `multiIf(toUInt32OrZero(LogAttributes['tabs']) = 0, '0', toUInt32OrZero(LogAttributes['tabs']) <= 5, '1–5', toUInt32OrZero(LogAttributes['tabs']) <= 20, '6–20', toUInt32OrZero(LogAttributes['tabs']) <= 50, '21–50', '51+')`;
 
 export const METRICS = ["launch", "omnibox_p50", "omnibox_p95", "switch", "memory"] as const;
 export type Metric = (typeof METRICS)[number];
@@ -14,23 +14,23 @@ export type Quantiles = { count: number; p50: number; p90: number; p99: number }
 
 export async function performanceAll(range: RangeKey, signal?: AbortSignal) {
   const w = windowFor(range);
-  const launchMs = "toFloat64OrZero(properties['usable_ms'])";
+  const launchMs = "toFloat64OrZero(LogAttributes['usable_ms'])";
   const rows = await query(
     `SELECT metric, grp, v, count(), quantiles(0.5, 0.9, 0.99)(x)
      FROM (
-       SELECT if(${prop("$app_version")} = '', 'unknown', ${prop("$app_version")}) AS v,
+       SELECT if(AppVersion = '', 'unknown', toString(AppVersion)) AS v,
          arrayJoin(multiIf(
-           event = 'perf_launch', [('launch', ${LAUNCH_KIND}, ${launchMs}), ('launch', 'all', ${launchMs})],
-           event = 'perf_omnibox', [('omnibox_p50', 'all', toFloat64OrZero(properties['p50_ms'])), ('omnibox_p95', 'all', toFloat64OrZero(properties['p95_ms']))],
-           event = 'profile_switched', [('switch', ${PROFILES}, toFloat64OrZero(properties['switch_ms'])), ('switch', 'all', toFloat64OrZero(properties['switch_ms']))],
-           [('memory', ${TABS}, toFloat64OrZero(properties['total_mb'])), ('memory', 'all', toFloat64OrZero(properties['total_mb']))]
+           Event = 'perf_launch', [('launch', ${LAUNCH_KIND}, ${launchMs}), ('launch', 'all', ${launchMs})],
+           Event = 'perf_omnibox', [('omnibox_p50', 'all', toFloat64OrZero(LogAttributes['p50_ms'])), ('omnibox_p95', 'all', toFloat64OrZero(LogAttributes['p95_ms']))],
+           Event = 'profile_switched', [('switch', ${PROFILES}, toFloat64OrZero(LogAttributes['switch_ms'])), ('switch', 'all', toFloat64OrZero(LogAttributes['switch_ms']))],
+           [('memory', ${TABS}, toFloat64OrZero(LogAttributes['total_mb'])), ('memory', 'all', toFloat64OrZero(LogAttributes['total_mb']))]
          )) AS t,
          t.1 AS metric, t.2 AS grp, t.3 AS x
-       FROM telemetry.events
-       WHERE event IN ('perf_launch', 'perf_omnibox', 'profile_switched', 'perf_memory') AND ${since(w.start)} AND ${APP_SOURCE}
-         AND (event != 'perf_launch' OR (properties['first_of_version'] IN ('true', 'false') AND ${launchMs} > 0 AND ${launchMs} < 600000))
-         AND (event != 'perf_memory' OR toFloat64OrZero(properties['total_mb']) > 0)
-         AND (event != 'profile_switched' OR properties['switch_ms'] != '')
+       FROM ${otelLogs(w.start)}
+       WHERE Event IN ('perf_launch', 'perf_omnibox', 'profile_switched', 'perf_memory') AND ${otelDateSpan(w.start)} AND ${OTEL_APP_SOURCE}
+         AND (Event != 'perf_launch' OR (LogAttributes['first_of_version'] IN ('true', 'false') AND ${launchMs} > 0 AND ${launchMs} < 600000))
+         AND (Event != 'perf_memory' OR toFloat64OrZero(LogAttributes['total_mb']) > 0)
+         AND (Event != 'profile_switched' OR LogAttributes['switch_ms'] != '')
      )
      GROUP BY GROUPING SETS ((metric, grp, v), (metric, grp))`,
     signal,

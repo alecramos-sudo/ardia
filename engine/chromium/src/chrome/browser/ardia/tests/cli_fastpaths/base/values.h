@@ -45,6 +45,7 @@ class Value {
     }
     return Type::NONE;
   }
+  bool is_none() const { return type() == Type::NONE; }
   bool is_bool() const { return type() == Type::BOOLEAN; }
   bool is_int() const { return type() == Type::INTEGER; }
   bool is_double() const { return type() == Type::DOUBLE; }
@@ -198,6 +199,8 @@ class ListValue {
   size_t size() const { return items_.size(); }
   bool empty() const { return items_.empty(); }
   void clear() { items_.clear(); }
+  template <typename Predicate>
+  size_t EraseIf(Predicate predicate) { return std::erase_if(items_, predicate); }
   bool contains(std::string_view s) const {
     for (const auto& item : items_) {
       if (item.is_string() && item.GetString() == s) return true;

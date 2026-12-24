@@ -30,6 +30,7 @@ typedef NS_ENUM(NSInteger, ArdiaPiPEdge) { ArdiaPiPEdgeNone = 0, ArdiaPiPEdgeLef
 @end
 
 @interface ArdiaPiPOverlay : NSView
+- (void)setCaptionText:(NSString *)text;
 @property (nonatomic, readonly) ArdiaPiPHandle *handle;
 @end
 
@@ -78,6 +79,7 @@ typedef NS_ENUM(NSInteger, ArdiaPiPEdge) { ArdiaPiPEdgeNone = 0, ArdiaPiPEdgeLef
   BOOL _keepOnTop;
   NSMutableArray *_observers;
   id _spaceObserver;
+  id _contrastObserver;
   NSTimer *_slide;
   BOOL _animating;
   BOOL _sawDrag;
@@ -110,16 +112,17 @@ typedef NS_ENUM(NSInteger, ArdiaPiPEdge) { ArdiaPiPEdgeNone = 0, ArdiaPiPEdgeLef
   NSInteger _skips;
   NSDictionary *_lastSwipe;
   NSMutableDictionary *_lastThrow;
-  NSDictionary *_lastScreenFit;
   __weak NSScreen *_lastScreen;
   __weak NSScreen *_swipeHome;
   __weak NSScreen *_stashScreen;
 }
+- (BOOL)acceptsInput;
 - (void)detach;
 - (void)toggleKeepOnTop:(id)sender;
 - (void)backToTabFromMenu:(id)sender;
 - (void)windowMoved;
 - (void)fitCorners:(BOOL)animated;
+- (void)restyleVideoClip;
 - (void)bendCornersTo:(CGFloat)radius animated:(BOOL)animated;
 - (void)screenChanged;
 - (NSScreen *)homeScreen;
@@ -219,9 +222,13 @@ namespace ardia_pip {
 
 extern NSString *const kZoomDefault;
 extern const void *const kZoomKey;
+void CancelPressOn(NSWindow *window);
 BOOL IsChromeFloatingWindow(NSWindow *window);
 BOOL IsChromeVideoPictureInPicture(NSWindow *window);
 BOOL IsChromeDocumentPictureInPicture(NSWindow *window);
+BOOL IsPictureInPictureWindow(NSWindow *window);
+BOOL SightWaitsForFocus();
+BOOL PressHeldOverPictureInPicture();
 BOOL JoinsFullScreenSpaces(NSWindow *window);
 void JoinFullScreenSpaces(NSWindow *window);
 void FloatOverActiveSpace(NSWindow *window);

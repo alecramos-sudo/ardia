@@ -97,6 +97,9 @@ pub fn plugin_report(
     if let Some(ctx) = ctx {
         report.runtime = ctx.runtime_token;
         report.processes = ctx.processes.sampled_rows(meter, now);
+        let (counts, log) = ctx.audit.snapshot();
+        report.access_counts = counts;
+        report.access_log = log;
         if let Some(runtime) = ctx.runtime() {
             report.console = console_rows(runtime.diagnostics());
             report.views = view_rows(runtime.diagnostics());

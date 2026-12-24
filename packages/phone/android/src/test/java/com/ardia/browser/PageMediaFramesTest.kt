@@ -16,6 +16,17 @@ class PageMediaFramesTest {
         frames.order(command, seconds)?.let { it.reply to JSONObject(it.message.removePrefix(PageMediaScript.PREFIX)) }
 
     @Test
+    fun fullscreenVideoKeepsCommandsAndStateWhenAnotherFrameStartsAudio() {
+        val frames = PageMediaFrames<String>()
+        heard(frames, "video", """{"type":"media","token":"aaaaaaaa","state":"paused","hasVideo":true,"isFullscreen":true,"duration":3,"playback":1}""", 1)
+        heard(frames, "audio", """{"type":"media","token":"bbbbbbbb","state":"playing","duration":120,"playback":2}""", 2)
+        assertEquals("video", frames.best()!!.reply)
+        assertEquals("video", order(frames, "seek", 1.0)!!.first)
+        heard(frames, "video", """{"type":"media","token":"aaaaaaaa","state":"paused","hasVideo":true,"isFullscreen":false,"duration":3,"playback":1}""", 3)
+        assertEquals("audio", frames.best()!!.reply)
+    }
+
+    @Test
     fun commandsGoToTheFrameWhoseMediaThePageShows() {
         val frames = PageMediaFrames<String>()
         heard(frames, "top", """{"type":"hello","token":"aaaaaaaa"}""", 1)
@@ -42,6 +53,23 @@ class PageMediaFramesTest {
         for (seconds in listOf(null, 0.0, 14.9, 45.0, Double.NaN, Double.POSITIVE_INFINITY)) assertNull("$seconds", order(frames, "skip", seconds))
         for (command in listOf("pictureInPicture", "leavePictureInPicture", "depart", "leave", "keepPlaying", "returned", "sync", "")) assertNull(command, order(frames, command))
         assertEquals(setOf("token", "name"), order(frames, "play")!!.second.keys().asSequence().toSet())
+    }
+
+    @Test
+    fun aSeekSendsAWholeSecondAndRefusesANegativeOrUnreadableOne() {
+        val frames = PageMediaFrames<String>()
+        heard(frames, "top", """{"type":"media","token":"aaaaaaaa","state":"playing","duration":60,"plays":1}""", 1)
+        assertEquals(42, order(frames, "seek", 41.6)!!.second.getInt("seconds"))
+        assertEquals(0, order(frames, "seek", 0.0)!!.second.getInt("seconds"))
+        for (seconds in listOf(null, -1.0, Double.NaN, Double.POSITIVE_INFINITY, 8.0 * 24 * 3600)) assertNull("$seconds", order(frames, "seek", seconds))
+    }
+
+    @Test
+    fun aRateSendsHundredthsBetweenAQuarterAndFourTimes() {
+        val frames = PageMediaFrames<String>()
+        heard(frames, "top", """{"type":"media","token":"aaaaaaaa","state":"playing","duration":60,"plays":1}""", 1)
+        assertEquals(125, order(frames, "rate", 1.25)!!.second.getInt("seconds"))
+        for (rate in listOf(null, 0.1, 4.5, Double.NaN)) assertNull("$rate", order(frames, "rate", rate))
     }
 
     @Test

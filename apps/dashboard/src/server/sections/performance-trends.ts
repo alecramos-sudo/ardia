@@ -2,23 +2,23 @@ import type { PerformanceTrend, TrendFamily, TrendSeries } from "../../lib/perfo
 import { windowFor, type RangeKey } from "../../lib/range";
 import { UTC } from "../../lib/zone";
 import { num, query, str } from "../clickhouse";
-import { APP_SOURCE, bucket, since } from "../sql";
+import { OTEL_APP_SOURCE, otelBucket, otelDateSpan, otelLogs } from "../sql";
 import { LAUNCH_KIND, PROFILES, TABS } from "./performance";
 
-const LAUNCH_MS = "toFloat64OrZero(properties['usable_ms'])";
-const SWITCH_MS = "toFloat64OrZero(properties['switch_ms'])";
-const MEMORY_MB = "toFloat64OrZero(properties['total_mb'])";
+const LAUNCH_MS = "toFloat64OrZero(LogAttributes['usable_ms'])";
+const SWITCH_MS = "toFloat64OrZero(LogAttributes['switch_ms'])";
+const MEMORY_MB = "toFloat64OrZero(LogAttributes['total_mb'])";
 
 const FAMILY: Record<TrendFamily, { event: string; pairs: string; where: string }> = {
   launch: {
     event: "perf_launch",
     pairs: `[(${LAUNCH_KIND}, ${LAUNCH_MS}), ('all', ${LAUNCH_MS})]`,
-    where: `properties['first_of_version'] IN ('true', 'false') AND ${LAUNCH_MS} > 0 AND ${LAUNCH_MS} < 600000`,
+    where: `LogAttributes['first_of_version'] IN ('true', 'false') AND ${LAUNCH_MS} > 0 AND ${LAUNCH_MS} < 600000`,
   },
   switch: {
     event: "profile_switched",
     pairs: `[(${PROFILES}, ${SWITCH_MS}), ('all', ${SWITCH_MS})]`,
-    where: "properties['switch_ms'] != ''",
+    where: "LogAttributes['switch_ms'] != ''",
   },
   memory: {
     event: "perf_memory",
@@ -27,7 +27,7 @@ const FAMILY: Record<TrendFamily, { event: string; pairs: string; where: string 
   },
   omnibox: {
     event: "perf_omnibox",
-    pairs: "[('p50', toFloat64OrZero(properties['p50_ms'])), ('p95', toFloat64OrZero(properties['p95_ms']))]",
+    pairs: "[('p50', toFloat64OrZero(LogAttributes['p50_ms'])), ('p95', toFloat64OrZero(LogAttributes['p95_ms']))]",
     where: "1",
   },
 };
@@ -38,9 +38,9 @@ export async function performanceTrend(range: RangeKey, family: TrendFamily, sig
   const rows = await query(
     `SELECT b, t.1 AS grp, count(), quantiles(0.5, 0.9, 0.99)(t.2)
      FROM (
-       SELECT ${bucket(w)} AS b, arrayJoin(${f.pairs}) AS t
-       FROM telemetry.events
-       WHERE event = '${f.event}' AND ${since(w.start)} AND ${APP_SOURCE} AND ${f.where}
+       SELECT ${otelBucket(w)} AS b, arrayJoin(${f.pairs}) AS t
+       FROM ${otelLogs(w.start)}
+       WHERE Event = '${f.event}' AND ${otelDateSpan(w.start)} AND ${OTEL_APP_SOURCE} AND ${f.where}
      )
      GROUP BY b, grp`,
     signal,

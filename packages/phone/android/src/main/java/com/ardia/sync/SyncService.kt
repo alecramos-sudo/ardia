@@ -7,6 +7,7 @@ import com.ardia.sync.core.SyncKeys
 import com.ardia.sync.core.SyncStorage
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.CancellationException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -438,6 +439,9 @@ class SyncService(
             } catch (error: SyncError.StateUnavailable) {
                 restoreDirty(dirty)
                 phase = SyncPhase.Stalled(UNAVAILABLE_MESSAGE)
+            } catch (cancelled: CancellationException) {
+                restoreDirty(dirty)
+                throw cancelled
             } catch (error: Exception) {
                 restoreDirty(dirty)
                 phase = SyncPhase.Stalled(STALLED_MESSAGE)

@@ -37,11 +37,14 @@ internal object GlassRules {
     fun radiusDp(shape: String?, cornerRadiusDp: Float, widthDp: Float, heightDp: Float): Float =
         if (shape == "rounded") cornerRadiusDp.coerceAtLeast(0f) else min(widthDp, heightDp).coerceAtLeast(0f) / 2f
 
-    fun classicFill(tinted: Boolean, dark: Boolean, lookSurface: Int, chromeFill: Pair<Int, Int>? = null): Int = when {
-        tinted -> lookSurface
-        chromeFill != null -> if (dark) chromeFill.second else chromeFill.first
-        dark -> 0xFF000000.toInt()
-        else -> 0xFFFFFFFF.toInt()
+    fun classicFill(tinted: Boolean, dark: Boolean, lookSurface: Int, chromeFill: Pair<Int, Int>? = null, tint: Int? = null): Int {
+        val base = when {
+            tinted -> lookSurface
+            chromeFill != null -> if (dark) chromeFill.second else chromeFill.first
+            dark -> 0xFF000000.toInt()
+            else -> 0xFFFFFFFF.toInt()
+        }
+        return if (!tinted && tint != null) GlassReadability.readable(GlassReadability.over(tint, base), GlassReadability.steady(dark)) else base
     }
 
     fun hex(raw: String?): Int? {
@@ -359,7 +362,7 @@ class GlassView(context: Context, appContext: AppContext) : FrostView(context, a
         outlinePath.reset()
         outlinePath.addRoundRect(box, radiusPx, radiusPx, Path.Direction.CW)
         paint.style = Paint.Style.FILL
-        paint.color = GlassRules.classicFill(tinted, dark, look.surface.resolve(dark).toArgb(), classicFill)
+        paint.color = GlassRules.classicFill(tinted, dark, look.surface.resolve(dark).toArgb(), classicFill, tint)
         canvas.drawPath(outlinePath, paint)
         val edge = GlassRules.CLASSIC_EDGE_DP * density
         val inset = GlassEdge.inset(edge)

@@ -3,6 +3,7 @@
 A cross-browser benchmark for ardia.dev on the release gate's rows (docs/perf/0.2.36-to-0.2.37.md) that can be
 measured the same way in any Chromium browser. Harness: `apps/browser/scripts/perf/xbench.mjs` (`--help`). Results:
 `apps/site/src/data/bench.json` (written by `xbench.mjs report`).
+Speedometer 3.1, which xbench doesn't run, has its own harness and write-up: [speedometer.md](speedometer.md).
 
 ## Results (2026-10-16)
 

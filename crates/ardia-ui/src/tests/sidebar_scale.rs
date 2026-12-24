@@ -5,17 +5,17 @@ use ardia_state::actions::PageUpdate;
 use ardia_state::group_panel::PanelTab;
 use ardia_state::model::TabLayout;
 use ardia_state::{Action, BrowserState, NewTab, TabId};
+use gpui::AppContext;
 use gpui::{
-    AnyView, AnyWindowHandle, AppContext, IntoElement, Render, SharedString, TestAppContext,
-    WindowAppearance,
+    AnyView, AnyWindowHandle, IntoElement, Render, SharedString, TestAppContext, WindowAppearance,
 };
 
-use super::support::Browser;
+use super::support::{Browser, SteppedClock, id_selector as selector};
 use crate::host::UiHost;
 use crate::look::Look;
 use crate::msg::Emit;
 use crate::primitives::favicon::Favicon;
-use crate::sidebar::group_list::panel::GroupPanel;
+use crate::sidebar::group_list::panel::{GroupPanel, PanelFavicons};
 use crate::sidebar::motion_clock;
 use crate::sidebar::strip_layout::{
     Entry, GAP, Measures, Member, NEW_TAB_ROOM, drop_lane, layout_strip, strip_entries, strip_fit,
@@ -26,31 +26,12 @@ use crate::sidebar::tab_switcher;
 const WARMUP: usize = 3;
 const FRAMES: usize = 15;
 
-struct SteppedClock;
-
-impl SteppedClock {
-    fn start() -> Self {
-        motion_clock::step_by_hand();
-        Self
-    }
-}
-
-impl Drop for SteppedClock {
-    fn drop(&mut self) {
-        motion_clock::run_freely();
-    }
-}
-
 struct PanelHost(AnyView);
 
 impl Render for PanelHost {
     fn render(&mut self, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
         self.0.clone()
     }
-}
-
-fn selector(prefix: &str, id: &str) -> &'static str {
-    Box::leak(format!("{prefix}:{id}").into_boxed_str())
 }
 
 fn median_frame(cx: &mut TestAppContext, window: AnyWindowHandle) -> Duration {
@@ -146,7 +127,7 @@ fn strip_render_summary(
     })
 }
 
-fn open_400_tabs(
+pub(super) fn open_400_tabs(
     cx: &mut TestAppContext,
     top_strip: bool,
     with_groups: bool,
@@ -209,6 +190,33 @@ fn open_400_tabs(
     let created = tabs.into_inner();
     browser.redraw(cx);
     (browser, created)
+}
+
+#[gpui::test]
+fn top_strip_400_tabs_keeps_distant_chips_culled_during_a_close(cx: &mut TestAppContext) {
+    let _clock = SteppedClock::start();
+    let (browser, tabs) = open_400_tabs(cx, true, false);
+    browser.settle_strip(cx);
+    let next = selector("strip-tab", tabs[2].as_str());
+    let before = browser.bounds(cx, next).unwrap();
+    browser.close_tabs(cx, vec![tabs[1].clone()]);
+    browser.redraw(cx);
+    assert_eq!(browser.bounds(cx, next).unwrap().left(), before.left());
+    assert!(
+        browser
+            .bounds(cx, selector("strip-tab", tabs[1].as_str()))
+            .is_none()
+    );
+    crate::sidebar::strip_motion::with(&browser.window, |m| {
+        assert!(m.offset(tabs[2].as_str(), motion_clock::now()) > 0.);
+    });
+    assert!(
+        browser
+            .bounds(cx, selector("strip-tab", tabs[350].as_str()))
+            .is_none()
+    );
+    browser.settle_strip(cx);
+    assert!(browser.bounds(cx, next).unwrap().left() < before.left());
 }
 
 #[gpui::test]
@@ -300,12 +308,7 @@ fn top_strip_400_tabs_culls_with_merged_spacers_and_matches_exact_layout(cx: &mu
     );
 
     let mid_tab = tabs[200].clone();
-    browser.act(
-        cx,
-        Action::ActivateTab {
-            tab: mid_tab.clone(),
-        },
-    );
+    browser.activate_tab(cx, &mid_tab);
     settle_strip(&browser, cx);
 
     let mid_summary = strip_render_summary(&browser, cx, &entries);
@@ -356,12 +359,8 @@ fn top_strip_400_tabs_culls_with_merged_spacers_and_matches_exact_layout(cx: &mu
         f32::from(mid_summary.spacers[0].size.width),
         f32::from(mid_summary.spacers[1].size.width)
     );
-    let mid_bounds = browser
-        .bounds(cx, selector("strip-tab", mid_tab.as_str()))
-        .expect("active middle tab is rendered");
-    let next_bounds = browser
-        .bounds(cx, selector("strip-tab", tabs[201].as_str()))
-        .expect("neighbour tab is rendered");
+    let mid_bounds = browser.drawn(cx, selector("strip-tab", mid_tab.as_str()));
+    let next_bounds = browser.drawn(cx, selector("strip-tab", tabs[201].as_str()));
     let gap = f32::from(next_bounds.origin.x)
         - (f32::from(mid_bounds.origin.x) + f32::from(mid_bounds.size.width));
     assert!(
@@ -415,14 +414,11 @@ fn tab_switcher_400_tabs_virtualizes_cards_and_rows_and_commits_scrolled_pick(
     cx: &mut TestAppContext,
 ) {
     let (browser, _) = open_400_tabs(cx, false, false);
-    browser.act(
+    browser.patch(
         cx,
-        Action::UpdateSettings {
-            patch: ardia_state::settings::SettingsPatch::new()
-                .set("tabSwitcherOrder", "inOrder")
-                .set("tabSwitcherView", "thumbnails"),
-            from_sync: false,
-        },
+        ardia_state::settings::SettingsPatch::new()
+            .set("tabSwitcherOrder", "inOrder")
+            .set("tabSwitcherView", "thumbnails"),
     );
     browser.keys(cx, "ctrl-tab");
     std::thread::sleep(tab_switcher::SHOW_AFTER + Duration::from_millis(20));
@@ -459,16 +455,17 @@ fn tab_switcher_400_tabs_virtualizes_cards_and_rows_and_commits_scrolled_pick(
     let moved = tab_switcher::peek(browser.window.as_str()).expect("switcher still open");
     assert_eq!(moved.index, 200);
     let target_id = moved.ids[200].clone();
-    let target_bounds = browser
-        .bounds(cx, selector("switcher-card", target_id.as_str()))
-        .expect("scrolled target card is mounted");
-    let prev_bounds = browser
-        .bounds(cx, selector("switcher-card", moved.ids[199].as_str()))
-        .expect("previous card is mounted");
-    let stride = f32::from(target_bounds.origin.x) - f32::from(prev_bounds.origin.x);
+    let target_bounds = browser.drawn(cx, selector("switcher-card", target_id.as_str()));
+    let prev_bounds = browser.drawn(cx, selector("switcher-card", moved.ids[199].as_str()));
+    let target_center = f32::from(target_bounds.center().x);
+    let prev_center = f32::from(prev_bounds.center().x);
     assert!(
-        (stride - (tab_switcher::CARD + tab_switcher::GAP)).abs() < 0.5,
-        "card stride preserved with leading spacer: {stride}"
+        target_center > prev_center,
+        "focused deck card sits to the right of its predecessor: {prev_center} -> {target_center}"
+    );
+    assert!(
+        f32::from(target_bounds.origin.y) < f32::from(prev_bounds.origin.y),
+        "focused deck card sits elevated above its receded neighbor"
     );
     assert!(
         browser
@@ -484,14 +481,11 @@ fn tab_switcher_400_tabs_virtualizes_cards_and_rows_and_commits_scrolled_pick(
         "clicking virtualized card at index 200 activates the exact tab"
     );
 
-    browser.act(
+    browser.patch(
         cx,
-        Action::UpdateSettings {
-            patch: ardia_state::settings::SettingsPatch::new()
-                .set("tabSwitcherOrder", "inOrder")
-                .set("tabSwitcherView", "compactList"),
-            from_sync: false,
-        },
+        ardia_state::settings::SettingsPatch::new()
+            .set("tabSwitcherOrder", "inOrder")
+            .set("tabSwitcherView", "compactList"),
     );
     browser.keys(cx, "ctrl-tab");
     std::thread::sleep(tab_switcher::SHOW_AFTER + Duration::from_millis(20));
@@ -513,9 +507,7 @@ fn tab_switcher_400_tabs_virtualizes_cards_and_rows_and_commits_scrolled_pick(
     );
     let list_frame = median_frame(cx, browser.handle.into());
     let list_target = list_open.ids[list_open.index].clone();
-    let _row_bounds = browser
-        .bounds(cx, selector("switcher-row", list_target.as_str()))
-        .expect("focused row is mounted");
+    let _row_bounds = browser.drawn(cx, selector("switcher-row", list_target.as_str()));
     browser.click(cx, selector("switcher-row", list_target.as_str()));
     assert!(!tab_switcher::is_open(browser.window.as_str()));
     assert_eq!(browser.active(), list_target);
@@ -575,7 +567,10 @@ fn group_panel_400_tabs_uses_constant_time_favicon_lookup(cx: &mut TestAppContex
     let handle = cx.add_window(|window, cx| {
         let view = GroupPanel::build(
             rows,
-            favicon_map,
+            PanelFavicons {
+                shown: favicon_map,
+                ..Default::default()
+            },
             emit,
             (palette, None),
             ("bench-win".to_owned(), TabId::new("gp-key")),

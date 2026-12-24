@@ -8,7 +8,8 @@
   snapshot_index.py reconcile --root R --listing L             removes entries L doesn't have, then fails unless the
                                                                tree's listing equals L
   snapshot_index.py index --prefix P --run ID --commit C --complete true|false --base-sha SHA --base-count N
-                          --base-new 0|1 --parts DIR           the index JSON for the parts in DIR
+                          --base-new 0|1 --parts DIR [--part-digests DIR]  the index JSON for the parts in DIR
+  snapshot_index.py hash-write --out PATH --digest-out PATH    write stdin to PATH while recording its stat-bound SHA-256
   snapshot_index.py keys INDEX                                 name=key lines for the workflow's cache steps
   snapshot_index.py verify --index INDEX --parts DIR           fails unless every part matches its SHA-256
   snapshot_index.py files --index INDEX --parts DIR --part P   the part's files, in order
@@ -19,32 +20,45 @@
 """
 
 import argparse
+import concurrent.futures
 import hashlib
 import hmac
 import json
 import os
+import pathlib
 import re
 import stat
 import sys
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import tree_scan
 
 KEY = re.compile(r"[A-Za-z0-9._-]{1,400}")
 SLOTS = 6
 SKIP = {"lost+found"}
 
 
-def listing(root, excludes):
+def list_shard(job, excludes, collect_dirs):
     rows = []
-    for dirpath, dirnames, filenames in os.walk(root):
-        rel_dir = os.path.relpath(dirpath, root)
-        dirnames[:] = sorted(d for d in dirnames if not (rel_dir == "." and d in SKIP))
-        for name in sorted(filenames + [d for d in dirnames if os.path.islink(os.path.join(dirpath, d))]):
-            full = os.path.join(dirpath, name)
-            rel = os.path.relpath(full, root)
-            if any(rel == e or rel.startswith(e.rstrip("/") + "/") or (e.endswith("_") and rel.startswith(e)) for e in excludes):
-                continue
-            st = os.lstat(full)
-            target = os.readlink(full) if stat.S_ISLNK(st.st_mode) else ""
-            rows.append((rel, oct(stat.S_IFMT(st.st_mode)), oct(st.st_mode & 0o7777), str(st.st_size), str(st.st_mtime_ns), target))
+    dirs = [] if collect_dirs else None
+    for rel, path, st in tree_scan.entries(job, excludes, dirs):
+        target = os.readlink(path) if stat.S_ISLNK(st.st_mode) else ""
+        rows.append((rel, oct(stat.S_IFMT(st.st_mode)), oct(st.st_mode & 0o7777), str(st.st_size), str(st.st_mtime_ns), target))
+    return rows, dirs
+
+
+def listing(root, excludes, directories=None):
+    if not os.path.isdir(root):
+        return []
+    jobs = list(tree_scan.shards(tree_scan.root_task(root), SKIP, excludes))
+    rows = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=tree_scan.workers(jobs)) as pool:
+        futures = [pool.submit(list_shard, job, excludes, directories is not None) for job in jobs]
+        for future in futures:
+            chunk, dirs = future.result()
+            rows.extend(chunk)
+            if directories is not None:
+                directories.extend(dirs)
     return rows
 
 
@@ -62,12 +76,194 @@ def emit(rows):
         sys.stdout.write("\t".join(row) + "\n")
 
 
-def sha256(path):
+def split_base(source, parts, piece_size=3 << 30):
+    combined = hashlib.sha256()
+    pieces = []
+    while chunk := source.read(min(piece_size, 4 << 20)):
+        if len(pieces) == SLOTS:
+            sys.exit("snapshot: base exceeds available slots")
+        folder = pathlib.Path(parts) / f"base-{len(pieces) + 1}"
+        folder.mkdir()
+        piece = hashlib.sha256()
+        with (folder / "piece").open("wb") as target:
+            while chunk:
+                target.write(chunk)
+                combined.update(chunk)
+                piece.update(chunk)
+                chunk = source.read(min(piece_size - target.tell(), 4 << 20))
+        pieces.append(piece.hexdigest())
+    if not pieces:
+        sys.exit("snapshot: empty base")
+    return {"sha256": combined.hexdigest(), "pieces": pieces}
+
+
+def legacy_base(paths):
     h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(1 << 22), b""):
+    pieces = []
+    for path in paths:
+        piece = hashlib.sha256()
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 22), b""):
+                h.update(chunk)
+                piece.update(chunk)
+        pieces.append(piece.hexdigest())
+    return h.hexdigest(), pieces
+
+
+def reconcile(root, listing_path):
+    root = str(root)
+    want = read(listing_path)
+    directories = []
+    nonempty = set()
+    differ = []
+    for rel, *fields in listing(root, [], directories):
+        expected = want.pop(rel, None)
+        if expected is None:
+            os.unlink(os.path.join(root, rel))
+            continue
+        nonempty.add(rel.rpartition("/")[0])
+        if expected != tuple(fields):
+            differ.append(rel)
+    for rel in reversed(directories[1:]):
+        if rel in nonempty:
+            nonempty.add(rel.rpartition("/")[0])
+        else:
+            os.rmdir(os.path.join(root, rel))
+    missing = sorted(want)
+    differ.sort()
+    if missing or differ:
+        sys.exit(f"snapshot: restored tree differs from the saved one: {len(missing)} missing, {len(differ)} differ "
+                 f"(first: {(missing + differ)[:5]})")
+
+
+def hash_write(source, out_path, digest_out):
+    h = hashlib.sha256()
+    with open(out_path, "wb") as target:
+        while chunk := source.read(4 << 20):
+            target.write(chunk)
             h.update(chunk)
-    return h
+    st = os.lstat(out_path)
+    record = {
+        "sha256": h.hexdigest(),
+        "size": st.st_size,
+        "mtime_ns": st.st_mtime_ns,
+        "ino": st.st_ino,
+        "dev": st.st_dev,
+    }
+    tmp = f"{digest_out}.tmp"
+    with open(tmp, "w", encoding="utf-8") as handle:
+        json.dump(record, handle, sort_keys=True)
+    os.replace(tmp, digest_out)
+
+
+def part_digest(path, digest_path):
+    if digest_path and os.path.isfile(digest_path) and not os.path.islink(digest_path):
+        try:
+            entry = json.loads(pathlib.Path(digest_path).read_text())
+            st = os.lstat(path)
+        except (OSError, ValueError):
+            entry = None
+            st = None
+        if (isinstance(entry, dict) and st is not None and stat.S_ISREG(st.st_mode)
+                and st.st_size == entry.get("size")
+                and st.st_mtime_ns == entry.get("mtime_ns")
+                and st.st_ino == entry.get("ino")
+                and st.st_dev == entry.get("dev")
+                and isinstance(entry.get("sha256"), str)
+                and re.fullmatch(r"[0-9a-f]{64}", entry["sha256"])):
+            return entry["sha256"]
+    return tree_scan.digest(path)
+
+
+def build_index(prefix, run, commit, complete, base_sha, base_count, base_new, parts, verified=None, part_digests=None):
+    if not re.fullmatch(r"engine-(mac|mac-x64|win-arm64)-[A-Za-z0-9._-]+", prefix) or not re.fullmatch(r"[0-9]+(-[0-9]+)+", run):
+        sys.exit("snapshot: bad --prefix or --run")
+    index = {"format": 1, "prefix": prefix, "run": run, "commit": commit, "complete": complete == "true",
+             "base": {"sha256": base_sha, "count": int(base_count),
+                      "keys": [f"{prefix}-base-{base_sha[:16]}-{i}" for i in range(1, int(base_count) + 1)]}}
+    other_paths = {part: part_files(index, parts, part)[0] for part in ("overlay", "out", "listing")}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=SLOTS + 3) as pool:
+        part_futures = {
+            part: pool.submit(
+                part_digest,
+                path,
+                os.path.join(part_digests, f"{part}.json") if part_digests else None,
+            )
+            for part, path in other_paths.items()
+        }
+        if base_new == "1" and not verified:
+            index["base"]["pieces"] = list(pool.map(tree_scan.digest, part_files(index, parts, "base")))
+        elif verified and verified["sha256"] == base_sha and len(verified["pieces"]) == int(base_count):
+            index["base"]["pieces"] = verified["pieces"]
+        for part in ("overlay", "out", "listing"):
+            index[part] = {"sha256": part_futures[part].result(), "key": f"{prefix}-{part}-{run}"}
+    mtimes = pathlib.Path(parts) / "out/mtimes.gz"
+    if mtimes.exists():
+        index["out"]["mtimes_sha256"] = tree_scan.digest(mtimes)
+    index["base_new"] = base_new == "1"
+    return index
+
+
+def load_inline_digests(parts):
+    path = pathlib.Path(parts) / ".inline-digests.json"
+    if not path.is_file() or path.is_symlink():
+        return {}
+    try:
+        record = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(record, dict) or record.get("format") != 1 or not isinstance(record.get("files"), dict):
+        return {}
+    if os.environ.get("TRIPWIRE_KEY"):
+        if not hmac.compare_digest(signature(record), str(record.get("mac", ""))):
+            return {}
+    return record["files"]
+
+
+def digest_with_inline(path, parts, inline_digests):
+    if inline_digests:
+        try:
+            rel = pathlib.Path(path).relative_to(parts).as_posix()
+        except ValueError:
+            rel = None
+        entry = inline_digests.get(rel) if rel else None
+        if isinstance(entry, dict):
+            try:
+                st = os.lstat(path)
+            except OSError:
+                st = None
+            if (st is not None and stat.S_ISREG(st.st_mode)
+                    and st.st_size == entry.get("size")
+                    and st.st_mtime_ns == entry.get("mtime_ns")
+                    and st.st_ino == entry.get("ino")
+                    and st.st_dev == entry.get("dev")
+                    and isinstance(entry.get("sha256"), str)):
+                return entry["sha256"]
+    return tree_scan.digest(path)
+
+
+def verify_parts(index, parts):
+    base_paths = part_files(index, parts, "base")
+    other_paths = {part: part_files(index, parts, part)[0] for part in ("overlay", "out", "listing")}
+    base = index["base"]
+    inline_digests = load_inline_digests(parts)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(base_paths) + 3) as pool:
+        part_futures = {part: pool.submit(digest_with_inline, path, parts, inline_digests) for part, path in other_paths.items()}
+        if "pieces" in base:
+            pieces = list(pool.map(lambda p: digest_with_inline(p, parts, inline_digests), base_paths))
+            valid = pieces == base["pieces"]
+        else:
+            combined, pieces = legacy_base(base_paths)
+            valid = combined == base["sha256"]
+        if not valid:
+            sys.exit("snapshot: the base doesn't match its SHA-256")
+        for part in ("overlay", "out", "listing"):
+            if part_futures[part].result() != index[part]["sha256"]:
+                sys.exit(f"snapshot: {part} doesn't match its SHA-256")
+    expected = index["out"].get("mtimes_sha256")
+    if expected and digest_with_inline(pathlib.Path(parts) / "out/mtimes.gz", parts, inline_digests) != expected:
+        sys.exit("snapshot: recorded mtimes don't match their SHA-256")
+    return {"sha256": base["sha256"], "pieces": pieces}
 
 
 def part_files(index, parts, part):
@@ -88,9 +284,41 @@ def signature(index):
     return hmac.new(key, body.encode(), hashlib.sha256).hexdigest()
 
 
+def check_signature(index, prefix=None):
+    if not isinstance(index, dict):
+        sys.exit("snapshot: index is not a JSON object")
+    if not hmac.compare_digest(signature(index), str(index.get("mac", ""))):
+        sys.exit("snapshot: this index isn't one main saved; refusing it")
+    if prefix and index.get("prefix") != prefix:
+        sys.exit(f"snapshot: this index is for {index.get('prefix')!r}, not {prefix!r}")
+
+
+def validate_keys(index, prefix=None):
+    if not isinstance(index, dict):
+        sys.exit("snapshot: index is not a JSON object")
+    index_prefix = index.get("prefix")
+    if not isinstance(index_prefix, str) or not index_prefix:
+        sys.exit("snapshot: index is missing prefix")
+    if prefix and index_prefix != prefix:
+        sys.exit(f"snapshot: this index is for {index_prefix!r}, not {prefix!r}")
+    base = index.get("base")
+    if not isinstance(base, dict) or not isinstance(base.get("keys"), list) or not base["keys"]:
+        sys.exit("snapshot: index has no base keys")
+    keys = {f"base{i}": k for i, k in enumerate(base["keys"], 1)}
+    for part in ("overlay", "out", "listing"):
+        entry = index.get(part)
+        if not isinstance(entry, dict) or not isinstance(entry.get("key"), str):
+            sys.exit(f"snapshot: index is missing {part} key")
+        keys[part] = entry["key"]
+    for name, key in sorted(keys.items()):
+        if not isinstance(key, str) or not KEY.fullmatch(key) or not key.startswith(index_prefix + "-"):
+            sys.exit(f"snapshot: bad cache key {key!r}")
+    return keys, bool(index.get("complete"))
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("command", choices=["list", "overlay", "reconcile", "index", "keys", "verify", "files", "sign", "check-signature"])
+    p.add_argument("command", choices=["list", "split", "overlay", "reconcile", "index", "hash-write", "keys", "verify", "files", "sign", "check-signature"])
     p.add_argument("index_file", nargs="?")
     p.add_argument("--root")
     p.add_argument("--exclude", action="append", default=[])
@@ -105,12 +333,20 @@ def main():
     p.add_argument("--base-count")
     p.add_argument("--base-new")
     p.add_argument("--parts")
+    p.add_argument("--part-digests")
+    p.add_argument("--out")
+    p.add_argument("--digest-out")
+    p.add_argument("--verified-base")
     p.add_argument("--index")
     p.add_argument("--part", choices=["base", "overlay", "out", "listing"])
     a = p.parse_args()
 
     if a.command == "list":
         emit(listing(a.root, a.exclude))
+    elif a.command == "hash-write":
+        if not a.out or not a.digest_out:
+            sys.exit("snapshot: hash-write needs --out and --digest-out")
+        hash_write(sys.stdin.buffer, a.out, a.digest_out)
     elif a.command == "overlay":
         base, now = read(a.base), read(a.now)
         for rel, row in sorted(now.items()):
@@ -119,52 +355,36 @@ def main():
             if base.get(rel) != row:
                 print(rel)
     elif a.command == "reconcile":
-        want = read(a.listing)
-        have = {row[0]: tuple(row[1:]) for row in listing(a.root, [])}
-        for rel in sorted(set(have) - set(want), reverse=True):
-            os.unlink(os.path.join(a.root, rel))
-        for dirpath, _, _ in os.walk(a.root, topdown=False):
-            if dirpath != a.root and not os.listdir(dirpath):
-                os.rmdir(dirpath)
-        have = {row[0]: tuple(row[1:]) for row in listing(a.root, [])}
-        missing = sorted(set(want) - set(have))
-        differ = sorted(r for r in set(want) & set(have) if want[r] != have[r])
-        if missing or differ:
-            sys.exit(f"snapshot: restored tree differs from the saved one: {len(missing)} missing, {len(differ)} differ "
-                     f"(first: {(missing + differ)[:5]})")
+        reconcile(a.root, a.listing)
     elif a.command == "index":
-        if not re.fullmatch(r"engine-(mac|mac-x64|win-arm64)-[A-Za-z0-9._-]+", a.prefix) or not re.fullmatch(r"[0-9]+(-[0-9]+)+", a.run):
-            sys.exit("snapshot: bad --prefix or --run")
-        index = {"format": 1, "prefix": a.prefix, "run": a.run, "commit": a.commit, "complete": a.complete == "true",
-                 "base": {"sha256": a.base_sha, "count": int(a.base_count),
-                          "keys": [f"{a.prefix}-base-{a.base_sha[:16]}-{i}" for i in range(1, int(a.base_count) + 1)]}}
-        for part in ("overlay", "out", "listing"):
-            (path,) = part_files(index, a.parts, part)
-            index[part] = {"sha256": sha256(path).hexdigest(), "key": f"{a.prefix}-{part}-{a.run}"}
-        index["base_new"] = a.base_new == "1"
+        verified = json.loads(a.verified_base) if a.verified_base else None
+        if verified:
+            check_signature(verified, a.prefix)
+        index = build_index(
+            a.prefix, a.run, a.commit, a.complete, a.base_sha, a.base_count, a.base_new, a.parts,
+            verified, a.part_digests,
+        )
         print(json.dumps(index, sort_keys=True))
     elif a.command == "keys":
-        index = json.load(open(a.index_file))
-        keys = {f"base{i}": k for i, k in enumerate(index["base"]["keys"], 1)}
-        keys.update({part: index[part]["key"] for part in ("overlay", "out", "listing")})
+        keys, complete = validate_keys(json.load(open(a.index_file)))
         for name, key in sorted(keys.items()):
-            if not KEY.fullmatch(key) or not key.startswith(index["prefix"] + "-"):
-                sys.exit(f"snapshot: bad cache key {key!r}")
             print(f"{name}={key}")
-        print(f"complete={'true' if index.get('complete') else 'false'}")
-    elif a.command == "verify":
-        index = json.load(open(a.index))
-        base = hashlib.sha256()
-        for path in part_files(index, a.parts, "base"):
-            with open(path, "rb") as f:
-                for chunk in iter(lambda: f.read(1 << 22), b""):
-                    base.update(chunk)
-        if base.hexdigest() != index["base"]["sha256"]:
-            sys.exit("snapshot: the base doesn't match its SHA-256")
-        for part in ("overlay", "out", "listing"):
-            (path,) = part_files(index, a.parts, part)
-            if sha256(path).hexdigest() != index[part]["sha256"]:
-                sys.exit(f"snapshot: {part} doesn't match its SHA-256")
+        print(f"complete={'true' if complete else 'false'}")
+    elif a.command in ("verify", "split"):
+        if a.command == "split":
+            verified = split_base(sys.stdin.buffer, a.parts)
+            metadata = pathlib.Path(a.root) / ".ardia-ci-base.tsv"
+            metadata.write_text(f"{verified['sha256']}\t{len(verified['pieces'])}\n")
+            verified["prefix"] = a.prefix
+        else:
+            index = json.loads(pathlib.Path(a.index).read_text())
+            if os.environ.get("TRIPWIRE_KEY"):
+                check_signature(index)
+            verified = verify_parts(index, a.parts)
+            verified["prefix"] = index["prefix"]
+        if os.environ.get("TRIPWIRE_KEY"):
+            verified["mac"] = signature(verified)
+            print(json.dumps(verified))
     elif a.command == "sign":
         index = json.load(open(a.index))
         index["mac"] = signature(index)
@@ -172,11 +392,7 @@ def main():
             json.dump(index, f, sort_keys=True)
         os.replace(a.index + ".tmp", a.index)
     elif a.command == "check-signature":
-        index = json.load(open(a.index))
-        if not hmac.compare_digest(signature(index), str(index.get("mac", ""))):
-            sys.exit("snapshot: this index isn't one main saved; refusing it")
-        if a.prefix and index.get("prefix") != a.prefix:
-            sys.exit(f"snapshot: this index is for {index.get('prefix')!r}, not {a.prefix!r}")
+        check_signature(json.load(open(a.index)), a.prefix)
     elif a.command == "files":
         print("\n".join(part_files(json.load(open(a.index)), a.parts, a.part)))
 

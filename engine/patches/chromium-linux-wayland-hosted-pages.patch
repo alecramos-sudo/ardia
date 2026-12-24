@@ -25,6 +25,41 @@ g_ardia_wayland_hosted_page_focused and g_ardia_wayland_hosted_page_gone, and g_
 synchronously just before the page commits a buffer at the size Chromium normalized for the host's last placement
 (ui::ArdiaWaylandHostedExpectCommit), so the app can synchronize the page then and present its matching frame in the
 same compositor commit; a page already at that size is reported on a posted task.
+--- a/content/browser/gpu/gpu_data_manager_impl.cc
++++ b/content/browser/gpu/gpu_data_manager_impl.cc
+@@ -4,10 +4,13 @@
+
+ #include "content/browser/gpu/gpu_data_manager_impl.h"
+
++#include "base/command_line.h"
+ #include "base/no_destructor.h"
+ #include "build/build_config.h"
++#include "content/browser/compositor/image_transport_factory.h"
+ #include "content/browser/gpu/gpu_data_manager_impl_private.h"
+ #include "content/public/browser/browser_thread.h"
++#include "content/public/common/content_switches.h"
+ #include "gpu/ipc/common/memory_stats.h"
+ #include "mojo/public/cpp/bindings/receiver_set.h"
+
+@@ -318,6 +321,18 @@
+   return GpuDataManagerImpl::GetInstance()->IsGpuCompositingDisabled();
+ }
+
++CONTENT_EXPORT void ArdiaLinuxFallBackToSoftwareCompositing();
++
++CONTENT_EXPORT void ArdiaLinuxFallBackToSoftwareCompositing() {
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch(
++          switches::kDisableSoftwareCompositingFallback)) {
++    return;
++  }
++  if (auto* factory = ImageTransportFactory::GetInstance()) {
++    factory->DisableGpuCompositing();
++  }
++}
++
+ void GpuDataManagerImpl::SetGpuCompositingDisabled() {
+   base::AutoLock auto_lock(lock_);
+   private_->SetGpuCompositingDisabled();
 --- a/third_party/wayland/BUILD.gn
 +++ b/third_party/wayland/BUILD.gn
 @@ -9,6 +9,10 @@
@@ -201,7 +236,7 @@ same compositor commit; a page already at that size is reported on a posted task
    }
  
    # TODO(crbug.com/362674381) Convert to testonly.
-@@ -349,10 +455,12 @@
+@@ -357,10 +463,12 @@
  executable("wayland_scanner") {
    sources = [ "src/src/scanner.c" ]
  
@@ -403,7 +438,7 @@ same compositor commit; a page already at that size is reported on a posted task
  const SkColorType kColorType = kBGRA_8888_SkColorType;
  
  }  // namespace
-@@ -270,8 +272,19 @@
+@@ -271,8 +273,19 @@
    return result;
  }
  
@@ -440,7 +475,7 @@ diff --git a/ui/ozone/platform/wayland/host/wayland_hosted_window.cc b/ui/ozone/
 new file mode 100644
 --- /dev/null
 +++ b/ui/ozone/platform/wayland/host/wayland_hosted_window.cc
-@@ -0,0 +1,596 @@
+@@ -0,0 +1,687 @@
 +// Copyright 2026 The Chromium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -466,8 +501,10 @@ new file mode 100644
 +#include "ui/gfx/geometry/vector2d_f.h"
 +#include "ui/ozone/platform/wayland/host/wayland_connection.h"
 +#include "ui/ozone/platform/wayland/host/wayland_surface.h"
++#include "ui/ozone/platform/wayland/host/wayland_toplevel_window.h"
 +#include "ui/ozone/platform/wayland/host/wayland_window_manager.h"
 +
++void (*g_ardia_wayland_sync_failed)() = nullptr;
 +void (*g_ardia_wayland_hosted_page_focused)(void* page_surface) = nullptr;
 +void (*g_ardia_wayland_hosted_page_gone)(void* page_surface) = nullptr;
 +void (*g_ardia_wayland_hosted_page_committed)(void* page_surface,
@@ -490,7 +527,9 @@ new file mode 100644
 +  return *decisions;
 +}
 +wl_surface* g_keyboard_host = nullptr;
++wl_surface* g_keyboard_entered_surface = nullptr;
 +wl_surface* g_text_input_host = nullptr;
++wl_surface* g_text_input_entered_surface = nullptr;
 +
 +WaylandHostedWindow* KeyboardTargetFor(WaylandConnection* connection,
 +                                       wl_surface* host) {
@@ -504,6 +543,76 @@ new file mode 100644
 +    }
 +  }
 +  return nullptr;
++}
++
++void SetHostKeyboardFocus(WaylandConnection* connection,
++                          wl_surface* host,
++                          wl_surface* entered_surface,
++                          bool focused) {
++  WaylandWindowManager* manager = connection->window_manager();
++  if (focused) {
++    if (!host) {
++      return;
++    }
++    g_keyboard_host = host;
++    g_keyboard_entered_surface = entered_surface;
++    if (WaylandHostedWindow* target = KeyboardTargetFor(connection, host)) {
++      manager->SetKeyboardFocusedWindow(target);
++    } else if (WaylandWindow* current =
++                   manager->GetCurrentKeyboardFocusedWindow();
++               current && current->AsWaylandHostedWindow()) {
++      manager->SetKeyboardFocusedWindow(nullptr);
++    }
++    return;
++  }
++  const bool matches =
++      (!host && !entered_surface) ||
++      (entered_surface && g_keyboard_entered_surface == entered_surface) ||
++      (host && g_keyboard_host == host);
++  if (!matches) {
++    return;
++  }
++  g_keyboard_host = nullptr;
++  g_keyboard_entered_surface = nullptr;
++  WaylandWindow* focused_window = manager->GetCurrentKeyboardFocusedWindow();
++  if (focused_window && focused_window->AsWaylandHostedWindow()) {
++    manager->SetKeyboardFocusedWindow(nullptr);
++  }
++}
++
++void SetHostTextInputFocus(WaylandConnection* connection,
++                           wl_surface* host,
++                           wl_surface* entered_surface,
++                           bool focused) {
++  WaylandWindowManager* manager = connection->window_manager();
++  if (focused) {
++    if (!host) {
++      return;
++    }
++    g_text_input_host = host;
++    g_text_input_entered_surface = entered_surface;
++    if (WaylandHostedWindow* target = KeyboardTargetFor(connection, host)) {
++      manager->SetTextInputFocusedWindow(target);
++    } else if (WaylandWindow* current =
++                   manager->GetCurrentTextInputFocusedWindow();
++               current && current->AsWaylandHostedWindow()) {
++      manager->SetTextInputFocusedWindow(nullptr);
++    }
++    return;
++  }
++  const bool matches =
++      (!host && !entered_surface) ||
++      (entered_surface && g_text_input_entered_surface == entered_surface) ||
++      (host && g_text_input_host == host);
++  if (!matches) {
++    return;
++  }
++  g_text_input_host = nullptr;
++  g_text_input_entered_surface = nullptr;
++  WaylandWindow* focused_window = manager->GetCurrentTextInputFocusedWindow();
++  if (focused_window && focused_window->AsWaylandHostedWindow()) {
++    manager->SetTextInputFocusedWindow(nullptr);
++  }
 +}
 +
 +bool IsPress(const Event& event) {
@@ -536,44 +645,30 @@ new file mode 100644
 +void WaylandHostedWindow::OnForeignKeyboardFocus(WaylandConnection* connection,
 +                                                 wl_surface* surface,
 +                                                 bool focused) {
-+  WaylandWindowManager* manager = connection->window_manager();
-+  if (focused) {
-+    g_keyboard_host = surface;
-+    if (WaylandHostedWindow* target = KeyboardTargetFor(connection, surface)) {
-+      manager->SetKeyboardFocusedWindow(target);
-+    }
-+    return;
-+  }
-+  if (g_keyboard_host != surface) {
-+    return;
-+  }
-+  g_keyboard_host = nullptr;
-+  WaylandWindow* focused_window = manager->GetCurrentKeyboardFocusedWindow();
-+  if (focused_window && focused_window->AsWaylandHostedWindow()) {
-+    manager->SetKeyboardFocusedWindow(nullptr);
-+  }
++  SetHostKeyboardFocus(connection, surface, surface, focused);
++}
++
++void WaylandHostedWindow::OnHostedKeyboardFocus(WaylandConnection* connection,
++                                                WaylandHostedWindow* hosted,
++                                                wl_surface* surface,
++                                                bool focused) {
++  SetHostKeyboardFocus(connection, hosted ? hosted->host_surface() : nullptr,
++                       surface, focused);
 +}
 +
 +void WaylandHostedWindow::OnForeignTextInputFocus(
 +    WaylandConnection* connection,
 +    wl_surface* surface,
 +    bool focused) {
-+  WaylandWindowManager* manager = connection->window_manager();
-+  if (focused) {
-+    g_text_input_host = surface;
-+    if (WaylandHostedWindow* target = KeyboardTargetFor(connection, surface)) {
-+      manager->SetTextInputFocusedWindow(target);
-+    }
-+    return;
-+  }
-+  if (g_text_input_host != surface) {
-+    return;
-+  }
-+  g_text_input_host = nullptr;
-+  WaylandWindow* focused_window = manager->GetCurrentTextInputFocusedWindow();
-+  if (focused_window && focused_window->AsWaylandHostedWindow()) {
-+    manager->SetTextInputFocusedWindow(nullptr);
-+  }
++  SetHostTextInputFocus(connection, surface, surface, focused);
++}
++
++void WaylandHostedWindow::OnHostedTextInputFocus(WaylandConnection* connection,
++                                                 WaylandHostedWindow* hosted,
++                                                 wl_surface* surface,
++                                                 bool focused) {
++  SetHostTextInputFocus(connection, hosted ? hosted->host_surface() : nullptr,
++                        surface, focused);
 +}
 +
 +void WaylandHostedWindow::AttachToHost(wl_surface* host_surface,
@@ -751,6 +846,24 @@ new file mode 100644
 +  }
 +}
 +
++void WaylandHostedWindow::RecordSyncResult(bool failed) {
++  if (!failed) {
++    sync_failures_ = 0;
++    return;
++  }
++  if (++sync_failures_ == kSyncFailureLimit) {
++    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++        FROM_HERE, base::BindOnce(&WaylandHostedWindow::FallBackIfStillFailing,
++                                  AsHostedWeakPtr()));
++  }
++}
++
++void WaylandHostedWindow::FallBackIfStillFailing() {
++  if (sync_failures_ >= kSyncFailureLimit && g_ardia_wayland_sync_failed) {
++    g_ardia_wayland_sync_failed();
++  }
++}
++
 +void WaylandHostedWindow::ExpectCommit(uint64_t seq) {
 +  const gfx::Size size_px = GetLatestRequestedState().size_px;
 +  if (!applied_size_px_.IsEmpty() && applied_clip_dip_ == clip_dip_ &&
@@ -827,9 +940,8 @@ new file mode 100644
 +  if (event && event->IsLocatedEvent() && !applied_clip_dip_.IsEmpty() &&
 +      !applied_clip_dip_.origin().IsOrigin()) {
 +    LocatedEvent* located = event->AsLocatedEvent();
-+    const gfx::Vector2dF shift(applied_clip_dip_.x(), applied_clip_dip_.y());
-+    located->set_location_f(located->location_f() + shift);
-+    located->set_root_location_f(located->root_location_f() + shift);
++    located->set_location_f(PointInPage(located->location_f()));
++    located->set_root_location_f(PointInPage(located->root_location_f()));
 +  }
 +  if (event && IsPress(*event)) {
 +    auto weak_this = weak_ptr_factory_.GetWeakPtr();
@@ -916,7 +1028,8 @@ new file mode 100644
 +      clip_dip_.IsEmpty()
 +          ? latched_state().size_px
 +          : gfx::ScaleToCeiledSize(clip_dip_.size(),
-+                                   latched_state().window_scale);
++                                   latched_state().window_scale *
++                                       latched_state().ui_scale);
 +  auto region = IsOpaqueWindow() ? std::optional<std::vector<gfx::Rect>>(
 +                                       {gfx::Rect(visible_px)})
 +                                 : std::nullopt;
@@ -949,13 +1062,14 @@ new file mode 100644
 +  }
 +}
 +
-+void ArdiaWaylandHostedSetClip(gfx::AcceleratedWidget widget,
-+                               int x_dip,
-+                               int y_dip,
-+                               int width_dip,
-+                               int height_dip) {
++void ArdiaWaylandHostedSetGeometry(gfx::AcceleratedWidget widget,
++                                   const gfx::Size& logical_size,
++                                   const gfx::Rect& logical_clip) {
 +  if (WaylandHostedWindow* hosted = WaylandHostedWindow::FromWidget(widget)) {
-+    hosted->SetClip(gfx::Rect(x_dip, y_dip, width_dip, height_dip));
++    const float to_dip = 1.f / hosted->applied_state().ui_scale;
++    hosted->SetBoundsInDIP(gfx::ScaleToEnclosingRectIgnoringError(
++        gfx::Rect(logical_size), to_dip));
++    hosted->SetClip(gfx::ScaleToEnclosingRectIgnoringError(logical_clip, to_dip));
 +  }
 +}
 +
@@ -1031,6 +1145,18 @@ new file mode 100644
 +  }
 +}
 +
++void ArdiaWaylandSetDialogParent(gfx::AcceleratedWidget dialog,
++                                 void* parent_toplevel) {
++  WaylandWindow* window =
++      g_connection ? g_connection->window_manager()->GetWindow(dialog)
++                   : nullptr;
++  if (WaylandToplevelWindow* toplevel =
++          window ? window->AsWaylandToplevelWindow() : nullptr) {
++    toplevel->SetArdiaHostToplevel(
++        static_cast<struct xdg_toplevel*>(parent_toplevel));
++  }
++}
++
 +bool ArdiaWaylandHostedHasKeyboard(gfx::AcceleratedWidget widget) {
 +  WaylandHostedWindow* hosted = WaylandHostedWindow::FromWidget(widget);
 +  return hosted && hosted->wants_keyboard();
@@ -1039,7 +1165,7 @@ new file mode 100644
 +}
 --- /dev/null
 +++ b/ui/ozone/platform/wayland/host/wayland_hosted_window.h
-@@ -0,0 +1,141 @@
+@@ -0,0 +1,153 @@
 +// Copyright 2026 The Chromium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -1081,9 +1207,17 @@ new file mode 100644
 +  static void OnForeignKeyboardFocus(WaylandConnection* connection,
 +                                     wl_surface* surface,
 +                                     bool focused);
++  static void OnHostedKeyboardFocus(WaylandConnection* connection,
++                                    WaylandHostedWindow* hosted,
++                                    wl_surface* surface,
++                                    bool focused);
 +  static void OnForeignTextInputFocus(WaylandConnection* connection,
 +                                      wl_surface* surface,
 +                                      bool focused);
++  static void OnHostedTextInputFocus(WaylandConnection* connection,
++                                     WaylandHostedWindow* hosted,
++                                     wl_surface* surface,
++                                     bool focused);
 +
 +  void AttachToHost(wl_surface* host_surface,
 +                    xdg_surface* host_xdg_surface,
@@ -1100,6 +1234,7 @@ new file mode 100644
 +  void ClipRootSurface(const gfx::Size& buffer_size_px,
 +                       gfx::RectF& crop,
 +                       gfx::SizeF& viewport_px);
++  void RecordSyncResult(bool failed);
 +  void ExpectCommit(uint64_t seq);
 +
 +  wl_surface* host_surface() const { return host_surface_; }
@@ -1130,6 +1265,7 @@ new file mode 100644
 +  void CompleteActivation();
 +  gfx::PointF PointInPage(const gfx::PointF& point) const;
 +  bool IsSurfaceConfigured() override;
++  void FallBackIfStillFailing();
 +  void NoteCommitted(uint64_t seq);
 +  void UpdateWindowMask() override;
 +
@@ -1137,6 +1273,8 @@ new file mode 100644
 +  raw_ptr<xdg_surface> host_xdg_surface_ = nullptr;
 +  raw_ptr<xdg_toplevel> host_toplevel_ = nullptr;
 +  gfx::Vector2d offset_in_host_dip_;
++  static constexpr unsigned kSyncFailureLimit = 3;
++  unsigned sync_failures_ = 0;
 +  gfx::Rect clip_dip_;
 +  uint64_t expected_commit_seq_ = 0;
 +  gfx::Size expected_commit_size_px_;
@@ -1156,11 +1294,9 @@ new file mode 100644
 +void* ArdiaWaylandHostedHostSurface(gfx::AcceleratedWidget widget);
 +void ArdiaWaylandHostedExpectCommit(gfx::AcceleratedWidget widget,
 +                                    uint64_t seq);
-+void ArdiaWaylandHostedSetClip(gfx::AcceleratedWidget widget,
-+                               int x_dip,
-+                               int y_dip,
-+                               int width_dip,
-+                               int height_dip);
++void ArdiaWaylandHostedSetGeometry(gfx::AcceleratedWidget widget,
++                                   const gfx::Size& logical_size,
++                                   const gfx::Rect& logical_clip);
 +bool ArdiaWaylandHostedHasKeyboardFocus(gfx::AcceleratedWidget widget);
 +bool ArdiaWaylandHostedAttach(gfx::AcceleratedWidget widget,
 +                              void* host_surface,
@@ -1172,6 +1308,8 @@ new file mode 100644
 +void ArdiaWaylandHostedDismissPopups(gfx::AcceleratedWidget widget);
 +void ArdiaWaylandHostedSetKeyboard(gfx::AcceleratedWidget widget, bool wanted);
 +void ArdiaWaylandHostGone(void* host_surface);
++void ArdiaWaylandSetDialogParent(gfx::AcceleratedWidget dialog,
++                                 void* parent_toplevel);
 +bool ArdiaWaylandHostedHasKeyboard(gfx::AcceleratedWidget widget);
 +
 +}
@@ -1183,16 +1321,18 @@ new file mode 100644
 +#endif
 --- a/ui/ozone/platform/wayland/host/wayland_keyboard.cc
 +++ b/ui/ozone/platform/wayland/host/wayland_keyboard.cc
-@@ -8,13 +8,17 @@
+@@ -8,15 +8,19 @@
  #include <keyboard-shortcuts-inhibit-unstable-v1-client-protocol.h>
  #include <sys/mman.h>
  
 +#include <algorithm>
  #include <cstddef>
- #include <cstring>
+ #include <string_view>
  #include <utility>
 +#include <vector>
  
+ #include "base/compiler_specific.h"
+ #include "base/containers/span.h"
  #include "base/files/scoped_file.h"
  #include "base/logging.h"
  #include "base/memory/raw_ptr.h"
@@ -1200,8 +1340,8 @@ new file mode 100644
 +#include "base/no_destructor.h"
  #include "base/memory/ref_counted_memory.h"
  #include "base/notimplemented.h"
- #include "base/unguessable_token.h"
-@@ -31,9 +35,11 @@
+ #include "base/strings/string_view_util.h"
+@@ -34,9 +38,11 @@
  #include "ui/events/types/event_type.h"
  #include "ui/ozone/platform/wayland/common/wayland_util.h"
  #include "ui/ozone/platform/wayland/host/wayland_connection.h"
@@ -1213,11 +1353,10 @@ new file mode 100644
  #include "ui/ozone/public/platform_keyboard_hook.h"
  
  #if BUILDFLAG(USE_XKBCOMMON)
-@@ -43,6 +49,95 @@
- namespace ui {
+@@ -47,6 +53,96 @@
  
  namespace {
-+
+ 
 +enum class ArdiaHeldKind { kKey, kModifiers, kEnter, kLeave };
 +
 +struct ArdiaHeldEvent {
@@ -1226,6 +1365,7 @@ new file mode 100644
 +  base::WeakPtr<WaylandWindow> target;
 +  bool had_target = false;
 +  bool follows_focus = false;
++  bool hosted_surface = false;
 +  base::WeakPtr<WaylandWindow> focus_window;
 +  uintptr_t foreign_surface = 0;
 +  uint32_t serial = 0;
@@ -1306,10 +1446,11 @@ new file mode 100644
 +  });
 +  ArdiaForgetDroppedPresses(keyboard);
 +}
- 
++
  bool IsModifierKey(int key) {
    auto dom_code = KeycodeConverter::EvdevCodeToDomCode(key);
-@@ -171,6 +266,7 @@
+   switch (dom_code) {
+@@ -174,6 +270,7 @@
  }
  
  WaylandKeyboard::~WaylandKeyboard() {
@@ -1317,63 +1458,78 @@ new file mode 100644
    // Reset keyboard modifiers on destruction.
    delegate_->OnKeyboardModifiersChanged(0);
  }
-@@ -274,9 +370,24 @@
+@@ -280,9 +377,31 @@
                                wl_surface* surface,
                                wl_array* keys) {
    // wl_surface might have been destroyed by this time.
--  if (auto* window = wl::RootWindowFromWlSurface(surface)) {
--    auto* self = static_cast<WaylandKeyboard*>(data);
 +  auto* self = static_cast<WaylandKeyboard*>(data);
 +  if (ArdiaHolds(self)) {
 +    WaylandWindow* window = wl::RootWindowFromWlSurface(surface);
++    const bool is_hosted = window && window->AsWaylandHostedWindow();
 +    ArdiaHeldEvents().push_back(ArdiaHeldEvent{
 +        .kind = ArdiaHeldKind::kEnter,
 +        .keyboard = self,
++        .hosted_surface = is_hosted,
 +        .focus_window =
 +            window ? window->AsWeakPtr() : base::WeakPtr<WaylandWindow>(),
 +        .foreign_surface =
-+            window ? 0u : reinterpret_cast<uintptr_t>(surface),
++            (window && !is_hosted) ? 0u : reinterpret_cast<uintptr_t>(surface),
 +        .serial = serial});
 +    return;
 +  }
-+  if (auto* window = wl::RootWindowFromWlSurface(surface)) {
-     self->delegate_->OnKeyboardFocusChanged(window, /*focused=*/true);
+   if (auto* window = wl::RootWindowFromWlSurface(surface)) {
+-    auto* self = static_cast<WaylandKeyboard*>(data);
+-    self->delegate_->OnKeyboardFocusChanged(window, /*focused=*/true);
++    if (auto* hosted = window->AsWaylandHostedWindow()) {
++      WaylandHostedWindow::OnHostedKeyboardFocus(self->connection_, hosted,
++                                                 surface, true);
++    } else {
++      self->delegate_->OnKeyboardFocusChanged(window, /*focused=*/true);
++    }
 +  } else if (surface) {
 +    WaylandHostedWindow::OnForeignKeyboardFocus(self->connection_, surface,
 +                                                true);
    }
  }
  
-@@ -287,8 +398,24 @@
+@@ -293,8 +412,31 @@
                                wl_surface* surface) {
    // wl_surface might have been destroyed by this time.
    auto* self = static_cast<WaylandKeyboard*>(data);
 -  if (auto* window = wl::RootWindowFromWlSurface(surface))
+-    self->delegate_->OnKeyboardFocusChanged(window, /*focused=*/false);
 +  if (ArdiaHolds(self)) {
 +    WaylandWindow* window = wl::RootWindowFromWlSurface(surface);
++    const bool is_hosted = window && window->AsWaylandHostedWindow();
 +    ArdiaHeldEvents().push_back(ArdiaHeldEvent{
 +        .kind = ArdiaHeldKind::kLeave,
 +        .keyboard = self,
++        .hosted_surface = is_hosted,
 +        .focus_window =
 +            window ? window->AsWeakPtr() : base::WeakPtr<WaylandWindow>(),
 +        .foreign_surface =
-+            window ? 0u : reinterpret_cast<uintptr_t>(surface),
++            (window && !is_hosted) ? 0u : reinterpret_cast<uintptr_t>(surface),
 +        .serial = serial});
 +    return;
 +  }
 +  if (auto* window = wl::RootWindowFromWlSurface(surface)) {
-     self->delegate_->OnKeyboardFocusChanged(window, /*focused=*/false);
-+  } else if (surface) {
++    if (auto* hosted = window->AsWaylandHostedWindow()) {
++      WaylandHostedWindow::OnHostedKeyboardFocus(self->connection_, hosted,
++                                                 surface, false);
++    } else {
++      self->delegate_->OnKeyboardFocusChanged(window, /*focused=*/false);
++    }
++  } else {
 +    WaylandHostedWindow::OnForeignKeyboardFocus(self->connection_, surface,
 +                                                false);
 +  }
  
    // Upon window focus lose, reset modifier state.
    self->delegate_->OnKeyboardModifiersChanged(0);
-@@ -305,6 +432,97 @@
+@@ -311,6 +453,103 @@
                              uint32_t state) {
    auto* self = static_cast<WaylandKeyboard*>(data);
-   DCHECK(self);
+   CHECK(self, base::NotFatalUntil::M163);
 +  static void (*const replay_held_events)() = +[]() {
 +    std::vector<ArdiaHeldEvent> held = std::move(ArdiaHeldEvents());
 +    ArdiaHeldEvents().clear();
@@ -1397,9 +1553,15 @@ new file mode 100644
 +        case ArdiaHeldKind::kEnter:
 +        case ArdiaHeldKind::kLeave: {
 +          const bool focused = event.kind == ArdiaHeldKind::kEnter;
-+          if (WaylandWindow* window = event.focus_window.get()) {
++          if (event.hosted_surface) {
++            WaylandWindow* window = event.focus_window.get();
++            WaylandHostedWindow::OnHostedKeyboardFocus(
++                keyboard->connection_,
++                window ? window->AsWaylandHostedWindow() : nullptr,
++                reinterpret_cast<wl_surface*>(event.foreign_surface), focused);
++          } else if (WaylandWindow* window = event.focus_window.get()) {
 +            keyboard->delegate_->OnKeyboardFocusChanged(window, focused);
-+          } else if (event.foreign_surface) {
++          } else {
 +            WaylandHostedWindow::OnForeignKeyboardFocus(
 +                keyboard->connection_,
 +                reinterpret_cast<wl_surface*>(event.foreign_surface), focused);
@@ -1468,10 +1630,10 @@ new file mode 100644
    self->ProcessKey(serial, time, key, state, KeyEventKind::kKey);
  }
  
-@@ -319,6 +537,17 @@
+@@ -325,6 +564,17 @@
  #if BUILDFLAG(USE_XKBCOMMON)
    auto* self = static_cast<WaylandKeyboard*>(data);
-   DCHECK(self);
+   CHECK(self, base::NotFatalUntil::M163);
 +  if (ArdiaHolds(self)) {
 +    ArdiaHeldEvents().push_back(
 +        ArdiaHeldEvent{.kind = ArdiaHeldKind::kModifiers,
@@ -1496,7 +1658,7 @@ new file mode 100644
  #include "ui/ozone/platform/wayland/host/dump_util.h"
  #include "ui/ozone/platform/wayland/host/wayland_connection.h"
  #include "ui/ozone/platform/wayland/host/wayland_output_manager.h"
-@@ -150,6 +151,7 @@
+@@ -144,6 +145,7 @@
        .description = &OnDescription,
    };
    wl_output_add_listener(output_.get(), &kOutputListener, this);
@@ -1514,7 +1676,7 @@ new file mode 100644
  #include "ui/ozone/platform/wayland/host/wayland_window.h"
  #include "ui/ozone/platform/wayland/host/wayland_wp_color_management_surface.h"
  #include "ui/ozone/platform/wayland/host/wayland_wp_color_manager.h"
-@@ -118,6 +119,8 @@
+@@ -116,6 +117,8 @@
  bool WaylandSurface::Initialize() {
    if (!surface_)
      return false;
@@ -1523,7 +1685,40 @@ new file mode 100644
  
    static constexpr wl_surface_listener kSurfaceListener = {
        .enter = &OnEnter,
-@@ -670,6 +673,12 @@
+@@ -508,17 +511,30 @@
+   if (pending_state_.buffer_id != state_.buffer_id) {
+     if (pending_state_.buffer) {
+       switch (pending_state_.sync_method) {
+-        case WaylandBufferHandle::SyncMethod::kSyncobj:
++        case WaylandBufferHandle::SyncMethod::kSyncobj: {
+           // We need to try setting explicit sync first so that we don't attach
+           // the buffer if there is a failure when setting explicit sync.
+-          if (!SetExplicitSync().has_value()) {
++          const auto synced = SetExplicitSync();
++          auto* hosted = root_window_ && root_window_->root_surface() == this
++                             ? root_window_->AsWaylandHostedWindow()
++                             : nullptr;
++          const bool discard =
++              !synced.has_value() ||
++              (hosted && !*synced &&
++               (surface_sync_ || !pending_state_.acquire_fence.is_null()));
++          if (hosted) {
++            hosted->RecordSyncResult(discard);
++          }
++          if (discard) {
+             // There was a failure while trying to set explicit sync. So we need
+             // to early-out and discard this frame and show the previous frame.
+             AttachBuffer(nullptr);
++            pending_state_.acquire_fence = gfx::GpuFenceHandle();
+             pending_state_.damage_px.clear();
+             return std::nullopt;
+           }
+           break;
++        }
+         case WaylandBufferHandle::SyncMethod::kDMAFence:
+           if (!pending_state_.acquire_fence.is_null()) {
+             connection_->buffer_manager_host()->InsertAcquireFence(
+@@ -683,6 +699,12 @@
      }
    }
  
@@ -1536,7 +1731,7 @@ new file mode 100644
    if (viewport_px.IsEmpty() && use_viewporter_surface_scaling_) {
      // Force usage of viewporter when needed for fractional scaling.
      viewport_px = bounds;
-@@ -853,6 +862,10 @@
+@@ -866,6 +888,10 @@
      return;
    }
  
@@ -1547,7 +1742,7 @@ new file mode 100644
    auto* wayland_output =
        static_cast<WaylandOutput*>(wl_output_get_user_data(output));
  
-@@ -884,6 +897,10 @@
+@@ -897,6 +923,10 @@
      return;
    }
  
@@ -1560,7 +1755,7 @@ new file mode 100644
    self->RemoveEnteredOutput(wayland_output->output_id());
 --- a/ui/ozone/platform/wayland/host/wayland_window.cc
 +++ b/ui/ozone/platform/wayland/host/wayland_window.cc
-@@ -1104,7 +1104,8 @@
+@@ -1189,7 +1189,8 @@
  WaylandWindow* WaylandWindow::GetXdgParentWindow() {
    auto* xdg_parent_window = parent_window();
    while (xdg_parent_window && !xdg_parent_window->AsWaylandToplevelWindow() &&
@@ -1570,7 +1765,7 @@ new file mode 100644
      xdg_parent_window = xdg_parent_window->parent_window();
    }
    return xdg_parent_window;
-@@ -1151,6 +1152,10 @@
+@@ -1236,6 +1237,10 @@
    return nullptr;
  }
  
@@ -1591,7 +1786,7 @@ new file mode 100644
  
  using WidgetSubsurfaceSet = base::flat_set<std::unique_ptr<WaylandSubsurface>>;
  
-@@ -345,7 +346,7 @@
+@@ -359,7 +360,7 @@
    virtual void SetWindowGeometry(const PlatformWindowDelegate::State& state);
  
    // Returns the offset of the window geometry within the window surface.
@@ -1600,7 +1795,7 @@ new file mode 100644
  
    // Returns a root parent window within the same hierarchy.
    WaylandWindow* GetRootParentWindow();
-@@ -387,6 +388,7 @@
+@@ -401,6 +402,7 @@
    virtual WaylandBubble* AsWaylandBubble();
    virtual WaylandPopup* AsWaylandPopup();
    virtual WaylandToplevelWindow* AsWaylandToplevelWindow();
@@ -1697,24 +1892,39 @@ new file mode 100644
  #include "ui/ozone/platform/wayland/host/wayland_seat.h"
  #include "ui/ozone/platform/wayland/host/wayland_window.h"
  
-@@ -402,6 +403,9 @@
+@@ -402,6 +403,14 @@
    auto* self = static_cast<ZwpTextInputV3Impl*>(data);
    if (auto* window = wl::RootWindowFromWlSurface(surface)) {
-     self->connection_->window_manager()->SetTextInputFocusedWindow(window);
+-    self->connection_->window_manager()->SetTextInputFocusedWindow(window);
++    if (auto* hosted = window->AsWaylandHostedWindow()) {
++      WaylandHostedWindow::OnHostedTextInputFocus(self->connection_, hosted,
++                                                  surface, true);
++    } else {
++      self->connection_->window_manager()->SetTextInputFocusedWindow(window);
++    }
 +  } else if (surface) {
 +    WaylandHostedWindow::OnForeignTextInputFocus(self->connection_, surface,
 +                                                 true);
    }
  }
  
-@@ -409,6 +413,11 @@
+@@ -409,6 +418,20 @@
                                   struct zwp_text_input_v3* text_input,
                                   struct wl_surface* surface) {
    auto* self = static_cast<ZwpTextInputV3Impl*>(data);
-+  if (surface && !wl::IsChromiumProxy(surface)) {
++  if (auto* window = wl::RootWindowFromWlSurface(surface)) {
++    if (auto* hosted = window->AsWaylandHostedWindow()) {
++      WaylandHostedWindow::OnHostedTextInputFocus(self->connection_, hosted,
++                                                  surface, false);
++      return;
++    }
++  } else if (surface) {
 +    WaylandHostedWindow::OnForeignTextInputFocus(self->connection_, surface,
 +                                                 false);
 +    return;
++  } else {
++    WaylandHostedWindow::OnForeignTextInputFocus(self->connection_, nullptr,
++                                                 false);
 +  }
    self->connection_->window_manager()->SetTextInputFocusedWindow(nullptr);
  }
@@ -1729,7 +1939,7 @@ new file mode 100644
  #include "ui/ozone/platform/wayland/host/wayland_input_method_context.h"
  #include "ui/ozone/platform/wayland/host/wayland_menu_utils.h"
  #include "ui/ozone/platform/wayland/host/wayland_output_manager.h"
-@@ -284,10 +285,17 @@
+@@ -286,10 +287,17 @@
        use_threaded_polling = drm_node_path.empty();
      }
  #endif
@@ -1747,7 +1957,7 @@ new file mode 100644
  
      if (drm_render_node_fd.is_valid()) {
        connection_->buffer_manager_host()->SetDrmSyncobjWrapper(
-@@ -320,6 +328,10 @@
+@@ -322,6 +330,10 @@
          base::Unretained(connection_.get()),
          base::Unretained(connection_->event_source()));
  
@@ -1766,10 +1976,10 @@ new file mode 100644
  
 +#include <xdg-shell-client-protocol.h>
 +
+ #include <algorithm>
  #include <string>
- 
- #include "base/logging.h"
-@@ -28,6 +30,7 @@
+ #include <vector>
+@@ -30,6 +32,7 @@
  #include "ui/ozone/platform/wayland/host/wayland_data_drag_controller.h"
  #include "ui/ozone/platform/wayland/host/wayland_event_source.h"
  #include "ui/ozone/platform/wayland/host/wayland_frame_manager.h"
@@ -1777,7 +1987,7 @@ new file mode 100644
  #include "ui/ozone/platform/wayland/host/wayland_output.h"
  #include "ui/ozone/platform/wayland/host/wayland_output_manager.h"
  #include "ui/ozone/platform/wayland/host/wayland_popup.h"
-@@ -157,6 +160,14 @@
+@@ -161,6 +164,14 @@
    if (!CreateXdgToplevel()) {
      Close();
      return;
@@ -1792,7 +2002,7 @@ new file mode 100644
    }
  
    UpdateWindowScale(false);
-@@ -449,6 +460,11 @@
+@@ -461,6 +472,17 @@
    SetSizeConstraints();
  }
  
@@ -1801,21 +2011,28 @@ new file mode 100644
 +  ardia_host_parent_ = std::move(host_parent);
 +}
 +
++void WaylandToplevelWindow::SetArdiaHostToplevel(struct xdg_toplevel* parent) {
++  if (xdg_toplevel_ && parent) {
++    xdg_toplevel_set_parent(xdg_toplevel_->wl_object(), parent);
++  }
++}
++
  void WaylandToplevelWindow::SetZOrderLevel(ZOrderLevel order) {
    // TODO(crbug.com/374244479): Linux/Wayland doesn't support zorder level.
    // Consider complete removal of that.
 --- a/ui/ozone/platform/wayland/host/wayland_toplevel_window.h
 +++ b/ui/ozone/platform/wayland/host/wayland_toplevel_window.h
-@@ -152,6 +152,8 @@
+@@ -156,6 +156,9 @@
  
    // XdgSession::Observer:
    void OnSessionDestroying() override;
 +
 +  void SetArdiaHostParent(base::WeakPtr<WaylandWindow> host_parent);
++  void SetArdiaHostToplevel(struct xdg_toplevel* parent);
  
   private:
    // XdgToplevelSession instances are owned by toplevel windows, given their
-@@ -235,6 +237,8 @@
+@@ -263,6 +266,8 @@
  
    std::unique_ptr<XdgToplevel> xdg_toplevel_;
  

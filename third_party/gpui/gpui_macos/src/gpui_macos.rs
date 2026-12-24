@@ -9,7 +9,7 @@ mod display_link;
 mod events;
 mod fast;
 mod keyboard;
-mod metal_prewarm;
+pub mod metal_prewarm;
 mod pasteboard;
 mod system_notifications;
 #[cfg(any(test, feature = "font-kit"))]
@@ -46,12 +46,18 @@ pub(crate) use keyboard::*;
 pub(crate) use platform::*;
 pub(crate) use window::*;
 
+pub use fast::menu::{PopupOption, present_popup, show_popup};
+pub use metal_prewarm::start as prewarm_metal;
 pub use platform::MacPlatform;
 #[doc(hidden)]
 pub use window::external_drag_source::external_drag_sources_in_flight;
 #[doc(hidden)]
 pub use window::gesture_forwarding::monitor_gesture;
-pub use window::layout_writes::{Writer as LayoutWriter, observe_layout_write_bursts};
+#[doc(hidden)]
+pub use window::glass_controls::{GlassButton, GlassControls, GlassSwitch, SwitchState};
+pub use window::layout_writes::{
+    Writer as LayoutWriter, observe_layout_exceptions, observe_layout_write_bursts,
+};
 pub use window::native_views::{observe_native_view_hiding, observe_native_view_input};
 
 #[doc(hidden)]
@@ -60,6 +66,48 @@ pub fn stall_gpu_queue(
     window: &dyn gpui::PlatformWindow,
 ) -> anyhow::Result<gpui_apple::metal_renderer::GpuQueueStall> {
     window::stall_gpu_queue(window)
+}
+
+#[doc(hidden)]
+#[cfg(feature = "test-support")]
+pub use window::DrawableFetchHold;
+
+#[doc(hidden)]
+#[cfg(feature = "test-support")]
+pub fn hold_drawable_fetches(
+    window: &dyn gpui::PlatformWindow,
+) -> anyhow::Result<DrawableFetchHold> {
+    window::hold_drawable_fetches(window)
+}
+
+#[doc(hidden)]
+#[cfg(feature = "test-support")]
+pub fn refuse_display_links(window: &dyn gpui::PlatformWindow) -> anyhow::Result<()> {
+    window::refuse_display_links(window)
+}
+
+#[doc(hidden)]
+#[cfg(feature = "test-support")]
+pub fn switch_off_frame_fallback(window: &dyn gpui::PlatformWindow) -> anyhow::Result<()> {
+    window::switch_off_frame_fallback(window)
+}
+
+#[doc(hidden)]
+#[cfg(feature = "test-support")]
+pub fn frame_fallback_served(window: &dyn gpui::PlatformWindow) -> anyhow::Result<u32> {
+    window::frame_fallback_served(window)
+}
+
+#[doc(hidden)]
+#[cfg(feature = "test-support")]
+pub fn wait_for_drawable(window: &dyn gpui::PlatformWindow) -> anyhow::Result<()> {
+    window::wait_for_drawable(window)
+}
+
+#[doc(hidden)]
+#[cfg(feature = "test-support")]
+pub fn wait_for_last_frame(window: &dyn gpui::PlatformWindow) -> anyhow::Result<()> {
+    window::wait_for_last_frame(window)
 }
 
 #[doc(hidden)]

@@ -1,0 +1,92 @@
+diff --git a/dist/modules/attribution/onFCP.js b/dist/modules/attribution/onFCP.js
+index 81032edc10c87c7f17cd9df9acd3176f7c525fdf..739250abc318a525617a9acf44d7539df18b7323 100644
+--- a/dist/modules/attribution/onFCP.js
++++ b/dist/modules/attribution/onFCP.js
+@@ -39,7 +39,7 @@ export const onFCP = (onReport, opts = {}) => {
+         if (metric.navigationType !== 'soft-navigation') {
+             if (metric.entries.length) {
+                 const navigationEntry = getNavigationEntry();
+-                const fcpEntry = metric.entries.at(-1);
++                const fcpEntry = metric.entries[metric.entries.length - 1];
+                 if (navigationEntry) {
+                     const responseStart = navigationEntry.responseStart;
+                     const activationStart = navigationEntry.activationStart || 0;
+diff --git a/dist/modules/attribution/onINP.js b/dist/modules/attribution/onINP.js
+index 279b8b44503fc697078b3fac76bbda2cf2c9c5a6..ddb2d5161fabff8179d019f4a5f10c045c20b2eb 100644
+--- a/dist/modules/attribution/onINP.js
++++ b/dist/modules/attribution/onINP.js
+@@ -286,7 +286,7 @@ export const onINP = (onReport, opts = {}) => {
+         }
+         // Calculate the totalPaintDuration from the last LoAF after
+         // presentationDelay starts (where available)
+-        const lastLoAF = attribution.longAnimationFrameEntries.at(-1);
++        const lastLoAF = attribution.longAnimationFrameEntries[attribution.longAnimationFrameEntries.length - 1];
+         const lastLoAFEndTime = lastLoAF
+             ? lastLoAF.startTime + lastLoAF.duration
+             : 0;
+diff --git a/dist/modules/attribution/onLCP.js b/dist/modules/attribution/onLCP.js
+index a01458870c5ed48def2f84566732e8f401010ccd..4e05e551866c4940d4b38b9c1bc619a80b26a54d 100644
+--- a/dist/modules/attribution/onLCP.js
++++ b/dist/modules/attribution/onLCP.js
+@@ -86,15 +86,14 @@ export const onLCP = (onReport, opts = {}) => {
+         };
+         if (metric.entries.length) {
+             // The `metric.entries.length` check ensures there will be an entry.
+-            const lcpEntry = metric.entries.at(-1);
+-            // Get the Resource Timing entry checking the local buffer first
+-            // Use findLast to get the latest entry in case a resource is requested
+-            // multiple times (can particularly affect soft nav page views).
++            const lcpEntry = metric.entries[metric.entries.length - 1];
++            const lastResource = (entries) => {
++                for (let i = entries.length - 1; i >= 0; i--) {
++                    if (entries[i].name === lcpEntry.url) return entries[i];
++                }
++            };
+             const lcpResourceEntry = lcpEntry.url &&
+-                (resourceBuffer.findLast((e) => e.name === lcpEntry.url) ||
+-                    performance
+-                        .getEntriesByType('resource')
+-                        .findLast((e) => e.name === lcpEntry.url));
++                (lastResource(resourceBuffer) || lastResource(performance.getEntriesByType('resource')));
+             attribution.target = lcpTargetMap.get(lcpEntry);
+             attribution.lcpEntry = lcpEntry;
+             // Only attribute the URL and resource entry if they exist.
+diff --git a/dist/modules/lib/InteractionManager.js b/dist/modules/lib/InteractionManager.js
+index 8bfdfca8a0c0b90c893febe23b4b9f50b2f8a2a5..3ae7a467c12a56cd5a025e510d40a9395ce8ea31 100644
+--- a/dist/modules/lib/InteractionManager.js
++++ b/dist/modules/lib/InteractionManager.js
+@@ -88,7 +88,7 @@ export class InteractionManager {
+         if (!entry.interactionId)
+             return;
+         // The least-long of the 10 longest interactions.
+-        const minLongestInteraction = this._longestInteractionList.at(-1);
++        const minLongestInteraction = this._longestInteractionList[this._longestInteractionList.length - 1];
+         let interaction = this._longestInteractionMap.get(entry.interactionId);
+         // Only process the entry if it's possibly one of the ten longest,
+         // or if it's part of an existing interaction.
+diff --git a/dist/modules/lib/LayoutShiftManager.js b/dist/modules/lib/LayoutShiftManager.js
+index 060b50a1107f8cbd732439b894e57918a87c1f1a..c12095e001d539a213987057b7785c0e5c6c0eec 100644
+--- a/dist/modules/lib/LayoutShiftManager.js
++++ b/dist/modules/lib/LayoutShiftManager.js
+@@ -22,7 +22,7 @@ export class LayoutShiftManager {
+         if (entry.hadRecentInput)
+             return;
+         const firstSessionEntry = this._sessionEntries[0];
+-        const lastSessionEntry = this._sessionEntries.at(-1);
++        const lastSessionEntry = this._sessionEntries[this._sessionEntries.length - 1];
+         // If the entry occurred less than 1 second after the previous entry
+         // and less than 5 seconds after the first entry in the session,
+         // include the entry in the current session. Otherwise, start a new
+diff --git a/package.json b/package.json
+index 05ad843e2a580450a942f0f73708812a7ac3d1f3..89e9e0dfbaca662d3568b28b03f8fc67e41c04ff 100644
+--- a/package.json
++++ b/package.json
+@@ -19,7 +19,7 @@
+     "./attribution": {
+       "types": "./dist/modules/attribution/index.d.ts",
+       "require": "./dist/web-vitals.attribution.umd.cjs",
+-      "default": "./dist/web-vitals.attribution.js"
++      "default": "./dist/modules/attribution/index.js"
+     },
+     "./attribution.js": {
+       "types": "./dist/modules/attribution/index.d.ts",

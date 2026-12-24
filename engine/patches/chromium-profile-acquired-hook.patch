@@ -18,7 +18,7 @@ so the Linux layer's copy of ac_hooks.h (and the Linux engine key) doesn't chang
  #include "base/apple/foundation_util.h"
  #include "chrome/app/chrome_main_mac.h"
  #include "chrome/browser/mac/code_sign_clone_manager.h"
-@@ -844,6 +845,8 @@
+@@ -853,6 +854,8 @@
  }
  
  }  // namespace
@@ -27,7 +27,7 @@ so the Linux layer's copy of ac_hooks.h (and the Linux engine key) doesn't chang
  
  #if BUILDFLAG(IS_ANDROID)
  ChromeMainDelegate::ChromeMainDelegate()
-@@ -917,6 +920,12 @@
+@@ -933,6 +936,12 @@
  
      return process_singleton_result;
    }

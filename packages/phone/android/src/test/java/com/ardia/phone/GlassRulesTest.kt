@@ -51,6 +51,27 @@ class GlassRulesTest {
     }
 
     @Test
+    fun classicCompositesTintOntoItsSurfaceAndKeepsTintedSpaceFill() {
+        val chrome = 0xFFFFFFFF.toInt() to 0xFF1E1B1D.toInt()
+        val lightBase = GlassRules.classicFill(tinted = false, dark = false, lookSurface = 0xFF123456.toInt(), chromeFill = chrome, tint = null)
+        val lightSpace = GlassRules.classicFill(tinted = false, dark = false, lookSurface = 0xFF123456.toInt(), chromeFill = chrome, tint = 0x26B059EE)
+        val lightWash = GlassRules.classicFill(tinted = false, dark = false, lookSurface = 0xFF123456.toInt(), chromeFill = chrome, tint = 0xA6222F3F.toInt())
+        assertEquals(0xFFFFFFFF.toInt(), lightBase)
+        assertEquals(0xFFF3E6FC.toInt(), lightSpace)
+        assertTrue(lightWash != lightBase && lightWash != lightSpace)
+        assertEquals(0xFF, lightWash ushr 24)
+
+        val darkBase = GlassRules.classicFill(tinted = false, dark = true, lookSurface = 0xFF123456.toInt(), chromeFill = chrome, tint = null)
+        val darkSpace = GlassRules.classicFill(tinted = false, dark = true, lookSurface = 0xFF123456.toInt(), chromeFill = chrome, tint = 0x26B059EE)
+        val darkWash = GlassRules.classicFill(tinted = false, dark = true, lookSurface = 0xFF123456.toInt(), chromeFill = chrome, tint = 0xA6222F3F.toInt())
+        assertEquals(0xFF1E1B1D.toInt(), darkBase)
+        assertTrue(darkSpace != darkBase && darkWash != darkBase && darkSpace != darkWash)
+        assertEquals(0xFF, darkWash ushr 24)
+
+        assertEquals(0xFF123456.toInt(), GlassRules.classicFill(tinted = true, dark = true, lookSurface = 0xFF123456.toInt(), chromeFill = chrome, tint = 0x26B059EE))
+    }
+
+    @Test
     fun classicsEdgeIsTheLabelAtTwelvePercentAndItsShadowDarkerInDark() {
         assertEquals(0x1F, GlassRules.classicEdge(dark = false) ushr 24)
         assertEquals(0x000000, GlassRules.classicEdge(dark = false) and 0xFFFFFF)

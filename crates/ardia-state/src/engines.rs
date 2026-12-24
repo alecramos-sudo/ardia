@@ -14,6 +14,7 @@ pub const PROTECTED_VIDEO_SITES: &[&str] = &[
     "hbomax.com",
     "primevideo.com",
     "hulu.com",
+    "hulu.jp",
     "tv.apple.com",
     "music.apple.com",
     "open.spotify.com",
@@ -71,20 +72,21 @@ pub fn mode_name(mode: EngineMode) -> &'static str {
     }
 }
 
-pub fn site_of(url: &str) -> Option<String> {
-    if url.is_empty() {
-        return None;
-    }
+fn web_url(url: &str) -> Option<url::Url> {
     let parsed = url::Url::parse(url).ok()?;
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return None;
-    }
-    let host = parsed.host_str()?;
-    let site = match parsed.port() {
+    matches!(parsed.scheme(), "http" | "https").then_some(parsed)
+}
+
+fn site_key(parsed: &url::Url, host: &str) -> String {
+    match parsed.port() {
         Some(port) => format!("{}://{host}:{port}", parsed.scheme()),
         None => format!("{}://{host}", parsed.scheme()),
-    };
-    Some(site.to_lowercase())
+    }
+}
+
+pub fn site_of(url: &str) -> Option<String> {
+    let parsed = web_url(url)?;
+    Some(site_key(&parsed, parsed.host_str()?))
 }
 
 pub fn site_label(site: &str) -> &str {
@@ -99,16 +101,9 @@ pub fn host_label(site: &str) -> String {
         .unwrap_or_else(|| site.to_owned())
 }
 
-fn starts_with_ignore_case(text: &str, prefix: &str) -> bool {
-    text.len() >= prefix.len()
-        && text.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
-}
+use ardia_browsing_core::url::starts_with_ignore_case;
 
-pub fn is_web_page_url(url: &str) -> bool {
-    ["http:", "https:", "file:"]
-        .iter()
-        .any(|scheme| starts_with_ignore_case(url, scheme))
-}
+pub use ardia_browsing_core::url::is_web_page_url;
 
 pub fn chromium_only(url: &str) -> bool {
     [
@@ -198,12 +193,46 @@ pub fn default_engine(settings: &Settings) -> PageEngine {
     single_engine(settings).unwrap_or(settings.page_engine)
 }
 
-pub fn rule_for(settings: &Settings, url: &str) -> Option<PageEngine> {
-    let site = site_of(url)?;
-    if single_engine(settings).is_some() {
-        return None;
+#[derive(Default)]
+pub struct SiteEngineRules {
+    pub exact: Option<PageEngine>,
+    pub inherited: Option<PageEngine>,
+}
+
+impl SiteEngineRules {
+    pub fn recommended(&self, settings: &Settings, url: &str) -> PageEngine {
+        mode_engine(settings, url)
+            .or(self.inherited)
+            .or_else(|| built_in_engine(settings, url))
+            .unwrap_or_else(|| default_engine(settings))
     }
-    settings.website_engines.get(&site).copied()
+}
+
+pub fn site_rules(settings: &Settings, url: &str) -> SiteEngineRules {
+    if settings.website_engines.is_empty() || single_engine(settings).is_some() {
+        return SiteEngineRules::default();
+    }
+    let Some(parsed) = web_url(url) else {
+        return SiteEngineRules::default();
+    };
+    let lookup = |host: &str| {
+        settings
+            .website_engines
+            .get(&site_key(&parsed, host))
+            .copied()
+    };
+    let exact = parsed.host_str().and_then(lookup);
+    let inherited = parsed.domain().and_then(|domain| {
+        domain
+            .match_indices('.')
+            .find_map(|(dot, _)| lookup(&domain[dot + 1..]))
+    });
+    SiteEngineRules { exact, inherited }
+}
+
+pub fn rule_for(settings: &Settings, url: &str) -> Option<PageEngine> {
+    let rules = site_rules(settings, url);
+    rules.exact.or(rules.inherited)
 }
 
 pub fn protected_video_site(url: &str) -> bool {
@@ -243,9 +272,7 @@ pub fn chosen_engine(settings: &Settings, url: &str) -> Option<PageEngine> {
 }
 
 pub fn recommended_engine_for(settings: &Settings, url: &str) -> PageEngine {
-    mode_engine(settings, url)
-        .or_else(|| built_in_engine(settings, url))
-        .unwrap_or_else(|| default_engine(settings))
+    site_rules(settings, url).recommended(settings, url)
 }
 
 pub fn engine_for_url(settings: &Settings, url: &str) -> PageEngine {
@@ -275,7 +302,7 @@ pub fn driven_by_chrome(state: &BrowserState, tab: &Tab, depth: usize) -> bool {
 fn engine_of(state: &BrowserState, tab: &Tab, depth: usize) -> PageEngine {
     let settings = &state.settings;
     let url = page_url(tab);
-    if needs_chromium(url) {
+    if tab.container_id.is_some() || needs_chromium(url) {
         return PageEngine::Chromium;
     }
     let only = single_engine(settings);
@@ -307,11 +334,18 @@ fn engine_of(state: &BrowserState, tab: &Tab, depth: usize) -> PageEngine {
 pub fn tab_engine(state: &BrowserState, tab_id: &str) -> PageEngine {
     state.tab(tab_id).map_or_else(
         || default_engine(&state.settings),
-        |tab| engine_of(state, tab, 0),
+        |tab| page_engine_of(state, tab),
     )
 }
 
+pub fn page_engine_of(state: &BrowserState, tab: &Tab) -> PageEngine {
+    engine_of(state, tab, 0)
+}
+
 pub fn engine_under_mode(state: &BrowserState, settings: &Settings, tab: &Tab) -> PageEngine {
+    if tab.container_id.is_some() {
+        return PageEngine::Chromium;
+    }
     let url = page_url(tab);
     match single_engine(settings) {
         Some(only) => {
@@ -328,6 +362,9 @@ pub fn engine_under_mode(state: &BrowserState, settings: &Settings, tab: &Tab) -
 }
 
 fn own_engine(state: &BrowserState, settings: &Settings, tab: &Tab, depth: usize) -> PageEngine {
+    if tab.container_id.is_some() {
+        return PageEngine::Chromium;
+    }
     let url = page_url(tab);
     if needs_chromium(url) || driven_by_chrome(state, tab, 0) {
         return PageEngine::Chromium;
@@ -345,6 +382,9 @@ fn own_engine(state: &BrowserState, settings: &Settings, tab: &Tab, depth: usize
 }
 
 pub fn mode_engine_for(state: &BrowserState, tab: &Tab, url: &str) -> Option<PageEngine> {
+    if tab.container_id.is_some() {
+        return Some(PageEngine::Chromium);
+    }
     let only = single_engine(&state.settings)?;
     if needs_chromium(url) {
         return Some(PageEngine::Chromium);
@@ -384,7 +424,8 @@ pub fn engine_mark(state: &BrowserState, tab_id: &str) -> Option<PageEngine> {
 pub fn toggle_title(state: &BrowserState, tab_id: Option<&str>) -> (&'static str, bool) {
     let tab = tab_id.and_then(|id| state.tab(id));
     let webkit = tab.is_some_and(|t| tab_engine(state, t.id.as_str()) == PageEngine::Webkit);
-    let enabled = tab.is_some_and(|t| switchable_engine(&state.settings, &t.url));
+    let enabled =
+        tab.is_some_and(|t| t.container_id.is_none() && switchable_engine(&state.settings, &t.url));
     (
         if webkit {
             "Open Page in Chromium"
@@ -396,7 +437,7 @@ pub fn toggle_title(state: &BrowserState, tab_id: Option<&str>) -> (&'static str
 }
 
 pub fn tab_menu_engine_item(state: &BrowserState, tab: &Tab) -> Option<String> {
-    switchable_engine(&state.settings, &tab.url).then(|| {
+    (tab.container_id.is_none() && switchable_engine(&state.settings, &tab.url)).then(|| {
         format!(
             "Open in {}",
             engine_name(other_engine(tab_engine(state, tab.id.as_str())))
@@ -557,6 +598,10 @@ mod tests {
             PageEngine::Webkit
         );
         assert_eq!(
+            engine_for_url(&s, "https://www.hulu.jp/watch/100154825"),
+            PageEngine::Webkit
+        );
+        assert_eq!(
             engine_for_url(&s, "https://netflix.com.evil.com/"),
             PageEngine::Chromium
         );
@@ -577,7 +622,7 @@ mod tests {
         );
         assert_eq!(
             engine_for_url(&s, "https://sub.example.com/a"),
-            PageEngine::Chromium
+            PageEngine::Webkit
         );
         s.engine_mode = EngineMode::Chromium;
         assert_eq!(
@@ -617,7 +662,7 @@ mod tests {
         );
         assert_eq!(
             streaming_sites_description(5),
-            "netflix.com, disneyplus.com, max.com, hbomax.com, primevideo.com and 27 more open in WebKit, which plays their protected video."
+            "netflix.com, disneyplus.com, max.com, hbomax.com, primevideo.com and 28 more open in WebKit, which plays their protected video."
         );
     }
 

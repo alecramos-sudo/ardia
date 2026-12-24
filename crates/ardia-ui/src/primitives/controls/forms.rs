@@ -1,12 +1,13 @@
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use crate::scale::px;
+use crate::sidebar::motion_clock;
 use gpui::{
-    AnyElement, App, Bounds, DragMoveEvent, ElementId, Hsla, IntoElement, MouseButton,
-    MouseDownEvent, ParentElement, Pixels, RenderOnce, SharedString, Styled, Window, canvas, div,
-    prelude::*, relative,
+    App, Bounds, DragMoveEvent, ElementId, Hsla, IntoElement, MouseButton, MouseDownEvent,
+    ParentElement, Pixels, RenderOnce, SharedString, Styled, Window, canvas, div, prelude::*,
+    relative,
 };
 use smallvec::SmallVec;
 
@@ -16,8 +17,8 @@ use crate::primitives::hover_fill::{Interaction, press_state, resolve_interactio
 use crate::primitives::icons::{Icon, icon};
 use crate::primitives::tokens::press_scale;
 use crate::primitives::tokens::{
-    Curve, DISABLED_OPACITY, SNAPPY, SpringPair, THICK_HAIRLINE, Tween, capsule, duration,
-    hover_fade, line_height, radius, space, swatch, type_size,
+    Curve, DISABLED_OPACITY, THICK_HAIRLINE, Tween, capsule, duration, hover_fade, line_height,
+    radius, space, spacing, swatch, type_size,
 };
 
 use super::*;
@@ -44,6 +45,14 @@ impl SwitchMetrics {
 }
 
 impl ToggleLook {
+    #[cfg(target_os = "macos")]
+    pub(crate) fn glass_switch(self) -> gpui_macos::GlassSwitch {
+        match self {
+            Self::Form => gpui_macos::GlassSwitch::Small,
+            Self::NativeForm | Self::Panel => gpui_macos::GlassSwitch::Mini,
+        }
+    }
+
     pub const fn metrics(self) -> SwitchMetrics {
         match self {
             ToggleLook::Form => SwitchMetrics {
@@ -81,8 +90,6 @@ impl ToggleLook {
     }
 }
 
-pub const SWITCH_WIDTH: f32 = ToggleLook::Form.metrics().width;
-pub const SWITCH_HEIGHT: f32 = ToggleLook::Form.metrics().height;
 pub const SWITCH_HIT_SLOP: f32 = 6.;
 pub const USER_CHANGE_WINDOW: Duration = Duration::from_millis(2000);
 
@@ -108,7 +115,7 @@ impl ToggleMotion {
         self.target = on;
         self.progress.retarget(
             if on { 1.0 } else { 0.0 },
-            duration::BASE,
+            duration::base(),
             Curve::Enter,
             now,
         );
@@ -153,6 +160,7 @@ impl ToggleMotion {
 #[derive(IntoElement)]
 pub struct Toggle {
     id: ElementId,
+    observed_control: Option<u16>,
     on: bool,
     disabled: bool,
     look: ToggleLook,
@@ -166,6 +174,7 @@ impl Toggle {
     pub fn new(id: impl Into<ElementId>, on: bool, p: &Palette) -> Self {
         Toggle {
             id: id.into(),
+            observed_control: None,
             on,
             disabled: false,
             look: ToggleLook::Form,
@@ -208,6 +217,11 @@ impl Toggle {
         self
     }
 
+    pub(crate) fn observed_control(mut self, tag: Option<u16>) -> Self {
+        self.observed_control = tag;
+        self
+    }
+
     pub fn on_toggle(mut self, handler: impl Fn(bool, &mut Window, &mut App) + 'static) -> Self {
         self.on_toggle = Some(Rc::new(handler));
         self
@@ -216,7 +230,28 @@ impl Toggle {
 
 impl RenderOnce for Toggle {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let now = Instant::now();
+        #[cfg(target_os = "macos")]
+        if self.p.glass
+            && let Some(handler) = self.on_toggle.clone()
+        {
+            let spec = gpui_macos::SwitchState {
+                id: self.id.clone(),
+                backing: self.p.panel.into(),
+                label: self.label.clone().map(crate::i18n::shared),
+                on: self.on,
+                enabled: !self.disabled,
+                asks_first: self.asks_first,
+                appearance: if self.p.dark {
+                    gpui::BackdropAppearance::Dark
+                } else {
+                    gpui::BackdropAppearance::Light
+                },
+            };
+            if let Some(native) = self.look.glass_switch().element(spec, handler, window, cx) {
+                return native.into_any_element();
+            }
+        }
+        let now = motion_clock::now();
         let on = self.on;
         let look = self.look;
         let m = look.metrics();
@@ -231,9 +266,15 @@ impl RenderOnce for Toggle {
         }
         let asks_first = self.asks_first;
         let handler = self.on_toggle.filter(|_| !self.disabled);
-        div()
-            .id(self.id)
+        let focus = keyboard_focus(&self.id, handler.is_some(), window, cx);
+        let focused = handler.is_some() && focus.is_focused(window);
+        let corner = capsule(m.height);
+        keyboard_only(div().id(self.id), &focus)
             .a11y_maybe(Role::Switch, self.label)
+            .when_some(
+                self.observed_control.filter(|_| !asks_first),
+                |this, tag| this.observe_control_click(tag),
+            )
             .aria_disabled(self.disabled)
             .a11y_toggled(on)
             .flex_none()
@@ -249,7 +290,7 @@ impl RenderOnce for Toggle {
                 this.on_click(move |_, window, cx| {
                     cx.stop_propagation();
                     let next = state.update(cx, |motion, cx| {
-                        let next = motion.press(Instant::now(), asks_first);
+                        let next = motion.press(motion_clock::now(), asks_first);
                         cx.notify();
                         next
                     });
@@ -259,32 +300,40 @@ impl RenderOnce for Toggle {
             .child(
                 div()
                     .relative()
-                    .w(px(m.width))
-                    .h(px(m.height))
-                    .rounded(px(capsule(m.height)))
-                    .bg(off_color)
-                    .overflow_hidden()
                     .child(
                         div()
-                            .absolute()
-                            .inset_0()
-                            .rounded(px(capsule(m.height)))
-                            .bg(on_color.opacity(progress)),
+                            .relative()
+                            .w(px(m.width))
+                            .h(px(m.height))
+                            .rounded(px(corner))
+                            .bg(off_color)
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .absolute()
+                                    .inset_0()
+                                    .rounded(px(corner))
+                                    .bg(on_color.opacity(progress)),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top(px(m.inset))
+                                    .left(px(m.inset + m.travel() * progress))
+                                    .size(px(m.knob))
+                                    .rounded(px(capsule(m.knob)))
+                                    .bg(self.p.knob)
+                                    .when_some(knob_border, |this, border| {
+                                        this.border(px(crate::primitives::tokens::HAIRLINE))
+                                            .border_color(border)
+                                    }),
+                            ),
                     )
-                    .child(
-                        div()
-                            .absolute()
-                            .top(px(m.inset))
-                            .left(px(m.inset + m.travel() * progress))
-                            .size(px(m.knob))
-                            .rounded(px(capsule(m.knob)))
-                            .bg(self.p.knob)
-                            .when_some(knob_border, |this, border| {
-                                this.border(px(crate::primitives::tokens::HAIRLINE))
-                                    .border_color(border)
-                            }),
-                    ),
+                    .when(focused, |this| {
+                        this.child(focus_ring(self.p.form_accent, corner, false))
+                    }),
             )
+            .into_any_element()
     }
 }
 
@@ -302,15 +351,59 @@ pub fn slider_value(position: f32, left: f32, width: f32, steps: Option<u32>) ->
     }
 }
 
+pub fn slider_nudged(value: f32, steps: Option<u32>, by: i32) -> f32 {
+    let step = match steps {
+        Some(steps) if steps > 0 => 1.0 / steps as f32,
+        _ => 0.1,
+    };
+    snapped((value + step * by as f32).clamp(0.0, 1.0), steps)
+}
+
+fn snapped(value: f32, steps: Option<u32>) -> f32 {
+    match steps {
+        Some(steps) if steps > 0 => (value * steps as f32).round() / steps as f32,
+        _ => value,
+    }
+}
+
+pub fn slider_key(keystroke: &gpui::Keystroke, value: f32, steps: Option<u32>) -> Option<f32> {
+    if keystroke.modifiers.modified() {
+        return None;
+    }
+    match keystroke.key.as_str() {
+        "left" | "down" => Some(slider_nudged(value, steps, -1)),
+        "right" | "up" => Some(slider_nudged(value, steps, 1)),
+        "home" => Some(0.0),
+        "end" => Some(1.0),
+        _ => None,
+    }
+}
+
+pub const SLIDER_WIDTH: f32 = 160.;
+pub const SLIDER_THUMB_ROOM: f32 = 7.;
+
+pub fn slider_well(key: &'static str) -> gpui::Div {
+    div()
+        .debug_selector(move || format!("slider-well:{key}"))
+        .flex_none()
+        .w(px(SLIDER_WIDTH))
+        .px(px(SLIDER_THUMB_ROOM))
+}
+
 #[derive(IntoElement)]
 pub struct Slider {
     id: ElementId,
     key: u64,
     value: f32,
     steps: Option<u32>,
+    keyboard: Option<(SharedString, SharedString)>,
+    contained: bool,
     p: Palette,
     on_change: Option<ValueHandler<f32>>,
 }
+
+pub const SLIDER_KNOB: f32 = 16.;
+const SLIDER_HEIGHT: f32 = SLIDER_KNOB + 2.0 * space::XXS;
 
 impl Slider {
     pub fn new(id: impl Into<SharedString>, value: f32, p: &Palette) -> Self {
@@ -323,13 +416,29 @@ impl Slider {
             key,
             value: value.clamp(0.0, 1.0),
             steps: None,
+            keyboard: None,
+            contained: false,
             p: *p,
             on_change: None,
         }
     }
 
+    pub fn contained(mut self) -> Self {
+        self.contained = true;
+        self
+    }
+
     pub fn steps(mut self, steps: u32) -> Self {
         self.steps = Some(steps);
+        self
+    }
+
+    pub fn keyboard(
+        mut self,
+        label: impl Into<SharedString>,
+        value: impl Into<SharedString>,
+    ) -> Self {
+        self.keyboard = Some((label.into(), value.into()));
         self
     }
 
@@ -340,59 +449,118 @@ impl Slider {
 }
 
 impl RenderOnce for Slider {
-    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let track = Rc::new(Cell::new(Bounds::<Pixels>::default()));
         let steps = self.steps;
         let key = self.key;
-        let knob = 16.;
+        let knob = SLIDER_KNOB;
+        let contained = self.contained;
+        let value = self.value;
         let recorded = Rc::clone(&track);
+        let drag_track = Rc::clone(&track);
         let pressed = self.on_change.clone();
         let dragged = self.on_change.clone();
+        let keyed = self.on_change.clone();
+        let focus = self
+            .keyboard
+            .as_ref()
+            .map(|_| keyboard_focus(&self.id, true, window, cx));
+        let ring = focus.as_ref().is_some_and(|focus| focus.is_focused(window));
+        let accent = self.p.form_accent;
+        let keyboard = focus.is_some();
         div()
             .id(self.id)
+            .when_some(self.keyboard, |this, (label, shown)| {
+                let nudge = |by: i32| {
+                    let handler = keyed.clone();
+                    move |_: Option<&gpui::accesskit::ActionData>,
+                          window: &mut Window,
+                          cx: &mut App| {
+                        if let Some(handler) = &handler {
+                            handler(slider_nudged(value, steps, by), window, cx);
+                        }
+                    }
+                };
+                this.a11y(Role::Slider, label)
+                    .aria_value(shown)
+                    .aria_numeric_value(f64::from(value))
+                    .aria_min_numeric_value(0.0)
+                    .aria_max_numeric_value(1.0)
+                    .on_a11y_action(gpui::accesskit::Action::Increment, nudge(1))
+                    .on_a11y_action(gpui::accesskit::Action::Decrement, nudge(-1))
+            })
+            .when_some(focus, |this, focus| {
+                let handler = keyed.clone();
+                this.track_focus(&focus).on_key_down(
+                    move |event: &gpui::KeyDownEvent, window, cx| {
+                        let Some(next) = slider_key(&event.keystroke, value, steps) else {
+                            return;
+                        };
+                        cx.stop_propagation();
+                        if let Some(handler) = &handler {
+                            handler(next, window, cx);
+                        }
+                    },
+                )
+            })
             .relative()
-            .h(px(20.))
+            .h(px(SLIDER_HEIGHT))
             .w_full()
             .flex()
             .items_center()
             .cursor_pointer()
-            .child(
-                canvas(move |bounds, _, _| recorded.set(bounds), |_, _, _, _| {})
-                    .absolute()
-                    .size_full(),
-            )
+            .when(contained, |this| this.px(px(knob / 2.)))
             .child(
                 div()
-                    .h(px(4.))
+                    .relative()
                     .w_full()
-                    .rounded_full()
-                    .bg(self.p.switch_off),
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .child(
+                        canvas(move |bounds, _, _| recorded.set(bounds), |_, _, _, _| {})
+                            .absolute()
+                            .size_full(),
+                    )
+                    .child(
+                        div()
+                            .h(px(4.))
+                            .w_full()
+                            .rounded_full()
+                            .bg(self.p.switch_off),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .h(px(4.))
+                            .w(relative(self.value))
+                            .rounded_full()
+                            .bg(self.p.form_accent),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(relative(self.value))
+                            .ml(px(-knob / 2.))
+                            .size(px(knob))
+                            .rounded_full()
+                            .bg(self.p.knob)
+                            .border(px(0.5))
+                            .border_color(self.p.knob_border)
+                            .shadow(vec![shadow(self.p.shadow.opacity(0.6), 1., 2.5)]),
+                    ),
             )
-            .child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .h(px(4.))
-                    .w(relative(self.value))
-                    .rounded_full()
-                    .bg(self.p.form_accent),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .left(relative(self.value))
-                    .ml(px(-knob / 2.))
-                    .size(px(knob))
-                    .rounded_full()
-                    .bg(self.p.knob)
-                    .border(px(0.5))
-                    .border_color(self.p.knob_border)
-                    .shadow(vec![shadow(self.p.shadow.opacity(0.6), 1., 2.5)]),
-            )
+            .when(ring, |this| {
+                this.child(focus_ring(accent, radius::capsule(SLIDER_HEIGHT), false))
+            })
             .on_mouse_down(
                 MouseButton::Left,
                 move |event: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
+                    if keyboard {
+                        window.prevent_default();
+                    }
                     let bounds = track.get();
                     if let Some(handler) = &pressed {
                         let value = slider_value(
@@ -411,10 +579,11 @@ impl RenderOnce for Slider {
                     return;
                 }
                 if let Some(handler) = &dragged {
+                    let bounds = drag_track.get();
                     let value = slider_value(
                         f32::from(event.event.position.x),
-                        f32::from(event.bounds.left()),
-                        f32::from(event.bounds.size.width),
+                        f32::from(bounds.left()),
+                        f32::from(bounds.size.width),
                         steps,
                     );
                     handler(value, window, cx);
@@ -423,283 +592,17 @@ impl RenderOnce for Slider {
     }
 }
 
-pub mod segmented_metrics {
-    use crate::primitives::tokens::{THICK_HAIRLINE, concentric, radius};
-
-    pub const INSET: f32 = THICK_HAIRLINE;
-    pub const HEIGHT: f32 = 20.;
-    pub const IMAGE_WIDTH: f32 = 30.;
-    pub const GLYPH: f32 = 11.;
-    pub const GLYPH_BOX: f32 = 14.;
-
-    pub fn segment_radius() -> f32 {
-        concentric(radius::control(), INSET)
-    }
-}
-
-type Slots = Rc<RefCell<SmallVec<[Option<(f32, f32)>; 4]>>>;
-
-struct SegmentedMotion {
-    slots: Slots,
-    row_left: Rc<Cell<f32>>,
-    shown: usize,
-    thumb: SpringPair,
-}
-
-impl SegmentedMotion {
-    fn slot(&self, index: usize) -> Option<(f32, f32)> {
-        self.slots.borrow().get(index).copied().flatten()
-    }
-
-    fn sync(&mut self, selected: usize, now: Instant, reduce: bool) {
-        if selected == self.shown {
-            return;
-        }
-        let from = if self.thumb.running(now, SNAPPY) {
-            Some(self.thumb.value(now, SNAPPY))
-        } else {
-            self.slot(self.shown)
-        };
-        self.shown = selected;
-        match (from, self.slot(selected)) {
-            (Some(from), Some(to)) if !reduce => {
-                self.thumb.jump(from);
-                self.thumb.retarget(to, now, SNAPPY);
-            }
-            (_, Some(to)) => self.thumb.jump(to),
-            _ => {}
-        }
-    }
-}
-
-#[derive(IntoElement)]
-pub struct Segmented {
-    id: ElementId,
-    options: SmallVec<[(SharedString, Option<Icon>); 4]>,
-    selected: usize,
-    fill: bool,
-    disabled: bool,
-    p: Palette,
-    on_select: Option<ValueHandler<usize>>,
-}
-
-impl Segmented {
-    pub fn new(id: impl Into<ElementId>, selected: usize, p: &Palette) -> Self {
-        Segmented {
-            id: id.into(),
-            options: SmallVec::new(),
-            selected,
-            fill: false,
-            disabled: false,
-            p: *p,
-            on_select: None,
-        }
-    }
-
-    pub fn option(mut self, label: impl Into<SharedString>, glyph: Option<Icon>) -> Self {
-        self.options
-            .push((crate::i18n::shared(label.into()), glyph));
-        self
-    }
-
-    pub fn fill(mut self, fill: bool) -> Self {
-        self.fill = fill;
-        self
-    }
-
-    pub fn disabled(mut self, disabled: bool) -> Self {
-        self.disabled = disabled;
-        self
-    }
-
-    pub fn on_select(mut self, handler: impl Fn(usize, &mut Window, &mut App) + 'static) -> Self {
-        self.on_select = Some(Rc::new(handler));
-        self
-    }
-}
-
-impl RenderOnce for Segmented {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        use segmented_metrics as seg;
-        let now = Instant::now();
-        let reduce = cx.reduce_motion();
-        let p = self.p;
-        let selected = self.selected;
-        let count = self.options.len();
-        let state = window.use_keyed_state(self.id.clone(), cx, |_, _| SegmentedMotion {
-            slots: Rc::new(RefCell::new(SmallVec::new())),
-            row_left: Rc::new(Cell::new(0.0)),
-            shown: selected,
-            thumb: SpringPair::at((0.0, 0.0)),
-        });
-        let (slots, row_left, thumb) = state.update(cx, |motion, _| {
-            motion.slots.borrow_mut().resize(count, None);
-            motion.sync(selected, now, reduce);
-            let thumb = motion
-                .thumb
-                .running(now, SNAPPY)
-                .then(|| motion.thumb.value(now, SNAPPY));
-            (Rc::clone(&motion.slots), Rc::clone(&motion.row_left), thumb)
-        });
-        if thumb.is_some() {
-            window.request_animation_frame();
-        }
-        let disabled = self.disabled;
-        let handler = self.on_select.filter(|_| !disabled);
-        let press = (!disabled).then_some(press_scale::CONTROL);
-        let fill = self.fill;
-        let thumb_radius = seg::segment_radius();
-        let row_origin = Rc::clone(&row_left);
-        let segment_presses: SmallVec<[(gpui::Stateful<gpui::Div>, Interaction); 4]> = (0..count)
-            .map(|index| {
-                pressing(
-                    div().id(("segment", index)),
-                    press_key(&self.id, format!("segment-{index}")),
-                    press,
-                    window,
-                    cx,
-                )
-            })
-            .collect();
-        div()
-            .id(self.id)
-            .flex_none()
-            .when(fill, |this| this.w_full())
-            .rounded(px(radius::control()))
-            .bg(p.control)
-            .border(px(seg::INSET))
-            .border_color(p.control_border)
-            .p(px(seg::INSET))
-            .when(disabled, |this| {
-                this.opacity(DISABLED_OPACITY)
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                    .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
-            })
-            .child(
-                div()
-                    .relative()
-                    .flex()
-                    .flex_row()
-                    .child(
-                        canvas(
-                            move |bounds, _, _| row_origin.set(f32::from(bounds.left())),
-                            |_, _, _, _| {},
-                        )
-                        .absolute()
-                        .size_full(),
-                    )
-                    .when_some(thumb, |this, (x, width)| {
-                        this.child(
-                            div()
-                                .absolute()
-                                .top_0()
-                                .bottom_0()
-                                .left(px(x))
-                                .w(px(width))
-                                .rounded(px(thumb_radius))
-                                .bg(p.form_accent),
-                        )
-                    })
-                    .children(
-                        self.options
-                            .into_iter()
-                            .zip(segment_presses)
-                            .enumerate()
-                            .map(|(index, ((label, glyph), (segment, pressed)))| {
-                                let on = index == selected;
-                                let handler = handler.clone();
-                                let slots = Rc::clone(&slots);
-                                let row_left = Rc::clone(&row_left);
-                                let ink = if on { p.on_accent } else { p.icon };
-                                let text = if on { p.on_accent } else { p.text };
-                                let image = glyph.is_some();
-                                segment
-                                    .a11y_button(label.clone())
-                                    .aria_selected(on)
-                                    .aria_disabled(disabled)
-                                    .relative()
-                                    .h(px(seg::HEIGHT))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .when(image, |this| this.w(px(seg::IMAGE_WIDTH)))
-                                    .when(!image, |this| this.px(px(space::M)))
-                                    .when(fill && !image, |this| this.flex_1())
-                                    .when(on && thumb.is_none(), |this| {
-                                        this.rounded(px(thumb_radius)).bg(p.form_accent)
-                                    })
-                                    .child(
-                                        canvas(
-                                            move |bounds, _, _| {
-                                                let left =
-                                                    f32::from(bounds.left()) - row_left.get();
-                                                if let Some(slot) =
-                                                    slots.borrow_mut().get_mut(index)
-                                                {
-                                                    *slot =
-                                                        Some((left, f32::from(bounds.size.width)));
-                                                }
-                                            },
-                                            |_, _, _, _| {},
-                                        )
-                                        .absolute()
-                                        .size_full(),
-                                    )
-                                    .when_some(handler, |this, handler| {
-                                        this.on_click(move |_, window, cx| {
-                                            handler(index, window, cx)
-                                        })
-                                    })
-                                    .map(|this| match glyph {
-                                        Some(glyph) => this
-                                            .tooltip(tooltip(label.clone(), &p))
-                                            .child(press_scaled(
-                                                div()
-                                                    .size(px(seg::GLYPH_BOX))
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .child(icon(glyph, seg::GLYPH, ink)),
-                                                pressed.scale,
-                                            )),
-                                        None => this
-                                            .text_size(px(type_size::small()))
-                                            .line_height(px(line_height::small()))
-                                            .text_color(text)
-                                            .child(press_scaled(div().child(label), pressed.scale)),
-                                    })
-                            }),
-                    ),
-            )
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CheckLook {
-    Form,
-    Ring,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CheckSize {
-    S,
-    M,
-}
-
-impl CheckSize {
-    pub const fn ring(self) -> (f32, f32) {
-        match self {
-            CheckSize::S => (14., 8.),
-            CheckSize::M => (18., 10.),
-        }
-    }
-}
+mod segmented;
+mod select;
+pub use segmented::{SegmentFace, Segmented, SegmentedSize, segmented_metrics};
+pub use select::Select;
 
 pub const CHECK_BOX: f32 = 14.;
 pub const CHECK_GLYPH: f32 = 9.;
-pub const CHECK_RING_BORDER: f32 = 1.5;
-pub const RING_CHECK_REST_SCALE: f32 = 0.6;
+
+pub fn check_label_inset() -> f32 {
+    CHECK_BOX + spacing(space::M)
+}
 
 #[derive(IntoElement)]
 pub struct Checkbox {
@@ -707,8 +610,6 @@ pub struct Checkbox {
     checked: bool,
     mixed: bool,
     disabled: bool,
-    look: CheckLook,
-    size: CheckSize,
     label: SharedString,
     verbatim: bool,
     p: Palette,
@@ -727,8 +628,6 @@ impl Checkbox {
             checked,
             mixed: false,
             disabled: false,
-            look: CheckLook::Form,
-            size: CheckSize::M,
             label: crate::i18n::shared(label.into()),
             verbatim: false,
             p: *p,
@@ -747,13 +646,21 @@ impl Checkbox {
             checked,
             mixed: false,
             disabled: false,
-            look: CheckLook::Form,
-            size: CheckSize::M,
             label: label.into(),
             verbatim: true,
             p: *p,
             on_toggle: None,
         }
+    }
+
+    pub fn with_detail(self, detail: impl IntoElement) -> gpui::Div {
+        div()
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .gap(px(space::XXS))
+            .child(self)
+            .child(div().ml(px(check_label_inset())).child(detail))
     }
 
     pub fn mixed(mut self, mixed: bool) -> Self {
@@ -763,12 +670,6 @@ impl Checkbox {
 
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
-        self
-    }
-
-    pub fn ring(mut self, size: CheckSize) -> Self {
-        self.look = CheckLook::Ring;
-        self.size = size;
         self
     }
 
@@ -849,34 +750,27 @@ impl RenderOnce for Checkbox {
             cx,
         );
         let row = keyboard_only(row, &focus);
-        let ring_corner = match self.look {
-            CheckLook::Ring => self.size.ring().0 / 2.0,
-            CheckLook::Form => radius::control(),
-        };
-        let face = match self.look {
-            CheckLook::Ring => ring_check(self.id.clone(), on, self.size, &p, window, cx),
-            CheckLook::Form => div()
-                .flex_none()
-                .size(px(CHECK_BOX))
-                .rounded(px(radius::control()))
-                .flex()
-                .items_center()
-                .justify_center()
-                .when(on, |this| this.bg(p.form_accent))
-                .when(!on, |this| {
-                    this.bg(p.control)
-                        .border(px(THICK_HAIRLINE))
-                        .border_color(p.control_border)
-                })
-                .when_some(check_glyph(checked, self.mixed), |this, glyph| {
-                    this.child(mark(glyph, CHECK_GLYPH, CHECK_BOX, p.on_accent))
-                })
-                .into_any_element(),
-        };
+        let corner = badge_corner(CHECK_BOX);
+        let face = div()
+            .flex_none()
+            .size(px(CHECK_BOX))
+            .rounded(px(corner))
+            .flex()
+            .items_center()
+            .justify_center()
+            .when(on, |this| this.bg(p.form_accent))
+            .when(!on, |this| {
+                this.bg(p.control)
+                    .border(px(THICK_HAIRLINE))
+                    .border_color(p.control_border)
+            })
+            .when_some(check_glyph(checked, self.mixed), |this, glyph| {
+                this.child(mark(glyph, CHECK_GLYPH, CHECK_BOX, p.on_accent))
+            });
         let label = self.label;
         let face = press_scaled(
             div().flex_none().relative().child(face).when(ring, |this| {
-                this.child(focus_ring(p.form_accent, ring_corner, false))
+                this.child(focus_ring(p.form_accent, corner, false))
             }),
             pressed.scale,
         );
@@ -893,8 +787,11 @@ impl RenderOnce for Checkbox {
             (false, on) => crate::primitives::a11y::toggled(on),
         })
         .flex()
-        .items_center()
-        .gap(px(space::M))
+        .when(label.is_empty(), |row| row.items_center())
+        .when(!label.is_empty(), |row| {
+            row.items_start().line_height(px(line_height::body()))
+        })
+        .gap(px(spacing(space::M)))
         .text_size(px(type_size::body()))
         .text_color(p.text)
         .when(self.disabled, |this| {
@@ -904,332 +801,137 @@ impl RenderOnce for Checkbox {
                 .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
         })
         .when_some(self.on_toggle.filter(|_| interactive), |this, handler| {
-            this.on_click(move |_, window, cx| handler(!checked, window, cx))
+            this.on_click(move |_, window, cx| {
+                cx.stop_propagation();
+                handler(!checked, window, cx)
+            })
         })
-        .child(face)
-        .when(!label.is_empty() && self.look == CheckLook::Form, |this| {
-            this.child(label)
-        })
+        .child(face.when(!label.is_empty(), |face| {
+            face.mt(px((line_height::body() - CHECK_BOX).max(0.) / 2.))
+        }))
+        .when(!label.is_empty(), |this| this.child(label))
     }
-}
-
-struct FadeMotion {
-    on: bool,
-    tween: Tween,
-}
-
-fn ring_check(
-    id: ElementId,
-    on: bool,
-    size: CheckSize,
-    p: &Palette,
-    window: &mut Window,
-    cx: &mut App,
-) -> AnyElement {
-    let now = Instant::now();
-    let (side, glyph) = size.ring();
-    let state = window.use_keyed_state(
-        ElementId::NamedChild(std::sync::Arc::new(id), "ring".into()),
-        cx,
-        |_, _| FadeMotion {
-            on,
-            tween: Tween::at(if on { 1.0 } else { 0.0 }),
-        },
-    );
-    let (t, running) = state.update(cx, |motion, _| {
-        if motion.on != on {
-            motion.on = on;
-            motion.tween.retarget(
-                if on { 1.0 } else { 0.0 },
-                duration::BASE,
-                Curve::Enter,
-                now,
-            );
-        }
-        (motion.tween.value(now), motion.tween.running(now))
-    });
-    if running {
-        window.request_animation_frame();
-    }
-    let scale = RING_CHECK_REST_SCALE + (1.0 - RING_CHECK_REST_SCALE) * t;
-    let disc = side * scale;
-    let offset = (side - disc) / 2.0 - CHECK_RING_BORDER;
-    div()
-        .flex_none()
-        .relative()
-        .size(px(side))
-        .rounded(px(capsule(side)))
-        .bg(p.ring_radio_fill)
-        .border(px(CHECK_RING_BORDER))
-        .border_color(p.ring_radio_border)
-        .overflow_hidden()
-        .when(t > 0.0, |this| {
-            this.child(
-                div()
-                    .absolute()
-                    .left(px(offset))
-                    .top(px(offset))
-                    .size(px(disc))
-                    .rounded(px(capsule(disc)))
-                    .bg(p.ring_radio_on.opacity(t))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(icon(Icon::Check, glyph * scale, p.on_go.opacity(t))),
-            )
-        })
-        .into_any_element()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RadioLook {
     Form,
     Compact,
-    Ring,
 }
 
-pub mod radio_metrics {
-    pub const RING_BOX: f32 = 16.;
-    pub const RING_ON: f32 = 5.;
-    pub const RING_OFF: f32 = 1.5;
-    pub const COMPACT_BOX: f32 = 14.;
-    pub const COMPACT_DOT: f32 = 5.;
-    pub const FORM_BOX: f32 = 16.;
-    pub const FORM_DOT: f32 = 6.;
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RadioInk {
+    pub fill: Hsla,
+    pub border: Hsla,
+    pub on: Hsla,
+    pub dot: Hsla,
+}
+
+pub fn radio_ink(look: RadioLook, p: &Palette) -> RadioInk {
+    RadioInk {
+        fill: p.control,
+        border: match look {
+            RadioLook::Form => p.control_border,
+            RadioLook::Compact => p.field_border,
+        },
+        on: p.form_accent,
+        dot: p.on_accent,
+    }
 }
 
 pub fn radio(on: bool, look: RadioLook, p: &Palette) -> gpui::Div {
-    use radio_metrics as r;
-    let dot = |side: f32, color: Hsla| div().size(px(side)).rounded(px(capsule(side))).bg(color);
-    match look {
-        RadioLook::Ring => div()
-            .flex_none()
-            .size(px(r::RING_BOX))
-            .rounded(px(capsule(r::RING_BOX)))
-            .bg(p.ring_radio_fill)
-            .border(px(if on { r::RING_ON } else { r::RING_OFF }))
-            .border_color(if on {
-                p.ring_radio_on
-            } else {
-                p.ring_radio_border
-            }),
-        RadioLook::Compact => div()
-            .flex_none()
-            .size(px(r::COMPACT_BOX))
-            .rounded(px(capsule(r::COMPACT_BOX)))
-            .flex()
-            .items_center()
-            .justify_center()
-            .when(on, |this| {
-                this.bg(p.form_accent)
-                    .child(dot(r::COMPACT_DOT, p.on_accent))
-            })
-            .when(!on, |this| {
-                this.bg(p.control)
-                    .border(px(THICK_HAIRLINE))
-                    .border_color(p.field_border)
-            }),
-        RadioLook::Form => div()
-            .flex_none()
-            .size(px(r::FORM_BOX))
-            .rounded(px(capsule(r::FORM_BOX)))
-            .flex()
-            .items_center()
-            .justify_center()
-            .when(on, |this| {
-                this.bg(p.form_accent).child(dot(r::FORM_DOT, p.on_accent))
-            })
-            .when(!on, |this| {
-                this.bg(p.control)
-                    .border(px(THICK_HAIRLINE))
-                    .border_color(p.control_border)
-            }),
-    }
+    inked_radio(on, look, radio_ink(look, p))
 }
 
-pub mod lively_swatch {
-    use crate::primitives::tokens::swatch;
-
-    pub const REST_INSET: f32 = swatch::INSET + swatch::RING;
-    pub const HOVER_INSET: f32 = swatch::RING + 1.0;
-    pub const SELECTED_INSET: f32 = 2.0 * (swatch::INSET + swatch::RING) - swatch::RING;
-    pub const REST_OPACITY: f32 = 0.85;
-
-    pub fn disc(size: f32, hovered: bool, selected: f32) -> f32 {
-        let rest = size - 2.0 * if hovered { HOVER_INSET } else { REST_INSET };
-        let chosen = size - 2.0 * SELECTED_INSET;
-        rest + (chosen - rest) * selected
-    }
+pub(super) fn inked_radio(on: bool, look: RadioLook, ink: RadioInk) -> gpui::Div {
+    let side = match look {
+        RadioLook::Form => 16.,
+        RadioLook::Compact => 14.,
+    };
+    div()
+        .flex_none()
+        .size(px(side))
+        .rounded(px(capsule(side)))
+        .flex()
+        .items_center()
+        .justify_center()
+        .when(on, |this| {
+            this.bg(ink.on)
+                .child(div().size(px(6.)).rounded_full().bg(ink.dot))
+        })
+        .when(!on, |this| {
+            this.bg(ink.fill)
+                .border(px(THICK_HAIRLINE))
+                .border_color(ink.border)
+        })
 }
 
-struct SwatchMotion {
+pub fn profile_swatch(
+    id: impl Into<SharedString>,
+    color: ardia_theme::ProfileColor,
     selected: bool,
-    hovered: bool,
-    tween: Tween,
+) -> gpui::Stateful<gpui::Div> {
+    let spec = color.spec();
+    color_swatch(
+        id,
+        spec.name,
+        crate::primitives::theme_bridge::hsla(spec.swatch),
+        selected,
+    )
 }
 
-#[derive(IntoElement)]
-pub struct Swatch {
-    id: ElementId,
+pub fn color_swatch(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    fill: Hsla,
     selected: bool,
-    ring: Hsla,
-    fill: Option<Hsla>,
+) -> gpui::Stateful<gpui::Div> {
+    sized_swatch(id.into(), label.into(), fill, selected, swatch::SIZE)
+}
+
+pub fn large_profile_swatch(
+    id: impl Into<SharedString>,
+    color: ardia_theme::ProfileColor,
+    selected: bool,
+) -> gpui::Stateful<gpui::Div> {
+    let spec = color.spec();
+    sized_swatch(
+        id.into(),
+        spec.name.into(),
+        crate::primitives::theme_bridge::hsla(spec.swatch),
+        selected,
+        32.,
+    )
+}
+
+fn sized_swatch(
+    id: SharedString,
+    label: SharedString,
+    fill: Hsla,
+    selected: bool,
     size: f32,
-    animated: bool,
-    children: SmallVec<[AnyElement; 1]>,
-    label: Option<SharedString>,
-    on_click: Option<ClickHandler>,
-}
-
-impl Swatch {
-    pub fn new(id: impl Into<ElementId>, selected: bool, ring: impl Into<Hsla>) -> Self {
-        Swatch {
-            id: id.into(),
-            selected,
-            ring: ring.into(),
-            fill: None,
-            size: swatch::SIZE,
-            animated: false,
-            children: SmallVec::new(),
-            label: None,
-            on_click: None,
-        }
-    }
-
-    pub fn fill(mut self, fill: impl Into<Hsla>) -> Self {
-        self.fill = Some(fill.into());
-        self
-    }
-
-    pub fn size(mut self, size: f32) -> Self {
-        self.size = size;
-        self
-    }
-
-    pub fn animated(mut self, animated: bool) -> Self {
-        self.animated = animated;
-        self
-    }
-
-    pub fn label(mut self, label: impl Into<SharedString>) -> Self {
-        self.label = Some(label.into());
-        self
-    }
-
-    pub fn on_click(
-        mut self,
-        handler: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
-    ) -> Self {
-        self.on_click = Some(Rc::new(handler));
-        self
-    }
-}
-
-impl ParentElement for Swatch {
-    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
-        self.children.extend(elements);
-    }
-}
-
-impl RenderOnce for Swatch {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let size = self.size;
-        let shell = div()
-            .id(self.id.clone())
-            .a11y_maybe(Role::RadioButton, self.label)
-            .a11y_toggled(self.selected)
-            .flex_none()
-            .size(px(size))
-            .when_some(self.on_click, |this, handler| {
-                this.on_click(move |event, window, cx| handler(event, window, cx))
-            });
-        if !self.animated {
-            return shell
-                .p(px(swatch::INSET))
-                .border(px(swatch::RING))
-                .border_color(if self.selected {
-                    self.ring
-                } else {
-                    gpui::transparent_black()
-                })
-                .rounded(px(capsule(size)))
-                .child(
-                    div()
-                        .size_full()
-                        .overflow_hidden()
-                        .rounded(px(capsule(size) - swatch::INSET))
-                        .when_some(self.fill, |this, fill| this.bg(fill))
-                        .children(self.children),
-                );
-        }
-        let now = Instant::now();
-        let selected = self.selected;
-        let state = window.use_keyed_state(self.id, cx, |_, _| SwatchMotion {
-            selected,
-            hovered: false,
-            tween: Tween::at(if selected { 1.0 } else { 0.0 }),
-        });
-        let (t, hovered, running) = state.update(cx, |motion, _| {
-            if motion.selected != selected {
-                motion.selected = selected;
-                motion.tween.retarget(
-                    if selected { 1.0 } else { 0.0 },
-                    duration::BASE,
-                    Curve::Enter,
-                    now,
-                );
-            }
-            (
-                motion.tween.value(now),
-                motion.hovered,
-                motion.tween.running(now),
-            )
-        });
-        if running {
-            window.request_animation_frame();
-        }
-        let disc = lively_swatch::disc(size, hovered, t);
-        let hover_state = state.clone();
-        shell
-            .relative()
-            .flex()
-            .items_center()
-            .justify_center()
-            .on_hover(move |hovered, _, cx| {
-                hover_state.update(cx, |motion, cx| {
-                    motion.hovered = *hovered;
-                    cx.notify();
-                })
-            })
-            .child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .rounded(px(capsule(size)))
-                    .border(px(swatch::RING))
-                    .border_color(self.ring.opacity(t)),
-            )
-            .child(
-                div()
-                    .size(px(disc))
-                    .rounded(px(capsule(size)))
-                    .overflow_hidden()
-                    .when_some(self.fill, |this, fill| this.bg(fill))
-                    .opacity(if hovered || selected {
-                        1.0
-                    } else {
-                        lively_swatch::REST_OPACITY
-                    })
-                    .children(self.children),
-            )
-    }
+) -> gpui::Stateful<gpui::Div> {
+    let disc = size - 2. * (swatch::INSET + swatch::RING);
+    super::PushButton::swatch(id.clone(), label, fill, selected, size).child(
+        div()
+            .size(px(if selected {
+                disc - 2. * swatch::INSET
+            } else {
+                disc
+            }))
+            .rounded_full()
+            .bg(fill)
+            .when(!selected, |dot| {
+                dot.group_hover(id, |hover| hover.size(px(disc + swatch::INSET)))
+            }),
+    )
 }
 
 pub mod pop_up_metrics {
-    pub const HEIGHT: f32 = 22.;
+    pub const HEIGHT: f32 = super::PUSH_HEIGHT;
     pub const MIN_WIDTH: f32 = 120.;
     pub const INDICATOR: f32 = 16.;
-    pub const INDICATOR_GLYPH: f32 = 8.;
+    pub const INDICATOR_GLYPH: f32 = 10.;
     pub const PLAIN_MAX_WIDTH: f32 = 260.;
     pub const PLAIN_GLYPH: f32 = 9.;
     pub const PLAIN_GLYPH_BOX: (f32, f32) = (10., 14.);
@@ -1237,12 +939,14 @@ pub mod pop_up_metrics {
 
 #[derive(IntoElement)]
 pub struct PopUp {
+    popup_bounds: Option<Rc<Cell<Bounds<Pixels>>>>,
     id: ElementId,
     title: SharedString,
     min_width: f32,
     disabled: bool,
     native: bool,
     label: Option<SharedString>,
+    widest_of: Vec<SharedString>,
     p: Palette,
     on_click: Option<ClickHandler>,
 }
@@ -1254,15 +958,22 @@ impl PopUp {
 
     pub fn raw(id: impl Into<ElementId>, title: impl Into<SharedString>, p: &Palette) -> Self {
         PopUp {
+            popup_bounds: None,
             id: id.into(),
             title: title.into(),
             min_width: pop_up_metrics::MIN_WIDTH,
             disabled: false,
             native: false,
             label: None,
+            widest_of: Vec::new(),
             p: *p,
             on_click: None,
         }
+    }
+
+    pub fn widest_of(mut self, choices: Vec<SharedString>) -> Self {
+        self.widest_of = choices;
+        self
     }
 
     pub fn min_width(mut self, min_width: f32) -> Self {
@@ -1283,6 +994,15 @@ impl PopUp {
     pub fn label(mut self, label: impl Into<SharedString>) -> Self {
         self.label = Some(label.into());
         self
+    }
+
+    pub fn on_popup(
+        mut self,
+        handler: impl Fn(Bounds<Pixels>, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        let bounds = Rc::new(Cell::default());
+        self.popup_bounds = Some(bounds.clone());
+        self.on_click(move |_, window, cx| handler(bounds.get(), window, cx))
     }
 
     pub fn on_click(
@@ -1323,17 +1043,26 @@ impl RenderOnce for PopUp {
                     .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
             })
             .when(enabled, |this| {
-                this.hover(move |style| style.bg(p.control_hover))
-                    .active(move |style| style.bg(p.control_pressed))
+                this.hover(move |style| style.bg(p.prompt_fill_hover))
+                    .active(move |style| style.bg(p.prompt_fill_pressed))
+            })
+            .when_some(self.popup_bounds, |this, bounds| {
+                this.child(
+                    canvas(move |area, _, _| bounds.set(area), |_, _, _, _| {})
+                        .absolute()
+                        .size_full(),
+                )
             })
             .when_some(self.on_click.filter(|_| enabled), |this, handler| {
                 this.on_click(move |event, window, cx| handler(event, window, cx))
             });
+        let fitted = plain_width_of_widest(&self.widest_of, window);
         base.max_w(px(m::PLAIN_MAX_WIDTH))
-            .pl(px(space::S))
-            .pr(px(space::XXS))
+            .when_some(fitted, |this, width| this.min_w(px(width)))
+            .pl(px(spacing(space::S)))
+            .pr(px(spacing(space::XXS)))
             .justify_end()
-            .gap(px(space::XS))
+            .gap(px(spacing(space::XS)))
             .child(div().flex_shrink(1.).min_w_0().truncate().child(self.title))
             .child(
                 div()
@@ -1350,6 +1079,10 @@ impl RenderOnce for PopUp {
             })
             .into_any_element()
     }
+}
+
+fn plain_width_of_widest(choices: &[SharedString], window: &mut Window) -> Option<f32> {
+    super::popup_width::plain_width_of_widest(choices, window)
 }
 
 impl PopUp {
@@ -1372,9 +1105,9 @@ impl PopUp {
             cx,
         );
         let fill = match (enabled && shown.pressed, enabled && shown.hovered) {
-            (true, _) => p.control_pressed,
-            (false, true) => p.control_hover,
-            _ => p.control,
+            (true, _) => p.prompt_fill_pressed,
+            (false, true) => p.prompt_fill_hover,
+            _ => p.prompt_fill,
         };
         let body = div()
             .h(px(m::HEIGHT))
@@ -1383,12 +1116,10 @@ impl PopUp {
             .flex()
             .flex_row()
             .items_center()
-            .pl(px(space::M))
-            .pr(px(space::XS))
+            .pl(px(space::ML))
+            .pr(px(space::M))
             .gap(px(space::S))
             .bg(fill)
-            .border(px(THICK_HAIRLINE))
-            .border_color(p.control_border)
             .text_size(px(type_size::body()))
             .text_color(p.text)
             .child(div().flex_1().min_w_0().truncate().child(self.title))
@@ -1396,12 +1127,14 @@ impl PopUp {
                 div()
                     .flex_none()
                     .size(px(m::INDICATOR))
-                    .rounded(px(radius::control()))
-                    .bg(p.form_accent)
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(icon(Icon::ChevronUpDown, m::INDICATOR_GLYPH, p.on_accent)),
+                    .child(icon(
+                        Icon::ChevronUpDown,
+                        m::INDICATOR_GLYPH,
+                        p.text_secondary,
+                    )),
             );
         keyboard_only(element, &focus)
             .flex_none()
@@ -1411,6 +1144,13 @@ impl PopUp {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                     .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+            })
+            .when_some(self.popup_bounds, |this, bounds| {
+                this.child(
+                    canvas(move |area, _, _| bounds.set(area), |_, _, _, _| {})
+                        .absolute()
+                        .size_full(),
+                )
             })
             .when_some(self.on_click.filter(|_| enabled), |this, handler| {
                 this.on_click(move |event, window, cx| handler(event, window, cx))
@@ -1434,168 +1174,12 @@ fn pressing(
     cx: &mut App,
 ) -> (gpui::Stateful<gpui::Div>, Interaction) {
     let state = press_state(&key, window, cx);
-    let shown = resolve_interaction(&state, |_, _| false, true, window, cx);
-    (track_press(element, &state, scale, cx), shown)
+    let shown = resolve_interaction(&state, scale, |_, _| false, true, window, cx);
+    (track_press(element, &state), shown)
 }
 
-pub mod field_metrics {
-    pub const TEXT_HEIGHT: f32 = 24.;
-    pub const MULTILINE_HEIGHT: f32 = 96.;
-    pub const SEARCH_HEIGHT: f32 = 28.;
-    pub const SEARCH_GLYPH: f32 = 12.;
-    pub const SEARCH_GLYPH_BOX: f32 = 14.;
-    pub const BARE_SEARCH_GLYPH: f32 = 13.;
-    pub const BARE_SEARCH_GLYPH_BOX: f32 = 16.;
-    pub const CLEAR_GLYPH: f32 = 12.;
-    pub const CLEAR_DISC: f32 = 10.;
-    pub const CLEAR_CROSS: f32 = 6.;
-    pub const CLEAR_GLYPH_BOX: f32 = 16.;
-}
-
-pub fn field_box(p: &Palette) -> gpui::Div {
-    div()
-        .h(px(28.))
-        .px(px(8.))
-        .rounded(px(7.))
-        .bg(p.field)
-        .border(px(0.5))
-        .border_color(p.field_border)
-        .flex()
-        .items_center()
-}
-
-pub fn text_field_box(p: &Palette, invalid: bool) -> gpui::Div {
-    div()
-        .h(px(field_metrics::TEXT_HEIGHT))
-        .px(px(space::M))
-        .rounded(px(radius::control()))
-        .bg(p.field)
-        .border(px(THICK_HAIRLINE))
-        .border_color(if invalid {
-            p.destructive
-        } else {
-            p.field_border
-        })
-        .flex()
-        .items_center()
-        .text_size(px(type_size::body()))
-        .text_color(p.text)
-}
-
-pub fn multiline_field_box(p: &Palette, invalid: bool) -> gpui::Div {
-    text_field_box(p, invalid)
-        .h(px(field_metrics::MULTILINE_HEIGHT))
-        .py(px(space::M))
-        .items_start()
-        .line_height(px(line_height::PROSE_BODY))
-}
-
-pub fn search_field_box(p: &Palette) -> gpui::Div {
-    div()
-        .h(px(field_metrics::SEARCH_HEIGHT))
-        .px(px(space::M))
-        .gap(px(space::XS))
-        .rounded(px(radius::tile()))
-        .bg(p.field)
-        .border(px(THICK_HAIRLINE))
-        .border_color(p.field_border)
-        .flex()
-        .flex_row()
-        .items_center()
-        .text_size(px(type_size::body()))
-        .text_color(p.text)
-        .child(
-            div()
-                .flex_none()
-                .size(px(field_metrics::SEARCH_GLYPH_BOX))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(icon(
-                    Icon::Search,
-                    field_metrics::SEARCH_GLYPH,
-                    p.text_secondary,
-                )),
-        )
-}
-
-pub fn bare_search_field(p: &Palette) -> gpui::Div {
-    div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(space::S))
-        .text_size(px(type_size::title()))
-        .text_color(p.text)
-        .child(
-            div()
-                .flex_none()
-                .size(px(field_metrics::BARE_SEARCH_GLYPH_BOX))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(icon(
-                    Icon::Search,
-                    field_metrics::BARE_SEARCH_GLYPH,
-                    p.text_secondary,
-                )),
-        )
-}
-
-pub fn search_clear_button(
-    id: impl Into<ElementId>,
-    p: &Palette,
-    on_clear: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    SearchClear {
-        id: id.into(),
-        p: *p,
-        on_clear: Rc::new(on_clear),
-    }
-}
-
-#[derive(IntoElement)]
-struct SearchClear {
-    id: ElementId,
-    p: Palette,
-    on_clear: ClickHandler,
-}
-
-impl RenderOnce for SearchClear {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let p = self.p;
-        let key = press_key(&self.id, "clear");
-        let (element, shown) =
-            pressing(div().id(self.id), key, Some(press_scale::ICON), window, cx);
-        let on_clear = self.on_clear;
-        element
-            .flex_none()
-            .size(px(field_metrics::CLEAR_GLYPH_BOX))
-            .flex()
-            .items_center()
-            .justify_center()
-            .tooltip(tooltip("Clear".into(), &p))
-            .on_click(move |event, window, cx| on_clear(event, window, cx))
-            .child(press_scaled(
-                div()
-                    .size(px(field_metrics::CLEAR_GLYPH_BOX))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        div()
-                            .size(px(field_metrics::CLEAR_DISC))
-                            .rounded(px(capsule(field_metrics::CLEAR_DISC)))
-                            .bg(p.text_tertiary)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(icon(Icon::XMark, field_metrics::CLEAR_CROSS, p.field)),
-                    ),
-                shown.scale,
-            ))
-    }
-}
+mod fields;
+pub use fields::*;
 
 pub fn hover_fill_tween(tween: &mut Tween, shown: bool, instant: bool, now: Instant) {
     let target = if shown { 1.0 } else { 0.0 };
@@ -1605,9 +1189,9 @@ pub fn hover_fill_tween(tween: &mut Tween, shown: bool, instant: bool, now: Inst
         tween.retarget(
             target,
             if shown {
-                hover_fade::SHOW
+                hover_fade::show()
             } else {
-                hover_fade::HIDE
+                hover_fade::hide()
             },
             Curve::Fade,
             now,
@@ -1624,8 +1208,8 @@ mod form_tests {
         assert_eq!(ToggleLook::Form.metrics().travel(), 14.);
         assert_eq!(ToggleLook::NativeForm.metrics().travel(), 11.);
         assert_eq!(ToggleLook::Panel.metrics().travel(), 13.);
-        assert_eq!(SWITCH_WIDTH, 32.);
-        assert_eq!(SWITCH_HEIGHT, 18.);
+        assert_eq!(ToggleLook::Form.metrics().width, 32.);
+        assert_eq!(ToggleLook::Form.metrics().height, 18.);
         assert!(ToggleLook::Panel.animates_external_changes());
         assert!(!ToggleLook::Form.animates_external_changes());
     }
@@ -1677,21 +1261,15 @@ mod form_tests {
     }
 
     #[test]
-    fn segment_and_check_geometry_match_the_old_tokens() {
-        assert_eq!(segmented_metrics::segment_radius(), 3.);
-        assert_eq!(CheckSize::S.ring(), (14., 8.));
-        assert_eq!(CheckSize::M.ring(), (18., 10.));
+    fn segment_and_check_geometry_match_the_control_tokens() {
+        assert_eq!(
+            segmented_metrics::segment_radius(),
+            ardia_theme::tokens::concentric(radius::control(), space::XXS)
+        );
         assert_eq!(check_glyph(true, true), Some(Mark::Check));
         assert_eq!(check_glyph(false, true), Some(Mark::Dash));
         assert_eq!(mark_points(Mark::Dash, 18.)[1], (7., 0.));
         assert_eq!(check_glyph(false, false), None);
-    }
-
-    #[test]
-    fn lively_swatch_discs_shrink_when_chosen() {
-        assert_eq!(lively_swatch::disc(20., false, 0.), 12.);
-        assert_eq!(lively_swatch::disc(20., true, 0.), 14.);
-        assert_eq!(lively_swatch::disc(20., false, 1.), 8.);
     }
 
     #[test]

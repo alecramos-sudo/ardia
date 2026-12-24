@@ -79,7 +79,11 @@ fn a_tab_dragged_onto_another_profiles_dot_names_that_profile_at_once(cx: &mut T
     glide(&mut visual, from, onto);
     let window = browser.window.as_str().to_owned();
     assert_eq!(
-        with_drag(&window, |s| s.over_profile.clone()),
+        with_drag(&window, |s| s
+            .profiles
+            .dot
+            .as_ref()
+            .map(|dot| dot.profile.clone())),
         Some(work.clone()),
         "the drag aims at the Work dot"
     );
@@ -124,7 +128,14 @@ fn a_tab_dragged_onto_the_shown_profiles_dot_shows_no_name(cx: &mut TestAppConte
     visual.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
     glide(&mut visual, from, onto);
     let window = browser.window.as_str().to_owned();
-    assert_eq!(with_drag(&window, |s| s.over_profile.clone()), Some(shown));
+    assert_eq!(
+        with_drag(&window, |s| s
+            .profiles
+            .dot
+            .as_ref()
+            .map(|dot| dot.profile.clone())),
+        Some(shown)
+    );
     assert!(browser.bounds(cx, PROFILE_DOT_TIP).is_none());
     release(&mut visual, onto);
 }

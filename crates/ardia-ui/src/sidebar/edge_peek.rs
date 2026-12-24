@@ -3,16 +3,20 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use ardia_state::platform::EdgeStripOverPages;
 use ardia_theme::layout::{PEEK_EDGE_STRIP, TAB_DRAG_EDGE_STRIP};
 use gpui::{
-    AnyElement, DispatchPhase, IntoElement, MouseExitEvent, MouseMoveEvent, Styled, canvas,
+    AnyElement, DispatchPhase, IntoElement, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement, Styled, canvas, div,
 };
 
 use crate::msg::{Emit, Msg};
 
-pub use crate::sidebar::tab_strip::PEEK_CLOSE_DELAY;
+pub use crate::sidebar::tab_strip::PEEK_CLOSE_DEBOUNCE;
 
 pub const EDGE_REACH: f32 = 24.0;
+
+pub const OUTER_EDGE_DWELL_DEBOUNCE: Duration = Duration::from_millis(300);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SidebarEdgeWatch {
@@ -103,11 +107,11 @@ pub fn edge_event_reveals(
     holding || at_reveal_edge(x, trailing, window_width, band)
 }
 
-pub fn close_delay(crossed: bool) -> Duration {
-    if crossed {
+pub fn close_delay(at_once: bool) -> Duration {
+    if at_once {
         Duration::ZERO
     } else {
-        PEEK_CLOSE_DELAY
+        PEEK_CLOSE_DEBOUNCE
     }
 }
 
@@ -137,6 +141,23 @@ impl PointerWatch {
         } else {
             x >= -EDGE_REACH && x < column
         }
+    }
+
+    fn strip_left(&self) -> f32 {
+        if self.trailing {
+            self.width - self.band
+        } else {
+            0.0
+        }
+    }
+
+    pub fn left_past_outer_edge(&self, x: f32, y: f32) -> bool {
+        if !self.holding || y < 0.0 || y >= self.height {
+            return false;
+        }
+        let to_outer_edge = if self.trailing { self.width - x } else { x };
+        let to_top_or_bottom = y.min(self.height - y);
+        to_outer_edge < EDGE_REACH && to_outer_edge <= to_top_or_bottom
     }
 }
 
@@ -253,13 +274,17 @@ impl PeekGate {
         self.overlay_pending &= self.waiting_for_focus;
     }
 
-    pub fn hide(&mut self, now: Instant, crossed: bool) -> Option<Instant> {
+    pub fn hide(&mut self, now: Instant, at_once: bool) -> Option<Instant> {
+        self.hide_after(now, close_delay(at_once))
+    }
+
+    pub fn hide_after(&mut self, now: Instant, delay: Duration) -> Option<Instant> {
         self.hide_at = None;
         if !self.out {
             self.cancel_pending(false);
             return None;
         }
-        let at = now + close_delay(crossed);
+        let at = now + delay;
         self.hide_at = Some(at);
         Some(at)
     }
@@ -280,12 +305,12 @@ impl PeekGate {
         true
     }
 
-    pub fn recheck(&mut self, now: Instant, held: bool) -> Option<Instant> {
+    pub fn recheck(&mut self, now: Instant, held: bool, at_once: bool) -> Option<Instant> {
         if !self.held_back || held {
             return None;
         }
         self.held_back = false;
-        self.hide(now, false)
+        self.hide(now, at_once)
     }
 
     pub fn focus_gained(&mut self, enabled: bool) -> bool {
@@ -305,12 +330,21 @@ pub struct EdgeOutcome {
     pub crossed: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum PeekStage {
+    #[default]
+    Opening,
+    Drawn,
+    Dwelling,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct EdgePeek {
     pub gate: PeekGate,
     pub arm: EdgeArm,
     pub strip_over: bool,
     pub native_over: bool,
+    stage: PeekStage,
 }
 
 impl EdgePeek {
@@ -318,10 +352,33 @@ impl EdgePeek {
         self.strip_over || self.native_over
     }
 
+    pub fn dwelling(&self) -> bool {
+        self.stage == PeekStage::Dwelling
+    }
+
+    fn drawn(&self) -> bool {
+        self.stage != PeekStage::Opening
+    }
+
+    fn end_dwell(&mut self) -> bool {
+        let dwelling = self.dwelling();
+        if dwelling {
+            self.stage = PeekStage::Drawn;
+        }
+        dwelling
+    }
+
+    pub fn note_drawn(&mut self, on_screen: bool) {
+        if on_screen && self.gate.is_out() && self.stage == PeekStage::Opening {
+            self.stage = PeekStage::Drawn;
+        }
+    }
+
     fn reveal(&mut self, enabled: bool, app_in_front: bool, through_overlay: bool) -> EdgeOutcome {
         if !self.arm.armed {
             ardia_telemetry::counts::count("sidebar_peek_reveals_held_back");
         }
+        self.end_dwell();
         let opened = self.arm.armed
             && if through_overlay {
                 self.gate.show_through_overlay(enabled, app_in_front)
@@ -351,13 +408,39 @@ impl EdgePeek {
             self.gate.cancel_pending(self.native_over);
             return EdgeOutcome::default();
         }
-        if self.native_over || !was {
+        let dwelling = self.end_dwell();
+        if self.native_over || !(was || dwelling) {
             return EdgeOutcome::default();
         }
         EdgeOutcome {
-            hide_at: self.gate.hide(now, false),
+            hide_at: self.gate.hide(now, self.drawn()),
             ..EdgeOutcome::default()
         }
+    }
+
+    pub fn left_past_outer_edge(&mut self, now: Instant) -> EdgeOutcome {
+        self.strip_over = false;
+        self.arm = self.arm.seen(EdgeSource::Strip, false);
+        if !self.gate.is_out() {
+            self.gate.cancel_pending(self.native_over);
+            return EdgeOutcome::default();
+        }
+        if self.native_over {
+            return EdgeOutcome::default();
+        }
+        self.stage = PeekStage::Dwelling;
+        ardia_telemetry::counts::count("sidebar_outer_edge_dwells");
+        EdgeOutcome {
+            hide_at: self.gate.hide_after(now, OUTER_EDGE_DWELL_DEBOUNCE),
+            ..EdgeOutcome::default()
+        }
+    }
+
+    pub fn focus_lost(&mut self, now: Instant) -> Option<Instant> {
+        if !self.end_dwell() {
+            return None;
+        }
+        self.gate.hide(now, true)
     }
 
     pub fn native(
@@ -375,6 +458,7 @@ impl EdgePeek {
             return None;
         }
         let crossed = event.screen_edge == Some(ScreenEdge::Crossed);
+        self.end_dwell();
         self.native_over = event.over;
         self.arm = self.arm.seen(EdgeSource::Native, event.over);
         if crossed {
@@ -391,7 +475,7 @@ impl EdgePeek {
             return Some(EdgeOutcome::default());
         }
         Some(EdgeOutcome {
-            hide_at: self.gate.hide(now, crossed),
+            hide_at: self.gate.hide(now, crossed || self.drawn()),
             crossed,
             ..EdgeOutcome::default()
         })
@@ -399,7 +483,11 @@ impl EdgePeek {
 
     pub fn due(&mut self, now: Instant, held: bool) -> bool {
         let closed = self.gate.due(now, held);
+        if self.gate.hide_at().is_none() {
+            self.end_dwell();
+        }
         if closed {
+            self.stage = PeekStage::Opening;
             self.arm = self.arm.closed();
         }
         closed
@@ -408,27 +496,56 @@ impl EdgePeek {
     pub fn disable(&mut self) -> bool {
         let was_out = self.gate.is_out();
         self.gate.reset();
+        self.stage = PeekStage::Opening;
         if was_out {
             self.arm = self.arm.closed();
         }
         was_out
     }
 
+    pub fn dismissed(&mut self, pointer_on_strip: bool) {
+        self.strip_over = pointer_on_strip;
+        self.native_over &= pointer_on_strip;
+        self.arm = self
+            .arm
+            .seen(EdgeSource::Strip, self.strip_over)
+            .seen(EdgeSource::Native, self.native_over);
+        self.disable();
+    }
+
     pub fn docked(&mut self) {
         self.gate.reset();
+        self.stage = PeekStage::Opening;
     }
 
     pub fn undocked(&mut self) {
         self.arm = EdgeArm::DISARMED;
         self.strip_over = false;
         self.native_over = false;
+        self.end_dwell();
     }
 }
 
-pub fn edge_watch(emit: &Emit, watch: PointerWatch, reported: bool, rearm: bool) -> AnyElement {
+pub fn edge_watch(
+    emit: &Emit,
+    watch: PointerWatch,
+    reported: bool,
+    rearm: bool,
+    over_page: EdgeStripOverPages,
+    press_away: bool,
+) -> AnyElement {
+    use crate::scale::px;
     let emit = emit.clone();
-    canvas(
-        |_, _, _| {},
+    let listener = canvas(
+        move |_, window, _| {
+            if over_page == EdgeStripOverPages::InputRegion {
+                let strip = gpui::Bounds::new(
+                    gpui::point(px(watch.strip_left()), px(0.0)),
+                    gpui::size(px(watch.band), px(watch.height)),
+                );
+                window.insert_hitbox(strip, gpui::HitboxBehavior::Normal);
+            }
+        },
         move |_, _, window, _| {
             let last = Rc::new(Cell::new((reported, rearm)));
             let moved = (emit.clone(), Rc::clone(&last));
@@ -438,6 +555,12 @@ pub fn edge_watch(emit: &Emit, watch: PointerWatch, reported: bool, rearm: bool)
                 }
                 let (x, y) = crate::scale::logical_point(event.position);
                 let over = watch.over(x, y);
+                let resizing = cx
+                    .active_drag_value::<crate::sidebar::resize::SidebarResizeDrag>()
+                    .is_some();
+                if resizing && !over {
+                    return;
+                }
                 let (was, rearm) = moved.1.get();
                 if over != was || (rearm && !over) {
                     moved.1.set((over, false));
@@ -445,18 +568,54 @@ pub fn edge_watch(emit: &Emit, watch: PointerWatch, reported: bool, rearm: bool)
                 }
             });
             let exited = (emit.clone(), last);
-            window.on_mouse_event(move |_: &MouseExitEvent, phase, window, cx| {
+            window.on_mouse_event(move |event: &MouseExitEvent, phase, window, cx| {
                 let (was, rearm) = exited.1.get();
-                if phase == DispatchPhase::Capture && (was || rearm) {
-                    exited.1.set((false, false));
-                    exited.0.send(Msg::EdgeHover(false), window, cx);
+                if phase != DispatchPhase::Capture || !(was || rearm) {
+                    return;
                 }
+                let (x, y) = crate::scale::logical_point(event.position);
+                let outer = was && watch.left_past_outer_edge(x, y);
+                exited.1.set((false, outer));
+                let msg = if outer {
+                    Msg::EdgeLeftOuterEdge
+                } else {
+                    Msg::EdgeHover(false)
+                };
+                exited.0.send(msg, window, cx);
             });
+            if press_away {
+                let pressed = emit.clone();
+                window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Capture || event.first_mouse {
+                        return;
+                    }
+                    let (x, y) = crate::scale::logical_point(event.position);
+                    pressed.send(Msg::PeekPressAway([x, y]), window, cx);
+                });
+                let released = emit.clone();
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture {
+                        let (x, y) = crate::scale::logical_point(event.position);
+                        released.send(Msg::PeekPressAwayEnded([x, y]), window, cx);
+                    }
+                });
+            }
         },
     )
     .absolute()
-    .size_0()
-    .into_any_element()
+    .size_0();
+    if over_page != EdgeStripOverPages::PageHole {
+        return listener.into_any_element();
+    }
+    div()
+        .absolute()
+        .left(px(watch.strip_left()))
+        .top(px(0.0))
+        .w(px(watch.band))
+        .h(px(watch.height))
+        .child(crate::content::web_slot::page_hole(0.0))
+        .child(listener)
+        .into_any_element()
 }
 
 #[cfg(test)]
@@ -535,9 +694,24 @@ mod tests {
     }
 
     #[test]
-    fn the_close_waits_two_hundred_ms_unless_the_screen_edge_was_crossed() {
-        assert_eq!(close_delay(false), Duration::from_millis(200));
-        assert_eq!(close_delay(true), Duration::ZERO);
+    fn a_drawn_peek_closes_at_once_and_one_still_opening_waits() {
+        let now = Instant::now();
+        let mut edge = EdgePeek::default();
+        assert!(edge.strip(true, true, true, now).opened);
+        let left = edge.strip(false, true, true, now);
+        assert_eq!(left.hide_at, Some(now + PEEK_CLOSE_DEBOUNCE));
+        edge.strip(true, true, true, now);
+        edge.note_drawn(false);
+        let left = edge.strip(false, true, true, now);
+        assert_eq!(left.hide_at, Some(now + PEEK_CLOSE_DEBOUNCE));
+        edge.strip(true, true, true, now);
+        edge.note_drawn(true);
+        let left = edge.strip(false, true, true, now);
+        assert_eq!(left.hide_at, Some(now));
+        assert!(edge.due(now, false));
+        assert!(edge.strip(true, true, true, now).opened);
+        let left = edge.strip(false, true, true, now);
+        assert_eq!(left.hide_at, Some(now + PEEK_CLOSE_DEBOUNCE));
         let now = Instant::now();
         let mut gate = PeekGate::default();
         assert!(gate.show(true, true));
@@ -570,10 +744,10 @@ mod tests {
         let mut gate = PeekGate::default();
         gate.show(true, true);
         gate.hide(now, false);
-        assert!(!gate.due(now + PEEK_CLOSE_DELAY, true));
+        assert!(!gate.due(now + PEEK_CLOSE_DEBOUNCE, true));
         assert!(gate.is_out());
-        assert_eq!(gate.recheck(now, true), None);
-        let at = gate.recheck(now, false).expect("hides again");
+        assert_eq!(gate.recheck(now, true, true), None);
+        let at = gate.recheck(now, false, false).expect("hides again");
         assert!(gate.due(at, false));
     }
 
@@ -789,7 +963,7 @@ mod tests {
                 now,
             )
             .expect("seen");
-        assert_eq!(left.hide_at, Some(now + PEEK_CLOSE_DELAY));
+        assert_eq!(left.hide_at, Some(now + PEEK_CLOSE_DEBOUNCE));
     }
 
     #[test]
@@ -810,6 +984,141 @@ mod tests {
         edge.strip(true, true, true, now);
         assert_eq!(edge.strip(false, true, true, now).hide_at, None);
         assert!(edge.gate.is_out());
+    }
+
+    fn drawn_peek(now: Instant) -> EdgePeek {
+        let mut edge = EdgePeek::default();
+        assert!(edge.strip(true, true, true, now).opened);
+        edge.note_drawn(true);
+        edge
+    }
+
+    #[test]
+    fn leaving_past_the_outer_edge_waits_the_dwell_before_closing() {
+        let now = Instant::now();
+        let mut edge = drawn_peek(now);
+        let left = edge.left_past_outer_edge(now);
+        assert_eq!(left.hide_at, Some(now + OUTER_EDGE_DWELL_DEBOUNCE));
+        assert!(edge.dwelling());
+        assert!(!edge.due(
+            now + OUTER_EDGE_DWELL_DEBOUNCE - Duration::from_millis(1),
+            false
+        ));
+        assert!(edge.gate.is_out());
+        assert!(edge.due(now + OUTER_EDGE_DWELL_DEBOUNCE, false));
+        assert!(!edge.gate.is_out());
+        assert!(!edge.dwelling());
+        assert!(edge.arm.armed);
+    }
+
+    #[test]
+    fn the_outer_edge_dwell_closes_within_three_hundred_milliseconds() {
+        let now = Instant::now();
+        let mut edge = drawn_peek(now);
+        edge.left_past_outer_edge(now);
+        assert!(!edge.due(now + Duration::from_millis(299), false));
+        assert!(edge.due(now + Duration::from_millis(300), false));
+    }
+
+    #[test]
+    fn coming_back_to_the_sidebar_cancels_the_dwell() {
+        let now = Instant::now();
+        let mut edge = drawn_peek(now);
+        edge.left_past_outer_edge(now);
+        let back = now + OUTER_EDGE_DWELL_DEBOUNCE / 2;
+        assert!(!edge.strip(true, true, true, back).opened);
+        assert_eq!(edge.gate.hide_at(), None);
+        assert!(!edge.dwelling());
+        assert!(!edge.due(now + OUTER_EDGE_DWELL_DEBOUNCE * 2, false));
+        assert!(edge.gate.is_out());
+    }
+
+    #[test]
+    fn entering_the_page_during_the_dwell_closes_at_once() {
+        let now = Instant::now();
+        let mut edge = drawn_peek(now);
+        edge.left_past_outer_edge(now);
+        let page = now + Duration::from_millis(100);
+        assert_eq!(edge.strip(false, true, true, page).hide_at, Some(page));
+        assert!(!edge.dwelling());
+        assert!(edge.due(page, false));
+    }
+
+    #[test]
+    fn losing_focus_during_the_dwell_closes_at_once() {
+        let now = Instant::now();
+        let mut edge = drawn_peek(now);
+        assert_eq!(edge.focus_lost(now), None);
+        edge.left_past_outer_edge(now);
+        let blur = now + Duration::from_millis(50);
+        assert_eq!(edge.focus_lost(blur), Some(blur));
+        assert!(edge.due(blur, false));
+        assert_eq!(edge.focus_lost(blur), None);
+    }
+
+    #[test]
+    fn a_native_watch_holding_the_edge_skips_the_dwell() {
+        let now = Instant::now();
+        let mut edge = drawn_peek(now);
+        edge.native(
+            SidebarEdgeEvent {
+                over: true,
+                point: [-5.0, 300.0],
+                ..SidebarEdgeEvent::default()
+            },
+            true,
+            true,
+            true,
+            now,
+        );
+        assert_eq!(edge.left_past_outer_edge(now).hide_at, None);
+        assert!(!edge.dwelling());
+        assert!(edge.gate.is_out());
+        let mut closed = EdgePeek::default();
+        assert_eq!(closed.left_past_outer_edge(now).hide_at, None);
+        assert!(!closed.dwelling());
+    }
+
+    #[test]
+    fn only_an_exit_across_the_sidebars_outer_edge_counts() {
+        let leading = PointerWatch {
+            holding: true,
+            band: 3.0,
+            hold_width: 300.0,
+            trailing: false,
+            width: 1000.0,
+            height: 600.0,
+        };
+        assert!(leading.left_past_outer_edge(-4.0, 300.0));
+        assert!(leading.left_past_outer_edge(-80.0, 300.0));
+        assert!(leading.left_past_outer_edge(23.0, 300.0));
+        assert!(!leading.left_past_outer_edge(24.0, 300.0));
+        assert!(!leading.left_past_outer_edge(150.0, 300.0));
+        assert!(!leading.left_past_outer_edge(-4.0, -30.0));
+        assert!(!leading.left_past_outer_edge(-4.0, 630.0));
+        assert!(!leading.left_past_outer_edge(10.0, -1.0));
+        assert!(!leading.left_past_outer_edge(10.0, 600.0));
+        assert!(!leading.left_past_outer_edge(10.0, 0.0));
+        assert!(leading.left_past_outer_edge(1.0, 300.0));
+        assert!(leading.left_past_outer_edge(2.0, 3.0));
+        assert!(!leading.left_past_outer_edge(4.0, 1.0));
+        assert!(!leading.left_past_outer_edge(4.0, 599.0));
+        let trailing = PointerWatch {
+            trailing: true,
+            ..leading
+        };
+        assert!(trailing.left_past_outer_edge(1004.0, 300.0));
+        assert!(trailing.left_past_outer_edge(977.0, 300.0));
+        assert!(!trailing.left_past_outer_edge(975.0, 300.0));
+        assert!(!trailing.left_past_outer_edge(-4.0, 300.0));
+        assert!(trailing.left_past_outer_edge(999.0, 300.0));
+        assert!(!trailing.left_past_outer_edge(996.0, 1.0));
+        assert!(!trailing.left_past_outer_edge(996.0, 599.0));
+        let resting = PointerWatch {
+            holding: false,
+            ..leading
+        };
+        assert!(!resting.left_past_outer_edge(-4.0, 300.0));
     }
 
     #[test]

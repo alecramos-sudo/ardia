@@ -26,6 +26,8 @@ test("preview HTML cannot load remote content, run handlers or navigate", () => 
   assert.equal(html, 'alert(1)<div class="chip">Okay</div>link<progress max="100" value="50"></progress>');
   const doc = previewDocument(html);
   assert.ok(doc.includes("default-src 'none'"));
+  assert.ok(doc.includes("body>.chip:first-child:has(+h2){display:none}"));
+  assert.ok(doc.includes("body>.chip:first-child+h2{margin-top:0}"));
   assert.ok(!doc.includes("evil.test"));
   assert.ok(!doc.includes("<script"));
 });

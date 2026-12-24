@@ -1,9 +1,9 @@
 import { AUTOCAPTURE_PRIVATE_SELECTOR, NO_CAPTURE_SELECTOR } from "../../data/telemetry.ts";
+import { ELEMENT_NODE, nodeTypeOf } from "./dom.ts";
 
 export const HIDDEN_TEXT_SELECTOR = `${AUTOCAPTURE_PRIVATE_SELECTOR}, ${NO_CAPTURE_SELECTOR}`;
 export const TEXT_MAX = 255;
 
-const ELEMENT_NODE = 1;
 const TEXT_NODE = 3;
 const FIELD = /^(input|textarea|select|option)$/;
 const WALK_BUDGET = TEXT_MAX * 4;
@@ -33,7 +33,7 @@ const finish = (parts: string[]) => {
 export function ownText(el: TextElementLike): string {
   if (isField(el) || textIsHidden(el)) return "";
   const parts: string[] = [];
-  for (const node of Array.from(el.childNodes)) if (node.nodeType === TEXT_NODE) parts.push(node.textContent ?? "");
+  for (const node of Array.from(el.childNodes)) if (nodeTypeOf(node) === TEXT_NODE) parts.push(node.textContent ?? "");
   return finish(parts);
 }
 
@@ -46,10 +46,11 @@ export function elementText(el: TextElementLike): string {
   const walk = (node: TextNodeLike) => {
     for (const child of Array.from(node.childNodes)) {
       if (length > WALK_BUDGET) return;
-      if (child.nodeType === TEXT_NODE) {
+      const type = nodeTypeOf(child);
+      if (type === TEXT_NODE) {
         parts.push(child.textContent ?? "");
         length += (child.textContent ?? "").length + 1;
-      } else if (child.nodeType === ELEMENT_NODE) {
+      } else if (type === ELEMENT_NODE) {
         const element = child as TextElementLike;
         if (!isField(element) && !element.matches(HIDDEN_TEXT_SELECTOR)) walk(element);
       }

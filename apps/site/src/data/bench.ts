@@ -46,7 +46,6 @@ export type Bar = {
 };
 export type Call = {
   lost: boolean;
-  kicker: string;
   figure: Figure | null;
   word?: string;
   line: string;
@@ -140,11 +139,10 @@ function callFor(row: Measured, entries: MeasuredBrowser[], kind: Kind): Call {
   const others = entries.filter((b) => b !== ardia);
   const ranked = [...others].sort((x, y) => (row.lowerIsBetter ? x.median - y.median : y.median - x.median));
   const best = ranked[0];
-  const kicker = isBetter(best.median, ardia.median, row.lowerIsBetter) ? `${row.label} · ${best.name} wins this one` : row.label;
   const unmeasuredDia = !others.some(isDia) && row.browsers.find(isDia);
   if (unmeasuredDia) {
     const second = sideNote(ardia, best, row, kind);
-    return { lost: false, kicker, figure: null, word: "No-show", line: `${unmeasuredDia.name} never got there`, second };
+    return { lost: false, figure: null, word: "No-show", line: `${unmeasuredDia.name} never got there`, second };
   }
   const rival = others.find(isDia) ?? best;
   const near = ranked.find((b) => b !== rival);
@@ -152,12 +150,12 @@ function callFor(row: Measured, entries: MeasuredBrowser[], kind: Kind): Call {
 
   if (isBetter(ardia.median, rival.median, row.lowerIsBetter)) {
     const lead = margin(ardia.median, rival.median, row, kind);
-    if (!lead) return { lost: false, kicker, figure: null, line: `Dead even with ${rival.name}.`, second };
-    return { lost: false, kicker, figure: lead, line: `${kind.word} than ${rival.name}`, second };
+    if (!lead) return { lost: false, figure: null, line: `Dead even with ${rival.name}.`, second };
+    return { lost: false, figure: lead, line: `${kind.word} than ${rival.name}`, second };
   }
   const behind = margin(rival.median, ardia.median, row, kind);
-  if (!behind) return { lost: false, kicker, figure: null, line: `Dead even with ${rival.name}.`, second };
-  return { lost: true, kicker, figure: behind, line: `${kind.word} for ${rival.name}`, second };
+  if (!behind) return { lost: false, figure: null, line: `Dead even with ${rival.name}.`, second };
+  return { lost: true, figure: behind, line: `${kind.word} for ${rival.name}`, second };
 }
 
 function shapeRow(row: Measured): Omit<Row, "sub"> | null {

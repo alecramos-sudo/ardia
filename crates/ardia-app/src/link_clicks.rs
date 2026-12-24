@@ -12,6 +12,8 @@ pub const HIDDEN_NOTE_LIFETIME: Duration = Duration::from_secs(1);
 pub const MATCH_TRIES: u32 = 8;
 pub const MATCH_STEP: Duration = Duration::from_millis(25);
 pub const ACTIVATION_LIFESPAN: Duration = Duration::from_secs(5);
+pub const NOTE_IN_FLIGHT: Duration = Duration::from_millis(200);
+pub const LATE_NOTE_TRIES: u32 = 2;
 pub const BLOCKED_REDIRECT_WINDOW: Duration = Duration::from_secs(10);
 const MAX_URL: usize = 8192;
 
@@ -29,10 +31,20 @@ pub fn note_input(at: Instant) {
     LAST_INPUT.with(|last| *last = Some(at));
 }
 
-pub fn may_hold_activation(now: Instant) -> bool {
+pub fn since_input(now: Instant) -> Option<Duration> {
     LAST_INPUT
         .with(|last| *last)
-        .is_some_and(|at| now.saturating_duration_since(at) <= ACTIVATION_LIFESPAN)
+        .map(|at| now.saturating_duration_since(at))
+}
+
+pub fn may_hold_activation(now: Instant) -> bool {
+    since_input(now).is_some_and(|since| since <= ACTIVATION_LIFESPAN)
+}
+
+pub fn holds_for_note(since_input: Option<Duration>, test_input: bool, tries: u32) -> bool {
+    let note_in_flight = since_input.is_some_and(|since| since <= NOTE_IN_FLIGHT);
+    let activated = test_input || since_input.is_some_and(|since| since <= ACTIVATION_LIFESPAN);
+    note_in_flight || (activated && tries < LATE_NOTE_TRIES)
 }
 
 pub fn is_web_address(url: &str) -> bool {
@@ -61,6 +73,34 @@ fn gap(a: Instant, b: Instant) -> Duration {
 struct Note {
     url: String,
     at: Instant,
+    mouse: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotedClick {
+    pub url: String,
+    pub mouse: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkClick {
+    Unmatched,
+    Matched,
+    PlainMouse,
+}
+
+impl Note {
+    fn waiting_for_newer_tab(&self, tab: Instant, now: Instant) -> bool {
+        now.saturating_duration_since(self.at) < FRESH_NOTE
+            && self.at.saturating_duration_since(tab) > OLDER_TAB
+    }
+
+    fn into_click(self) -> NotedClick {
+        NotedClick {
+            url: self.url,
+            mouse: self.mouse,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -91,7 +131,11 @@ impl BlankWindowPairing {
 
     pub fn noted(&mut self, url: String, now: Instant) {
         self.expire(now);
-        self.notes.push_back(Note { url, at: now });
+        self.notes.push_back(Note {
+            url,
+            at: now,
+            mouse: false,
+        });
         while self.notes.len() > BLANK_NOTES_KEPT {
             self.notes.pop_front();
         }
@@ -115,6 +159,16 @@ impl BlankWindowPairing {
 
     pub fn pending_notes(&self) -> usize {
         self.notes.len()
+    }
+
+    fn waiting_for_fresh_note(&self, tab: EngineTabId, now: Instant) -> bool {
+        self.tabs.iter().any(|t| {
+            t.id == tab
+                && t.url.is_none()
+                && self.notes.iter().any(|note| {
+                    note.waiting_for_newer_tab(t.at, now) && gap(note.at, t.at) <= PAIR_WITHIN
+                })
+        })
     }
 
     fn expire(&mut self, now: Instant) {
@@ -145,9 +199,7 @@ impl BlankWindowPairing {
                     if distance > closest || (best.is_some() && distance == closest) {
                         continue;
                     }
-                    let fresh = now.saturating_duration_since(note.at) < FRESH_NOTE;
-                    let after_tab = note.at > tab.at && note.at - tab.at > OLDER_TAB;
-                    if fresh && after_tab {
+                    if note.waiting_for_newer_tab(tab.at, now) {
                         continue;
                     }
                     best = Some((ti, ni, distance));
@@ -170,6 +222,10 @@ pub struct LinkNotes {
 
 impl LinkNotes {
     pub fn note(&mut self, url: &str, blank_window: bool, now: Instant) {
+        self.note_click(url, blank_window, false, now);
+    }
+
+    pub fn note_click(&mut self, url: &str, blank_window: bool, mouse: bool, now: Instant) {
         if !is_web_address(url) {
             return;
         }
@@ -180,6 +236,7 @@ impl LinkNotes {
         self.notes.push_back(Note {
             url: url.to_owned(),
             at: now,
+            mouse,
         });
         while self.notes.len() > NOTES_KEPT {
             self.notes.pop_front();
@@ -195,24 +252,35 @@ impl LinkNotes {
     }
 
     pub fn take_for(&mut self, urls: &[&str], now: Instant) -> Option<String> {
+        self.take_click_for(urls, now).map(|click| click.url)
+    }
+
+    pub fn take_click_for(&mut self, urls: &[&str], now: Instant) -> Option<NotedClick> {
         self.drop_stale(now);
         let found = self
             .notes
             .iter()
-            .position(|n| urls.contains(&n.url.as_str()))?;
-        self.notes.remove(found).map(|n| n.url)
+            .rposition(|n| urls.contains(&n.url.as_str()))?;
+        self.notes.remove(found).map(Note::into_click)
     }
 
     pub fn take_hidden(&mut self, tab: EngineTabId, now: Instant) -> Option<String> {
+        self.take_hidden_click(tab, now).map(|click| click.url)
+    }
+
+    pub fn take_hidden_click(&mut self, tab: EngineTabId, now: Instant) -> Option<NotedClick> {
         if let Some(url) = self.blank.take(tab, now) {
-            return Some(url);
+            return Some(NotedClick { url, mouse: false });
         }
         self.drop_stale(now);
         let newest = self.notes.back()?;
         if now.saturating_duration_since(newest.at) > HIDDEN_NOTE_LIFETIME {
             return None;
         }
-        self.notes.pop_back().map(|n| n.url)
+        self.notes.pop_back().map(|note| NotedClick {
+            url: note.url,
+            mouse: false,
+        })
     }
 
     pub fn is_empty(&self) -> bool {
@@ -242,12 +310,12 @@ impl LinkWait {
     }
 }
 
-pub fn link_wait(clicked: bool, activated: bool, tries: u32) -> Option<LinkWait> {
+pub fn link_wait(clicked: bool, holding: bool, tries: u32) -> Option<LinkWait> {
     if clicked {
         Some(LinkWait::Matched)
-    } else if tries >= MATCH_TRIES {
+    } else if tries >= MATCH_TRIES || (!holding && tries > 0) {
         Some(LinkWait::TimedOut)
-    } else if activated {
+    } else if holding {
         None
     } else {
         Some(LinkWait::Skipped)
@@ -266,29 +334,46 @@ impl AppCoordinator {
         let Some(url) = data.get("url").and_then(Value::as_str) else {
             return;
         };
-        let blank_window = data
-            .get("blankWindow")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        let flag = |key: &str| data.get(key).and_then(Value::as_bool).unwrap_or(false);
+        let (blank_window, mouse) = (flag("blankWindow"), flag("mouse"));
         self.bridge
             .lock()
             .link_notes
             .entry(engine_tab)
             .or_default()
-            .note(url, blank_window, Instant::now());
+            .note_click(url, blank_window, mouse, Instant::now());
+    }
+
+    pub(crate) fn note_offered_link_click(&self, offer: &ardia_engine::TabOffer) {
+        let Some(opener) = offer.opener.filter(|_| offer.from_click) else {
+            return;
+        };
+        self.bridge
+            .lock()
+            .link_notes
+            .entry(opener)
+            .or_default()
+            .note(&offer.url, false, Instant::now());
     }
 
     pub(crate) fn shelve_blocked_link_peek(&self, event: &ardia_engine::EngineEvent) {
         let (tab, url) = match event {
             ardia_engine::EngineEvent::UrlChanged { tab, url } => (*tab, url),
             ardia_engine::EngineEvent::TabWillClose { tab } => {
-                let listed = self.state_tab(*tab);
+                let listed = {
+                    let bridge = self.bridge.lock();
+                    if bridge.link_peek_count == 0 {
+                        return;
+                    }
+                    bridge.tabs.by_right(tab).cloned()
+                };
                 let state = self.store.snapshot();
-                self.bridge.lock().link_peeks.retain(|peek, at| {
-                    Some(peek) != listed.as_ref()
-                        && at.elapsed() <= BLOCKED_REDIRECT_WINDOW
-                        && state.tab(peek.as_str()).is_some_and(|t| t.live.peek)
-                });
+                self.bridge
+                    .lock()
+                    .retain_link_peeks(Instant::now(), |peek| {
+                        Some(peek) != listed.as_ref()
+                            && state.tab(peek.as_str()).is_some_and(|t| t.live.peek)
+                    });
                 return;
             }
             _ => return,
@@ -299,7 +384,7 @@ impl AppCoordinator {
         if !crate::content_blocker::is_blocked_page(url) {
             return;
         }
-        let opened = self.bridge.lock().link_peeks.remove(&listed);
+        let opened = self.bridge.lock().take_link_peek(&listed);
         if opened.is_none_or(|at| at.elapsed() > BLOCKED_REDIRECT_WINDOW) {
             return;
         }
@@ -351,14 +436,39 @@ impl AppCoordinator {
     }
 
     pub(crate) fn opened_by_click(&self, tab: EngineTabId, disposition: &str) -> bool {
-        !waits_for_click(disposition)
-            || self
-                .bridge
-                .lock()
-                .link_clicks
-                .get(&tab)
-                .copied()
-                .unwrap_or(false)
+        !waits_for_click(disposition) || self.link_click(tab) != LinkClick::Unmatched
+    }
+
+    pub(crate) fn opened_by_plain_mouse_click(&self, tab: EngineTabId) -> bool {
+        self.link_click(tab) == LinkClick::PlainMouse
+    }
+
+    pub(crate) fn plain_window_click_may_open_app(
+        &self,
+        pending: &crate::events_pump::PendingLink,
+    ) -> bool {
+        if !Self::SUPPORTS_APP_SHIMS || pending.disposition != "window" || self.config.background {
+            return false;
+        }
+        let state = self.store.snapshot();
+        state.settings.open_links_in_apps
+            && state
+                .window(pending.window.as_str())
+                .is_some_and(|window| window.kind == ardia_state::windows::WindowKind::Main)
+            && crate::new_tab_links::click_keys(
+                &crate::peek_links::last_mouse_up(),
+                self.clock_now(),
+                false,
+            ) == Some(0)
+    }
+
+    fn link_click(&self, tab: EngineTabId) -> LinkClick {
+        self.bridge
+            .lock()
+            .link_clicks
+            .get(&tab)
+            .copied()
+            .unwrap_or(LinkClick::Unmatched)
     }
 
     fn link_tab_open(&self, tab: EngineTabId) -> Option<String> {
@@ -400,16 +510,24 @@ impl AppCoordinator {
             return;
         };
         let now = Instant::now();
-        let clicked = {
+        let (clicked, waiting_for_blank) = {
             let mut bridge = self.bridge.lock();
             let notes = bridge.link_notes.entry(opener).or_default();
-            notes
-                .take_for(&[first_url.as_str(), current.as_str()], now)
-                .or_else(|| hidden.then(|| notes.take_hidden(tab, now)).flatten())
+            let clicked = notes
+                .take_click_for(&[first_url.as_str(), current.as_str()], now)
+                .or_else(|| hidden.then(|| notes.take_hidden_click(tab, now)).flatten());
+            (
+                clicked,
+                hidden && notes.blank.waiting_for_fresh_note(tab, now),
+            )
         };
-        let activated =
-            tries > 0 || may_hold_activation(now) || crate::peek_links::peek_test_hooks();
-        let wait = match link_wait(clicked.is_some(), activated, tries) {
+        let holding = waiting_for_blank
+            || holds_for_note(
+                since_input(now),
+                crate::peek_links::peek_test_hooks(),
+                tries,
+            );
+        let wait = match link_wait(clicked.is_some(), holding, tries) {
             Some(wait) => wait,
             None => {
                 let slot = std::sync::Arc::new(parking_lot::Mutex::new(Some(then)));
@@ -444,7 +562,7 @@ impl AppCoordinator {
         &self,
         tab: EngineTabId,
         opener: EngineTabId,
-        clicked: Option<String>,
+        clicked: Option<NotedClick>,
         wait: LinkWait,
         tries: u32,
     ) {
@@ -456,7 +574,12 @@ impl AppCoordinator {
             {
                 notes.forget_blank(tab);
             }
-            bridge.link_clicks.insert(tab, clicked.is_some());
+            let click = match &clicked {
+                Some(click) if click.mouse => LinkClick::PlainMouse,
+                Some(_) => LinkClick::Matched,
+                None => LinkClick::Unmatched,
+            };
+            bridge.link_clicks.insert(tab, click);
         }
         log::debug!("{tab} from {opener}: link wait {wait:?} after {tries} tries");
         ardia_telemetry::counts::count(wait.field());
@@ -583,13 +706,20 @@ mod tests {
     fn a_fresh_note_much_newer_than_the_tab_waits_before_pairing() {
         let then = Instant::now();
         let mut pairing = BlankWindowPairing::default();
-        pairing.opened_blank(tab(3), then);
-        let noted = then + Duration::from_millis(100);
+        pairing.opened_blank(tab(3), then + Duration::from_millis(110));
+        let noted = then + Duration::from_millis(210);
         pairing.noted("https://y.example/".into(), noted);
         assert_eq!(
             pairing.take(tab(3), noted + Duration::from_millis(10)),
             None
         );
+        let retry = noted + MATCH_STEP;
+        let holding = holds_for_note(Some(retry - then), false, LATE_NOTE_TRIES);
+        assert!(!holding);
+        let waiting = holding || pairing.waiting_for_fresh_note(tab(3), retry);
+        assert_eq!(link_wait(false, waiting, LATE_NOTE_TRIES), None);
+        assert!(!pairing.waiting_for_fresh_note(tab(4), retry));
+        assert!(!pairing.waiting_for_fresh_note(tab(3), noted + FRESH_NOTE));
         assert_eq!(
             pairing.take(tab(3), noted + FRESH_NOTE).as_deref(),
             Some("https://y.example/")
@@ -610,8 +740,48 @@ mod tests {
             Some(LinkWait::TimedOut)
         );
         assert_eq!(link_wait(true, true, MATCH_TRIES), Some(LinkWait::Matched));
+        assert_eq!(
+            link_wait(false, false, LATE_NOTE_TRIES),
+            Some(LinkWait::TimedOut),
+            "a wait that stops holding after trying counts as timed out, not skipped"
+        );
         assert!(waits_for_click("foreground_tab"));
         assert!(!waits_for_click("background_tab"));
         assert!(!waits_for_click("window"));
+    }
+
+    #[test]
+    fn only_a_fresh_input_holds_a_new_tab_for_the_full_note_wait() {
+        let fresh = Some(Duration::from_millis(10));
+        for tries in 0..MATCH_TRIES {
+            assert!(
+                holds_for_note(fresh, false, tries),
+                "a click's note may still be in flight at try {tries}"
+            );
+        }
+        assert!(!holds_for_note(
+            Some(NOTE_IN_FLIGHT + Duration::from_millis(1)),
+            false,
+            LATE_NOTE_TRIES
+        ));
+        let stale = Some(Duration::from_secs(3));
+        assert!(holds_for_note(stale, false, 0));
+        assert!(holds_for_note(stale, false, LATE_NOTE_TRIES - 1));
+        assert!(
+            !holds_for_note(stale, false, LATE_NOTE_TRIES),
+            "input seconds old gives a scripted tab a short grace, not the whole wait"
+        );
+        assert!(holds_for_note(None, true, 0));
+        assert!(!holds_for_note(None, true, LATE_NOTE_TRIES));
+        assert!(!holds_for_note(None, false, 0));
+        assert!(!holds_for_note(
+            Some(ACTIVATION_LIFESPAN + Duration::from_millis(1)),
+            false,
+            0
+        ));
+        let full_wait = MATCH_STEP * MATCH_TRIES;
+        let stale_wait = MATCH_STEP * LATE_NOTE_TRIES;
+        assert!(NOTE_IN_FLIGHT <= full_wait);
+        assert!(stale_wait <= Duration::from_millis(50));
     }
 }

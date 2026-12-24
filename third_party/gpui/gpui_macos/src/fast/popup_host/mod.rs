@@ -266,7 +266,6 @@ unsafe fn attach(panel: &mut Panel, parent: *mut AnyObject, attach_to: *mut AnyO
             addChildWindow: &*panel.panel,
             ordered: NSWindowOrderingMode::Above
         ];
-        let _: () = msg_send![&*panel.panel, orderFront: ptr::null_mut::<AnyObject>()];
     }
     panel.attached_to = attach_to;
 }
@@ -496,6 +495,14 @@ fn classes() -> (&'static AnyClass, &'static AnyClass) {
     static CLASSES: OnceLock<(usize, usize)> = OnceLock::new();
     let (panel, view) = *CLASSES.get_or_init(|| unsafe {
         let mut panel = ClassBuilder::new(c"GPUIBeyondWindowPanel", class!(NSPanel)).unwrap();
+        panel.add_method(
+            sel!(layoutIfNeeded),
+            crate::window::layout_writes::panel_layout as extern "C-unwind" fn(_, Sel),
+        );
+        panel.add_method(
+            sel!(updateConstraintsIfNeeded),
+            crate::window::layout_writes::panel_update_constraints as extern "C-unwind" fn(_, Sel),
+        );
         panel.add_method(sel!(canBecomeKeyWindow), no as extern "C" fn(_, _) -> _);
         panel.add_method(sel!(canBecomeMainWindow), no as extern "C" fn(_, _) -> _);
         panel.add_method(sel!(isAccessibilityElement), no as extern "C" fn(_, _) -> _);

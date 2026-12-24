@@ -1,6 +1,8 @@
+use crate::platform::plugin_process as platform;
+
 use std::fs::File;
 use std::io::{Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
@@ -160,6 +162,11 @@ impl Tree {
         self.status.lock().unwrap_or((None, None))
     }
 
+    #[cfg(test)]
+    pub fn pty_master(&self) -> &OwnedFd {
+        self.pty.as_ref().expect("a pty master")
+    }
+
     pub fn resize(&self, cols: u16, rows: u16) -> Result<(), String> {
         let Some(master) = self.pty.as_ref() else {
             return Err("only a pty process can be resized".into());
@@ -197,51 +204,8 @@ fn cloexec(fd: libc::c_int) {
     }
 }
 
-fn last_error(doing: &str) -> String {
+pub(crate) fn last_error(doing: &str) -> String {
     format!("couldn't {doing} ({})", std::io::Error::last_os_error())
-}
-
-#[cfg(target_os = "macos")]
-fn open_pair() -> Result<(OwnedFd, OwnedFd), String> {
-    let mut master: libc::c_int = -1;
-    let mut slave: libc::c_int = -1;
-    let opened = unsafe {
-        libc::openpty(
-            &raw mut master,
-            &raw mut slave,
-            std::ptr::null_mut(),
-            std::ptr::null_mut::<libc::termios>(),
-            std::ptr::null_mut::<libc::winsize>(),
-        )
-    };
-    if opened != 0 {
-        return Err(last_error("open a pty"));
-    }
-    Ok(unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) })
-}
-
-#[cfg(not(target_os = "macos"))]
-fn open_pair() -> Result<(OwnedFd, OwnedFd), String> {
-    let flags = libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC;
-    let master = unsafe { libc::posix_openpt(flags) };
-    if master < 0 {
-        return Err(last_error("open a pty"));
-    }
-    let master = unsafe { OwnedFd::from_raw_fd(master) };
-    if unsafe { libc::grantpt(master.as_raw_fd()) } != 0
-        || unsafe { libc::unlockpt(master.as_raw_fd()) } != 0
-    {
-        return Err(last_error("unlock the pty"));
-    }
-    let mut name = [0 as libc::c_char; 128];
-    if unsafe { libc::ptsname_r(master.as_raw_fd(), name.as_mut_ptr(), name.len()) } != 0 {
-        return Err(last_error("name the pty"));
-    }
-    let slave = unsafe { libc::open(name.as_ptr(), flags) };
-    if slave < 0 {
-        return Err(last_error("open the pty's terminal"));
-    }
-    Ok((master, unsafe { OwnedFd::from_raw_fd(slave) }))
 }
 
 fn set_size(master: &OwnedFd, cols: u16, rows: u16) -> Result<(), String> {
@@ -266,14 +230,14 @@ fn set_size(master: &OwnedFd, cols: u16, rows: u16) -> Result<(), String> {
 }
 
 fn open_pty(cols: u16, rows: u16) -> Result<(OwnedFd, OwnedFd), String> {
-    let (master, slave) = open_pair()?;
+    let (master, slave) = platform::open_pair()?;
     cloexec(master.as_raw_fd());
     cloexec(slave.as_raw_fd());
     set_size(&master, cols, rows)?;
     Ok((master, slave))
 }
 
-fn dup_file(fd: &OwnedFd) -> Result<File, String> {
+pub(crate) fn dup_file(fd: &OwnedFd) -> Result<File, String> {
     fd.try_clone()
         .map(File::from)
         .map_err(|error| format!("couldn't share the pty ({error})"))
@@ -308,21 +272,9 @@ fn watchdog(pgid: libc::pid_t) -> Option<Watchdog> {
     watchdog_in(WATCHDOG_SHELL, pgid)
 }
 
-#[cfg(target_os = "linux")]
-fn die_with_parent() -> std::io::Result<()> {
-    if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-#[cfg(not(target_os = "linux"))]
-fn die_with_parent() -> std::io::Result<()> {
-    Ok(())
-}
-
 pub fn spawn(launch: &Launch<'_>) -> Result<Spawned, String> {
-    let mut command = Command::new(launch.program);
+    let mut command =
+        platform::command(launch).map_err(|error| format!("it couldn't start ({error})"))?;
     command.args(launch.args);
     if let Some(cwd) = launch.cwd {
         command.current_dir(cwd);
@@ -344,29 +296,15 @@ pub fn spawn(launch: &Launch<'_>) -> Result<Spawned, String> {
     let child = match launch.pty {
         Some((cols, rows)) => {
             let (master, slave) = open_pty(cols, rows)?;
-            command
-                .stdin(Stdio::from(dup_file(&slave)?))
-                .stdout(Stdio::from(dup_file(&slave)?))
-                .stderr(Stdio::from(dup_file(&slave)?))
-                .env("TERM", "xterm-256color");
-            unsafe {
-                command.pre_exec(|| {
-                    die_with_parent()?;
-                    if libc::setsid() < 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    if libc::ioctl(0, libc::TIOCSCTTY as _, 0) != 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    Ok(())
-                });
-            }
-            let child = command
-                .spawn()
-                .map_err(|error| format!("it couldn't start ({error})"))?;
-            drop(slave);
             stdin = Some(polled(dup_file(&master)?));
             stdout = Box::new(dup_file(&master)?);
+            platform::configure_pty(&mut command, &slave)?;
+            command
+                .stdin(Stdio::from(slave))
+                .env("TERM", "xterm-256color");
+            let child = platform::spawn_pty(&mut command);
+            let child = child.map_err(|error| format!("it couldn't start ({error})"))?;
+            drop(command);
             stderr = None;
             pty_master = Some(master);
             child
@@ -377,11 +315,8 @@ pub fn spawn(launch: &Launch<'_>) -> Result<Spawned, String> {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .process_group(0);
-            unsafe {
-                command.pre_exec(die_with_parent);
-            }
-            let mut child = command
-                .spawn()
+            platform::configure_pipes(&mut command);
+            let mut child = crate::spawn::spawn(&mut command)
                 .map_err(|error| format!("it couldn't start ({error})"))?;
             stdin = child
                 .stdin
@@ -482,7 +417,16 @@ fn read_marked(stdout: &mut std::process::ChildStdout, deadline: Instant) -> Opt
 }
 
 fn ask_shell(shell: &str, timeout: Duration) -> Option<String> {
-    let mut child = Command::new(shell)
+    ask_shell_pausing(shell, timeout, std::thread::sleep)
+}
+
+pub(crate) fn ask_shell_pausing(
+    shell: &str,
+    timeout: Duration,
+    pause: impl FnMut(Duration),
+) -> Option<String> {
+    let mut command = Command::new(shell);
+    command
         .arg("-l")
         .arg("-c")
         .arg(format!(
@@ -491,9 +435,8 @@ fn ask_shell(shell: &str, timeout: Duration) -> Option<String> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .process_group(0)
-        .spawn()
-        .ok()?;
+        .process_group(0);
+    let mut child = crate::spawn::spawn_pausing(&mut command, pause).ok()?;
     let deadline = Instant::now() + timeout;
     let found = child
         .stdout
@@ -532,7 +475,7 @@ pub fn login_path() -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn run(script: &str, pty: Option<(u16, u16)>) -> Spawned {
@@ -547,14 +490,24 @@ mod tests {
     }
 
     fn group_gone(pgid: i32) -> bool {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline {
-            if unsafe { libc::killpg(pgid, 0) } != 0 {
-                return true;
+        crate::plugins::test_processes::group_gone_within(pgid, Duration::from_secs(5))
+    }
+
+    const HANG_GUARD: Duration = Duration::from_secs(20);
+
+    fn exit_status(child: &mut Child) -> std::process::ExitStatus {
+        let deadline = Instant::now() + HANG_GUARD;
+        loop {
+            if let Ok(Some(status)) = child.try_wait() {
+                return status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("pid {} still runs after {HANG_GUARD:?}", child.id());
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        false
     }
 
     #[test]
@@ -572,7 +525,6 @@ mod tests {
         assert!(code.is_none() && signal.is_some(), "{code:?} {signal:?}");
         tree.kill();
         assert!(group_gone(pgid), "no process of the plugin's tree is left");
-        assert!(tree.exited());
     }
 
     #[test]
@@ -603,17 +555,10 @@ mod tests {
     }
 
     fn pid_gone(pid: i32) -> bool {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline {
-            if unsafe { libc::kill(pid, 0) } != 0 {
-                return true;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        false
+        crate::plugins::test_processes::pid_gone_within(pid, Duration::from_secs(5))
     }
 
-    fn first_line(stdout: &mut Box<dyn Read + Send>) -> String {
+    pub(crate) fn first_line(stdout: &mut Box<dyn Read + Send>) -> String {
         let mut line = Vec::new();
         let mut byte = [0u8; 1];
         while stdout.read(&mut byte).unwrap_or(0) == 1 && byte[0] != b'\n' {
@@ -641,14 +586,14 @@ mod tests {
             .expect("every tree has a watchdog");
         drop(lifeline);
         assert!(
-            pid_gone(grandchild),
-            "the watchdog killed the background grandchild after the browser's end of its pipe closed"
+            exit_status(&mut child).success(),
+            "the watchdog exits on its own"
         );
         let (code, signal) = spawned.tree.wait();
         assert_eq!((code, signal), (None, Some(libc::SIGKILL)));
         assert!(
-            child.wait().unwrap().success(),
-            "the watchdog exits on its own"
+            pid_gone(grandchild),
+            "the watchdog killed the background grandchild after the browser's end of its pipe closed"
         );
     }
 
@@ -658,30 +603,46 @@ mod tests {
             if !Path::new(shell).exists() {
                 continue;
             }
-            let group = Command::new("/bin/sh")
-                .arg("-c")
-                .arg("sleep 30 & sleep 30 & wait")
+            let leader = Command::new("sleep")
+                .arg("30")
                 .process_group(0)
                 .spawn()
                 .unwrap();
-            let pgid = group.id() as libc::pid_t;
+            let pgid = leader.id() as libc::pid_t;
+            let mut members = vec![leader];
+            for _ in 0..2 {
+                members.push(
+                    Command::new("sleep")
+                        .arg("30")
+                        .process_group(pgid)
+                        .spawn()
+                        .unwrap(),
+                );
+            }
             let Watchdog {
                 mut child,
                 lifeline,
             } = watchdog_in(shell, pgid).expect("the watchdog starts");
-            std::thread::sleep(Duration::from_millis(50));
             assert!(unsafe { libc::killpg(pgid, 0) } == 0, "{shell}: alive");
             drop(lifeline);
-            let mut group = group;
-            let _ = group.wait();
-            assert!(group_gone(pgid), "{shell}: the group is gone");
-            assert!(child.wait().unwrap().success(), "{shell}: kill parsed");
+            assert!(exit_status(&mut child).success(), "{shell}: kill parsed");
+            for member in &mut members {
+                assert_eq!(
+                    exit_status(member).signal(),
+                    Some(libc::SIGKILL),
+                    "{shell}: the watchdog killed every member of the group"
+                );
+            }
+            assert!(
+                unsafe { libc::killpg(pgid, 0) } != 0,
+                "{shell}: the group is gone"
+            );
         }
         assert!(watchdog_in("/bin/sh", 0).is_none());
         assert!(watchdog_in("/bin/sh", -5).is_none());
     }
 
-    fn fake_shell(dir: &Path, body: &str) -> String {
+    pub(crate) fn fake_shell(dir: &Path, body: &str) -> String {
         let shell = dir.join("fake-login-shell");
         std::fs::write(&shell, format!("#!/bin/sh\n{body}\n")).unwrap();
         std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();

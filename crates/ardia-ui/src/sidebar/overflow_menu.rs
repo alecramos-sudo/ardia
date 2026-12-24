@@ -1,3 +1,4 @@
+use crate::popovers::menu_items::plural;
 use ardia_state::windows::BrowserWindow;
 use ardia_state::{Action, BrowserState};
 
@@ -10,14 +11,6 @@ use crate::sidebar::model::sections as sections_of;
 
 pub const CLOSED_SHOWN: usize = 15;
 pub const CLEANED_SHOWN: usize = 20;
-
-fn plural(n: usize, word: &str) -> String {
-    if n == 1 {
-        format!("1 {word}")
-    } else {
-        format!("{n} {word}s")
-    }
-}
 
 fn snapshot_title(tab: &ardia_state::tabs::TabSnapshot) -> String {
     [
@@ -223,7 +216,7 @@ pub fn synced_devices_entry(
     profile: &ardia_state::ProfileId,
     devices: &[crate::sync_api::RemoteTabs],
 ) -> Option<MenuEntry> {
-    use crate::sync_api::{device_label, device_symbol};
+    use crate::sync_api::{device_label_for, device_symbol_for};
     let tabs = |d: &crate::sync_api::RemoteTabs| -> Vec<MenuEntry> {
         std::iter::once(
             MenuItem::new("synced-header", "Recent Tabs")
@@ -250,13 +243,20 @@ pub fn synced_devices_entry(
         .collect()
     };
     let icon = |d: &crate::sync_api::RemoteTabs| {
-        crate::popovers::menu_items::device_icon(device_symbol(d.kind, &d.name))
+        crate::popovers::menu_items::device_icon(device_symbol_for(
+            d.kind,
+            &d.name,
+            d.os.as_deref(),
+        ))
     };
     match devices {
         [] => None,
         [only] => Some(MenuEntry::submenu(
             "synced",
-            format!("Your {} Tabs", device_label(only.kind, &only.name)),
+            format!(
+                "Your {} Tabs",
+                device_label_for(only.kind, &only.name, only.os.as_deref())
+            ),
             Some(icon(only)),
             tabs(only),
         )),

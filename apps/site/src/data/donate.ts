@@ -35,7 +35,7 @@ export type DonateFloorVariant = keyof typeof DONATE_FLOOR.variants;
 export const donateFloorOf = (amount: DonateAmount) =>
   (Object.keys(DONATE_FLOOR.variants) as DonateFloorVariant[]).find((variant) => DONATE_FLOOR.variants[variant] === amount);
 export const isDonateFloorVariant = (value: unknown): value is DonateFloorVariant =>
-  typeof value === "string" && Object.hasOwn(DONATE_FLOOR.variants, value);
+  typeof value === "string" && Object.prototype.hasOwnProperty.call(DONATE_FLOOR.variants, value);
 
 export const donateLabel = (amount: DonateAmount) =>
   amount === "custom" ? "Custom" : `$${Number(amount).toLocaleString("en-US")}`;

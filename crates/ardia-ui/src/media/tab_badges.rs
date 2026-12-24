@@ -1,15 +1,12 @@
 use ardia_state::tabs::Tab;
 use gpui::{
-    AnyElement, InteractiveElement, IntoElement, ParentElement, Styled, div,
-    prelude::FluentBuilder, rgba,
+    AnyElement, InteractiveElement, IntoElement, ParentElement, Styled, div, prelude::FluentBuilder,
 };
 
 use crate::host_data::CaptureBadge;
 use crate::primitives::icons::{Icon, icon};
 use crate::scale::px;
 use crate::window::chrome::Chrome;
-
-pub const CAPTURE_DOT_RIM: u32 = 0xFFFFFFE6;
 
 pub fn screen_diameter(size: f32) -> f32 {
     (size * 0.72).round()
@@ -34,7 +31,11 @@ pub fn capture_badge(c: &Chrome, badge: CaptureBadge, size: f32) -> AnyElement {
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(icon(Icon::ScreenShare, d * 0.5, gpui::white()))
+                .child(icon(
+                    Icon::ScreenShare,
+                    d * 0.5,
+                    crate::primitives::theme_bridge::hsla(ardia_theme::tokens::media::FOREGROUND),
+                ))
                 .into_any_element()
         }
         CaptureBadge::Recording => {
@@ -47,7 +48,9 @@ pub fn capture_badge(c: &Chrome, badge: CaptureBadge, size: f32) -> AnyElement {
                 .rounded_full()
                 .bg(p.destructive)
                 .border(px(1.0))
-                .border_color(rgba(CAPTURE_DOT_RIM))
+                .border_color(crate::primitives::theme_bridge::hsla(
+                    ardia_theme::tokens::media::CAPTURE_DOT_RIM,
+                ))
                 .into_any_element()
         }
     }
@@ -72,10 +75,9 @@ pub fn with_capture_frame(
     favicon: AnyElement,
     frame: crate::sidebar::tab_badge_motion::CaptureFrame,
 ) -> AnyElement {
-    let active = c.host.tab_capture(&tab.id);
     match frame.badge.filter(|_| frame.visible()) {
         Some(badge) => div()
-            .when(active.is_some(), |this| {
+            .when(frame.active, |this| {
                 let id = tab.id.clone();
                 this.debug_selector(move || format!("capture-badge:{}", id.as_str()))
             })

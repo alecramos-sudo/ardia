@@ -51,20 +51,22 @@ These options are in **Settings › Appearance › Look**:
 | **Interface style** | **Glass** uses Liquid Glass. **Classic** is flat, like Dia. Shown on macOS 26 and later. |
 | **Glass tint** | How much the profile color tints the glass. Only with Glass. |
 | **Outlines around tiles and fields** | Off is flatter, like Arc. |
-| **Extend website color into tab bar** | Lets the site's color flow into the tab bar. |
+| **Extend website color into tab bar** | Colors the toolbar like the top of the page: its header at the top, a header that stays put while you scroll, otherwise the page's background. Text and icons take a shade of the same color. |
 | **Glow around the selected tab** | Full (Dia's look), Soft or Off. |
 | **Selected Top App** | How the selected pinned tile looks: Ring, Fill only or Outline only. |
 | **App Icon** | The icon shown in the Dock and the app switcher on Mac, and on Ardia's windows and the taskbar on Windows and Linux. |
 
 ## Window buttons (Linux)
 
-On Linux, **Settings › Appearance › Window buttons** lets you choose **Native** (your desktop's own buttons), **Traffic lights** or **Hidden**.
+On Linux, choose **Settings › Appearance › Window buttons**. **Native** shows minimize, maximize and close in your desktop's order. **Traffic lights** puts the controls at the top left. Both work on Wayland even when the compositor manages the frame without drawing buttons, as on Hyprland.
+
+**From the desktop** leaves the buttons to your window manager. Choose it for KDE Plasma's own title bar. On desktops that draw no title bar, this option hides the buttons. On X11 without a compositor, the window manager always handles the title bar.
 
 ## Size and text
 
 - **Interface size** resizes Ardia itself, not web pages (Mac).
 - **Sidebar text size**: Default, Large or Larger.
-- **Higher contrast text** makes sidebar text and icons stronger.
+- **Higher contrast sidebar text** makes sidebar text and icons stronger.
 
 The sidebar options appear only when your tabs are in the sidebar.
 
@@ -73,6 +75,8 @@ The sidebar options appear only when your tabs are in the sidebar.
 In **Settings › Appearance › Toolbar**:
 
 - **Address bar**: **In the toolbar** (above the page, with its buttons) or **In the sidebar** (above your tabs, so the page gets more room).
+- **Shrink toolbar while scrolling** reduces the toolbar to a strip as you scroll down.
+- **Show full address** keeps the path visible without hovering.
 - **Compact toolbar**: a shorter toolbar, so pages get more room.
 - **⌘L opens the command bar**: **At the address**, like Chrome, or **In the center**, floating over the page like Arc.
 - **Address bar buttons**: **Always show**, or **Show on hover** to hide them until you point at the address bar.
@@ -97,5 +101,5 @@ Where your tabs live is set in **Settings › Tabs › Layout**:
 - **Auto-hide tabs**: tabs slide away until you point at the edge of the window.
 
 <Callout type="info">
-  Want to go further? Advanced users can write theme files in `~/.config/ardia/themes/` (`~/.config/ardia/config/themes/` on Linux) to override colors, fonts and sizes. See [Config and themes](/config).
+  Want to go further? Advanced users can write theme files in the `themes` folder of the [config folder](/config#the-config-folder) to override colors, fonts and sizes. See [Config and themes](/config).
 </Callout>

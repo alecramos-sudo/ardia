@@ -54,6 +54,9 @@ class DocumentTreeStorage(
         coordination?.cancelAll()
     }
 
+    override fun <T> recoveryRead(read: () -> T): T =
+        if (coordination == null) read() else coordination.recoveryRead(read)
+
     @Synchronized
     override fun names(path: List<String>): List<String>? = fresh {
         if (path.isEmpty()) forget()
@@ -108,8 +111,10 @@ class DocumentTreeStorage(
         tree.read(entry.id)
     }
 
+    override fun write(path: List<String>, bytes: ByteArray) = write(path, bytes) {}
+
     @Synchronized
-    override fun write(path: List<String>, bytes: ByteArray): Unit = fresh {
+    override fun write(path: List<String>, bytes: ByteArray, beforePublish: () -> Unit): Unit = fresh {
         val parentPath = path.dropLast(1)
         val wanted = path.last()
         val parent = directoryId(parentPath) ?: throw FileNotFoundException(parentPath.lastOrNull() ?: "the sync folder")
@@ -120,6 +125,7 @@ class DocumentTreeStorage(
             if (staging.canRename) {
                 tree.write(staging.id, bytes)
                 prove(staging.id, bytes)
+                beforePublish()
                 placed = tree.rename(staging.id, wanted)
             }
         } finally {
@@ -127,7 +133,7 @@ class DocumentTreeStorage(
         }
         val landed = placed
         if (landed == null) {
-            writeInPlace(parent, wanted, bytes)
+            writeInPlace(parent, wanted, bytes, beforePublish)
             return@fresh
         }
         var proven = false
@@ -156,7 +162,8 @@ class DocumentTreeStorage(
     override fun ageMillis(path: List<String>): Long? =
         runCatching { entry(path)?.lastModified }.getOrNull()?.let { maxOf(0L, now() - it) }
 
-    private fun writeInPlace(parent: String, wanted: String, bytes: ByteArray) {
+    private fun writeInPlace(parent: String, wanted: String, bytes: ByteArray, beforePublish: () -> Unit) {
+        beforePublish()
         val direct = tree.create(parent, wanted, directory = false)
         if (direct.name != wanted) {
             runCatching { tree.delete(direct.id) }
@@ -164,6 +171,7 @@ class DocumentTreeStorage(
         }
         var proven = false
         try {
+            beforePublish()
             tree.write(direct.id, bytes)
             prove(direct.id, bytes)
             proven = true

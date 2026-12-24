@@ -2,28 +2,16 @@ use std::time::Duration;
 
 use ardia_state::windows::Popover;
 use ardia_state::{Action, NewTab};
-use gpui::{AppContext as _, Modifiers, MouseButton, TestAppContext, VisualTestContext, point, px};
+use gpui::{Modifiers, MouseButton, TestAppContext, point, px};
 
-use super::support::Browser;
+use super::support::{Browser, InWindow, SteppedClock, dot_selector, peeking};
 use super::usage_sharing::sharing_on;
 use crate::UiHost;
-use crate::msg::Msg;
+use crate::msg::{MenuTarget, Msg};
 
-fn peeking(browser: &Browser) -> bool {
-    browser
-        .state()
-        .window(browser.window.as_str())
-        .expect("window")
-        .chrome
-        .sidebar_peeking
-}
-
-fn hide_sidebar(browser: &Browser, cx: &mut TestAppContext) {
+pub(super) fn hide_sidebar(browser: &Browser, cx: &mut TestAppContext) {
     browser.keys(cx, "cmd-s");
-    browser
-        .handle
-        .update(cx, |view, _, _| view.dock.snap(0.0))
-        .expect("open");
+    browser.update(cx, |view, _, _| view.snap_dock(0.0));
     browser.redraw(cx);
 }
 
@@ -32,54 +20,50 @@ fn peek_then_leave(
     cx: &mut TestAppContext,
     while_out: impl FnOnce(&Browser, &mut TestAppContext),
 ) {
-    browser
-        .handle
-        .update(cx, |view, window, cx| {
-            view.handle(Msg::EdgeHover(false), window, cx);
-            view.handle(Msg::EdgeHover(true), window, cx);
-        })
-        .expect("open");
+    browser.update(cx, |view, window, cx| {
+        view.handle(Msg::EdgeHover(false), window, cx);
+        view.handle(Msg::EdgeHover(true), window, cx);
+    });
     cx.run_until_parked();
     assert!(peeking(browser));
     while_out(browser, cx);
-    browser
-        .handle
-        .update(cx, |view, window, cx| {
-            view.handle(Msg::EdgeHover(false), window, cx);
-        })
-        .expect("open");
-    cx.executor().advance_clock(Duration::from_millis(400));
-    cx.run_until_parked();
+    browser.update(cx, |view, window, cx| {
+        view.handle(Msg::EdgeHover(false), window, cx);
+    });
+    both_clocks_pass(cx, Duration::from_millis(400));
     browser.redraw(cx);
+}
+
+fn both_clocks_pass(cx: &mut TestAppContext, by: Duration) {
+    assert!(
+        crate::sidebar::motion_clock::stepped(),
+        "the peek closes on the motion clock; hold a SteppedClock first"
+    );
+    crate::sidebar::motion_clock::advance(by);
+    cx.executor().advance_clock(by);
+    cx.run_until_parked();
 }
 
 fn settles(browser: &Browser, cx: &mut TestAppContext) {
     browser.redraw(cx);
-    cx.executor().advance_clock(Duration::from_millis(400));
-    cx.run_until_parked();
+    both_clocks_pass(cx, Duration::from_millis(400));
     browser.redraw(cx);
 }
 
-fn peek_out(browser: &Browser, cx: &mut TestAppContext) {
-    browser
-        .handle
-        .update(cx, |view, window, cx| {
-            view.handle(Msg::EdgeHover(false), window, cx);
-            view.handle(Msg::EdgeHover(true), window, cx);
-            view.peek.snap(1.0);
-        })
-        .expect("open");
+pub(super) fn peek_out(browser: &Browser, cx: &mut TestAppContext) {
+    browser.update(cx, |view, window, cx| {
+        view.handle(Msg::EdgeHover(false), window, cx);
+        view.handle(Msg::EdgeHover(true), window, cx);
+        view.peek.snap(1.0);
+    });
     browser.redraw(cx);
     assert!(peeking(browser));
 }
 
 fn put_sidebar_on(browser: &Browser, cx: &mut TestAppContext, side: &str) {
-    browser.act(
+    browser.patch(
         cx,
-        Action::UpdateSettings {
-            patch: ardia_state::settings::SettingsPatch::new().set("sidebarSide", side),
-            from_sync: false,
-        },
+        ardia_state::settings::SettingsPatch::new().set("sidebarSide", side),
     );
 }
 
@@ -91,10 +75,8 @@ fn drag_the_edge_of(
     press_outside: bool,
     by: f32,
 ) {
-    let bounds = browser.bounds(cx, panel).expect("the sidebar");
-    let handle = browser
-        .bounds(cx, "sidebar-resize")
-        .expect("the sidebar has a resize edge");
+    let bounds = browser.drawn(cx, panel);
+    let handle = browser.drawn(cx, "sidebar-resize");
     let edge = if trailing {
         bounds.origin.x
     } else {
@@ -109,7 +91,7 @@ fn drag_the_edge_of(
     let offset = if press_outside { -inward } else { inward };
     let from = point(edge + px(offset), handle.center().y);
     let to = point(from.x + px(by), from.y);
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+    let mut visual = browser.visual(cx);
     visual.simulate_mouse_move(from, None, Modifiers::none());
     visual.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
     visual.simulate_mouse_move(
@@ -127,7 +109,7 @@ fn drag_the_edge_of(
         (after - before - f64::from(grew)).abs() < 1.0,
         "dragging the edge by {by} took the width from {before} to {after}"
     );
-    let resized = browser.bounds(cx, panel).expect("the sidebar");
+    let resized = browser.drawn(cx, panel);
     assert!((f32::from(resized.size.width) - after as f32).abs() < 1.0);
 }
 
@@ -147,20 +129,15 @@ fn drag_the_floating_edge(
         )),
         None,
     );
-    browser.act(
+    browser.patch(
         cx,
-        Action::UpdateSettings {
-            patch: ardia_state::settings::SettingsPatch::new().set("pageFrame", frame),
-            from_sync: false,
-        },
+        ardia_state::settings::SettingsPatch::new().set("pageFrame", frame),
     );
     put_sidebar_on(browser, cx, side);
     hide_sidebar(browser, cx);
     peek_out(browser, cx);
     let trailing = side == "right";
-    let panel = browser
-        .bounds(cx, "peek-sidebar")
-        .expect("the floating sidebar");
+    let panel = browser.drawn(cx, "peek-sidebar");
     let (edge, outward) = if trailing {
         (panel.origin.x, -1.0)
     } else {
@@ -226,10 +203,17 @@ fn double_clicking_the_floating_sidebar_edge_resets_its_width(cx: &mut TestAppCo
     let browser = Browser::open(cx);
     drag_the_floating_edge(&browser, cx, "floating-resize-reset", "left", 9, 60.0);
     assert!(browser.state().settings.sidebar_width > 240.0);
-    let handle = browser
-        .bounds(cx, "sidebar-resize")
-        .expect("the floating sidebar has a resize edge");
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+    double_click_the_edge(&browser, cx);
+    assert_eq!(
+        browser.state().settings.sidebar_width,
+        f64::from(ardia_theme::layout::DEFAULT_SIDEBAR_WIDTH)
+    );
+}
+
+fn double_click_the_edge(browser: &Browser, cx: &mut TestAppContext) {
+    let handle = browser.drawn(cx, "sidebar-resize");
+    let mut visual = browser.visual(cx);
+    visual.simulate_click(handle.center(), Modifiers::none());
     visual.simulate_event(gpui::MouseDownEvent {
         button: MouseButton::Left,
         position: handle.center(),
@@ -244,57 +228,101 @@ fn double_clicking_the_floating_sidebar_edge_resets_its_width(cx: &mut TestAppCo
         click_count: 2,
     });
     visual.run_until_parked();
-    assert_eq!(
-        browser.state().settings.sidebar_width,
-        f64::from(ardia_theme::layout::DEFAULT_SIDEBAR_WIDTH)
+    browser.redraw(cx);
+}
+
+fn returns_home_to(browser: &Browser, cx: &mut TestAppContext, panel: &'static str, home: f32) {
+    assert_ne!(browser.state().settings.sidebar_width, f64::from(home));
+    double_click_the_edge(browser, cx);
+    assert_eq!(browser.state().settings.sidebar_width, f64::from(home));
+    let shown = browser.drawn(cx, panel);
+    assert!(
+        (f32::from(shown.size.width) - home).abs() < 1.0,
+        "the sidebar shows {:?} wide after a double-click, not {home}",
+        shown.size.width
     );
+}
+
+const THEMED_WIDTH: f32 = 236.0;
+
+fn wear_a_sidebar_width() -> super::theme_layout::ThreadLook {
+    super::theme_layout::wear(serde_json::json!({"metrics": {"sidebarWidth": THEMED_WIDTH}}))
+}
+
+#[gpui::test]
+fn double_clicking_the_docked_sidebar_edge_returns_to_the_themes_width(cx: &mut TestAppContext) {
+    let _look = wear_a_sidebar_width();
+    for (side, by) in [("left", 80.0), ("right", -80.0)] {
+        let browser = Browser::open(cx);
+        put_sidebar_on(&browser, cx, side);
+        browser.redraw(cx);
+        drag_the_edge_of(&browser, cx, "sidebar", side == "right", false, by);
+        returns_home_to(&browser, cx, "sidebar", THEMED_WIDTH);
+    }
+}
+
+#[gpui::test]
+fn double_clicking_the_floating_sidebar_edge_returns_to_the_themes_width(cx: &mut TestAppContext) {
+    let _look = wear_a_sidebar_width();
+    for (side, tag, by) in [
+        ("left", "floating-resize-themed-reset-left", 60.0),
+        ("right", "floating-resize-themed-reset-right", -60.0),
+    ] {
+        let browser = Browser::open(cx);
+        drag_the_floating_edge(&browser, cx, tag, side, 9, by);
+        returns_home_to(&browser, cx, "peek-sidebar", THEMED_WIDTH);
+        assert!(peeking(&browser), "the floating sidebar stayed out");
+    }
+}
+
+#[gpui::test]
+fn double_clicking_the_sidebar_edge_without_a_theme_width_returns_to_ardias_default(
+    cx: &mut TestAppContext,
+) {
+    let _look = super::theme_layout::wear(serde_json::json!({"metrics": {"rowHeight": 30}}));
+    for (side, by) in [("left", 80.0), ("right", -80.0)] {
+        let browser = Browser::open(cx);
+        put_sidebar_on(&browser, cx, side);
+        browser.redraw(cx);
+        drag_the_edge_of(&browser, cx, "sidebar", side == "right", false, by);
+        returns_home_to(
+            &browser,
+            cx,
+            "sidebar",
+            ardia_theme::layout::DEFAULT_SIDEBAR_WIDTH,
+        );
+    }
 }
 
 #[gpui::test]
 fn resizing_the_floating_sidebar_past_its_edge_keeps_it_out(cx: &mut TestAppContext) {
+    let _clock = SteppedClock::start();
     let browser = Browser::open(cx);
     hide_sidebar(&browser, cx);
     peek_then_leave(&browser, cx, |browser, cx| {
-        browser
-            .handle
-            .update(cx, |view, window, cx| {
-                view.handle(Msg::SidebarWidth(420.0), window, cx);
-            })
-            .expect("open");
+        browser.update(cx, |view, window, cx| {
+            view.handle(Msg::SidebarWidth(420.0), window, cx);
+        });
         cx.run_until_parked();
     });
     assert!(peeking(&browser), "the peek closed mid-resize");
-    browser
-        .handle
-        .update(cx, |view, window, cx| {
-            view.handle(Msg::SidebarResized, window, cx);
-        })
-        .expect("open");
+    browser.update(cx, |view, window, cx| {
+        view.handle(Msg::SidebarResized, window, cx);
+    });
     settles(&browser, cx);
     assert!(!peeking(&browser));
 }
 
 #[gpui::test]
 fn the_downloads_popover_keeps_the_floating_sidebar_out(cx: &mut TestAppContext) {
+    let _clock = SteppedClock::start();
     let browser = Browser::open(cx);
     hide_sidebar(&browser, cx);
     peek_then_leave(&browser, cx, |browser, cx| {
-        browser.act(
-            cx,
-            Action::SetPopover {
-                window: browser.window.clone(),
-                popover: Some(Popover::Downloads),
-            },
-        );
+        browser.set_popover(cx, Some(Popover::Downloads));
     });
     assert!(peeking(&browser), "the peek closed under Downloads");
-    browser.act(
-        cx,
-        Action::SetPopover {
-            window: browser.window.clone(),
-            popover: None,
-        },
-    );
+    browser.set_popover(cx, None);
     settles(&browser, cx);
     assert!(!peeking(&browser));
 }
@@ -302,20 +330,11 @@ fn the_downloads_popover_keeps_the_floating_sidebar_out(cx: &mut TestAppContext)
 #[gpui::test]
 fn site_controls_hold_the_peek_only_with_the_address_field_in_the_sidebar(cx: &mut TestAppContext) {
     let browser = Browser::open(cx);
-    browser.act(
-        cx,
-        Action::SetPopover {
-            window: browser.window.clone(),
-            popover: Some(Popover::SiteControls),
-        },
-    );
+    browser.set_popover(cx, Some(Popover::SiteControls));
     assert!(!browser.view(cx, |view| view.peek_holders().popover));
-    browser.act(
+    browser.patch(
         cx,
-        Action::UpdateSettings {
-            patch: ardia_state::settings::SettingsPatch::new().set("addressBar", "sidebar"),
-            from_sync: false,
-        },
+        ardia_state::settings::SettingsPatch::new().set("addressBar", "sidebar"),
     );
     browser.redraw(cx);
     assert!(browser.view(cx, |view| view.peek_holders().popover));
@@ -323,6 +342,7 @@ fn site_controls_hold_the_peek_only_with_the_address_field_in_the_sidebar(cx: &m
 
 #[gpui::test]
 fn an_empty_window_floats_the_hidden_sidebar_out_and_holds_it(cx: &mut TestAppContext) {
+    let _clock = SteppedClock::start();
     let browser = Browser::open(cx);
     hide_sidebar(&browser, cx);
     assert!(!peeking(&browser));
@@ -343,25 +363,16 @@ fn an_empty_window_floats_the_hidden_sidebar_out_and_holds_it(cx: &mut TestAppCo
         .find(|t| t.id != blank)
         .map(|t| t.id.clone())
         .expect("the first tab");
-    browser.act(
-        cx,
-        Action::CloseTabs {
-            tabs: vec![first],
-            last_closes_window: false,
-        },
-    );
+    browser.close_tabs(cx, vec![first]);
     settles(&browser, cx);
     assert!(
         peeking(&browser),
         "an empty window did not show the sidebar"
     );
-    browser
-        .handle
-        .update(cx, |view, window, cx| {
-            view.handle(Msg::EdgeHover(true), window, cx);
-            view.handle(Msg::EdgeHover(false), window, cx);
-        })
-        .expect("open");
+    browser.update(cx, |view, window, cx| {
+        view.handle(Msg::EdgeHover(true), window, cx);
+        view.handle(Msg::EdgeHover(false), window, cx);
+    });
     settles(&browser, cx);
     assert!(peeking(&browser), "the empty window's peek closed");
     browser.act(
@@ -378,37 +389,272 @@ fn an_empty_window_floats_the_hidden_sidebar_out_and_holds_it(cx: &mut TestAppCo
     );
 }
 
+fn empty_window_holding_its_peek(cx: &mut TestAppContext) -> Browser {
+    let browser = Browser::open(cx);
+    hide_sidebar(&browser, cx);
+    let page = browser.active();
+    browser.new_tab(cx, "");
+    browser.close_tabs(cx, vec![page]);
+    settles(&browser, cx);
+    assert!(peeking(&browser));
+    browser
+}
+
+fn page_background(browser: &Browser, cx: &mut TestAppContext) -> gpui::Point<gpui::Pixels> {
+    let page = browser.drawn(cx, "new-tab-page");
+    let at = point(page.right() - px(60.), page.center().y);
+    assert!(!browser.drawn(cx, "ntp-bar").contains(&at));
+    assert!(!browser.drawn(cx, "peek-sidebar").contains(&at));
+    at
+}
+
+#[gpui::test]
+fn an_outside_press_uncovers_the_first_bookmark_after_a_profile_switch(cx: &mut TestAppContext) {
+    let _clock = SteppedClock::start();
+    let browser = Browser::open(cx);
+    let home = browser.profile();
+    browser.new_tab(cx, "");
+    browser.create_profile(cx, "Work", None);
+    let work = browser.state().profile_order[1].clone();
+    browser.switch_profile(cx, &home);
+    crate::pages::bookmarks::edits::add_folder_to_bar(browser.host.store(), &work, "Berkeley")
+        .expect("a bookmark folder");
+    browser.patch(
+        cx,
+        ardia_state::settings::SettingsPatch::new().set("bookmarksBar", "always"),
+    );
+    hide_sidebar(&browser, cx);
+    peek_out(&browser, cx);
+    assert!(!browser.view(cx, |view| view.sidebar_edge.empty.shown));
+    browser.click(cx, dot_selector(&work));
+    settles(&browser, cx);
+    assert_eq!(browser.profile(), work);
+    let at = page_background(&browser, cx);
+    move_to(&browser, cx, at);
+    settles(&browser, cx);
+    let folder = "bookmarks-bar-item:Berkeley";
+    let before = browser.drawn(cx, folder);
+    assert!(browser.drawn(cx, "peek-sidebar").contains(&before.center()));
+    browser.click_at(cx, at);
+    settles(&browser, cx);
+    assert!(browser.bounds(cx, "peek-sidebar").is_none());
+    assert_eq!(browser.drawn(cx, folder), before);
+    browser.click(cx, folder);
+    assert!(browser.bounds(cx, "bookmark-folder-menu:0").is_some());
+}
+
+#[gpui::test]
+fn dismissing_an_empty_peek_preserves_hover_and_the_next_empty_window(cx: &mut TestAppContext) {
+    let _clock = SteppedClock::start();
+    let browser = empty_window_holding_its_peek(cx);
+    let at = page_background(&browser, cx);
+    let inside = browser.drawn(cx, "peek-sidebar").center();
+    move_to(&browser, cx, at);
+    move_to(&browser, cx, inside);
+    assert!(peek_hovered(&browser, cx));
+    browser.click_at(cx, at);
+    assert!(!peeking(&browser));
+    assert!(!peek_hovered(&browser, cx));
+    assert!(!browser.view(cx, |view| view.sidebar_edge.peek.pointer_at_edge()));
+    settles(&browser, cx);
+    browser.click_at(cx, at);
+    settles(&browser, cx);
+    assert!(!peeking(&browser));
+    peek_then_leave(&browser, cx, |_, _| {});
+    assert!(!peeking(&browser));
+    let page = browser.new_tab(cx, "https://example.com/");
+    settles(&browser, cx);
+    browser.close_tabs(cx, vec![page]);
+    settles(&browser, cx);
+    assert!(peeking(&browser));
+}
+
+#[gpui::test]
+fn clicking_just_outside_either_sidebar_closes_it_without_another_move(cx: &mut TestAppContext) {
+    let _clock = SteppedClock::start();
+    for side in ["left", "right"] {
+        let browser = empty_window_holding_its_peek(cx);
+        put_sidebar_on(&browser, cx, side);
+        settles(&browser, cx);
+        let panel = browser.drawn(cx, "peek-sidebar");
+        let x = if side == "left" {
+            panel.right() + px(20.)
+        } else {
+            panel.left() - px(20.)
+        };
+        let beside = point(x, panel.center().y);
+        move_to(&browser, cx, beside);
+        assert!(browser.view(cx, |view| view.sidebar_edge.peek.pointer_at_edge()));
+        browser.click_at(cx, beside);
+        assert!(!peeking(&browser), "{side}: still open after the click");
+        settles(&browser, cx);
+        assert!(browser.bounds(cx, "peek-sidebar").is_none());
+    }
+}
+
+#[gpui::test]
+fn a_slow_click_on_a_page_button_the_sidebar_moved_still_works(cx: &mut TestAppContext) {
+    let _clock = SteppedClock::start();
+    for side in ["left", "right"] {
+        let browser = empty_window_holding_its_peek(cx);
+        put_sidebar_on(&browser, cx, side);
+        settles(&browser, cx);
+        assert!(peeking(&browser), "{side}");
+        let button = browser.drawn(cx, "ntp-customize");
+        browser.visual(cx).simulate_mouse_down(
+            button.center(),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        settles(&browser, cx);
+        assert_eq!(browser.drawn(cx, "ntp-customize"), button, "{side}");
+        assert!(
+            peeking(&browser),
+            "{side}: gone before the button was let go"
+        );
+        browser
+            .visual(cx)
+            .simulate_mouse_up(button.center(), MouseButton::Left, Modifiers::none());
+        settles(&browser, cx);
+        assert!(!peeking(&browser), "{side}: still open after the click");
+        assert!(
+            browser.bounds(cx, "personalize-panel").is_some(),
+            "{side}: the click was lost"
+        );
+    }
+}
+
+#[gpui::test]
+fn a_click_at_the_window_edge_closes_it_until_the_pointer_leaves_and_returns(
+    cx: &mut TestAppContext,
+) {
+    let _clock = SteppedClock::start();
+    let browser = empty_window_holding_its_peek(cx);
+    let page = page_background(&browser, cx);
+    let panel = browser.drawn(cx, "peek-sidebar");
+    let edge = point(px(1.), panel.center().y);
+    assert!(!panel.contains(&edge));
+    move_to(&browser, cx, edge);
+    browser.click_at(cx, edge);
+    settles(&browser, cx);
+    assert!(!peeking(&browser));
+    move_to(&browser, cx, edge + point(px(0.), px(12.)));
+    settles(&browser, cx);
+    assert!(!peeking(&browser), "back without leaving the edge");
+    move_to(&browser, cx, page);
+    settles(&browser, cx);
+    move_to(&browser, cx, edge);
+    settles(&browser, cx);
+    assert!(peeking(&browser), "returning to the edge brings it out");
+}
+
+#[gpui::test]
+fn letting_go_over_the_sidebar_keeps_the_empty_peek(cx: &mut TestAppContext) {
+    let _clock = SteppedClock::start();
+    let browser = empty_window_holding_its_peek(cx);
+    let page = page_background(&browser, cx);
+    let inside = browser.drawn(cx, "peek-sidebar").center();
+    let mut visual = browser.visual(cx);
+    visual.simulate_mouse_down(page, MouseButton::Left, Modifiers::none());
+    visual.simulate_mouse_move(inside, MouseButton::Left, Modifiers::none());
+    visual.simulate_mouse_up(inside, MouseButton::Left, Modifiers::none());
+    settles(&browser, cx);
+    assert!(peeking(&browser));
+    browser.click_at(cx, page);
+    settles(&browser, cx);
+    assert!(!peeking(&browser));
+}
+
+#[gpui::test]
+fn pressing_the_sidebar_or_its_resize_edge_keeps_the_empty_peek(cx: &mut TestAppContext) {
+    let _clock = SteppedClock::start();
+    let browser = empty_window_holding_its_peek(cx);
+    let panel = browser.drawn(cx, "peek-sidebar");
+    let handle = browser.drawn(cx, "sidebar-resize");
+    for at in [
+        panel.center(),
+        point(handle.right() - px(1.), handle.center().y),
+    ] {
+        browser.click_at(cx, at);
+        settles(&browser, cx);
+        assert!(peeking(&browser));
+        assert!(browser.view(cx, |view| view.sidebar_edge.empty.shown));
+    }
+}
+
+#[gpui::test]
+fn closing_a_sidebar_menu_or_downloads_leaves_the_empty_peek_open(cx: &mut TestAppContext) {
+    let _clock = SteppedClock::start();
+    let browser = empty_window_holding_its_peek(cx);
+    let at = page_background(&browser, cx);
+    let tab = browser.active();
+    browser.update(cx, |view, window, cx| {
+        view.handle(
+            Msg::Menu(Some((MenuTarget::Tab(tab), point(px(60.), px(80.))))),
+            window,
+            cx,
+        )
+    });
+    browser.redraw(cx);
+    assert!(browser.view(cx, |view| view.peek_holders().menu));
+    browser.click_at(cx, at);
+    settles(&browser, cx);
+    assert!(!browser.view(cx, |view| view.peek_holders().menu));
+    assert!(browser.view(cx, |view| view.sidebar_edge.empty.shown));
+    browser.set_popover(cx, Some(Popover::Downloads));
+    browser.redraw(cx);
+    assert!(browser.view(cx, |view| view.peek_holders().downloads));
+    browser.click_at(cx, at);
+    settles(&browser, cx);
+    assert!(!browser.view(cx, |view| view.peek_holders().downloads));
+    assert!(peeking(&browser));
+    browser.click_at(cx, at);
+    assert!(!peeking(&browser));
+}
+
+#[gpui::test]
+fn activating_the_window_keeps_the_empty_peek_but_pressing_search_dismisses_it(
+    cx: &mut TestAppContext,
+) {
+    let _clock = SteppedClock::start();
+    let browser = empty_window_holding_its_peek(cx);
+    let at = page_background(&browser, cx);
+    browser.visual(cx).simulate_event(gpui::MouseDownEvent {
+        button: MouseButton::Left,
+        position: at,
+        modifiers: Modifiers::none(),
+        click_count: 1,
+        first_mouse: true,
+    });
+    browser
+        .visual(cx)
+        .simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+    settles(&browser, cx);
+    assert!(peeking(&browser));
+    browser.click(cx, "ntp-bar");
+    settles(&browser, cx);
+    assert!(!peeking(&browser));
+}
+
 #[gpui::test]
 fn the_revealed_sidebar_sits_above_an_open_peek(cx: &mut TestAppContext) {
     let browser = Browser::open(cx);
     let other = browser.active();
     let front = browser.new_tab(cx, "https://under-peek.test/");
-    browser.act(cx, Action::ActivateTab { tab: front });
+    browser.activate_tab(cx, &front);
     hide_sidebar(&browser, cx);
-    browser.act(
-        cx,
-        Action::OpenPeek {
-            window: browser.window.clone(),
-            url: "https://peek-under-sidebar.test".into(),
-            source: None,
-        },
-    );
+    browser.open_peek(cx, "https://peek-under-sidebar.test", None);
     browser.open_peek_fully(cx);
-    browser
-        .handle
-        .update(cx, |view, window, cx| {
-            view.handle(Msg::EdgeHover(false), window, cx);
-            view.handle(Msg::EdgeHover(true), window, cx);
-            view.peek.snap(1.0);
-        })
-        .expect("open");
+    browser.update(cx, |view, window, cx| {
+        view.handle(Msg::EdgeHover(false), window, cx);
+        view.handle(Msg::EdgeHover(true), window, cx);
+        view.peek.snap(1.0);
+    });
     browser.redraw(cx);
     assert!(peeking(&browser));
     let row_selector: &'static str = format!("tab-row:{}", other.as_str()).leak();
-    let row = browser
-        .bounds(cx, row_selector)
-        .expect("the other tab's row in the revealed sidebar");
-    let overlay = browser.bounds(cx, "peek-overlay").expect("the Peek");
+    let row = browser.drawn(cx, row_selector);
+    let overlay = browser.drawn(cx, "peek-overlay");
     let inside = gpui::point(row.right() - crate::scale::px(12.), row.center().y);
     assert!(
         overlay.contains(&inside),
@@ -430,14 +676,11 @@ fn the_revealed_sidebar_sits_above_an_open_peek(cx: &mut TestAppContext) {
 }
 
 fn peek_hovered(browser: &Browser, cx: &mut TestAppContext) -> bool {
-    browser
-        .handle
-        .update(cx, |view, _, _| view.ui.peek_hover)
-        .expect("open")
+    browser.update(cx, |view, _, _| view.ui.peek_hover)
 }
 
 fn move_to(browser: &Browser, cx: &mut TestAppContext, at: gpui::Point<gpui::Pixels>) {
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+    let mut visual = browser.visual(cx);
     visual.simulate_mouse_move(at, None, Modifiers::none());
     visual.run_until_parked();
 }
@@ -445,7 +688,7 @@ fn move_to(browser: &Browser, cx: &mut TestAppContext, at: gpui::Point<gpui::Pix
 #[gpui::test]
 fn leaving_the_window_from_the_floating_sidebar_lets_it_close(cx: &mut TestAppContext) {
     let browser = Browser::open(cx);
-    let page = browser.bounds(cx, "page").expect("the page").center();
+    let page = browser.drawn(cx, "page").center();
     hide_sidebar(&browser, cx);
     assert!(browser.bounds(cx, "sidebar").is_none());
     move_to(&browser, cx, page);
@@ -454,19 +697,13 @@ fn leaving_the_window_from_the_floating_sidebar_lets_it_close(cx: &mut TestAppCo
         peeking(&browser),
         "moving to the edge floats the sidebar out"
     );
-    browser
-        .handle
-        .update(cx, |view, window, cx| {
-            view.peek.snap(1.0);
-            window.refresh();
-            cx.notify();
-        })
-        .expect("open");
+    browser.update(cx, |view, window, cx| {
+        view.peek.snap(1.0);
+        window.refresh();
+        cx.notify();
+    });
     browser.redraw(cx);
-    let inside = browser
-        .bounds(cx, "peek-sidebar")
-        .expect("the floating sidebar")
-        .center();
+    let inside = browser.drawn(cx, "peek-sidebar").center();
     move_to(&browser, cx, inside);
     browser.redraw(cx);
     assert!(
@@ -475,12 +712,10 @@ fn leaving_the_window_from_the_floating_sidebar_lets_it_close(cx: &mut TestAppCo
     );
 
     crate::sidebar::motion_clock::step_by_hand();
-    VisualTestContext::from_window(browser.handle.into(), cx).simulate_event(
-        gpui::MouseExitEvent {
-            position: inside,
-            ..Default::default()
-        },
-    );
+    browser.visual(cx).simulate_event(gpui::MouseExitEvent {
+        position: inside,
+        ..Default::default()
+    });
     let mut rehovered = false;
     let step = Duration::from_millis(20);
     for _ in 0..60 {
@@ -513,17 +748,15 @@ fn split_slots_as_the_floating_sidebar_covers_a_pane(
 ) {
     let browser = Browser::open(cx);
     browser.host.enable_page_slots();
-    VisualTestContext::from_window(browser.handle.into(), cx)
+    browser
+        .visual(cx)
         .simulate_resize(gpui::size(px(700.0), px(600.0)));
-    browser.act(
+    browser.patch(
         cx,
-        Action::UpdateSettings {
-            patch: ardia_state::settings::SettingsPatch::new()
-                .set("pageFrame", 9u8)
-                .set("sidebarWidth", 390)
-                .set("sidebarSide", side),
-            from_sync: false,
-        },
+        ardia_state::settings::SettingsPatch::new()
+            .set("pageFrame", 9u8)
+            .set("sidebarWidth", 390)
+            .set("sidebarSide", side),
     );
     let first = browser.active();
     let second = browser.new_tab(cx, "https://second-pane.test/");
@@ -536,27 +769,25 @@ fn split_slots_as_the_floating_sidebar_covers_a_pane(
             None,
         );
     }
-    browser.act(
+    browser.split_tabs(
         cx,
-        Action::SplitTabs {
-            tabs: vec![first.clone(), second.clone()],
-            orientation: ardia_state::model::Orientation::Horizontal,
-        },
+        vec![first.clone(), second.clone()],
+        ardia_state::model::Orientation::Horizontal,
     );
+    browser.settle_split_motion(cx);
     let covered = if side == "left" { first } else { second };
-    browser.act(cx, Action::ActivateTab { tab: covered });
+    browser.activate_tab(cx, &covered);
     hide_sidebar(&browser, cx);
     browser.redraw(cx);
     let before = browser.host.measured_page_slots();
     peek_out(&browser, cx);
-    let sidebar = browser
-        .bounds(cx, "peek-sidebar")
-        .expect("the floating sidebar");
-    let split = browser.bounds(cx, "split-view").expect("the split");
+    let sidebar = browser.drawn(cx, "peek-sidebar");
+    let split = browser.drawn(cx, "split-view");
     (before, browser.host.measured_page_slots(), sidebar, split)
 }
 
 fn assert_split_slots_hold(side: &str, cx: &mut TestAppContext) {
+    let _clock = SteppedClock::start();
     let (before, during, sidebar, split) =
         split_slots_as_the_floating_sidebar_covers_a_pane(cx, side);
     assert_eq!(
@@ -595,28 +826,19 @@ fn peek_pages_before_and_beside_the_floating_sidebar(
     side: &str,
 ) -> (Vec<NativeFrame>, Vec<NativeFrame>) {
     let browser = Browser::open(cx);
-    VisualTestContext::from_window(browser.handle.into(), cx)
+    browser
+        .visual(cx)
         .simulate_resize(gpui::size(px(700.0), px(600.0)));
-    browser.act(
+    browser.patch(
         cx,
-        Action::UpdateSettings {
-            patch: ardia_state::settings::SettingsPatch::new()
-                .set("sidebarWidth", 390)
-                .set("sidebarSide", side),
-            from_sync: false,
-        },
+        ardia_state::settings::SettingsPatch::new()
+            .set("sidebarWidth", 390)
+            .set("sidebarSide", side),
     );
     let front = browser.new_tab(cx, "https://under-peek.test/");
-    browser.act(cx, Action::ActivateTab { tab: front });
+    browser.activate_tab(cx, &front);
     hide_sidebar(&browser, cx);
-    browser.act(
-        cx,
-        Action::OpenPeek {
-            window: browser.window.clone(),
-            url: "https://peek.example/article".into(),
-            source: None,
-        },
-    );
+    browser.open_peek(cx, "https://peek.example/article", None);
     let peek = browser
         .state()
         .shown_peek(browser.window.as_str())
@@ -658,28 +880,13 @@ fn the_floating_sidebar_leaves_a_peek_page_and_the_page_it_replaces_where_they_w
     }
 }
 
-struct HandClock;
-
-impl HandClock {
-    fn start() -> Self {
-        crate::sidebar::motion_clock::step_by_hand();
-        HandClock
-    }
-}
-
-impl Drop for HandClock {
-    fn drop(&mut self) {
-        crate::sidebar::motion_clock::run_freely();
-    }
-}
-
 type NativeFrame = (
     gpui::Bounds<gpui::ScaledPixels>,
     gpui::Bounds<gpui::ScaledPixels>,
 );
 
 fn native_frames(browser: &Browser, cx: &mut TestAppContext) -> Vec<NativeFrame> {
-    cx.update_window(browser.handle.into(), |_, window, _| {
+    cx.in_window(browser.handle.into(), |_, window, _| {
         window
             .rendered_scene()
             .flatten_groups()
@@ -687,7 +894,6 @@ fn native_frames(browser: &Browser, cx: &mut TestAppContext) -> Vec<NativeFrame>
             .map(|page| (page.bounds, page.content_mask.bounds))
             .collect()
     })
-    .expect("the window is open")
 }
 
 fn engine_slots(browser: &Browser) -> PageSlotFrames {
@@ -704,13 +910,10 @@ struct Drawn {
 fn drawn(browser: &Browser, cx: &mut TestAppContext) -> Drawn {
     browser.redraw(cx);
     let rendered_sidebar = browser.bounds(cx, "peek-sidebar");
-    let sidebar = browser
-        .handle
-        .update(cx, |view, _, _| {
-            view.chrome_layout().and_then(|layout| layout.peek)
-        })
-        .expect("open");
-    cx.update_window(browser.handle.into(), |_, window, _| {
+    let sidebar = browser.update(cx, |view, _, _| {
+        view.chrome_layout().and_then(|layout| layout.peek)
+    });
+    cx.in_window(browser.handle.into(), |_, window, _| {
         let scale = window.scale_factor();
         let scene = window.rendered_scene().flatten_groups();
         let page = scene
@@ -729,7 +932,6 @@ fn drawn(browser: &Browser, cx: &mut TestAppContext) -> Drawn {
             rendered_sidebar,
         }
     })
-    .expect("the window is open")
 }
 
 fn tick(browser: &Browser, cx: &mut TestAppContext) -> Drawn {
@@ -740,15 +942,12 @@ fn tick(browser: &Browser, cx: &mut TestAppContext) -> Drawn {
 }
 
 fn hover_edge(browser: &Browser, cx: &mut TestAppContext, over: bool) {
-    browser
-        .handle
-        .update(cx, |view, window, cx| {
-            if over {
-                view.handle(Msg::EdgeHover(false), window, cx);
-            }
-            view.handle(Msg::EdgeHover(over), window, cx);
-        })
-        .expect("open");
+    browser.update(cx, |view, window, cx| {
+        if over {
+            view.handle(Msg::EdgeHover(false), window, cx);
+        }
+        view.handle(Msg::EdgeHover(over), window, cx);
+    });
 }
 
 fn floating_page(cx: &mut TestAppContext, side: &str) -> (Browser, Drawn) {
@@ -769,7 +968,7 @@ fn floating_page(cx: &mut TestAppContext, side: &str) -> (Browser, Drawn) {
 
 #[gpui::test]
 fn peeking_the_floating_sidebar_never_moves_or_crops_the_page(cx: &mut TestAppContext) {
-    let _clock = HandClock::start();
+    let _clock = SteppedClock::start();
     for side in ["left", "right"] {
         let (browser, whole) = floating_page(cx, side);
         let whole_frames = native_frames(&browser, cx);
@@ -847,5 +1046,50 @@ fn peeking_the_floating_sidebar_never_moves_or_crops_the_page(cx: &mut TestAppCo
             leaving.windows(2).any(toward_edge),
             "{side}: the sidebar is drawn moving toward its edge before it is gone, never snapped away: {leaving:?}"
         );
+    }
+}
+
+#[gpui::test]
+fn new_and_torn_off_windows_reveal_their_own_auto_hidden_sidebar(cx: &mut TestAppContext) {
+    use crate::sidebar::edge_peek::SidebarEdgeEvent;
+    let _clock = SteppedClock::start();
+    for tear_off in [false, true] {
+        let first = Browser::open(cx);
+        if tear_off {
+            first.new_tab(cx, "https://second.test/");
+            hide_sidebar(&first, cx);
+            first.run(cx, "moveTabToWindow:new");
+        } else {
+            first.patch(
+                cx,
+                ardia_state::settings::SettingsPatch::new().set("autoHideTabs", true),
+            );
+            first.keys(cx, "cmd-n");
+        }
+        let id = first.state().window_order[1].clone();
+        let second = Browser::show(cx, first.host.clone(), id);
+        if !tear_off {
+            second.new_tab(cx, "https://second.test/");
+        }
+        settles(&second, cx);
+        assert!(second.state().auto_hides_tabs(second.window.as_str()));
+        assert!(!peeking(&second));
+        for over in [true, false] {
+            assert!(second.host.native_sidebar_edge(
+                &second.window,
+                SidebarEdgeEvent {
+                    over,
+                    point: [if over { -8. } else { 480. }, 300.],
+                    ..Default::default()
+                }
+            ));
+            cx.run_until_parked();
+            settles(&second, cx);
+            assert_eq!(peeking(&second), over);
+            assert_eq!(second.bounds(cx, "peek-sidebar").is_some(), over);
+            assert!(!peeking(&first));
+        }
+        second.remove_window(cx);
+        first.remove_window(cx);
     }
 }

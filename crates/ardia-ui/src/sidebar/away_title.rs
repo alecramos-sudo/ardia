@@ -5,8 +5,8 @@ use gpui::{AnyElement, FontWeight, Hsla, IntoElement, ParentElement, Styled, div
 
 use crate::primitives::fade_label::fade_label;
 
-pub const SLASH_ALPHA: f32 = 0.45;
-pub const SLASH_GAP: f32 = 4.0;
+pub const SLASH_ALPHA: f32 = ardia_theme::tokens::opacity::RING;
+pub const SLASH_GAP: f32 = ardia_theme::tokens::space::XS;
 pub const PINNED_MAX_SHARE: f32 = 0.45;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -16,15 +16,12 @@ pub struct AwayTitle {
     pub renamed: bool,
 }
 
-pub fn same_page(a: &str, b: &str) -> bool {
-    ardia_state::tabs::same_page_key(a, b)
+pub fn away_from_pin(tab: &Tab) -> bool {
+    ardia_state::actions::left_home(tab)
 }
 
-pub fn away_from_pin(tab: &Tab) -> bool {
-    match tab.pinned_url.as_deref() {
-        Some(pinned) if !pinned.is_empty() && !tab.url.is_empty() => !same_page(&tab.url, pinned),
-        _ => false,
-    }
+pub fn away_from_url(url: &str, pinned: &str) -> bool {
+    ardia_state::actions::left_pinned_page(url, pinned)
 }
 
 pub fn page_title(tab: &Tab) -> String {
@@ -51,13 +48,6 @@ pub fn row_away_title(tab: &Tab) -> Option<AwayTitle> {
         })
     } else {
         Some(away)
-    }
-}
-
-pub fn away_title_text(away: &AwayTitle) -> String {
-    match &away.pinned {
-        Some(pinned) => format!("{pinned} / {}", away.page),
-        None => format!("/ {}", away.page),
     }
 }
 
@@ -191,13 +181,14 @@ mod tests {
 
     #[test]
     fn a_renamed_pin_shows_its_name_then_the_page() {
-        let away = away_title(&tab(
-            "https://a.test/y",
-            Some("https://a.test/x"),
-            Some("Docs"),
-        ))
-        .expect("away");
-        assert_eq!(away_title_text(&away), "Docs / Page");
+        assert!(
+            away_title(&tab(
+                "https://a.test/y",
+                Some("https://a.test/x"),
+                Some("Docs"),
+            ))
+            .is_some()
+        );
         let row = row_away_title(&tab(
             "https://a.test/y",
             Some("https://a.test/x"),
@@ -206,12 +197,5 @@ mod tests {
         .expect("away");
         assert!(row.renamed);
         assert_eq!(row.pinned, None);
-        assert_eq!(
-            away_title_text(
-                &away_title(&tab("https://a.test/y", Some("https://a.test/x"), None))
-                    .expect("away")
-            ),
-            "/ Page"
-        );
     }
 }

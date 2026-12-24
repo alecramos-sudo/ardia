@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use ardia_state::model::SidebarSide;
-use gpui::{Bounds, Modifiers, TestAppContext, VisualTestContext, point, px, size};
+use gpui::{Bounds, Modifiers, TestAppContext, point, px, size};
 
 use super::support::Browser;
 use crate::sidebar::hover_card::{CardReach, card_reach, left_away_from_card, shown_tab};
@@ -69,8 +69,8 @@ fn a_card_stays_while_the_pointer_heads_for_it_through_the_row_below(cx: &mut Te
     browser.settle_rows(cx);
     let row_selector: &'static str =
         Box::leak(format!("tab-row:{}", first.as_str()).into_boxed_str());
-    let row = browser.bounds(cx, row_selector).expect("the row");
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+    let row = browser.drawn(cx, row_selector);
+    let mut visual = browser.visual(cx);
     visual.simulate_mouse_move(row.center(), None, Modifiers::none());
     visual.run_until_parked();
     visual.simulate_mouse_move(
@@ -103,7 +103,7 @@ fn a_card_stays_while_the_pointer_heads_for_it_through_the_row_below(cx: &mut Te
         "the 160 ms leave grace doesn't end an aim hold early"
     );
     visual.executor().advance_clock(Duration::from_millis(
-        crate::sidebar::hover_card::AIM_HOLD_MS,
+        crate::sidebar::hover_card::AIM_HOLD_DEBOUNCE_MS,
     ));
     visual.run_until_parked();
     assert_ne!(
@@ -137,9 +137,9 @@ fn a_hold_that_is_overtaken_never_cancels_the_next_rows_hover(cx: &mut TestAppCo
     let selector = |tab: &ardia_state::TabId| -> &'static str {
         Box::leak(format!("tab-row:{}", tab.as_str()).into_boxed_str())
     };
-    let row = browser.bounds(cx, selector(&first)).expect("the row");
-    let far = browser.bounds(cx, selector(&third)).expect("the third row");
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+    let row = browser.drawn(cx, selector(&first));
+    let far = browser.drawn(cx, selector(&third));
+    let mut visual = browser.visual(cx);
     visual.simulate_mouse_move(row.center(), None, Modifiers::none());
     visual.run_until_parked();
     visual.simulate_mouse_move(
@@ -163,7 +163,7 @@ fn a_hold_that_is_overtaken_never_cancels_the_next_rows_hover(cx: &mut TestAppCo
     visual.simulate_mouse_move(away, None, Modifiers::none());
     visual.run_until_parked();
     visual.executor().advance_clock(Duration::from_millis(
-        crate::sidebar::hover_card::AIM_HOLD_MS + 20,
+        crate::sidebar::hover_card::AIM_HOLD_DEBOUNCE_MS + 20,
     ));
     visual.run_until_parked();
     assert!(
@@ -194,7 +194,7 @@ fn a_calendar_preview_stays_reachable_across_the_top_of_the_next_tile(cx: &mut T
         );
     }
     browser.settle_rows(cx);
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+    let mut visual = browser.visual(cx);
     let tile = |id: &ardia_state::TabId| -> &'static str {
         Box::leak(format!("tile:{id}").into_boxed_str())
     };
@@ -227,4 +227,44 @@ fn a_calendar_preview_stays_reachable_across_the_top_of_the_next_tile(cx: &mut T
     visual.executor().advance_clock(Duration::from_millis(250));
     visual.run_until_parked();
     assert_eq!(shown_tab(browser.window.as_str()), Some(calendar));
+}
+
+#[gpui::test]
+fn clicking_the_page_while_a_tab_hover_card_is_open_dismisses_it_immediately(
+    cx: &mut TestAppContext,
+) {
+    let browser = Browser::open(cx);
+    let tab = browser.new_tab(cx, "https://example.org/");
+    browser.settle_rows(cx);
+    let page = browser.drawn(cx, "page").center();
+    let row_selector: &'static str =
+        Box::leak(format!("tab-row:{}", tab.as_str()).into_boxed_str());
+    let row = browser.drawn(cx, row_selector);
+    let mut visual = browser.visual(cx);
+    visual.simulate_mouse_move(row.center(), None, Modifiers::none());
+    visual.run_until_parked();
+    visual.simulate_mouse_move(
+        row.center() + point(px(2.), px(0.)),
+        None,
+        Modifiers::none(),
+    );
+    let mut waited = 0;
+    while visual.debug_bounds("tab-hover-card").is_none() {
+        visual.executor().advance_clock(Duration::from_millis(10));
+        visual.run_until_parked();
+        waited += 10;
+        assert!(waited < 2000, "the card shows once the pointer rests");
+    }
+    let window = browser.window.as_str().to_owned();
+    assert_eq!(shown_tab(&window), Some(tab));
+
+    visual.simulate_mouse_move(page, None, Modifiers::none());
+    visual.simulate_mouse_down(page, gpui::MouseButton::Left, Modifiers::none());
+    visual.simulate_mouse_up(page, gpui::MouseButton::Left, Modifiers::none());
+    visual.run_until_parked();
+    assert_eq!(
+        shown_tab(&window),
+        None,
+        "clicking outside the tab hover card dismisses it right away"
+    );
 }

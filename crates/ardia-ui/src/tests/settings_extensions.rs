@@ -1,75 +1,22 @@
-use std::sync::Arc;
-
-use ardia_state::windows::WindowKind;
-use gpui::{Modifiers, SharedString, TestAppContext, VisualTestContext, WindowHandle};
+use gpui::{TestAppContext, WindowHandle};
 use serde_json::json;
 
+use super::support::{
+    OpenWindow, click_selector as click, default_profile as profile, open_settings as settings,
+    send_settings_command as send, sheet, shown,
+};
+use crate::UiHost;
 use crate::mock::MockUiHost;
-use crate::msg::Msg;
 use crate::settings::SettingsWindowView;
 use crate::settings::data::{SettingsCall, SettingsQuery};
 use crate::settings::subpages::{Detail, Sheet};
-use crate::{UiHost, bind_global_keybindings, open_settings_window};
-
-fn settings(cx: &mut TestAppContext) -> (Arc<MockUiHost>, WindowHandle<SettingsWindowView>) {
-    cx.update(bind_global_keybindings);
-    let host = MockUiHost::fresh();
-    host.open_window(WindowKind::Main, Some("https://example.com"))
-        .expect("a main window");
-    let shared: Arc<dyn UiHost> = host.clone();
-    let handle = cx
-        .update(|cx| open_settings_window(shared, cx))
-        .expect("settings open")
-        .downcast::<SettingsWindowView>()
-        .expect("a settings window");
-    cx.run_until_parked();
-    (host, handle)
-}
-
-fn click(cx: &mut TestAppContext, window: gpui::AnyWindowHandle, selector: &'static str) {
-    let mut visual = VisualTestContext::from_window(window, cx);
-    visual.run_until_parked();
-    let bounds = visual
-        .debug_bounds(selector)
-        .unwrap_or_else(|| panic!("{selector} is on screen"));
-    visual.simulate_click(bounds.center(), Modifiers::none());
-    visual.run_until_parked();
-}
-
-fn shown(cx: &mut TestAppContext, window: gpui::AnyWindowHandle, selector: &'static str) -> bool {
-    let mut visual = VisualTestContext::from_window(window, cx);
-    visual.run_until_parked();
-    visual.debug_bounds(selector).is_some()
-}
-
-fn send(cx: &mut TestAppContext, handle: WindowHandle<SettingsWindowView>, command: &str) {
-    let command = SharedString::from(command.to_owned());
-    handle
-        .update(cx, |view, window, cx| {
-            view.handle(Msg::Command(command), window, cx)
-        })
-        .expect("open");
-    cx.run_until_parked();
-}
-
-fn profile(host: &MockUiHost) -> ardia_state::ProfileId {
-    ardia_state::ProfileId::from(host.store().snapshot().settings.default_profile_id.clone())
-}
-
-fn sheet(cx: &mut TestAppContext, handle: WindowHandle<SettingsWindowView>) -> Option<Sheet> {
-    handle
-        .read_with(cx, |view, _| view.sub.sheet.clone())
-        .expect("open")
-}
 
 fn type_into_first_field(
     cx: &mut TestAppContext,
     handle: WindowHandle<SettingsWindowView>,
     text: &str,
 ) {
-    let fields = handle
-        .read_with(cx, |view, _| view.sub.fields.clone())
-        .expect("open");
+    let fields = handle.read_view(cx, |view, _| view.sub.fields.clone());
     let text = text.to_owned();
     cx.update(|cx| fields[0].update(cx, |input, cx| input.set_text(text, false, cx)));
     cx.run_until_parked();
@@ -88,22 +35,31 @@ fn extension(host: &MockUiHost, site_access: &str, sites: &[&str]) {
 fn the_extensions_more_menu_offers_link_and_unpacked(cx: &mut TestAppContext) {
     let (host, handle) = settings(cx);
     click(cx, handle.into(), "settings-pane:Profiles");
-    handle
-        .update(cx, |view, _, cx| view.reveal("profiles.extensions", cx))
-        .expect("open");
+    handle.with_view(cx, |view, _, cx| view.reveal("profiles.extensions", cx));
     cx.run_until_parked();
     assert!(shown(cx, handle.into(), "extensions-more"));
-    let titles: Vec<String> = crate::settings::subpages::more_menu_items()
+    let titles: Vec<String> = crate::settings::add_extension::more_menu_items()
         .into_iter()
         .map(|item| item.title)
         .collect();
     assert_eq!(titles, ["Add from a Link…", "Load Unpacked Extension…"]);
-    host.set_menu_pick(Some(Some("link".into())));
-    click(cx, handle.into(), "extensions-more");
-    assert!(
+    let link = "https://chromewebstore.google.com/detail/ublock/abc";
+    let asked = |host: &MockUiHost| {
         host.settings_calls()
-            .contains(&SettingsCall::AddExtensionFromLink(profile(&host)))
-    );
+            .contains(&SettingsCall::AddExtensionFromLink(
+                profile(host),
+                link.into(),
+            ))
+    };
+    host.set_menu_pick(Some(Some("link".into())));
+    for nothing in [None, Some("  ".to_owned())] {
+        host.set_prompt_answer(Some(nothing));
+        click(cx, handle.into(), "extensions-more");
+        assert_eq!(host.settings_calls(), []);
+    }
+    host.set_prompt_answer(Some(Some(format!(" {link} "))));
+    click(cx, handle.into(), "extensions-more");
+    assert!(asked(&host));
 }
 
 #[gpui::test]
@@ -113,6 +69,7 @@ fn a_bad_store_link_shows_the_old_error_dialog(cx: &mut TestAppContext) {
         "AddExtensionFromLink",
         json!({"error": ardia_state::extension_rules::NOT_A_STORE_LINK}),
     );
+    host.set_prompt_answer(Some(Some("https://example.com".into())));
     host.set_menu_pick(Some(Some("link".into())));
     click(cx, handle.into(), "settings-pane:Profiles");
     send(cx, handle, "settings:sub:ext:more");
@@ -352,7 +309,7 @@ fn hidden_host_descriptions_read_like_the_old_rows() {
 
 #[test]
 fn install_sheets_come_from_the_inspect_answer() {
-    use crate::settings::subpages::install_sheet_for;
+    use crate::settings::add_extension::install_sheet_for;
     assert_eq!(install_sheet_for(&Ok(json!({}))), None);
     assert!(matches!(
         install_sheet_for(&Ok(
@@ -378,24 +335,21 @@ fn my_filters(
     cx: &mut TestAppContext,
     handle: WindowHandle<SettingsWindowView>,
 ) -> (Option<String>, String, Option<(String, bool)>) {
-    handle
-        .read_with(cx, |view, _| {
-            (
-                view.sub
-                    .filters_loaded
-                    .as_ref()
-                    .map(|(_, text)| text.clone()),
-                view.sub.filters_typed.clone(),
-                view.sub.filters_note.clone(),
-            )
-        })
-        .expect("open")
+    handle.read_view(cx, |view, _| {
+        (
+            view.sub
+                .filters_loaded
+                .as_ref()
+                .map(|(_, text)| text.clone()),
+            view.sub.filters_typed.clone(),
+            view.sub.filters_note.clone(),
+        )
+    })
 }
 
 fn type_my_filters(cx: &mut TestAppContext, handle: WindowHandle<SettingsWindowView>, text: &str) {
     let input = handle
-        .read_with(cx, |view, _| view.sub.filters_input.clone())
-        .expect("open")
+        .read_view(cx, |view, _| view.sub.filters_input.clone())
         .expect("the My filters editor");
     let text = text.to_owned();
     cx.update(|cx| input.update(cx, |input, cx| input.set_text(text, false, cx)));
@@ -598,8 +552,7 @@ fn my_filters_follow_the_default_profile_and_never_save_into_the_old_one(cx: &mu
     );
     assert_eq!(my_filters(cx, handle).0.as_deref(), Some("second.com##.ad"));
     let input = handle
-        .read_with(cx, |view, _| view.sub.filters_input.clone())
-        .expect("open")
+        .read_view(cx, |view, _| view.sub.filters_input.clone())
         .expect("the My filters editor");
     assert!(
         !input.read_with(cx, |input, _| input.can_undo()),
@@ -680,4 +633,119 @@ fn revert_stays_available_after_a_conflict_even_when_the_draft_matches() {
         true,
         true
     ));
+}
+
+fn save_passwords_description(
+    cx: &mut TestAppContext,
+    handle: WindowHandle<SettingsWindowView>,
+) -> Option<String> {
+    let row = crate::settings::rows::ROWS
+        .iter()
+        .find(|row| row.id == "profiles.offerToSavePasswords")
+        .expect("the Save and fill passwords row");
+    handle.read_view(cx, |view, _| {
+        crate::settings::panes::description(view, row).map(|text| text.to_string())
+    })
+}
+
+fn passwords_offered(host: &MockUiHost, offered: bool) {
+    host.set_profile_flags(
+        profile(host),
+        crate::host::ProfileFlags {
+            passwords_offered: offered,
+            ..crate::host::ProfileFlags::default()
+        },
+    );
+}
+
+const ICLOUD_NOTE: &str = "iCloud Passwords can change this setting. If it won't stay on, turn off iCloud Passwords in Extensions.";
+
+#[gpui::test]
+fn save_passwords_names_the_extension_that_can_keep_it_off(cx: &mut TestAppContext) {
+    let (host, handle) = settings(cx);
+    host.set_settings_value(
+        SettingsQuery::Extensions(profile(&host)),
+        json!({"extensions": [
+            {"id": "icloud", "name": "iCloud Passwords", "enabled": true,
+                "permissions": ["Communicate with cooperating native applications",
+                    ardia_state::extension_rules::PRIVACY_WARNING],
+                "apis": ["nativeMessaging", "privacy"]},
+            {"id": "paused", "name": "Paused Manager", "enabled": false,
+                "permissions": [ardia_state::extension_rules::PRIVACY_WARNING],
+                "apis": ["privacy"]},
+            {"id": "reader", "name": "Dark Reader", "enabled": true, "permissions": ["storage"],
+                "apis": ["storage"]}
+        ]}),
+    );
+    assert_eq!(save_passwords_description(cx, handle), None);
+    passwords_offered(&host, false);
+    assert_eq!(
+        save_passwords_description(cx, handle).as_deref(),
+        Some(ICLOUD_NOTE)
+    );
+    passwords_offered(&host, true);
+    assert_eq!(save_passwords_description(cx, handle), None);
+}
+
+#[gpui::test]
+fn save_passwords_names_the_extension_whatever_language_chromium_speaks(cx: &mut TestAppContext) {
+    let (host, handle) = settings(cx);
+    passwords_offered(&host, false);
+    host.set_settings_value(
+        SettingsQuery::Extensions(profile(&host)),
+        json!({"extensions": [
+            {"id": "icloud", "name": "iCloud Passwords", "enabled": true,
+                "permissions": ["更改您的隐私相关设置"], "apis": ["privacy"]}
+        ]}),
+    );
+    assert_eq!(
+        save_passwords_description(cx, handle).as_deref(),
+        Some(ICLOUD_NOTE)
+    );
+}
+
+#[gpui::test]
+fn save_passwords_drops_the_note_once_the_extension_is_turned_off(cx: &mut TestAppContext) {
+    let (host, handle) = settings(cx);
+    passwords_offered(&host, false);
+    let listed = |enabled: bool| {
+        json!({"extensions": [
+            {"id": "icloud", "name": "iCloud Passwords", "enabled": enabled,
+                "permissions": [ardia_state::extension_rules::PRIVACY_WARNING]}
+        ]})
+    };
+    host.set_settings_value(SettingsQuery::Extensions(profile(&host)), listed(true));
+    assert_eq!(
+        save_passwords_description(cx, handle).as_deref(),
+        Some(ICLOUD_NOTE)
+    );
+    host.set_settings_value(SettingsQuery::Extensions(profile(&host)), listed(false));
+    assert_eq!(save_passwords_description(cx, handle), None);
+}
+
+#[gpui::test]
+fn save_passwords_has_no_note_without_a_privacy_extension(cx: &mut TestAppContext) {
+    let (host, handle) = settings(cx);
+    passwords_offered(&host, false);
+    assert_eq!(save_passwords_description(cx, handle), None);
+    extension(&host, "on_click", &[]);
+    assert_eq!(save_passwords_description(cx, handle), None);
+}
+
+#[gpui::test]
+fn fitted_popup_extensions_more_supports_keyboard_selection(cx: &mut TestAppContext) {
+    let (host, handle) = settings(cx);
+    assert!(!host.native_menus());
+    click(cx, handle.into(), "settings-pane:Profiles");
+    handle.with_view(cx, |view, _, cx| view.reveal("profiles.extensions", cx));
+    cx.run_until_parked();
+    click(cx, handle.into(), "extensions-more");
+    assert!(shown(cx, handle.into(), "menu-item:link"));
+    cx.simulate_keystrokes(handle.into(), "down enter");
+    cx.run_until_parked();
+    assert!(
+        host.settings_calls()
+            .contains(&SettingsCall::ChooseUnpackedExtension(profile(&host)))
+    );
+    assert!(!shown(cx, handle.into(), "menu-item:link"));
 }

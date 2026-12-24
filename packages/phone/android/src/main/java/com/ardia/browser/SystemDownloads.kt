@@ -122,7 +122,10 @@ class SystemDownloads(
             else -> "$UNBOUND_PRIVATE_SCOPE$id"
         }
         val entry = synchronized(sessionLock) {
-            if (hasEnded(download) || !DownloadRules.liveCheckFor(download, sessions)()) return DownloadStart.Refused(DownloadFailure.PrivateSessionEnded)
+            if (hasEnded(download) || !DownloadRules.liveCheckFor(download, sessions)()) {
+                download.source?.release()
+                return DownloadStart.Refused(DownloadFailure.PrivateSessionEnded)
+            }
             Entry(id, download, transport.newCall(connectionScope)).also { entries[id] = it }
         }
         report(DownloadProgress(id, requestedName, 0, download.contentLength.takeIf { it > 0 }, isQueued = true))
@@ -144,6 +147,7 @@ class SystemDownloads(
             if (outcome != null) announce(entry, outcome)
         }
         entry.job = job
+        job.invokeOnCompletion { download.source?.release() }
         return DownloadStart.Started(id)
     }
 
@@ -251,14 +255,14 @@ class SystemDownloads(
         }
         synchronized(sessionLock) {
             entry.call.ensureActive()
-            if (entry.endedWithSession || hasEnded(entry.download) || !isLive()) throw DownloadRefused(DownloadFailure.PrivateSessionEnded)
-            publish(target)
-            if (!isLive()) {
-                discard(target)
-                throw DownloadRefused(DownloadFailure.PrivateSessionEnded)
-            }
+            if (wasToldItEnded(entry) || !isLive()) throw DownloadRefused(DownloadFailure.PrivateSessionEnded)
         }
+        publish(target)
+        val lostItsSession = synchronized(sessionLock) { !wasToldItEnded(entry) && !isLive() }
+        if (lostItsSession) throw DownloadRefused(DownloadFailure.PrivateSessionEnded)
     }
+
+    private fun wasToldItEnded(entry: Entry): Boolean = entry.endedWithSession || hasEnded(entry.download)
 
     private fun open(download: PageDownload, isLive: () -> Boolean, call: DownloadCall): Pair<String, DownloadResponse> {
         download.source?.let { source ->

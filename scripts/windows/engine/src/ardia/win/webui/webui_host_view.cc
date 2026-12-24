@@ -40,6 +40,7 @@
 #include "base/task/sequenced_task_runner.h"
 #include "base/time/time.h"
 #include "base/timer/timer.h"
+#include "chrome/browser/ardia/ac_page_commands.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/browser_window/public/create_browser_window.h"
@@ -134,10 +135,8 @@ class ViewportView : public views::WebView {
  public:
   explicit ViewportView(content::BrowserContext* profile)
       : views::WebView(profile) {
-    if (holder()->layer_managed_by_views()) {
-      SetPaintToLayer(ui::LAYER_NOT_DRAWN);
-      layer()->SetFillsBoundsOpaquely(false);
-    }
+    SetPaintToLayer(ui::LAYER_NOT_DRAWN);
+    layer()->SetFillsBoundsOpaquely(false);
   }
 
   ~ViewportView() override { SetWebContents(nullptr); }
@@ -1137,6 +1136,7 @@ void ShellHostView::ReattachViewports() {
       }
       page->SetWebContents(nullptr);
       page->SetWebContents(contents);
+      ardia::RefreshWebModalDialogs(contents);
       if (focused) {
         page->RequestFocus();
         contents->Focus();

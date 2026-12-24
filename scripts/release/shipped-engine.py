@@ -3,8 +3,10 @@ that release's update zip, read with HTTP range requests (a few hundred KB, not 
 
   python3 -I scripts/release/shipped-engine.py <appcast.xml> [--exclude <version>]
   python3 -I scripts/release/shipped-engine.py --zip <file or URL>
+  python3 -I scripts/release/shipped-engine.py --app-kind <file or URL>
 
-Prints "<version> <build> <Chromium version>" (or the Chromium version alone for --zip). Exits 1 when the feed has no
+Prints "<version> <build> <Chromium version>" (or the Chromium version alone for --zip, or which Mac app the zip
+holds for --app-kind: gpui when its Info.plist has ArdiaMacApp gpui, else react-native). Exits 1 when the feed has no
 release, 2 with a message on stderr when the zip or the feed can't be read as expected."""
 import http.client
 import plistlib
@@ -17,6 +19,7 @@ import xml.etree.ElementTree as tree
 import zlib
 
 FRAMEWORK_PLIST = re.compile(r"^[^/]+\.app/Contents/Frameworks/Chromium Framework\.framework/(Versions/[^/]+/)?Resources/Info\.plist$")
+APP_PLIST = re.compile(r"^[^/]+\.app/Contents/Info\.plist$")
 CHROMIUM_VERSION = re.compile(r"^\d+\.\d+\.\d+\.\d+$")
 EOCD = b"PK\x05\x06"
 EOCD_SIZE = 22
@@ -187,6 +190,22 @@ def shipped_chromium(source):
     raise Unreadable("the zip holds no Chromium Framework Info.plist")
 
 
+def app_kind(source):
+    remote = Remote(source)
+    directory, expected, directory_offset = central_directory(remote)
+    apps = [entry for entry in entries(directory, expected, directory_offset) if APP_PLIST.match(entry[0])]
+    if len(apps) != 1:
+        raise Unreadable(f"the zip holds {len(apps)} apps' Info.plist, not one")
+    name, method, compressed, uncompressed, local_offset = apps[0]
+    try:
+        info = plistlib.loads(entry_bytes(remote, method, compressed, uncompressed, local_offset, directory_offset))
+    except Exception as problem:
+        raise Unreadable(f"{name} doesn't parse: {type(problem).__name__}: {problem}") from problem
+    if not isinstance(info, dict):
+        raise Unreadable(f"{name} isn't a dictionary")
+    return "gpui" if info.get("ArdiaMacApp") == "gpui" else "react-native"
+
+
 SPARKLE = "{http://www.andymatuschak.org/xml-namespaces/sparkle}"
 
 
@@ -221,6 +240,9 @@ def main(argv):
     try:
         if len(argv) == 2 and argv[0] == "--zip":
             print(shipped_chromium(argv[1]))
+            return
+        if len(argv) == 2 and argv[0] == "--app-kind":
+            print(app_kind(argv[1]))
             return
         if not argv or len(argv) not in (1, 3) or (len(argv) == 3 and argv[1] != "--exclude"):
             print(__doc__, file=sys.stderr)

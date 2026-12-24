@@ -99,6 +99,7 @@ work_dir="$(mktemp -d "$run_dir/macos.XXXXXX")"
 mount_point=""
 claimed_by_this_run() { [ -d "$1" ] && [ ! -L "$1" ] && [ "$(cat "$1/.ardia-lab-claim" 2>/dev/null || true)" = "$claim_token" ]; }
 cleanup() {
+  ardia_ls_forget "$work_dir" "${app:-}"
   [ -z "$mount_point" ] || hdiutil detach -quiet -force "$mount_point" >/dev/null 2>&1 || true
   [ "$keep" = 1 ] && return 0
   rm -rf "$work_dir"

@@ -2,7 +2,8 @@ use ardia_engine::AutofillPromptAction;
 use ardia_state::{BrowserState, TabId};
 use serde_json::{Value, json};
 
-use super::table::{Run, SocketMethod};
+use super::kit::{failed, no_window, refused};
+use super::table::{SocketMethod, method};
 use super::targets::tab_of;
 use crate::control_events::{clipped_row, clipped_username, password_prompt_id, username_list};
 use crate::control_methods::eligible_tab;
@@ -16,8 +17,21 @@ pub const AUTOFILL_DECISIONS: [&str; 3] = ["accept", "decline", "dismiss"];
 
 const CLOSED: &str =
     "The prompt closed or changed before Ardia could answer it; list the prompts again.";
-const PERMISSION_NEEDS_ENGINE: &str = "Answering a permission prompt waits for engine support: the engine doesn't report what an answer did (a resolve result and a one-time grant in ac_permissions.mm). permissions.prompts lists them; the prompt on screen answers them.";
-const PASSWORD_NEEDS_ENGINE: &str = "Answering a password prompt waits for engine support: the engine names no offer and doesn't report whether an answer took (an offer id and a resolve result in ac_password_prompt.mm). passwords.prompts lists them; the prompt on screen answers them.";
+
+macro_rules! answered_by_the_person {
+    () => {
+        "Until then the person answers it by clicking the prompt on screen, or, on a Mac, asks an agent to click it with `ardia computer` (run `ardia computer setup` once first)."
+    };
+}
+
+const PERMISSION_NEEDS_ENGINE: &str = concat!(
+    "Answering a permission prompt waits for engine support: the engine doesn't report what an answer did (a resolve result and a one-time grant in ac_permissions.mm). permissions.prompts lists them. ",
+    answered_by_the_person!()
+);
+const PASSWORD_NEEDS_ENGINE: &str = concat!(
+    "Answering a password prompt waits for engine support: the engine names no offer and doesn't report whether an answer took (an offer id and a resolve result in ac_password_prompt.mm). passwords.prompts lists them. ",
+    answered_by_the_person!()
+);
 
 struct Shown {
     tab: TabId,
@@ -170,12 +184,11 @@ fn respond_permission(c: &AppCoordinator, _: u64, params: &Value) -> Result<Valu
         .filter_map(permission_row)
         .any(|row| row["id"] == id);
     if !on_screen {
-        return Err(ControlError::new(
-            "no_window",
-            format!("There's no permission prompt {id} on screen; permissions.prompts lists them."),
-        ));
+        return Err(no_window(format!(
+            "There's no permission prompt {id} on screen; permissions.prompts lists them."
+        )));
     }
-    Err(ControlError::new("refused", PERMISSION_NEEDS_ENGINE))
+    Err(refused(PERMISSION_NEEDS_ENGINE))
 }
 
 fn respond_password(c: &AppCoordinator, _: u64, params: &Value) -> Result<Value, ControlError> {
@@ -189,9 +202,9 @@ fn respond_password(c: &AppCoordinator, _: u64, params: &Value) -> Result<Value,
         })
     };
     if !showing || password_prompt_id(&tab).as_deref() != id {
-        return Err(ControlError::new("no_window", CLOSED));
+        return Err(no_window(CLOSED));
     }
-    Err(ControlError::new("refused", PASSWORD_NEEDS_ENGINE))
+    Err(refused(PASSWORD_NEEDS_ENGINE))
 }
 
 fn autofill_action(decision: &str) -> AutofillPromptAction {
@@ -219,20 +232,17 @@ fn respond_autofill(c: &AppCoordinator, _: u64, params: &Value) -> Result<Value,
         )
     };
     if !showing {
-        return Err(ControlError::new("no_window", CLOSED));
+        return Err(no_window(CLOSED));
     }
     if c.webkit_resolve_autofill(&tab, id, decision) {
         return Ok(json!({ "ok": true }));
     }
     let (Some(engine), Some(live)) = (c.engine(), c.engine_tab(&tab)) else {
-        return Err(ControlError::new(
-            "no_window",
-            "That tab's page isn't open.",
-        ));
+        return Err(no_window("That tab's page isn't open."));
     };
     engine
         .resolve_autofill_prompt(live, id, decision)
-        .map_err(|_| ControlError::new("failed", CLOSED))?;
+        .map_err(|_| failed(CLOSED))?;
     if c.bridge.lock().prompts.clear_autofill(&tab, Some(id)) {
         c.publish_prompts(&tab);
     }
@@ -244,83 +254,92 @@ fn empty() -> Value {
 }
 
 pub const METHODS: &[SocketMethod] = &[
-    SocketMethod {
-        name: "permissions.prompts",
-        mutates: false,
-        description: "Permission prompts on screen: one per tab, with how many more wait behind it",
-        params: empty,
-        result: "[{id, window, tab, origin, permissions, queued}]",
-        run: Run::Now(permission_prompts),
-        wait: None,
+    method! {
+        "permissions.prompts", false, Now(permission_prompts), "[{id, window, tab, origin, permissions, queued}]",
+        "Permission prompts on screen: one per tab, with how many more wait behind it",
+        empty()
     },
-    SocketMethod {
-        name: "permissions.respond",
-        mutates: true,
-        description: "Refused for now: answering a permission prompt waits for engine support that reports what the answer did. permissions.prompts lists them",
-        params: || {
-            json!({ "type": "object", "properties": {
-                "id": { "type": "string", "description": "A prompt id from permissions.prompts" },
-                "decision": { "type": "string", "enum": PERMISSION_DECISIONS, "description": "The answer" }
-            }, "required": ["id", "decision"], "additionalProperties": false })
-        },
-        result: "{ok, id, decision}",
-        run: Run::Now(respond_permission),
-        wait: None,
+    method! {
+        "permissions.respond", true, Now(respond_permission), "{ok, id, decision}",
+        concat!(
+            "Refused for now: answering a permission prompt waits for engine support that reports what the answer did. permissions.prompts lists them. ",
+            answered_by_the_person!()
+        ),
+        json!({ "type": "object", "properties": {
+            "id": { "type": "string", "description": "A prompt id from permissions.prompts" },
+            "decision": { "type": "string", "enum": PERMISSION_DECISIONS, "description": "The answer" }
+        }, "required": ["id", "decision"], "additionalProperties": false })
     },
-    SocketMethod {
-        name: "passwords.prompts",
-        mutates: false,
-        description: "Save and update password prompts on screen: the site and username, never the password. usernames lists at most 20 as {id, name}: id is a token for that prompt and username, name is cut to 256 characters; usernameCount says how many there are",
-        params: empty,
-        result: "[{id, tab, window, origin, state, username, usernames, usernameCount, federation}]",
-        run: Run::Now(password_prompts),
-        wait: None,
+    method! {
+        "passwords.prompts", false, Now(password_prompts), "[{id, tab, window, origin, state, username, usernames, usernameCount, federation}]",
+        "Save and update password prompts on screen: the site and username, never the password. usernames lists at most 20 as {id, name}: id is a token for that prompt and username, name is cut to 256 characters; usernameCount says how many there are",
+        empty()
     },
-    SocketMethod {
-        name: "passwords.respond",
-        mutates: true,
-        description: "Refused for now: answering a password prompt waits for engine support that names the offer and reports the result. passwords.prompts lists them",
-        params: || {
-            json!({ "type": "object", "properties": {
-                "tab": { "type": "string", "description": "A tab id from windows or tabs.list" },
-                "id": { "type": "string", "description": "The prompt's id from passwords.prompts" },
-                "decision": { "type": "string", "enum": PASSWORD_DECISIONS, "description": "save or never for a save prompt, update for an update prompt; notNow and dismiss for both" },
-                "usernameId": { "type": "string", "description": "For an update prompt that offers several usernames, the id of the one to update, from usernames" }
-            }, "required": ["tab", "id", "decision"], "additionalProperties": false })
-        },
-        result: "{ok}",
-        run: Run::Now(respond_password),
-        wait: None,
+    method! {
+        "passwords.respond", true, Now(respond_password), "{ok}",
+        concat!(
+            "Refused for now: answering a password prompt waits for engine support that names the offer and reports the result. passwords.prompts lists them. ",
+            answered_by_the_person!()
+        ),
+        json!({ "type": "object", "properties": {
+            "tab": { "type": "string", "description": "A tab id from windows or tabs.list" },
+            "id": { "type": "string", "description": "The prompt's id from passwords.prompts" },
+            "decision": { "type": "string", "enum": PASSWORD_DECISIONS, "description": "save or never for a save prompt, update for an update prompt; notNow and dismiss for both" },
+            "usernameId": { "type": "string", "description": "For an update prompt that offers several usernames, the id of the one to update, from usernames" }
+        }, "required": ["tab", "id", "decision"], "additionalProperties": false })
     },
-    SocketMethod {
-        name: "autofill.prompts",
-        mutates: false,
-        description: "Save address, update address and save card prompts on screen: their kind and, for an update, which fields change; never the address, name or card",
-        params: empty,
-        result: "[{id, tab, window, origin, kind, fields, description}]",
-        run: Run::Now(autofill_prompts),
-        wait: None,
+    method! {
+        "autofill.prompts", false, Now(autofill_prompts), "[{id, tab, window, origin, kind, fields, description}]",
+        "Save address, update address and save card prompts on screen: their kind and, for an update, which fields change; never the address, name or card",
+        empty()
     },
-    SocketMethod {
-        name: "autofill.respond",
-        mutates: true,
-        description: "Answer a tab's save address or save card prompt with one of its buttons; refused when that tab now shows another prompt",
-        params: || {
-            json!({ "type": "object", "properties": {
-                "tab": { "type": "string", "description": "A tab id from windows or tabs.list" },
-                "id": { "type": "integer", "description": "The prompt's id from autofill.prompts", "minimum": 1 },
-                "decision": { "type": "string", "enum": AUTOFILL_DECISIONS, "description": "accept, decline or dismiss" }
-            }, "required": ["tab", "id", "decision"], "additionalProperties": false })
-        },
-        result: "{ok}",
-        run: Run::Now(respond_autofill),
-        wait: None,
+    method! {
+        "autofill.respond", true, Now(respond_autofill), "{ok}",
+        "Answer a tab's save address or save card prompt with one of its buttons; refused when that tab now shows another prompt",
+        json!({ "type": "object", "properties": {
+            "tab": { "type": "string", "description": "A tab id from windows or tabs.list" },
+            "id": { "type": "integer", "description": "The prompt's id from autofill.prompts", "minimum": 1 },
+            "decision": { "type": "string", "enum": AUTOFILL_DECISIONS, "description": "accept, decline or dismiss" }
+        }, "required": ["tab", "id", "decision"], "additionalProperties": false })
     },
 ];
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn description_of(name: &str) -> &'static str {
+        METHODS
+            .iter()
+            .find(|m| m.name == name)
+            .unwrap_or_else(|| panic!("{name} is a method"))
+            .description
+    }
+
+    #[test]
+    fn a_refused_answer_says_the_person_clicks_it_and_how_an_agent_can() {
+        for (what, text) in [
+            ("permission refusal", PERMISSION_NEEDS_ENGINE),
+            ("password refusal", PASSWORD_NEEDS_ENGINE),
+            (
+                "permissions.respond description",
+                description_of("permissions.respond"),
+            ),
+            (
+                "passwords.respond description",
+                description_of("passwords.respond"),
+            ),
+        ] {
+            assert!(
+                text.contains("the person answers it"),
+                "{what} names who answers: {text}"
+            );
+            assert!(
+                text.contains("`ardia computer`") && text.contains("`ardia computer setup`"),
+                "{what} points an agent to ardia computer and its setup: {text}"
+            );
+        }
+    }
 
     #[test]
     fn autofill_rows_say_which_fields_change_and_never_the_values() {

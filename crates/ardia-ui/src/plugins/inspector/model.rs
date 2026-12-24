@@ -52,6 +52,19 @@ pub struct ViewTimingRow {
     pub peak_ms: f64,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AccessCountRow {
+    pub domain: String,
+    pub calls: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AccessAuditRow {
+    pub at_ms: u64,
+    pub domain: String,
+    pub detail: String,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PluginReport {
     pub id: String,
@@ -68,6 +81,8 @@ pub struct PluginReport {
     pub bridge_clients: usize,
     pub console: Vec<ConsoleLine>,
     pub views: Vec<ViewTimingRow>,
+    pub access_counts: Vec<AccessCountRow>,
+    pub access_log: Vec<AccessAuditRow>,
     pub last_reload_ms: Option<f64>,
 }
 

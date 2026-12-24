@@ -465,75 +465,100 @@ cp "$here/../external.h" "$src/shared/external.h"
 
 
 class HeliumTests(unittest.TestCase):
-    def test_shared_series_skips_hold_on_every_platform(self):
-        mac, linux = helium.platform_skips('mac'), helium.platform_skips('linux')
-        for skips in (mac, linux):
-            self.assertIn('helium/macos/change-keychain-name.patch', skips)
+    def test_helium_chromium_skips_hold_on_every_platform_and_platform_repo_skips_on_their_own(self):
+        for repo in ('helium-macos', 'helium-linux'):
+            skips = helium.platform_skips(repo)
             self.assertIn('helium/linux/rename-chrome-binary.patch', skips)
             self.assertIn('helium/linux/change-chromium-branding.patch', skips)
-            self.assertIn('helium/windows/updater/build-wiring.patch', skips)
-        self.assertIn('helium/macos/updater/sparkle-sources.patch', mac)
-        self.assertNotIn('helium/macos/updater/sparkle-sources.patch', linux)
+            self.assertIn('helium/macos/change-keychain-name.patch', skips)
+            self.assertIn('ungoogled-chromium/windows/windows-disable-encryption.patch', skips)
+        self.assertIn('helium/macos/updater/sparkle-sources.patch', helium.platform_skips('helium-macos'))
+        self.assertNotIn('helium/macos/updater/sparkle-sources.patch', helium.platform_skips('helium-linux'))
 
-    def mount_context(self, root, extra=()):
-        sources = root / 'helium' / helium.SOURCES_DIR
-        for rel in ('chrome/browser/helium_new.cc', 'third_party/ublock/BUILD.gn', *extra):
-            (sources / rel).parent.mkdir(parents=True, exist_ok=True)
-            (sources / rel).write_text(rel)
-        self.commit_helium(root / 'helium')
-        tree = root / 'src'
-        tree.mkdir()
-        return argparse.Namespace(hc=root / 'helium', tree=tree)
-
-    def commit_helium(self, repo):
-        env = dict(os.environ, GIT_AUTHOR_NAME='t', GIT_AUTHOR_EMAIL='t@example.com',
-                   GIT_COMMITTER_NAME='t', GIT_COMMITTER_EMAIL='t@example.com')
-        for args in (['init', '-q'], ['add', '-A'], ['commit', '-q', '--allow-empty', '-m', 'helium']):
-            subprocess.run(['git', '-C', str(repo), *args], check=True, env=env, capture_output=True)
-
-    def test_mount_copies_only_files_in_the_pinned_commit(self):
-        with tempfile.TemporaryDirectory() as scratch:
-            ctx = self.mount_context(pathlib.Path(scratch))
-            stray = ctx.hc / helium.SOURCES_DIR / 'chrome/browser/stray.cc'
-            stray.write_text('not in the commit')
-            helium.stage_mount(ctx)
-            self.assertTrue((ctx.tree / 'chrome/browser/helium_new.cc').is_file())
-            self.assertFalse((ctx.tree / 'chrome/browser/stray.cc').exists())
-
-    def test_mount_copies_helium_sources_but_not_omitted_downloads(self):
-        with tempfile.TemporaryDirectory() as scratch:
-            ctx = self.mount_context(pathlib.Path(scratch))
-            helium.stage_mount(ctx)
-            self.assertEqual((ctx.tree / 'chrome/browser/helium_new.cc').read_text(), 'chrome/browser/helium_new.cc')
-            self.assertFalse((ctx.tree / 'third_party/ublock/BUILD.gn').exists())
-            self.assertFalse((ctx.tree / 'chrome/browser/helium_new.cc').is_symlink())
-
-    def test_mount_refuses_to_replace_a_file_in_the_tree(self):
-        with tempfile.TemporaryDirectory() as scratch:
-            ctx = self.mount_context(pathlib.Path(scratch))
-            (ctx.tree / 'chrome/browser').mkdir(parents=True)
-            (ctx.tree / 'chrome/browser/helium_new.cc').write_text('chromium')
-            with self.assertRaisesRegex(helium.StageError, 'would replace files already in the tree'):
-                helium.stage_mount(ctx)
-            self.assertEqual((ctx.tree / 'chrome/browser/helium_new.cc').read_text(), 'chromium')
-
-    def test_guard_reviews_mounted_sources_that_touch_a_skip(self):
+    def test_every_platform_takes_the_whole_shared_series_then_its_own_repository(self):
         with tempfile.TemporaryDirectory() as scratch:
             root = pathlib.Path(scratch)
-            ctx = self.mount_context(root)
-            (ctx.hc / 'patches').mkdir()
-            (ctx.hc / 'patches/series').write_text(''.join(name + '\n' for name in helium.platform_skips('mac')))
-            ctx.hm = root / 'helium-macos'
-            (ctx.hm / 'patches').mkdir(parents=True)
-            ctx.platform, ctx.platform_repo, ctx.guard_extra = 'mac', 'helium-macos', []
-            sneaky = ctx.hc / helium.SOURCES_DIR / 'chrome/browser/sneaky_sparkle.mm'
-            sneaky.write_text('#include "chrome/browser/mac/sparkle_glue.h"\n')
-            self.commit_helium(ctx.hc)
-            with mock.patch.object(helium, 'GUARD_ALLOWED', set()), mock.patch.object(helium, 'GUARD_MOUNTED', {}):
-                with self.assertRaisesRegex(helium.StageError, 'mounted chrome/browser/sneaky_sparkle.mm touches what a skip protects'):
+            hc, linux, macos = root / 'hc', root / 'linux', root / 'macos'
+            (hc / 'patches').mkdir(parents=True)
+            (macos / 'patches').mkdir(parents=True)
+            linux.mkdir()
+            shared = ['helium/core/shared.patch', 'ungoogled-chromium/windows/windows-fix-command-ids.patch',
+                      'helium/macos/respect-swiftshader-buildflag.patch', 'helium/windows/honor-swiftshader-buildflag.patch']
+            (hc / 'patches/series').write_text('\n'.join(shared[:2] + ['# helium/linux/commented.patch', ''] + shared[2:]) + '\n')
+            (macos / 'patches/series').write_text('helium/macos/updater/sparkle-sources.patch\n')
+            def names(platform, hm, platform_repo):
+                ctx = argparse.Namespace(hc=hc, hm=hm, platform=platform, platform_repo=platform_repo)
+                return [(tag, name) for tag, name, _ in helium.helium_patches(ctx)]
+            self.assertEqual(names('mac', macos, 'helium-macos'), [('helium-chromium', name) for name in shared] + [
+                ('helium-macos', 'helium/macos/updater/sparkle-sources.patch')])
+            self.assertEqual(names('linux', linux, 'helium-linux'), [('helium-chromium', name) for name in shared])
+
+    def test_helium_sources_are_copied_without_the_omitted_downloads_and_never_over_other_files(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = pathlib.Path(scratch)
+            hc, tree = root / 'hc', root / 'src'
+            sources = {'components/helium_services/schema.cc': 'schema', 'chrome/browser/same.cc': 'same',
+                       'third_party/ublock/BUILD.gn': 'ublock'}
+            for rel, text in sources.items():
+                (hc / 'chromium' / rel).parent.mkdir(parents=True, exist_ok=True)
+                (hc / 'chromium' / rel).write_text(text)
+            (tree / 'chrome/browser').mkdir(parents=True)
+            (tree / 'chrome/browser/same.cc').write_text('same')
+            ctx = argparse.Namespace(hc=hc, tree=tree)
+            self.assertEqual(helium.mount_helium_sources(ctx), (1, 1))
+            self.assertEqual((tree / 'components/helium_services/schema.cc').read_text(), 'schema')
+            self.assertFalse((tree / 'third_party/ublock').exists())
+            (hc / 'chromium/chrome/browser/new.cc').write_text('new')
+            (tree / 'chrome/browser/same.cc').write_text('changed')
+            with self.assertRaisesRegex(helium.StageError, 'chrome/browser/same.cc'):
+                helium.mount_helium_sources(ctx)
+            self.assertFalse((tree / 'chrome/browser/new.cc').exists())
+
+    def guard_context(self, root, sources):
+        hc, macos = root / 'hc', root / 'macos'
+        (hc / 'patches/helium/core').mkdir(parents=True)
+        (macos / 'patches').mkdir(parents=True)
+        skipped = sorted(helium.platform_skips('helium-macos'))
+        (hc / 'patches/series').write_text('\n'.join(name for name in skipped if not name.startswith('helium/macos/updater/sparkle-sources')) + '\n')
+        (macos / 'patches/series').write_text('helium/macos/updater/sparkle-sources.patch\n')
+        for name in skipped:
+            (hc / 'patches' / name).parent.mkdir(parents=True, exist_ok=True)
+            (hc / 'patches' / name).write_text('')
+        for rel, text in sources.items():
+            (hc / 'chromium' / rel).parent.mkdir(parents=True, exist_ok=True)
+            (hc / 'chromium' / rel).write_text(text)
+        return argparse.Namespace(hc=hc, hm=macos, tree=root / 'src', platform='mac', platform_repo='helium-macos',
+                                  guard_extra=[])
+
+    def skipped_feature_sources(self):
+        return {prefix + ('x.cc' if prefix.endswith(('.', '/')) else ''): 'feature\n'
+                for prefix in helium.SKIPPED_FEATURE_SOURCES}
+
+    def test_guard_refuses_a_copied_helium_source_that_touches_what_a_skip_protects(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            sources = dict(self.skipped_feature_sources(),
+                           **{'components/helium_services/schema.cc': 'const char kName[] = "Safe Storage";\n'})
+            ctx = self.guard_context(pathlib.Path(scratch), sources)
+            with mock.patch.object(helium, 'GUARD_ALLOWED', set()):
+                with self.assertRaisesRegex(helium.StageError, r'components/helium_services/schema.cc .*\[Safe Storage\]'):
                     helium.stage_guard(ctx)
-            with mock.patch.object(helium, 'GUARD_ALLOWED', set()), mock.patch.object(helium, 'GUARD_MOUNTED', {'chrome/browser/sneaky_sparkle.mm': 'reviewed'}):
+
+    def test_skipped_features_sources_are_never_copied_and_their_skips_must_stay(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            sources = dict(self.skipped_feature_sources(),
+                           **{'chrome/browser/mac/sparkle_glue.mm': 'SUUpdater* sparkle;\n',
+                              'components/helium_services/schema.cc': 'int schema;\n'})
+            ctx = self.guard_context(pathlib.Path(scratch), sources)
+            with mock.patch.object(helium, 'GUARD_ALLOWED', set()):
                 helium.stage_guard(ctx)
+                ctx.tree.mkdir()
+                helium.mount_helium_sources(ctx)
+                self.assertTrue((ctx.tree / 'components/helium_services/schema.cc').is_file())
+                self.assertFalse((ctx.tree / 'chrome/browser/mac/sparkle_glue.mm').exists())
+                skips = {k: v for k, v in helium.SKIP.items() if k != 'helium/core/drm-consent.patch'}
+                with mock.patch.object(helium, 'SKIP', skips):
+                    with self.assertRaisesRegex(helium.StageError, 'drm-consent.patch, which is no longer skipped'):
+                        helium.stage_guard(ctx)
 
     def test_linux_icon_generation_never_calls_sips(self):
         with mock.patch.object(helium.shutil, 'which', side_effect=lambda name: '/usr/bin/' + name if name in ('sips', 'magick') else None), mock.patch.object(helium.subprocess, 'run', return_value=argparse.Namespace(returncode=0)) as run:
@@ -567,6 +592,27 @@ class HeliumTests(unittest.TestCase):
                 with mock.patch.object(helium, 'git', side_effect=lambda repo, *args: argparse.Namespace(stdout='160000 commit mismatched\thelium-chromium', returncode=0) if args[0] == 'ls-tree' else git(repo, *args)):
                     with self.assertRaisesRegex(helium.StageError, 'submodule does not match'):
                         helium.stage_pins(ctx)
+
+    def test_copy_resources_expands_globs_and_rejects_empty_matches(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = pathlib.Path(scratch)
+            res = root / 'res'
+            tree = root / 'tree'
+            (res).mkdir()
+            (res / 'stub.png').write_bytes(b'stub')
+            for rel in ('a/default_100_percent/sub/x.png', 'a/default_200_percent/sub/y.png'):
+                target = tree / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(b'orig')
+            listing = root / 'resources.txt'
+            listing.write_text('stub.png a/default_*_percent/**/*.png\n')
+            ctx = argparse.Namespace(tree=tree)
+            self.assertEqual(helium.copy_resources(ctx, listing, [res]), 2)
+            self.assertEqual((tree / 'a/default_100_percent/sub/x.png').read_bytes(), b'stub')
+            self.assertEqual((tree / 'a/default_200_percent/sub/y.png').read_bytes(), b'stub')
+            listing.write_text('stub.png a/missing/*.png\n')
+            with self.assertRaisesRegex(helium.StageError, 'no matching files in the tree'):
+                helium.copy_resources(ctx, listing, [res])
 
 
 class PackagingTests(unittest.TestCase):
@@ -794,6 +840,8 @@ class PackagingTests(unittest.TestCase):
         (runtime / 'ardia').write_text(env.get('browser', '#!/usr/bin/env bash\nprintf "%s\\n" "$@"\n'))
         (runtime / 'ardia').chmod(0o755)
         proc = root / 'proc'
+        if env.get('hosts_app'):
+            (runtime / 'libardia_app.so').write_text('')
         for name, value in env.get('proc', {}).items():
             (proc / name).parent.mkdir(parents=True, exist_ok=True)
             (proc / name).write_text(value)
@@ -856,6 +904,36 @@ class PackagingTests(unittest.TestCase):
                 result = self.launcher_run(root, {'vars': variables, 'browser': '#!/usr/bin/env bash\nprintf "%s\\n" "${BREAKPAD_DUMP_LOCATION:-}"\n'}, extra)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout.splitlines(), [expected])
+
+    def test_the_app_always_writes_crash_dumps_inside_the_profile_it_opens(self):
+        home = {'HOME': '/home/me'}
+        inherited = {'BREAKPAD_DUMP_LOCATION': '/home/me/.local/share/ardia-gpui/Chromium/Ardia Crash Reports'}
+        cases = [
+            ('everyday', (), home, '/home/me/.local/share/ardia-gpui/Chromium'),
+            ('scratch', (), {**home, 'ARDIA_DATA_DIR': '/scratch'}, '/scratch/Chromium'),
+            ('scratch that inherits the everyday folder', (), {**home, **inherited, 'ARDIA_DATA_DIR': '/scratch'}, '/scratch/Chromium'),
+            ('scratch that names the everyday profile', ('--user-data-dir=/home/me/.local/share/ardia-gpui/Chromium',), {**home, 'ARDIA_DATA_DIR': '/scratch'}, '/scratch/Chromium'),
+            ('a profile the app refuses', ('--user-data-dir=/one',), {**home, **inherited}, '/home/me/.local/share/ardia-gpui/Chromium'),
+            ('config folders never matter', (), {**home, 'ARDIA_CONFIG_HOME': '/a', 'XDG_CONFIG_HOME': '/x'}, '/home/me/.local/share/ardia-gpui/Chromium'),
+        ]
+        for label, extra, variables, profile in cases:
+            with self.subTest(label), tempfile.TemporaryDirectory() as scratch:
+                result = self.launcher_run(pathlib.Path(scratch), {'vars': variables, 'hosts_app': True, 'browser': '#!/usr/bin/env bash\nprintf "%s\\n" "${BREAKPAD_DUMP_LOCATION:-}"\n'}, extra)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.splitlines(), [f'{profile}/Ardia Crash Reports'])
+
+    def test_a_launch_without_the_app_or_with_two_data_folders_leaves_its_dumps_where_the_app_never_reads(self):
+        everyday = '/home/me/.local/share/ardia-gpui'
+        cases = [
+            ('headless in the everyday profile', ('--headless', f'--user-data-dir={everyday}/Chromium'), {}, f'{everyday}/Chromium'),
+            ('web UI', ('--ardia-shell=webui',), {'ARDIA_DATA_DIR': '/scratch'}, '/home/me/.config/ardia'),
+            ('two data folders', (f'--data-dir={everyday}',), {'ARDIA_DATA_DIR': '/scratch'}, f'{everyday}/Chromium'),
+        ]
+        for label, extra, variables, profile in cases:
+            with self.subTest(label), tempfile.TemporaryDirectory() as scratch:
+                result = self.launcher_run(pathlib.Path(scratch), {'vars': {'HOME': '/home/me', **variables}, 'hosts_app': True, 'browser': '#!/usr/bin/env bash\nprintf "%s\\n" "${BREAKPAD_DUMP_LOCATION:-}"\n'}, extra)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.splitlines(), [f'{profile}/Crash Reports'])
 
     @unittest.skipUnless(shutil.which('dpkg-deb'), 'dpkg-deb is required')
     def test_the_deb_installs_under_usr_with_a_setuid_helper_the_policy_and_the_apparmor_profile(self):

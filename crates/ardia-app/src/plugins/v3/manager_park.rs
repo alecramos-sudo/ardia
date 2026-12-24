@@ -3,6 +3,7 @@ use std::sync::Arc;
 use ardia_telemetry::plugins_v3::{self as telemetry, Event};
 
 use super::super::discovery::{self, Found};
+use super::super::hot_reload::{apply::apply_locked, plan::Plan};
 use super::super::manifest::valid_id;
 use super::super::pillars;
 use super::{Entry, Manager};
@@ -19,7 +20,7 @@ impl Manager {
                 .book
                 .lock()
                 .get(id)
-                .is_some_and(|grants| grants.enabled)
+                .is_some_and(super::super::grants::Grants::is_enabled)
     }
 
     pub(super) fn recover_parked(&self) {
@@ -31,7 +32,9 @@ impl Manager {
             let book = self.book.lock();
             let mut plugins = self.plugins.lock();
             for id in owners {
-                let approved = book.get(&id).is_some_and(|grants| grants.enabled);
+                let approved = book
+                    .get(&id)
+                    .is_some_and(super::super::grants::Grants::is_enabled);
                 if !approved || !valid_id(&id) || plugins.contains_key(&id) {
                     continue;
                 }
@@ -46,13 +49,13 @@ impl Manager {
                 }) else {
                     continue;
                 };
-                let problems = found.manifest.clone().err().unwrap_or_default();
                 plugins.insert(
                     id.clone(),
                     Entry {
                         found,
                         running: None,
-                        problems,
+                        failure: None,
+                        unsaved: Vec::new(),
                         announced: false,
                         review: None,
                     },
@@ -78,11 +81,18 @@ impl Manager {
 
     pub(super) fn disable_locked(&self, id: &str) -> bool {
         let stopped = self.stop_locked(id, true);
+        self.forget_failure(id);
         self.unlink_programs(id, false);
         if !stopped {
             self.retire_leftovers(id);
         }
         stopped
+    }
+
+    fn forget_failure(&self, id: &str) {
+        if let Some(entry) = self.plugins.lock().get_mut(id) {
+            entry.failure = None;
+        }
     }
 
     pub(super) fn retire_leftovers(&self, id: &str) {
@@ -113,6 +123,9 @@ impl Manager {
             .manifest(id)
             .and_then(|manifest| Some((self.effective(id)?, manifest)))
             .filter(|(effective, _)| effective.enabled);
+        if wanted.is_none() {
+            self.forget_failure(id);
+        }
         match (wanted, self.running(id)) {
             (Some((effective, manifest)), Some(ctx)) => {
                 if ctx.effective == effective && ctx.manifest == manifest {
@@ -139,14 +152,30 @@ impl Manager {
         }
     }
 
+    pub(in super::super) fn apply_hot_reload_if(
+        self: &Arc<Self>,
+        id: &str,
+        plan: &Plan,
+        current: impl FnOnce() -> bool,
+    ) -> Option<Result<(), String>> {
+        let _serial = self.lifecycle.lock();
+        current().then(|| apply_locked(self, id, plan))
+    }
+
     pub fn reload(self: &Arc<Self>, id: &str) -> Result<(), String> {
         let _serial = self.lifecycle.lock();
+        self.reload_locked(id)
+    }
+
+    pub(in super::super) fn reload_locked(self: &Arc<Self>, id: &str) -> Result<(), String> {
         if self.refuses_in_safe_mode() {
             return Err(super::super::safe_mode::SAFE_MODE_ON.into());
         }
         self.stop_locked(id, false);
         self.discover_locked();
         telemetry::note(Event::Reloaded);
-        self.start_or_retire(id)
+        let started = self.start_or_retire(id);
+        self.env.changed();
+        started
     }
 }

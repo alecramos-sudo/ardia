@@ -12,6 +12,7 @@ import android.provider.DocumentsContract.Document
 import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
+import com.ardia.sync.core.SyncReadTimedOut
 import java.io.FileInputStream
 import java.io.FileNotFoundException
 import java.io.FileOutputStream
@@ -42,6 +43,18 @@ class ResolverDocumentTree(
     @Volatile
     override var timedOut = false
         private set
+
+    private var recovering = false
+
+    override fun <T> recoveryRead(read: () -> T): T {
+        recovering = true
+        try {
+            if (cancelled) throw CancellationException()
+            return read().also { if (cancelled) throw CancellationException() }
+        } finally {
+            recovering = false
+        }
+    }
 
     override fun resume() {
         cancelled = false
@@ -170,35 +183,34 @@ class ResolverDocumentTree(
     }
 
     private fun <T> timed(block: (CancellationSignal) -> T): T {
-        if (cancelled || timedOut) {
-            timedOut = true
-            throw SyncStorageTimedOut()
-        }
+        if (cancelled || timedOut) failTimedOperation()
         val signal = CancellationSignal()
         val future = workers.submit(Callable { block(signal) })
         running[signal] = future
         try {
+            if (recovering && cancelled) {
+                signal.cancel()
+                future.cancel(true)
+                throw CancellationException()
+            }
             return future.get(timeoutMs, TimeUnit.MILLISECONDS)
         } catch (late: TimeoutException) {
             signal.cancel()
             future.cancel(true)
-            timedOut = true
-            throw SyncStorageTimedOut()
+            failTimedOperation()
         } catch (stopped: CancellationException) {
-            timedOut = true
-            throw SyncStorageTimedOut()
+            if (recovering) throw stopped
+            failTimedOperation()
         } catch (interrupted: InterruptedException) {
             signal.cancel()
             future.cancel(true)
             Thread.currentThread().interrupt()
-            timedOut = true
-            throw SyncStorageTimedOut()
+            if (recovering) throw CancellationException().also { it.initCause(interrupted) }
+            failTimedOperation()
         } catch (failed: ExecutionException) {
             when (val cause = failed.cause) {
-                is OperationCanceledException -> {
-                    timedOut = true
-                    throw SyncStorageTimedOut()
-                }
+                is OperationCanceledException -> failTimedOperation()
+                is CancellationException -> if (recovering) throw cause else throw IOException(cause)
                 is IOException -> throw cause
                 is SecurityException -> throw FolderAccessLost(cause)
                 is IllegalArgumentException -> throw FileNotFoundException(cause.message)
@@ -207,6 +219,15 @@ class ResolverDocumentTree(
         } finally {
             running.remove(signal)
         }
+    }
+
+    private fun failTimedOperation(): Nothing {
+        if (recovering) {
+            if (cancelled) throw CancellationException()
+            if (!timedOut) throw SyncReadTimedOut("the sync folder didn’t answer in time")
+        }
+        timedOut = true
+        throw SyncStorageTimedOut()
     }
 
     class FolderAccessLost(cause: Throwable) : IOException("Ardia can’t open the sync folder any more", cause)

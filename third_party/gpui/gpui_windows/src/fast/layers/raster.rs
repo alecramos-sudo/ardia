@@ -18,7 +18,7 @@ use std::slice;
 
 use anyhow::{Context as _, Result};
 use gpui::{Rgba, Scene};
-use windows::Win32::Graphics::Direct3D11::{D3D11_VIEWPORT, ID3D11ShaderResourceView};
+use windows::Win32::Graphics::Direct3D11::D3D11_VIEWPORT;
 
 use crate::DirectXRenderer;
 use crate::directx_renderer::DirectXRenderPipelines;
@@ -66,7 +66,7 @@ pub(crate) fn rasterize(
         .layers
         .prepare(target.device, &scene.layers, &planned)
         .and_then(|()| {
-            unbind_textures(target, frame);
+            frame.state.unbind_textures(target.device_context);
             planned.iter().try_for_each(|&(index, tile)| {
                 let layer = &scene.layers.frames[index];
                 let tile_scene = layer.tile_scene(tile);
@@ -84,6 +84,7 @@ pub(crate) fn rasterize(
                 let side = layer.tile_size as f32;
                 unsafe {
                     context.OMSetRenderTargets(Some(slice::from_ref(&render_target)), None);
+                    context.RSSetState(&target.globals.rasterizer);
                     context.RSSetViewports(Some(&[D3D11_VIEWPORT {
                         TopLeftX: 0.,
                         TopLeftY: 0.,
@@ -116,17 +117,6 @@ pub(crate) fn rasterize(
         frame.layers.clear();
     }
     result
-}
-
-/// Unbinds the textures of both stages, which may be tiles composited by the
-/// previous frame and about to be drawn into.
-fn unbind_textures(target: &Target<'_>, frame: &mut FrameState) {
-    let none: [Option<ID3D11ShaderResourceView>; 1] = [None];
-    unsafe {
-        target.device_context.VSSetShaderResources(0, Some(&none));
-        target.device_context.PSSetShaderResources(0, Some(&none));
-    }
-    frame.state.forget_views();
 }
 
 /// The clear colour a tile over `background` starts from: the bytes an

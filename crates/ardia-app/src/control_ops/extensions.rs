@@ -4,9 +4,13 @@ use ardia_engine::{BrowserEngine, Services};
 use ardia_state::extension_rules::ExtensionInstallSource;
 use serde_json::{Value, json};
 
-use super::kit::{EngineTarget, bad, didnt, engine_target, failed, later, now, refused, shown};
-use super::old;
-use super::table::{Done, Run, SocketMethod};
+use super::kit::{
+    EngineTarget, ask_for_caller, bad, didnt, engine_target, failed, later, no_window, now,
+    or_done, refused, shown,
+};
+use super::schema;
+use super::table::{Done, SocketMethod, method};
+use super::targets::Serving;
 use crate::coordinator::AppCoordinator;
 use crate::ipc::ControlError;
 
@@ -64,26 +68,16 @@ async fn fresh(engine: Arc<dyn BrowserEngine>, dir: String) -> Result<Vec<Value>
         .unwrap_or_default())
 }
 
-fn target_or_done(c: &AppCoordinator, p: &Value, done: Done) -> Option<(EngineTarget, Done)> {
-    match engine_target(c, p) {
-        Ok(t) => Some((t, done)),
-        Err(e) => {
-            done(Err(e));
-            None
-        }
-    }
-}
-
 async fn extension_of(t: &EngineTarget, id: &Value) -> Result<Value, ControlError> {
     fresh(t.engine.clone(), t.dir.clone())
         .await?
         .into_iter()
         .find(|x| x.get("id") == Some(id))
         .ok_or_else(|| {
-            ControlError::new(
-                "no_window",
-                format!("There's no extension {} in that profile.", shown(Some(id))),
-            )
+            no_window(format!(
+                "There's no extension {} in that profile.",
+                shown(Some(id))
+            ))
         })
 }
 
@@ -111,9 +105,7 @@ fn still_serving(
 }
 
 fn list(c: &AppCoordinator, _: u64, p: Value, done: Done) {
-    let Some((t, done)) = target_or_done(c, &p, done) else {
-        return;
-    };
+    let t = or_done!(engine_target(c, &p), done);
     later(c, done, async move {
         Ok(Value::Array(
             fresh(t.engine.clone(), t.dir.clone())
@@ -126,9 +118,7 @@ fn list(c: &AppCoordinator, _: u64, p: Value, done: Done) {
 }
 
 fn set_enabled(c: &AppCoordinator, connection: u64, p: Value, done: Done) {
-    let Some((t, done)) = target_or_done(c, &p, done) else {
-        return;
-    };
+    let t = or_done!(engine_target(c, &p), done);
     let weak = c.weak();
     later(c, done, async move {
         let x = extension_of(&t, &p["id"]).await?;
@@ -141,7 +131,7 @@ fn set_enabled(c: &AppCoordinator, connection: u64, p: Value, done: Done) {
             .set_enabled(&id, on)
             .await
             .map_err(|e| failed(e.to_string()))?;
-        c.refresh_extension_settings();
+        c.refresh_extension_settings(Some(&t.dir));
         let after = extension_of(&t, &p["id"]).await.ok();
         let took = after.as_ref().is_some_and(|a| flag(a, "enabled") == on);
         if !took {
@@ -156,9 +146,7 @@ fn set_enabled(c: &AppCoordinator, connection: u64, p: Value, done: Done) {
 }
 
 fn set_pinned(c: &AppCoordinator, connection: u64, p: Value, done: Done) {
-    let Some((t, done)) = target_or_done(c, &p, done) else {
-        return;
-    };
+    let t = or_done!(engine_target(c, &p), done);
     let weak = c.weak();
     later(c, done, async move {
         let x = extension_of(&t, &p["id"]).await?;
@@ -202,9 +190,7 @@ fn set_pinned(c: &AppCoordinator, connection: u64, p: Value, done: Done) {
 }
 
 fn reload(c: &AppCoordinator, connection: u64, p: Value, done: Done) {
-    let Some((t, done)) = target_or_done(c, &p, done) else {
-        return;
-    };
+    let t = or_done!(engine_target(c, &p), done);
     let weak = c.weak();
     later(c, done, async move {
         let x = extension_of(&t, &p["id"]).await?;
@@ -222,9 +208,8 @@ fn reload(c: &AppCoordinator, connection: u64, p: Value, done: Done) {
 }
 
 fn uninstall(c: &AppCoordinator, connection: u64, p: Value, done: Done) {
-    let Some((t, done)) = target_or_done(c, &p, done) else {
-        return;
-    };
+    let t = or_done!(engine_target(c, &p), done);
+    let serving = Serving::new(c, connection, "extensions.uninstall");
     let weak = c.weak();
     later(c, done, async move {
         let x = extension_of(&t, &p["id"]).await?;
@@ -248,25 +233,17 @@ fn uninstall(c: &AppCoordinator, connection: u64, p: Value, done: Done) {
             } else {
                 "Its data and settings will be removed too.".to_owned()
             };
-        let asked = c.ask_in_window_seen(
-            &window,
-            ardia_ui::host::Confirmation {
-                title: format!("Remove “{}”?", name_of(&x)),
-                message,
-                confirm: "Remove".into(),
-                destructive: true,
-            },
-        );
         drop(c);
-        let answer = asked.await.ok().flatten();
-        let c = still_serving(&weak, connection)?;
-        let Some(yes) = answer else {
-            return Err(super::kit::unseen(format!(
-                "{} wasn't removed",
-                name_of(&x)
-            )));
+        let question = ardia_ui::host::Confirmation {
+            title: format!("Remove “{}”?", name_of(&x)),
+            message,
+            confirm: "Remove".into(),
+            destructive: true,
         };
+        let unseen_outcome = format!("{} wasn't removed", name_of(&x));
+        let (c, yes) = ask_for_caller(&serving, &window, question, unseen_outcome).await?;
         if yes {
+            let _write = crate::request_ticket::admit_write()?;
             let id = x["id"].as_str().unwrap_or_default().to_owned();
             c.uninstall_extension(&window, &id);
             let _ = Services::new(t.engine.as_ref(), &t.dir)
@@ -296,9 +273,7 @@ fn install(c: &AppCoordinator, connection: u64, p: Value, done: Done) {
             "webStore is a Chrome Web Store link or extension id.",
         )));
     };
-    let Some((t, done)) = target_or_done(c, &p, done) else {
-        return;
-    };
+    let t = or_done!(engine_target(c, &p), done);
     let weak = c.weak();
     later(c, done, async move {
         let already = fresh(t.engine.clone(), t.dir.clone())
@@ -307,13 +282,10 @@ fn install(c: &AppCoordinator, connection: u64, p: Value, done: Done) {
             .find(|x| x["id"] == id.as_str());
         let c = still_serving(&weak, connection)?;
         if !now(&c).profiles.contains_key(&t.profile) {
-            return Err(ControlError::new(
-                "no_window",
-                format!(
-                    "Profile {} closed before Ardia made the change, so nothing changed.",
-                    t.profile
-                ),
-            ));
+            return Err(no_window(format!(
+                "Profile {} closed before Ardia made the change, so nothing changed.",
+                t.profile
+            )));
         }
         if let Some(x) = already {
             return Ok(json!({
@@ -339,9 +311,7 @@ fn site_access_state(choice: &str) -> &'static str {
 }
 
 fn configure(c: &AppCoordinator, connection: u64, p: Value, done: Done) {
-    let Some((t, done)) = target_or_done(c, &p, done) else {
-        return;
-    };
+    let t = or_done!(engine_target(c, &p), done);
     let weak = c.weak();
     later(c, done, async move {
         let x = extension_of(&t, &p["id"]).await?;
@@ -396,13 +366,10 @@ fn configure(c: &AppCoordinator, connection: u64, p: Value, done: Done) {
         };
         let c = still_serving(&weak, connection)?;
         if !now(&c).profiles.contains_key(&t.profile) {
-            return Err(ControlError::new(
-                "no_window",
-                format!(
-                    "Profile {} closed before Ardia made the change, so nothing changed.",
-                    t.profile
-                ),
-            ));
+            return Err(no_window(format!(
+                "Profile {} closed before Ardia made the change, so nothing changed.",
+                t.profile
+            )));
         }
         let id = x["id"].as_str().unwrap_or_default().to_owned();
         if Services::new(t.engine.as_ref(), &t.dir)
@@ -415,7 +382,7 @@ fn configure(c: &AppCoordinator, connection: u64, p: Value, done: Done) {
                 "Ardia didn't do that: Chromium refused {name}'s {what} change, so nothing changed."
             )));
         }
-        c.refresh_extension_settings();
+        c.refresh_extension_settings(Some(&t.dir));
         let list = fresh(t.engine.clone(), t.dir.clone()).await.map_err(|e| {
             failed(format!(
                 "Ardia couldn't read the profile's extensions from Chromium after the change: {}",
@@ -474,68 +441,88 @@ fn configure(c: &AppCoordinator, connection: u64, p: Value, done: Done) {
         }))
     });
 }
+
+fn configure_params() -> Value {
+    let mut params = schema::obj(
+        json!({
+            "profile": schema::profile(),
+            "id": schema::id("An extension id from extensions.list"),
+            "siteAccess": schema::one_of(&["allSites", "specificSites", "onClick"], "Which sites it can read and change: allSites or onClick; specificSites is refused until the engine can grant sites"),
+            "incognito": schema::bool("Allow in Incognito"),
+            "userScripts": schema::bool("Allow User Scripts")
+        }),
+        &["id"],
+    );
+    params["anyOf"] = Value::Array(
+        ["siteAccess", "incognito", "userScripts"]
+            .into_iter()
+            .map(|key| {
+                let mut variant = extension_params();
+                variant["properties"][key] = params["properties"][key].clone();
+                variant["required"] = json!(["id", key]);
+                variant
+            })
+            .collect(),
+    );
+    params
+}
+
+fn extension_params() -> Value {
+    schema::obj(
+        json!({
+            "profile": schema::profile(),
+            "id": schema::id("An extension id from extensions.list")
+        }),
+        &["id"],
+    )
+}
+
 pub const METHODS: &[SocketMethod] = &[
-    SocketMethod {
-        name: "extensions.list",
-        mutates: false,
-        description: "A profile's extensions",
-        params: || old::params("extensions.list"),
-        result: "[extension]",
-        run: Run::Later(list),
-        wait: None,
+    method! {
+        "extensions.list", false, Later(list), "[extension]",
+        "A profile's extensions",
+        schema::optional_profile()
     },
-    SocketMethod {
-        name: "extensions.setEnabled",
-        mutates: true,
-        description: "Turn an extension on or off",
-        params: || old::params("extensions.setEnabled"),
-        result: "extension",
-        run: Run::Later(set_enabled),
-        wait: None,
+    method! {
+        "extensions.setEnabled", true, Later(set_enabled), "extension",
+        "Turn an extension on or off",
+        schema::obj(json!({
+            "profile": schema::profile(),
+            "id": schema::id("An extension id from extensions.list"),
+            "enabled": schema::bool("On or off")
+        }), &["id", "enabled"])
     },
-    SocketMethod {
-        name: "extensions.setPinned",
-        mutates: true,
-        description: "Show or hide an extension in the toolbar",
-        params: || old::params("extensions.setPinned"),
-        result: "extension",
-        run: Run::Later(set_pinned),
-        wait: None,
+    method! {
+        "extensions.setPinned", true, Later(set_pinned), "extension",
+        "Show or hide an extension in the toolbar",
+        schema::obj(json!({
+            "profile": schema::profile(),
+            "id": schema::id("An extension id from extensions.list"),
+            "pinned": schema::bool("In the toolbar")
+        }), &["id", "pinned"])
     },
-    SocketMethod {
-        name: "extensions.reload",
-        mutates: true,
-        description: "Reload an extension",
-        params: || old::params("extensions.reload"),
-        result: "{ok}",
-        run: Run::Later(reload),
-        wait: None,
+    method! {
+        "extensions.reload", true, Later(reload), "{ok}",
+        "Reload an extension",
+        extension_params()
     },
-    SocketMethod {
-        name: "extensions.uninstall",
-        mutates: true,
-        description: "Remove an extension; Ardia asks the user to confirm first",
-        params: || old::params("extensions.uninstall"),
-        result: "{removed}",
-        run: Run::Later(uninstall),
-        wait: Some(super::table::A_PERSON_ANSWERS),
+    method! {
+        "extensions.uninstall", true, Later(uninstall) wait Some(super::table::A_PERSON_ANSWERS), "{removed}",
+        "Remove an extension; Ardia asks the user to confirm first",
+        extension_params()
     },
-    SocketMethod {
-        name: "extensions.install",
-        mutates: true,
-        description: "Add an extension from the Chrome Web Store, as Settings › Profiles › Extensions does: opens its store page, where the user adds it ({waiting}), or answers {installed} when it's already there. An unpacked folder is refused; Settings › Extensions › Load Unpacked adds one",
-        params: || old::params("extensions.install"),
-        result: "{waiting, id} | {installed, extensions}",
-        run: Run::Later(install),
-        wait: None,
+    method! {
+        "extensions.install", true, Later(install), "{waiting, id} | {installed, extensions}",
+        "Add an extension from the Chrome Web Store, as Settings › Profiles › Extensions does: opens its store page, where the user adds it ({waiting}), or answers {installed} when it's already there. An unpacked folder is refused; Settings › Extensions › Load Unpacked adds one",
+        schema::obj(json!({
+            "profile": schema::profile(),
+            "webStore": schema::text("A Chrome Web Store link or extension id"),
+            "folder": schema::text("Refused: unpacked folders install from Settings only")
+        }), &[])
     },
-    SocketMethod {
-        name: "extensions.configure",
-        mutates: true,
-        description: "Change exactly one of an extension's settings per call, as its page in Settings does: site access (allSites or onClick; specificSites is refused), Allow in Incognito or Allow User Scripts; a request with none or more than one fails validation",
-        params: || old::params("extensions.configure"),
-        result: "{id, name, incognito, userScripts, siteAccess, sites}",
-        run: Run::Later(configure),
-        wait: None,
+    method! {
+        "extensions.configure", true, Later(configure), "{id, name, incognito, userScripts, siteAccess, sites}",
+        "Change exactly one of an extension's settings per call, as its page in Settings does: site access (allSites or onClick; specificSites is refused), Allow in Incognito or Allow User Scripts; a request with none or more than one fails validation",
+        configure_params()
     },
 ];

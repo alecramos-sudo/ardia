@@ -45,7 +45,7 @@ fn layer_tile_ids_round_trip_and_never_collide_with_the_atlas() {
     );
 }
 
-fn sp(x: f32, y: f32, w: f32, h: f32) -> Bounds<ScaledPixels> {
+pub(in crate::fast) fn sp(x: f32, y: f32, w: f32, h: f32) -> Bounds<ScaledPixels> {
     Bounds {
         origin: point(ScaledPixels(x), ScaledPixels(y)),
         size: size(ScaledPixels(w), ScaledPixels(h)),
@@ -58,7 +58,7 @@ fn wide_mask() -> ContentMask<ScaledPixels> {
     }
 }
 
-fn quad(bounds: Bounds<ScaledPixels>) -> Quad {
+pub(in crate::fast) fn quad(bounds: Bounds<ScaledPixels>) -> Quad {
     Quad {
         bounds,
         content_mask: wide_mask(),
@@ -166,7 +166,7 @@ fn a_tile_scene_keeps_layers_sharing_one_draw_order() {
 fn content_in_parts_draws_each_tile_as_one_scene_does() {
     use crate::fast::layers::{
         scene::{LayerContent, LayerPart},
-        tiles::part_tile_hashes,
+        tiles::{part_bounds, part_tile_hashes},
     };
     use crate::scene::PaintOperation;
     use std::rc::Rc;
@@ -233,25 +233,27 @@ fn content_in_parts_draws_each_tile_as_one_scene_does() {
         }
     }
     whole.finish();
-    let parts = rows.iter().map(|operations| {
-        let (_, reach) = part_tile_hashes(operations, 512);
-        let mut scene = Scene::default();
-        scene.paint_operations = operations
-            .iter()
-            .map(|operation| {
-                crate::fast::layers::scene::translate_operation(operation, Default::default())
-            })
-            .collect();
-        LayerPart {
-            bounds: Some(reach.unwrap_or_default()),
-            scene: Rc::new(scene),
-        }
-    });
+    let mut parts: Vec<_> = rows
+        .into_iter()
+        .map(|operations| {
+            let reach = part_bounds(&operations);
+            assert_eq!(reach, part_tile_hashes(&operations, 512).1);
+            LayerPart::Row {
+                bounds: Some(reach.unwrap_or_default()),
+                operations: Rc::new(operations),
+            }
+        })
+        .collect();
     let whole = layer(whole);
     let in_parts = LayerFrame {
-        content: LayerContent::from_parts(parts),
+        content: LayerContent::from_parts(parts.iter_mut()),
         ..whole.clone()
     };
+    assert!(in_parts.content.scene().is_none());
+    let single = LayerContent::from_parts(parts[..1].iter_mut());
+    let scene = single.scene().unwrap();
+    assert_eq!(scene.len(), in_parts.content.parts()[0].operations().len());
+    assert!(scene.len() > 0);
     for y in -1..4 {
         for x in -1..3 {
             let tile = TileCoord { x, y };
@@ -259,6 +261,18 @@ fn content_in_parts_draws_each_tile_as_one_scene_does() {
                 |frame: &LayerFrame| crate::fast::layers::verify::drawn(&frame.tile_scene(tile));
             assert_eq!(drawn(&in_parts), drawn(&whole), "tile {tile:?}");
         }
+    }
+}
+
+pub(in crate::fast) fn glyph(bounds: Bounds<ScaledPixels>) -> MonochromeSprite {
+    MonochromeSprite {
+        order: 99,
+        animation: Default::default(),
+        bounds,
+        content_mask: wide_mask(),
+        color: Hsla::red(),
+        tile: atlas_tile(),
+        transformation: TransformationMatrix::unit(),
     }
 }
 
@@ -275,6 +289,96 @@ fn atlas_tile() -> AtlasTile {
             size: size(DevicePixels(4), DevicePixels(4)),
         },
     }
+}
+
+#[test]
+fn text_runs_stop_at_mask_transform_and_layer_boundaries() {
+    use crate::scene::PaintOperation;
+    let viewport = sp(0., 0., 20., 20.);
+    let delta = point(ScaledPixels(2.), ScaledPixels(3.));
+    let mut sprite = glyph(sp(1., 2., 3., 4.));
+    sprite.content_mask.bounds = sp(0., 0., 40., 40.);
+    let mut transformed = sprite;
+    transformed.transformation.translation = [1., 0.];
+    let mut different = sprite;
+    different.content_mask.bounds = viewport;
+    let at = |x, y| {
+        let mut glyph = sprite;
+        glyph.bounds = sp(x, y, 3., 4.);
+        PaintOperation::Primitive(glyph.into())
+    };
+    for stop in [
+        PaintOperation::EndLayer,
+        PaintOperation::Primitive(different.into()),
+        PaintOperation::Primitive(transformed.into()),
+        PaintOperation::Primitive(quad(viewport).into()),
+    ] {
+        let ops = [at(40., 2.), at(18., 2.), at(1., 17.), at(17., 16.), stop];
+        let first = Primitive::from(sprite);
+        let mut rest = ops.iter().peekable();
+        let mut scene = Scene::default();
+        assert!(!scene.insert_text_run(&first, &mut rest, delta, viewport));
+        scene.push_layer(viewport);
+        assert!(scene.insert_text_run(&first, &mut rest, delta, viewport));
+        assert!(std::ptr::eq(rest.next().unwrap(), ops.last().unwrap()));
+        scene.pop_layer();
+        assert_eq!(scene.paint_operations.len(), 4);
+        assert_eq!(scene.monochrome_sprites.len(), 2);
+        let a = scene.monochrome_sprites[0];
+        let b = scene.monochrome_sprites[1];
+        assert_eq!(a.bounds, sp(3., 5., 3., 4.));
+        assert_eq!(b.bounds, sp(19., 19., 3., 4.));
+        assert_eq!(a.content_mask.bounds, sp(2., 3., 18., 17.));
+        assert_eq!(a.content_mask.bounds, b.content_mask.bounds);
+        assert_eq!(a.order, b.order);
+    }
+}
+
+#[test]
+fn flat_layer_replay_records_only_row_operations() {
+    use crate::fast::layers::scene::{LayerContent, LayerPart};
+    use std::rc::Rc;
+
+    let bounds = sp(1., 2., 8., 8.);
+    let mut source = Scene::default();
+    source.push_layer(bounds);
+    source.insert_primitive(quad(bounds));
+    source.insert_primitive(glyph(bounds));
+    source.pop_layer();
+    source.finish();
+
+    let mut row = Scene::default();
+    row.fast_purpose = crate::fast::scene::ScenePurpose::RowRecording;
+    row.replay(0..source.len(), &source);
+    assert_eq!(row.len(), 4);
+    assert!(row.quads.is_empty());
+    assert!(row.monochrome_sprites.is_empty());
+    assert_eq!(
+        row.primitive_bounds.insert(bounds),
+        Scene::default().primitive_bounds.insert(bounds)
+    );
+
+    let mut frame = Scene::default();
+    frame.replay(0..row.len(), &row);
+    frame.finish();
+    assert_eq!(frame.describe(), source.describe());
+
+    let scene = Rc::new(source);
+    let content = LayerContent::from(scene.clone());
+    assert!(std::ptr::eq(content.scene().unwrap(), scene.as_ref()));
+    let original = row.paint_operations.as_ptr();
+    let mut part = LayerPart::Row {
+        bounds: Some(bounds),
+        operations: Rc::new(row.paint_operations),
+    };
+    let row = LayerContent::from_parts(std::iter::once(&mut part));
+    let single = row.scene().unwrap();
+    assert_eq!(single.paint_operations.as_ptr(), original);
+    assert_eq!(single.len(), 4);
+    let again = LayerContent::from_parts(std::iter::once(&mut part));
+    assert!(std::ptr::eq(single, again.scene().unwrap()));
+    assert_eq!(row.operations_over(bounds).count(), 4);
+    assert_eq!(row.operations_over(sp(0., 0., 1., 1.)).count(), 0);
 }
 
 #[test]
@@ -483,6 +587,19 @@ fn glyph_quantization_is_unchanged_on_screen() {
             ),
             "emoji at ({x}, {y})"
         );
+    }
+}
+
+#[test]
+fn glyph_y_quantization_preserves_half_pixel_boundaries() {
+    for midpoint in [-1024.5_f32, -1.5, -0.5, 0.5, 1.5, 1024.5] {
+        for y in [midpoint.next_down(), midpoint, midpoint.next_up()] {
+            let whole = y.floor();
+            let expected = whole + crate::util::round_half_toward_zero(y - whole);
+            let (origin, variant) =
+                crate::fast::glyphs::quantize_origin(point(ScaledPixels(0.), ScaledPixels(y)));
+            assert_eq!((origin.y.0, variant.y), (expected, 0), "at {y}");
+        }
     }
 }
 
@@ -4502,6 +4619,202 @@ mod integration {
         assert_eq!(renders.get(), before, "the child view was not rendered");
     }
 
+    struct SettlingRows {
+        renders: std::rc::Rc<std::cell::Cell<usize>>,
+        scroll: crate::ScrollHandle,
+        paints: crate::Entity<usize>,
+        writes: bool,
+        grows: bool,
+    }
+
+    fn settled_row(ix: u32, shown: usize) -> crate::Rgba {
+        crate::rgb(0x100000 + ix * 0x100 + shown as u32)
+    }
+
+    impl Render for SettlingRows {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            use crate::{InteractiveElement as _, prelude::FluentBuilder as _, rgb};
+            self.renders.set(self.renders.get() + 1);
+            let grows = self.grows;
+            let shown = *self.paints.read(cx);
+            let paints = self.paints.clone();
+            let scroll = self.scroll.clone();
+            let writes = self.writes;
+            div()
+                .prepaint_listener_ignores_scroll(true)
+                .on_children_prepainted(move |_, _, _| {
+                    scroll.offset();
+                })
+                .child(
+                    crate::canvas(
+                        |_, _, _| {},
+                        move |_, _, _, cx| {
+                            if writes {
+                                paints.update(cx, |paints, _| *paints += 1);
+                            }
+                        },
+                    )
+                    .size_0(),
+                )
+                .when(!writes, |this| {
+                    this.child(
+                        div()
+                            .debug_selector(|| "shown".into())
+                            .h(px(20. + if grows { shown as f32 } else { 0. })),
+                    )
+                })
+                .children((0..10).map(|ix| {
+                    let color = if writes {
+                        rgb(0x200000 + ix * 0x100)
+                    } else {
+                        settled_row(ix, shown)
+                    };
+                    div().h(px(20.)).bg(color).child("row")
+                }))
+        }
+    }
+
+    struct EnclosingRows {
+        rows: Vec<crate::AnyView>,
+    }
+
+    impl Render for EnclosingRows {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().children(self.rows.clone())
+        }
+    }
+
+    struct SettlingPage {
+        rows: Vec<crate::AnyView>,
+        scroll: crate::ScrollHandle,
+    }
+
+    impl Render for SettlingPage {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            use crate::{InteractiveElement as _, StatefulInteractiveElement as _, rgb};
+            div().size_full().bg(rgb(0xffffff)).child(
+                div()
+                    .id("scroller")
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .w(px(200.))
+                    .h(px(100.))
+                    .children(self.rows.clone()),
+            )
+        }
+    }
+
+    struct Settling {
+        window: crate::AnyWindowHandle,
+        renders: std::rc::Rc<std::cell::Cell<usize>>,
+        paints: crate::Entity<usize>,
+        scroll: crate::ScrollHandle,
+    }
+
+    #[derive(Clone, Copy, Debug, Default)]
+    struct Shape {
+        enclosed: bool,
+        grows: bool,
+    }
+
+    fn promoted_settling_page(cx: &mut TestAppContext, writes: &[bool], shape: Shape) -> Settling {
+        let renders = std::rc::Rc::new(std::cell::Cell::new(0));
+        let paints = cx.new(|_| 0);
+        let scroll = crate::ScrollHandle::new();
+        let handle = cx.add_window(|_, cx| {
+            let mut rows: Vec<crate::AnyView> = writes
+                .iter()
+                .map(|&writes| {
+                    let rows = SettlingRows {
+                        renders: renders.clone(),
+                        scroll: scroll.clone(),
+                        paints: paints.clone(),
+                        writes,
+                        grows: shape.grows,
+                    };
+                    cx.new(|_| rows).into()
+                })
+                .collect();
+            if shape.enclosed {
+                rows = vec![cx.new(|_| EnclosingRows { rows }).into()];
+            }
+            SettlingPage {
+                rows,
+                scroll: scroll.clone(),
+            }
+        });
+        let window: crate::AnyWindowHandle = handle.into();
+        for _ in 0..2 {
+            cx.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+                .unwrap();
+        }
+        super::decisions::promote(cx, window);
+        Settling {
+            window,
+            renders,
+            paints,
+            scroll,
+        }
+    }
+
+    #[crate::test]
+    fn a_child_view_that_writes_what_it_read_while_drawn_is_not_rendered(cx: &mut TestAppContext) {
+        use super::decisions::scroll;
+        use crate::fast::layers::policy::Decision;
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        for enclosed in [false, true] {
+            let shape = Shape {
+                enclosed,
+                ..Shape::default()
+            };
+            let page = promoted_settling_page(cx, &[true], shape);
+            let before = page.renders.get();
+            for step in 0..4 {
+                assert_eq!(
+                    scroll(cx, page.window, -10.),
+                    Some(Decision::Composite),
+                    "{shape:?}, step {step}"
+                );
+            }
+            assert_eq!(page.renders.get(), before, "{shape:?}");
+        }
+    }
+
+    #[crate::test]
+    fn a_child_view_shows_what_its_sibling_wrote_while_drawn(cx: &mut TestAppContext) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        for case in 0..4 {
+            let shape = Shape {
+                enclosed: case & 1 != 0,
+                grows: case & 2 != 0,
+            };
+            let page = promoted_settling_page(cx, &[false, true], shape);
+            let written = page.paints.read_with(cx, |paints, _| *paints);
+            super::decisions::scroll(cx, page.window, -10.);
+            let (shown, lines) = cx
+                .update_window(page.window, |_, window, _| {
+                    (
+                        window.rendered_frame.debug_bounds.get("shown").copied(),
+                        window.painted_primitives(),
+                    )
+                })
+                .unwrap();
+            let grown = px(if shape.grows { written as f32 } else { 0. });
+            assert_eq!(
+                shown.expect("the reader is drawn").size.height,
+                px(20.) + grown,
+                "{shape:?}"
+            );
+            assert_eq!(page.scroll.max_offset().y, px(320.) + grown, "{shape:?}");
+            let color = format!("{:?}", crate::Background::from(settled_row(3, written)));
+            assert!(lines.iter().any(|line| line.contains(&color)), "{shape:?}");
+        }
+    }
+
     /// A child view laid out from what its layer kept draws as without
     /// layers, on frames that composite it and on frames that paint it
     /// afresh.
@@ -4610,5 +4923,145 @@ mod integration {
         // The glyph lies between 15 and 24 px below the line's top, so a line
         // 20 px above the window shows its bottom 4 px.
         assert_eq!(glyphs_drawn(-20.), 1, "a glyph reaching into the window");
+    }
+
+    #[crate::test]
+    fn retired_image_stays_in_cached_layer_without_repeated_scene_scans(
+        cx: &mut crate::TestAppContext,
+    ) {
+        use crate::{
+            ImageSource, InteractiveElement, IntoElement, ParentElement, Render, RenderImage,
+            StatefulInteractiveElement, Styled, Window, div, img,
+        };
+        use std::sync::Arc;
+
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+
+        struct ScrollImageHost {
+            show_scroll: bool,
+            cache: std::rc::Rc<std::cell::RefCell<Option<Arc<RenderImage>>>>,
+            scroll: crate::ScrollHandle,
+        }
+
+        impl Render for ScrollImageHost {
+            fn render(&mut self, _: &mut Window, _: &mut crate::Context<Self>) -> impl IntoElement {
+                let mut root = div().size(px(200.)).bg(crate::rgb(0x18181b));
+                if self.show_scroll {
+                    let mut scroller = div()
+                        .id("atlas-scroll-layer")
+                        .overflow_y_scroll()
+                        .track_scroll(&self.scroll)
+                        .size(px(160.))
+                        .bg(crate::rgb(0x18181b));
+                    if let Some(image) = self.cache.borrow().clone() {
+                        scroller = scroller.child(img(ImageSource::Render(image)).size(px(32.)));
+                    }
+                    scroller = scroller.child(div().h(px(600.)).w(px(100.)));
+                    root = root.child(scroller);
+                }
+                root
+            }
+        }
+
+        let frame = image::Frame::new(image::RgbaImage::from_pixel(
+            2,
+            2,
+            image::Rgba([60, 220, 120, 255]),
+        ));
+        let rendered = Arc::new(RenderImage::new(smallvec::smallvec![frame]));
+        let id = rendered.id;
+        let cache = std::rc::Rc::new(std::cell::RefCell::new(Some(Arc::clone(&rendered))));
+
+        let window = cx.add_window(|_, _| ScrollImageHost {
+            show_scroll: true,
+            cache: std::rc::Rc::clone(&cache),
+            scroll: crate::ScrollHandle::new(),
+        });
+        let handle: crate::AnyWindowHandle = window.into();
+        let entity = window.entity(cx).unwrap();
+        cx.update_window(handle, |_, window, cx| {
+            window.fast_layers.enabled = true;
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+
+        cx.update_window(handle, |_, window, cx| {
+            window.fast_layers.forced_decision =
+                Some(crate::fast::layers::policy::Decision::Repaint);
+            entity.update(cx, |_, cx| cx.notify());
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+
+        let mut probe = RenderImage::new(smallvec::smallvec![image::Frame::new(
+            image::RgbaImage::from_pixel(2, 2, image::Rgba([0, 0, 0, 255]))
+        )]);
+        probe.id = id;
+        let probe_in = |cx: &mut crate::TestAppContext| {
+            cx.update_window(handle, |_, window, _| window.has_image_atlas_entry(&probe))
+                .unwrap()
+        };
+        assert!(probe_in(cx));
+        let has_layer_frame = cx
+            .update_window(handle, |_, window, _| {
+                !window.rendered_frame.scene.layers.frames.is_empty()
+                    && window
+                        .rendered_frame
+                        .scene
+                        .polychrome_sprites
+                        .iter()
+                        .all(|s| {
+                            crate::decode_layer_tile(s.tile.texture_id, s.tile.tile_id).is_some()
+                        })
+            })
+            .unwrap();
+        assert!(has_layer_frame);
+
+        cache.borrow_mut().take();
+        drop(rendered);
+        let (repainted, composited) = cx
+            .update_window(handle, |_, window, cx| {
+                entity.update(cx, |host, cx| {
+                    host.scroll.set_offset(crate::point(px(0.), px(-24.)));
+                    cx.notify();
+                });
+                window.fast_layers.forced_decision =
+                    Some(crate::fast::layers::policy::Decision::Composite);
+                window.reset_layout_stats();
+                window.draw(cx).clear(cx);
+                let stats = window.layout_stats();
+                (stats.layer_frames_repainted, stats.layer_frames_composited)
+            })
+            .unwrap();
+        assert_eq!(repainted, 0);
+        assert_eq!(composited, 1);
+        assert!(
+            probe_in(cx),
+            "atlas tile referenced by a kept scroll layer must survive composite frames after owner drop"
+        );
+
+        cx.update_window(handle, |_, window, cx| {
+            assert!(window.has_deferred_atlas_drops);
+            let scans = window.atlas_scene_scans;
+            for _ in 0..4 {
+                window.draw(cx).clear(cx);
+                assert!(window.has_image_atlas_entry(&probe));
+            }
+            assert_eq!(window.atlas_scene_scans, scans);
+            entity.update(cx, |host, cx| {
+                host.show_scroll = false;
+                cx.notify();
+            });
+            window.fast_layers.layers.clear();
+            window.fast_layers.forced_decision = None;
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        assert!(
+            !probe_in(cx),
+            "atlas tile must be reclaimed once the scroll layer drops it"
+        );
     }
 }

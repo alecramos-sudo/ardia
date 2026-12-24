@@ -4,7 +4,7 @@ import { num, query, str } from "./clickhouse";
 import { serverEnv } from "./env";
 import type { ReplayCondition, ReplayMatch, ReplaySort } from "../lib/replay-query";
 import { buildReplayList, buildReplayOptions, CUSTOMIZE_EVENT, DOWNLOAD_EVENT, REPLAY_PAGE_SIZE } from "./replay-sql";
-import { prop, since } from "./sql";
+import { OTEL_VALID, otelDateSpan, otelLogs } from "./sql";
 
 export const SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const KEPT_DAYS = 30;
@@ -212,9 +212,9 @@ export async function getReplay(sessionId: string, signal?: AbortSignal) {
   try {
     const keptFrom = Math.floor((Date.now() - (KEPT_DAYS + 1) * DAY) / DAY) * DAY;
     const [meta] = await query(
-      `SELECT groupUniqArray(toString(toDate(timestamp))), min(toInt64OrZero(properties['first_timestamp'])), max(toInt64OrZero(properties['last_timestamp'])), count(),
-         sum(toUInt32OrZero(properties['clicks'])), sum(toUInt64OrZero(properties['bytes']))
-       FROM telemetry.events WHERE event = '$replay_chunk' AND ${since(keptFrom)} AND session_id = '${sessionId}'`,
+      `SELECT groupUniqArray(toString(toDate(Timestamp))), min(toInt64OrZero(LogAttributes['first_timestamp'])), max(toInt64OrZero(LogAttributes['last_timestamp'])), count(),
+         sum(toUInt32OrZero(LogAttributes['clicks'])), sum(toUInt64OrZero(LogAttributes['bytes']))
+       FROM ${otelLogs(keptFrom)} WHERE Event = '$replay_chunk' AND ${otelDateSpan(keptFrom)} AND ${OTEL_VALID} AND SessionId = '${sessionId}'`,
       bounded,
       SESSION_CACHE,
     );
@@ -227,12 +227,12 @@ export async function getReplay(sessionId: string, signal?: AbortSignal) {
 
     const [timelineRows, loaded] = await Promise.all([
       query(
-        `SELECT toUnixTimestamp64Milli(timestamp), event, properties['$current_url'], properties['$el_text'], properties['$event_type'],
-           properties['$exception_values'], properties['location'], ${prop("$device_type")}, ${prop("$os")}, ${prop("$browser")}, ${prop("$geoip_country_code")},
-           properties['$referring_domain'], properties['$screen_width'], properties['$screen_height']
-         FROM telemetry.events
-         WHERE event IN (${TIMELINE_EVENTS.map((e) => `'${e}'`).join(", ")}) AND ${since(firstDay - DAY)} AND session_id = '${sessionId}'
-         ORDER BY timestamp LIMIT 2000`,
+        `SELECT toUnixTimestamp64Milli(Timestamp), toString(Event), LogAttributes['$current_url'], LogAttributes['$el_text'], LogAttributes['$event_type'],
+           LogAttributes['$exception_values'], LogAttributes['location'], toString(DeviceType), toString(Os), toString(Browser), toString(Country),
+           toString(ReferringDomain), LogAttributes['$screen_width'], LogAttributes['$screen_height']
+         FROM ${otelLogs(firstDay - DAY)}
+         WHERE Event IN (${TIMELINE_EVENTS.map((e) => `'${e}'`).join(", ")}) AND ${otelDateSpan(firstDay - DAY)} AND ${OTEL_VALID} AND SessionId = '${sessionId}'
+         ORDER BY Timestamp LIMIT 2000`,
         bounded,
         SESSION_CACHE,
       ),

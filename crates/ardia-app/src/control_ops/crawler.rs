@@ -1,7 +1,7 @@
 use ardia_state::{BrowserState, ProfileId};
 use serde_json::{Value, json};
 
-use super::kit::{bad, failed, later, now, refused, str_param};
+use super::kit::{bad, failed, later, now, refused};
 use super::table::{Done, Run, SocketMethod};
 use crate::coordinator::AppCoordinator;
 use crate::ipc::ControlError;
@@ -62,7 +62,7 @@ fn state(c: &AppCoordinator, _: u64, _: &Value) -> Result<Value, ControlError> {
 }
 
 fn profile(c: &AppCoordinator, _: u64, p: &Value) -> Result<Value, ControlError> {
-    let wanted = str_param(p, "profile").unwrap_or_default();
+    let wanted = p.get("profile").and_then(Value::as_str).unwrap_or_default();
     let (id, name) = find_profile(&now(c), wanted)?;
     let entry = c.crawler(|book| {
         book.profile(&id)
@@ -83,7 +83,7 @@ fn profile(c: &AppCoordinator, _: u64, p: &Value) -> Result<Value, ControlError>
 }
 
 fn reset(c: &AppCoordinator, _: u64, p: Value, done: Done) {
-    let wanted = str_param(&p, "profile").unwrap_or_default();
+    let wanted = p.get("profile").and_then(Value::as_str).unwrap_or_default();
     let (id, name) = match find_profile(&now(c), wanted) {
         Ok(found) => found,
         Err(problem) => return done(Err(problem)),
@@ -108,7 +108,7 @@ fn set_profile(c: &AppCoordinator, _: u64, _: &Value) -> Result<Value, ControlEr
 }
 
 fn test(c: &AppCoordinator, _: u64, p: &Value) -> Result<Value, ControlError> {
-    let action = str_param(p, "action").unwrap_or_default();
+    let action = p.get("action").and_then(Value::as_str).unwrap_or_default();
     let seconds = p.get("seconds").and_then(Value::as_i64);
     c.crawler_test(action, seconds).map_err(refused)
 }

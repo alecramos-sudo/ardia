@@ -1,129 +1,97 @@
-use objc2::{
-    AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
-    rc::Retained,
-    runtime::{AnyClass, ProtocolObject},
-};
-use objc2_foundation::{NSObject, NSObjectProtocol, NSRunLoop, NSRunLoopCommonModes};
-use objc2_quartz_core::{
-    CAMetalDisplayLink, CAMetalDisplayLinkDelegate, CAMetalDisplayLinkUpdate, CAMetalLayer,
-};
-use std::sync::OnceLock;
+use gpui_apple::display_link::MetalFrameSource as AppleFrameSource;
+use objc2::MainThreadMarker;
+use objc2_quartz_core::{CAMetalDisplayLinkUpdate, CAMetalLayer};
+use std::{cell::Cell, sync::OnceLock};
 
 const FRAME_LATENCY_ENV: &str = "ARDIA_GPUI_FRAME_LATENCY";
-const DEFAULT_FRAME_LATENCY: f32 = 2.0;
 
-struct MetalDisplayLinkDelegateIvars {
-    callback: Box<dyn Fn(&CAMetalDisplayLinkUpdate)>,
+fn metal_display_link_enabled(value: Option<&str>) -> bool {
+    value.map(str::trim) != Some("0")
 }
 
-define_class!(
-    #[unsafe(super(NSObject))]
-    #[thread_kind = MainThreadOnly]
-    #[ivars = MetalDisplayLinkDelegateIvars]
-    struct MetalDisplayLinkDelegate;
-
-    unsafe impl NSObjectProtocol for MetalDisplayLinkDelegate {}
-
-    unsafe impl CAMetalDisplayLinkDelegate for MetalDisplayLinkDelegate {
-        #[unsafe(method(metalDisplayLink:needsUpdate:))]
-        fn needs_update(&self, _link: &CAMetalDisplayLink, update: &CAMetalDisplayLinkUpdate) {
-            let delegate = self.retain();
-            (delegate.ivars().callback)(update);
-        }
-    }
-);
-
-impl MetalDisplayLinkDelegate {
-    fn new(
-        main_thread: MainThreadMarker,
-        callback: impl Fn(&CAMetalDisplayLinkUpdate) + 'static,
-    ) -> Retained<Self> {
-        let this = Self::alloc(main_thread).set_ivars(MetalDisplayLinkDelegateIvars {
-            callback: Box::new(callback),
-        });
-        unsafe { msg_send![super(this), init] }
-    }
+fn preferred_frame_latency(refresh_interval: f64) -> f32 {
+    static OVERRIDE: OnceLock<Option<f32>> = OnceLock::new();
+    let latency = OVERRIDE
+        .get_or_init(|| parse_frame_latency(std::env::var(FRAME_LATENCY_ENV).ok().as_deref()));
+    frame_latency(*latency, refresh_interval)
 }
 
-/// How many refreshes ahead each frame targets, read once per process.
-///
-/// Two frames by default, as upstream; `ARDIA_GPUI_FRAME_LATENCY` overrides it within the
-/// one to three frames `CAMetalDisplayLink` accepts.
-pub fn preferred_frame_latency() -> f32 {
-    static LATENCY: OnceLock<f32> = OnceLock::new();
-    *LATENCY.get_or_init(|| parse_frame_latency(std::env::var(FRAME_LATENCY_ENV).ok().as_deref()))
+fn frame_latency(latency: Option<f32>, refresh_interval: f64) -> f32 {
+    latency.unwrap_or(
+        if gpui_apple::metal_renderer::is_standard_refresh_interval(refresh_interval) {
+            2.0
+        } else {
+            1.0
+        },
+    )
 }
 
-fn parse_frame_latency(value: Option<&str>) -> f32 {
-    value
-        .and_then(|value| value.trim().parse::<f32>().ok())
-        .filter(|latency| latency.is_finite())
-        .map_or(DEFAULT_FRAME_LATENCY, |latency| latency.clamp(1.0, 3.0))
+fn parse_frame_latency(value: Option<&str>) -> Option<f32> {
+    value?
+        .trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|value| matches!(*value, 1.0 | 2.0))
 }
 
-fn display_link_for_layer(
-    layer: &CAMetalLayer,
-    frame_latency: f32,
-) -> Retained<CAMetalDisplayLink> {
-    let link = CAMetalDisplayLink::initWithMetalLayer(CAMetalDisplayLink::alloc(), layer);
-    link.setPreferredFrameLatency(frame_latency);
-    link
-}
-
-/// A main-run-loop source of Metal drawables on macOS 14+, targeting
-/// [`preferred_frame_latency`] refreshes ahead.
 pub struct MetalFrameSource {
-    link: Retained<CAMetalDisplayLink>,
-    _delegate: Retained<MetalDisplayLinkDelegate>,
-    _main_thread: MainThreadMarker,
+    inner: AppleFrameSource,
+    paused: Cell<bool>,
 }
 
 impl MetalFrameSource {
-    /// Whether this system has `CAMetalDisplayLink` (macOS 14+).
     pub fn is_available() -> bool {
-        AnyClass::get(c"CAMetalDisplayLink").is_some()
+        static AVAILABLE: OnceLock<bool> = OnceLock::new();
+        *AVAILABLE.get_or_init(|| {
+            metal_display_link_enabled(
+                std::env::var("ARDIA_GPUI_METAL_DISPLAY_LINK")
+                    .ok()
+                    .as_deref(),
+            ) && AppleFrameSource::is_available()
+        })
     }
 
-    /// Starts delivering updates for `layer` on the main run loop, or returns
-    /// `None` where `CAMetalDisplayLink` is unavailable.
     pub fn new(
         layer: &CAMetalLayer,
         main_thread: MainThreadMarker,
+        refresh_interval: f64,
         callback: impl Fn(&CAMetalDisplayLinkUpdate) + 'static,
     ) -> Option<Self> {
         if !Self::is_available() {
             return None;
         }
-        let delegate = MetalDisplayLinkDelegate::new(main_thread, callback);
-        let link = display_link_for_layer(layer, preferred_frame_latency());
-        link.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
-        unsafe { link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes) };
+        let inner = AppleFrameSource::new_with_frame_latency(
+            layer,
+            main_thread,
+            Some(preferred_frame_latency(refresh_interval)),
+            callback,
+        )?;
+        inner.set_paused(true);
         Some(Self {
-            link,
-            _delegate: delegate,
-            _main_thread: main_thread,
+            inner,
+            paused: Cell::new(true),
         })
     }
 
-    /// A paused link delivers no updates and acquires no drawables.
     pub fn set_paused(&self, paused: bool) {
-        self.link.setPaused(paused);
+        if self.paused.replace(paused) != paused {
+            self.inner.set_paused(paused);
+        }
     }
 
-    /// Whether the link is paused.
     pub fn is_paused(&self) -> bool {
-        self.link.isPaused()
+        self.paused.get()
     }
 
-    /// The frame latency the link was created with.
+    pub fn set_refresh_interval(&self, interval: f64) {
+        let latency = preferred_frame_latency(interval);
+        if self.frame_latency() != latency {
+            self.inner.set_frame_latency(latency);
+        }
+    }
+
     pub fn frame_latency(&self) -> f32 {
-        self.link.preferredFrameLatency()
-    }
-}
-
-impl Drop for MetalFrameSource {
-    fn drop(&mut self) {
-        self.link.invalidate();
+        self.inner.frame_latency()
     }
 }
 
@@ -132,26 +100,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn frame_latency_defaults_to_two_frames_and_clamps_overrides() {
-        assert_eq!(parse_frame_latency(None), 2.0);
-        assert_eq!(parse_frame_latency(Some("1")), 1.0);
-        assert_eq!(parse_frame_latency(Some(" 1.5 ")), 1.5);
-        assert_eq!(parse_frame_latency(Some("0")), 1.0);
-        assert_eq!(parse_frame_latency(Some("9")), 3.0);
-        assert_eq!(parse_frame_latency(Some("NaN")), 2.0);
-        assert_eq!(parse_frame_latency(Some("fast")), 2.0);
+    fn latency_follows_the_window_display_unless_explicitly_overridden() {
+        for hz in [24.0, 59.94, 60.0, 60.5] {
+            assert_eq!(frame_latency(None, 1.0 / hz), 2.0);
+            assert_eq!(
+                frame_latency(parse_frame_latency(Some(" 1 ")), 1.0 / hz),
+                1.0
+            );
+        }
+        for interval in [
+            0.,
+            -1.,
+            f64::NAN,
+            f64::INFINITY,
+            1. / 60.51,
+            1. / 61.,
+            1. / 90.,
+            1. / 120.,
+        ] {
+            assert_eq!(frame_latency(None, interval), 1.0);
+            assert_eq!(frame_latency(parse_frame_latency(Some("2")), interval), 2.0);
+        }
+        for value in ["0", "1.5", "3", "NaN", "fast"] {
+            assert_eq!(parse_frame_latency(Some(value)), None);
+        }
     }
 
     #[test]
-    fn a_created_link_reports_its_preferred_frame_latency() {
-        if !MetalFrameSource::is_available() {
-            return;
-        }
-        let layer = CAMetalLayer::new();
-        for latency in [1.0, DEFAULT_FRAME_LATENCY] {
-            let link = display_link_for_layer(&layer, latency);
-            assert_eq!(link.preferredFrameLatency(), latency);
-            link.invalidate();
-        }
+    fn only_zero_forces_core_video() {
+        assert!(metal_display_link_enabled(None));
+        assert!(metal_display_link_enabled(Some("1")));
+        assert!(!metal_display_link_enabled(Some("0")));
+        assert!(!metal_display_link_enabled(Some(" 0 ")));
     }
 }

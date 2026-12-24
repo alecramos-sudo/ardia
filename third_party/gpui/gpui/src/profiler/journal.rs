@@ -17,7 +17,7 @@ use std::collections::{HashMap, VecDeque};
 use std::mem::MaybeUninit;
 use std::sync::{
     Arc, OnceLock,
-    atomic::{AtomicU64, AtomicUsize, Ordering},
+    atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering},
 };
 use std::time::Duration;
 
@@ -1212,6 +1212,87 @@ struct JournalRing {
     slots: OnceLock<Box<[JournalSlot]>>,
     finalized: AtomicU64,
     offered: AtomicU64,
+    wakers: MonitorWakers,
+}
+
+#[derive(Default)]
+struct MonitorWakers {
+    parked: AtomicUsize,
+    registered: parking_lot::Mutex<Vec<Arc<MonitorWaker>>>,
+}
+
+struct MonitorWaker {
+    state: AtomicU8,
+    wake: Box<dyn Fn() + Send + Sync>,
+}
+
+impl MonitorWaker {
+    const AWAKE: u8 = 0;
+    const PARKED: u8 = 1;
+    const UNREGISTERED: u8 = 2;
+
+    fn unpark(&self) -> bool {
+        self.state
+            .compare_exchange(
+                Self::PARKED,
+                Self::AWAKE,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_ok()
+    }
+}
+
+pub(crate) struct MonitorRegistration {
+    ring: Arc<JournalRing>,
+    waker: Arc<MonitorWaker>,
+}
+
+impl MonitorRegistration {
+    pub(crate) fn park(&self) {
+        self.park_with(|| {});
+    }
+
+    fn park_with(&self, during_park: impl FnOnce()) {
+        self.ring.wakers.parked.fetch_add(1, Ordering::SeqCst);
+        during_park();
+        if self
+            .waker
+            .state
+            .compare_exchange(
+                MonitorWaker::AWAKE,
+                MonitorWaker::PARKED,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_err()
+        {
+            self.ring.wakers.parked.fetch_sub(1, Ordering::SeqCst);
+        }
+        std::sync::atomic::fence(Ordering::SeqCst);
+    }
+
+    pub(crate) fn unpark(&self) {
+        if self.waker.unpark() {
+            self.ring.wakers.parked.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    pub(crate) fn unregister(&self) {
+        if self
+            .waker
+            .state
+            .swap(MonitorWaker::UNREGISTERED, Ordering::SeqCst)
+            == MonitorWaker::PARKED
+        {
+            self.ring.wakers.parked.fetch_sub(1, Ordering::SeqCst);
+        }
+        self.ring
+            .wakers
+            .registered
+            .lock()
+            .retain(|waker| !Arc::ptr_eq(waker, &self.waker));
+    }
 }
 
 impl JournalRing {
@@ -1231,6 +1312,21 @@ impl JournalRing {
             slots: OnceLock::new(),
             finalized: AtomicU64::new(0),
             offered: AtomicU64::new(0),
+            wakers: MonitorWakers::default(),
+        }
+    }
+
+    fn wake_parked_monitors(&self) {
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if self.wakers.parked.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let registered = self.wakers.registered.lock().clone();
+        for waker in registered {
+            if waker.unpark() {
+                self.wakers.parked.fetch_sub(1, Ordering::SeqCst);
+                (waker.wake)();
+            }
         }
     }
 
@@ -1303,6 +1399,7 @@ impl JournalPublisher {
             self.publish_one(entry);
         }
         self.flush_pending();
+        self.ring.wake_parked_monitors();
     }
 
     fn publish_one(&mut self, entry: ForegroundJournalEntry) {
@@ -1438,6 +1535,25 @@ pub struct ForegroundJournalCollector {
 }
 
 impl ForegroundJournalCollector {
+    pub(crate) fn caught_up(&self) -> bool {
+        self.cursor >= self.ring.finalized.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn register_waker(
+        &self,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> MonitorRegistration {
+        let waker = Arc::new(MonitorWaker {
+            state: AtomicU8::new(MonitorWaker::AWAKE),
+            wake: Box::new(wake),
+        });
+        self.ring.wakers.registered.lock().push(Arc::clone(&waker));
+        MonitorRegistration {
+            ring: Arc::clone(&self.ring),
+            waker,
+        }
+    }
+
     /// Returns entries recorded since the previous call (or since the
     /// collector was created), reporting how many were unavailable before this
     /// drain observed them.
@@ -1605,6 +1721,28 @@ mod tests {
 
     use super::*;
     use crate::{WindowId, profiler::YieldTime};
+
+    #[test]
+    fn unregister_during_park_preserves_other_monitor_wake() {
+        let (journal, mut publisher) = ForegroundJournal::new(8, 2);
+        let mut collector = journal.collector();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let remaining = collector.register_waker(move || sender.send(()).unwrap());
+        let stopping = journal
+            .collector()
+            .register_waker(|| panic!("unregistered monitor woke"));
+        remaining.park();
+
+        stopping.park_with(|| {
+            stopping.unregister();
+            publisher.publish([pending_frame(WindowId::from(1), Instant::now())]);
+        });
+
+        assert_eq!(receiver.try_recv(), Ok(()));
+        assert_eq!(collector.collect_unseen().entries.len(), 1);
+        assert_eq!(journal.ring.wakers.parked.load(Ordering::SeqCst), 0);
+        remaining.unregister();
+    }
 
     #[test]
     fn platform_signals_are_journaled_without_sealing_or_occupying_time() {

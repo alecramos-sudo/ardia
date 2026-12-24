@@ -1,13 +1,14 @@
 use std::path::{Path, PathBuf};
 
+use ardia_state::DownloadId;
 use ardia_state::downloads::{Download, DownloadState};
 use ardia_state::windows::Popover;
-use ardia_state::{Action, DownloadId};
 use gpui::{
-    AppContext as _, InputEvent as _, Modifiers, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels,
-    Point, TestAppContext, VisualTestContext,
+    InputEvent as _, Modifiers, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Point,
+    TestAppContext,
 };
 
+use super::support::{InWindow, SteppedClock, popover};
 use crate::mock::HostCall;
 use crate::primitives::file_drag::PrivateFileDrag;
 use crate::tests::support::Browser;
@@ -29,6 +30,7 @@ fn download(id: &str, path: &Path, state: DownloadState, start_time: f64) -> Dow
             .unwrap_or_default(),
         path: path.to_string_lossy().into_owned(),
         state,
+        failure_reason: None,
         paused: false,
         dangerous: None,
         received: 10.0,
@@ -40,41 +42,58 @@ fn download(id: &str, path: &Path, state: DownloadState, start_time: f64) -> Dow
         staging: None,
         start_time: Some(start_time),
         file: None,
+        tab: None,
         extra: Default::default(),
     }
 }
 
 fn add(browser: &Browser, cx: &mut TestAppContext, download: Download) {
-    browser.act(
-        cx,
-        Action::UpsertDownload {
-            download: Box::new(download),
-        },
-    );
+    browser.upsert_download(cx, download);
     crate::pages::downloads::recheck_files();
     browser.redraw(cx);
 }
 
-fn popover(browser: &Browser) -> Option<Popover> {
-    browser
-        .state()
-        .window(browser.window.as_str())
-        .and_then(|w| w.chrome.popover.clone())
+#[gpui::test]
+fn download_actions_have_equal_top_bottom_and_trailing_insets(cx: &mut TestAppContext) {
+    let browser = Browser::open(cx);
+    let dir = scratch("popover-action-insets");
+    let path = dir.join("report.pdf");
+    std::fs::write(&path, b"report").expect("demo download");
+    add(
+        &browser,
+        cx,
+        download("ready", &path, DownloadState::Finished, 1.0),
+    );
+    add(
+        &browser,
+        cx,
+        download("busy", &path, DownloadState::Downloading, 2.0),
+    );
+    browser.set_popover(cx, Some(Popover::Downloads));
+    browser.redraw(cx);
+    for (row, button) in [
+        ("download-row-ready", "download-reveal:ready"),
+        ("download-row-busy", "download-cancel:busy"),
+    ] {
+        let outer = browser.drawn(cx, row);
+        let action = browser.drawn(cx, button);
+        let gap = outer.right() - action.right();
+        assert_eq!(gap, action.top() - outer.top(), "{button}");
+        assert_eq!(gap, outer.bottom() - action.bottom(), "{button}");
+    }
+    std::fs::remove_dir_all(dir).expect("remove demo download");
 }
 
 fn button(browser: &Browser, cx: &mut TestAppContext) -> Point<Pixels> {
-    browser
-        .bounds(cx, "downloads-button")
-        .expect("the Downloads button shows")
-        .center()
+    browser.drawn(cx, "downloads-button").center()
 }
 
 fn press_and_move_off_button(browser: &Browser, cx: &mut TestAppContext) -> Option<PathBuf> {
     let at = button(browser, cx);
     let away = gpui::point(at.x + gpui::px(40.), at.y);
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+    let mut visual = browser.visual(cx);
     visual.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
-    cx.update_window(browser.handle.into(), |_, window, cx| {
+    cx.in_window(browser.handle.into(), |_, window, cx| {
         window.dispatch_event(
             MouseMoveEvent {
                 position: away,
@@ -87,11 +106,10 @@ fn press_and_move_off_button(browser: &Browser, cx: &mut TestAppContext) -> Opti
         cx.active_drag_value::<PrivateFileDrag>()
             .map(|drag| drag.0.clone())
     })
-    .expect("open")
 }
 
 fn release_at(browser: &Browser, cx: &mut TestAppContext, position: Point<Pixels>) {
-    cx.update_window(browser.handle.into(), |_, window, cx| {
+    cx.in_window(browser.handle.into(), |_, window, cx| {
         window.dispatch_event(
             MouseMoveEvent {
                 position,
@@ -111,14 +129,12 @@ fn release_at(browser: &Browser, cx: &mut TestAppContext, position: Point<Pixels
             .to_platform_input(),
             cx,
         );
-    })
-    .expect("open");
+    });
     cx.run_until_parked();
 }
 
 fn still_dragging(browser: &Browser, cx: &mut TestAppContext) -> bool {
-    cx.update_window(browser.handle.into(), |_, _, cx| cx.has_active_drag())
-        .expect("open")
+    cx.in_window(browser.handle.into(), |_, _, cx| cx.has_active_drag())
 }
 
 #[gpui::test]
@@ -246,7 +262,7 @@ fn a_file_dropped_on_the_downloads_button_from_another_app_still_reaches_the_win
         download("ext", &extension, DownloadState::Finished, 1_000.0),
     );
     let at = button(&browser, cx);
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+    let mut visual = browser.visual(cx);
     visual.simulate_event(gpui::FileDropEvent::Entered {
         position: at,
         paths: gpui::ExternalPaths(smallvec::smallvec![extension.clone()]),
@@ -292,16 +308,9 @@ fn a_download_that_starts_mid_drag_still_lets_the_circle_take_its_drag_back(
     );
     assert_eq!(press_and_move_off_button(&browser, cx), Some(first));
     cx.run_until_parked();
-    browser.act(
+    browser.upsert_download(
         cx,
-        Action::UpsertDownload {
-            download: Box::new(download(
-                "second",
-                &second,
-                DownloadState::Downloading,
-                2_000.0,
-            )),
-        },
+        download("second", &second, DownloadState::Downloading, 2_000.0),
     );
     browser.redraw(cx);
     assert!(still_dragging(&browser, cx));
@@ -329,16 +338,16 @@ fn a_check_that_lands_after_its_drag_ended_leaves_the_next_drag_alone(cx: &mut T
     );
     browser.new_tab(cx, "ardia://downloads");
     browser.redraw(cx);
-    let card = browser.bounds(cx, "download-card").expect("the card");
+    let card = browser.drawn(cx, "download-card");
     std::fs::remove_file(&file).expect("delete");
     let away = gpui::point(card.center().x + gpui::px(40.), card.center().y);
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+    let mut visual = browser.visual(cx);
     visual.simulate_mouse_down(card.center(), MouseButton::Left, Modifiers::none());
     let dragged = |cx: &mut gpui::App| {
         cx.active_drag_value::<gpui::ExternalPaths>()
             .map(|paths| paths.paths().to_vec())
     };
-    cx.update_window(browser.handle.into(), |_, window, cx| {
+    cx.in_window(browser.handle.into(), |_, window, cx| {
         window.dispatch_event(
             MouseMoveEvent {
                 position: away,
@@ -369,12 +378,9 @@ fn a_check_that_lands_after_its_drag_ended_leaves_the_next_drag_alone(cx: &mut T
             cx,
         );
         assert_eq!(dragged(cx), Some(vec![other.clone()]), "another app's drag");
-    })
-    .expect("open");
+    });
     cx.run_until_parked();
-    let still = cx
-        .update_window(browser.handle.into(), |_, _, cx| dragged(cx))
-        .expect("open");
+    let still = cx.in_window(browser.handle.into(), |_, _, cx| dragged(cx));
     assert_eq!(
         still,
         Some(vec![other]),
@@ -384,9 +390,262 @@ fn a_check_that_lands_after_its_drag_ended_leaves_the_next_drag_alone(cx: &mut T
         !crate::primitives::file_drag::rejected(&file),
         "and records nothing about the card's file"
     );
-    cx.update_window(browser.handle.into(), |_, window, cx| {
+    cx.in_window(browser.handle.into(), |_, window, cx| {
         window.dispatch_event(gpui::FileDropEvent::Exited.to_platform_input(), cx);
-    })
-    .expect("open");
+    });
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[derive(Clone, Copy, Debug)]
+enum DragOutSource {
+    PopoverRow,
+    ToolbarButton,
+    DownloadsPageCard,
+}
+
+fn press_point(browser: &Browser, cx: &mut TestAppContext, source: DragOutSource) -> Point<Pixels> {
+    let selector = match source {
+        DragOutSource::PopoverRow => {
+            browser
+                .handle
+                .update(cx, |view, window, cx| {
+                    view.handle(
+                        crate::msg::Msg::TogglePopover(Popover::Downloads),
+                        window,
+                        cx,
+                    )
+                })
+                .expect("open");
+            cx.run_until_parked();
+            browser.redraw(cx);
+            "download-row-held"
+        }
+        DragOutSource::ToolbarButton => "downloads-button",
+        DragOutSource::DownloadsPageCard => {
+            browser.new_tab(cx, "ardia://downloads");
+            browser.redraw(cx);
+            "download-card"
+        }
+    };
+    browser
+        .bounds(cx, selector)
+        .unwrap_or_else(|| panic!("{source:?} shows"))
+        .center()
+}
+
+#[gpui::test]
+fn a_file_dragged_out_of_downloads_survives_switching_apps_mid_drag(cx: &mut TestAppContext) {
+    for source in [
+        DragOutSource::PopoverRow,
+        DragOutSource::ToolbarButton,
+        DragOutSource::DownloadsPageCard,
+    ] {
+        let dir = scratch(&format!("app-switch-drag-{source:?}"));
+        let file = dir.join("held.png");
+        std::fs::write(&file, b"png").expect("file");
+        let browser = Browser::open(cx);
+        add(
+            &browser,
+            cx,
+            download("held", &file, DownloadState::Finished, 1_000.0),
+        );
+        browser
+            .handle
+            .update(cx, |_, window, _| window.activate_window())
+            .expect("open");
+        cx.run_until_parked();
+        let at = press_point(&browser, cx, source);
+        let within = gpui::point(at.x - gpui::px(20.), at.y);
+        let mut visual = browser.visual(cx);
+        visual.accept_external_drags();
+        visual.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+        cx.in_window(browser.handle.into(), |_, window, cx| {
+            window.dispatch_event(
+                MouseMoveEvent {
+                    position: within,
+                    pressed_button: Some(MouseButton::Left),
+                    modifiers: Modifiers::none(),
+                }
+                .to_platform_input(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        let visual = browser.visual(cx);
+        assert!(
+            visual.external_drag_files().is_empty(),
+            "{source:?}: the checked file still drags inside the active window"
+        );
+        assert!(still_dragging(&browser, cx), "{source:?}");
+        browser.visual(cx).deactivate_window();
+        cx.run_until_parked();
+        let visual = browser.visual(cx);
+        assert_eq!(
+            visual.external_drag_files(),
+            vec![(file, false)],
+            "{source:?}: switching apps hands the held file to macOS, which carries it into the next app"
+        );
+        assert!(
+            !still_dragging(&browser, cx),
+            "{source:?}: the platform owns the drag, nothing cancels it"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum PageLayout {
+    DockedSidebar,
+    FloatingSidebar,
+    TopTabs,
+}
+
+fn browser_on_a_page(cx: &mut TestAppContext, layout: PageLayout) -> Browser {
+    let browser = Browser::open(cx);
+    let tab = browser.new_tab(cx, "https://upload.example/");
+    let raw = std::ptr::NonNull::<u32>::dangling().as_ptr() as usize;
+    browser.host.set_native_views(
+        tab,
+        Some(ardia_engine::NativeViewHandle(raw as *mut std::ffi::c_void)),
+        None,
+    );
+    match layout {
+        PageLayout::DockedSidebar => {}
+        PageLayout::FloatingSidebar => {
+            super::sidebar_peek_holds::hide_sidebar(&browser, cx);
+            super::sidebar_peek_holds::peek_out(&browser, cx);
+        }
+        PageLayout::TopTabs => browser.keys(cx, "shift-cmd-s"),
+    }
+    browser.redraw(cx);
+    browser
+}
+
+fn move_held(browser: &Browser, cx: &mut TestAppContext, position: Point<Pixels>) {
+    cx.in_window(browser.handle.into(), |_, window, cx| {
+        window.dispatch_event(
+            MouseMoveEvent {
+                position,
+                pressed_button: Some(MouseButton::Left),
+                modifiers: Modifiers::none(),
+            }
+            .to_platform_input(),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    browser.redraw(cx);
+}
+
+fn download_reaches_the_page(cx: &mut TestAppContext, layout: PageLayout, source: DragOutSource) {
+    let _clock = SteppedClock::start();
+    let dir = scratch(&format!("page-drag-{layout:?}-{source:?}"));
+    let file = dir.join("held.docx");
+    std::fs::write(&file, b"docx").expect("file");
+    let browser = browser_on_a_page(cx, layout);
+    add(
+        &browser,
+        cx,
+        download("held", &file, DownloadState::Finished, 1_000.0),
+    );
+    let page = browser.drawn(cx, "page").center();
+    let at = press_point(&browser, cx, source);
+    let mut visual = browser.visual(cx);
+    visual.accept_external_drags();
+    visual.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+    move_held(&browser, cx, gpui::point(at.x - gpui::px(12.), at.y));
+    assert!(still_dragging(&browser, cx));
+    assert!(
+        browser.visual(cx).external_drag_files().is_empty(),
+        "the file stays in the window over its own chrome"
+    );
+    move_held(&browser, cx, page);
+    assert_eq!(
+        browser.visual(cx).external_drag_files(),
+        vec![(file, false)],
+        "over the page the platform carries the file itself"
+    );
+    assert!(!still_dragging(&browser, cx));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn another_apps_file_reaches_the_page(cx: &mut TestAppContext, layout: PageLayout) {
+    let _clock = SteppedClock::start();
+    let dir = scratch(&format!("chrome-crossing-{layout:?}"));
+    let saved = dir.join("saved.png");
+    std::fs::write(&saved, b"png").expect("file");
+    let browser = browser_on_a_page(cx, layout);
+    add(
+        &browser,
+        cx,
+        download("saved", &saved, DownloadState::Finished, 1_000.0),
+    );
+    let page = browser.drawn(cx, "page").center();
+    let chrome = button(&browser, cx);
+    let mut visual = browser.visual(cx);
+    visual.simulate_event(gpui::FileDropEvent::Entered {
+        position: chrome,
+        paths: gpui::ExternalPaths(smallvec::smallvec![PathBuf::from("/tmp/report.docx")]),
+    });
+    visual.run_until_parked();
+    browser.redraw(cx);
+    assert!(still_dragging(&browser, cx));
+    assert!(
+        cx.hit_test_native_view(browser.handle.into(), page)
+            .is_some(),
+        "the page takes the drag once it is over it"
+    );
+    browser
+        .visual(cx)
+        .simulate_event(gpui::FileDropEvent::Exited);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn a_downloads_row_reaches_the_page_beside_a_docked_sidebar(cx: &mut TestAppContext) {
+    download_reaches_the_page(cx, PageLayout::DockedSidebar, DragOutSource::PopoverRow);
+}
+
+#[gpui::test]
+fn a_downloads_row_reaches_the_page_under_a_floating_sidebar(cx: &mut TestAppContext) {
+    download_reaches_the_page(cx, PageLayout::FloatingSidebar, DragOutSource::PopoverRow);
+}
+
+#[gpui::test]
+fn a_downloads_row_reaches_the_page_below_top_tabs(cx: &mut TestAppContext) {
+    download_reaches_the_page(cx, PageLayout::TopTabs, DragOutSource::PopoverRow);
+}
+
+#[gpui::test]
+fn the_downloads_circle_reaches_the_page_beside_a_docked_sidebar(cx: &mut TestAppContext) {
+    download_reaches_the_page(cx, PageLayout::DockedSidebar, DragOutSource::ToolbarButton);
+}
+
+#[gpui::test]
+fn the_downloads_circle_reaches_the_page_under_a_floating_sidebar(cx: &mut TestAppContext) {
+    download_reaches_the_page(
+        cx,
+        PageLayout::FloatingSidebar,
+        DragOutSource::ToolbarButton,
+    );
+}
+
+#[gpui::test]
+fn the_downloads_circle_reaches_the_page_below_top_tabs(cx: &mut TestAppContext) {
+    download_reaches_the_page(cx, PageLayout::TopTabs, DragOutSource::ToolbarButton);
+}
+
+#[gpui::test]
+fn another_apps_file_reaches_the_page_after_crossing_a_docked_sidebar(cx: &mut TestAppContext) {
+    another_apps_file_reaches_the_page(cx, PageLayout::DockedSidebar);
+}
+
+#[gpui::test]
+fn another_apps_file_reaches_the_page_after_crossing_a_floating_sidebar(cx: &mut TestAppContext) {
+    another_apps_file_reaches_the_page(cx, PageLayout::FloatingSidebar);
+}
+
+#[gpui::test]
+fn another_apps_file_reaches_the_page_after_crossing_top_tabs(cx: &mut TestAppContext) {
+    another_apps_file_reaches_the_page(cx, PageLayout::TopTabs);
 }

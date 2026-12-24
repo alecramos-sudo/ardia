@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import inventory from "./boundaries.json" with { type: "json" };
+import { boundaryTestsNothingRuns, repository } from "../../../scripts/ci/mobile-tests-run.mjs";
 import { listenerCalls as parsedListenerCalls, messageCalls, rustTestOnlyFiles } from "../../../scripts/security/boundary-detectors.mjs";
 
 const ROOT = fileURLToPath(new URL("../../../", import.meta.url));
@@ -81,8 +82,22 @@ function rustAdapterImpls(text) {
   });
   return found;
 }
+const rustFileAnalyses = new Map();
+function analyzeRustFile(path, text) {
+  const cached = rustFileAnalyses.get(path);
+  if (cached?.text === text) return cached.analysis;
+  const analysis = {
+    handlers: count(text, RUST_SCRIPT_HANDLER),
+    schemes: count(text, RUST_SCHEME_HANDLER),
+    drops: count(text, RUST_EXTERNAL_DROP),
+    adapters: text.includes("impl") && text.includes("Adapter") ? rustAdapterImpls(text) : [],
+  };
+  rustFileAnalyses.set(path, { text, analysis });
+  return analysis;
+}
 const RUST_SOCKET_AREA = /^\s*area: "([^"\n]*)",/gm;
-const RUST_TABLE_METHOD = /^\s*(?:name:\s*|(?:old|custom)_(?:now|later)\s*\(\s*)"([^".\n]*)\.[^"\n]*",/gm;
+const RUST_TABLE_METHOD = /(?:(?:^|\bSocketMethod\s*\{)\s*name:|\bmethod!\s*[{([])\s*"([^".\n]*)\.[^"\n]*",/gm;
+const RUST_TABLE_FILE = /\bSocketMethod\s*\{|\bmethod!\s*[{([]\s*"/;
 const RUST_TABLE_DIR = "crates/ardia-app/src/control_ops/";
 const ALL_RUST_FILES = walk(CRATES, (n) => n.endsWith(".rs"));
 const rustSources = (read) => {
@@ -110,21 +125,20 @@ function detectedEntries(read = readFromDisk) {
   addKinds("chromium-page-message", pageMessages.filter((m) => !m.computed).map((m) => m.name), "a Chromium page message kind");
   add("page-script-message-count", "page_script.js", { count: pageMessages.length });
   addKinds("page-script-listener", pageListeners.filter((l) => !l.computed).map((l) => l.name), "a page script event name");
-  add("page-script-listener-count", "page_script.js", { count: pageListeners.length });
+  const viaArguments = pageListeners.filter((l) => l.viaArgument).length;
+  add("page-script-listener-count", "page_script.js", { count: pageListeners.length - viaArguments });
+  add("page-script-listener-count", "page_script.js#object-arguments", { count: viaArguments });
 
   const rustFiles = rustSources(read);
   for (const f of rustFiles) {
-    const text = read(f);
+    const { handlers, schemes, drops, adapters } = analyzeRustFile(f, read(f));
     const file = f.slice(CRATES.length + 1);
-    const handlers = count(text, RUST_SCRIPT_HANDLER);
     if (handlers) add("rust-webkit-handler", file, { count: handlers });
-    const schemes = count(text, RUST_SCHEME_HANDLER);
     if (schemes) add("rust-scheme-handler", file, { count: schemes });
-    const drops = count(text, RUST_EXTERNAL_DROP);
     if (drops) add("rust-external-drop", file, { count: drops });
-    for (const name of rustAdapterImpls(text)) add("rust-sync-adapter", `${file}#${name}`);
+    for (const name of adapters) add("rust-sync-adapter", `${file}#${name}`);
   }
-  const tables = rustFiles.filter((f) => f.startsWith(RUST_TABLE_DIR) && /(?:SocketMethod|socket_methods!)\s*\{/.test(read(f)));
+  const tables = rustFiles.filter((f) => f.startsWith(RUST_TABLE_DIR) && RUST_TABLE_FILE.test(read(f)));
   const areas = [...matches(read(`${CRATES}/ardia-app/src/control_protocol.rs`), RUST_SOCKET_AREA), ...tables.flatMap((f) => matches(read(f), RUST_TABLE_METHOD))];
   for (const area of unique(areas)) {
     if (KIND.test(area)) add("rust-socket-area", area, { count: areas.filter((a) => a === area).length });
@@ -154,6 +168,18 @@ test("every check a row names still exists where the row says", () => {
       if (symbol) assert.ok(readFromDisk(path).includes(symbol), `${row.id}: ${path} still has ${symbol}`);
     }
   }
+});
+
+const UNRUN_EVIDENCE = {
+  "packages/phone/ios/": "the Expo iPhone module, #13153 and #13154",
+  "packages/phone/android/src/androidTest/": "needs a device, #13260",
+  "scripts/windows/engine/tests/webui_": "the Windows WebUI shell no package starts, #5077",
+};
+
+test("CI runs every test a row cites", () => {
+  const unrun = boundaryTestsNothingRuns(rows, repository(ROOT));
+  const unexplained = unrun.filter(({ check }) => !Object.keys(UNRUN_EVIDENCE).some((prefix) => check.startsWith(prefix)));
+  assert.deepEqual(unexplained, [], "a test nothing runs proves nothing: run it in CI or cite one that runs");
 });
 
 function unlisted(found) {
@@ -189,6 +215,7 @@ const PROMISED_FORMS = {
     { form: "an alias passed through an object and destructured", code: 'const kitFixture = { onFixture: EventTarget.prototype.addEventListener };\nconst { onFixture } = kitFixture;\napply(onFixture, document, ["fixture-h", f]);', missing: "page-script-listener:fixture-h" },
     { form: "the global addEventListener", code: 'addEventListener("fixture-i", f);', missing: "page-script-listener:fixture-i" },
     { form: "a key of an object passed to a function and destructured there", code: 'kitFixture({ hearKey: EventTarget.prototype.addEventListener });\nfunction kitFixture(env) {\n  const { hearKey } = env;\n  apply(hearKey, document, ["fixture-j", f]);\n}', missing: "page-script-listener:fixture-j" },
+    { form: "a named object passed to a function and destructured there", code: 'const options = { onEvent: EventTarget.prototype.addEventListener };\nkitFixture(options);\nfunction kitFixture(env) {\n  const { onEvent } = env;\n  apply(onEvent, document, ["fixture-k", f]);\n}', missing: "page-script-listener:fixture-k", changed: "page-script-listener-count:page_script.js#object-arguments" },
     { form: "a computed event name", code: "window.addEventListener(fixtureType, f);", changed: "page-script-listener-count:page_script.js" },
     { form: "a local function that shares an alias's name doesn't count", code: "function shadowFixture() {\n  const listen = () => 1;\n  listen();\n}", unchanged: "page-script-listener-count:page_script.js" },
     { form: "an event name outside the grammar fails", code: 'window.addEventListener("has space", f);', outside: '"has space"' },
@@ -211,29 +238,30 @@ const PROMISED_FORMS = {
     { form: "whitespace inside the selector", file: "crates/ardia-app/src/ipc.rs", code: "#[unsafe(method( userContentController: didReceiveScriptMessage:))]", missing: "rust-webkit-handler:ardia-app/src/ipc.rs" },
     { form: "a space before the selector's parenthesis in sel!", file: "crates/ardia-app/src/ipc.rs", code: "let handler = sel! (userContentController:didReceiveScriptMessage:);", missing: "rust-webkit-handler:ardia-app/src/ipc.rs" },
     { form: "a handler declared with method_id", file: "crates/ardia-app/src/ipc.rs", code: "#[unsafe(method_id(userContentController:didReceiveScriptMessage:))]", missing: "rust-webkit-handler:ardia-app/src/ipc.rs" },
-    { form: "one more handler in a file with a row", file: "crates/ardia-app/src/webkit/page.rs", code: "#[unsafe(method(userContentController:didReceiveScriptMessage:))]", changed: "rust-webkit-handler:ardia-app/src/webkit/page.rs" },
+    { form: "one more handler in a file with a row", file: "crates/ardia-webkit/src/page/macos/mod.rs", code: "#[unsafe(method(userContentController:didReceiveScriptMessage:))]", changed: "rust-webkit-handler:ardia-webkit/src/page/macos/mod.rs" },
     { form: "a URL scheme handler", file: "crates/ardia-app/src/ipc.rs", code: "#[unsafe(method(webView:startURLSchemeTask:))]", missing: "rust-scheme-handler:ardia-app/src/ipc.rs" },
     { form: "a URL scheme handler with whitespace in its selector", file: "crates/ardia-app/src/ipc.rs", code: "#[unsafe(method( webView : startURLSchemeTask: ))]", missing: "rust-scheme-handler:ardia-app/src/ipc.rs" },
     { form: "a file drop from another app", file: "crates/ardia-ui/src/sidebar/footer.rs", code: "fn fixture() { div().on_drop(move |paths: &gpui::ExternalPaths, w, cx| {}); }", missing: "rust-external-drop:ardia-ui/src/sidebar/footer.rs" },
     { form: "a link or text drop from another app", file: "crates/ardia-ui/src/sidebar/footer.rs", code: "fn fixture() { div().on_drop(move |items: &gpui::ExternalItems, w, cx| {}); }", missing: "rust-external-drop:ardia-ui/src/sidebar/footer.rs" },
-    { form: "one more drop in a file with a row", file: "crates/ardia-ui/src/window/browser_window.rs", code: "fn fixture(paths: &gpui::ExternalPaths) {}", changed: "rust-external-drop:ardia-ui/src/window/browser_window.rs" },
-    { form: "a sync adapter", file: "crates/ardia-app/src/sync_engine/adapters/tabs.rs", code: "impl Adapter for FixtureAdapter {}", missing: "rust-sync-adapter:ardia-app/src/sync_engine/adapters/tabs.rs#FixtureAdapter" },
-    { form: "an indented sync adapter inside a module", file: "crates/ardia-app/src/sync_engine/adapters/tabs.rs", code: "mod fixture {\n    impl Adapter for IndentedAdapter {}\n}", missing: "rust-sync-adapter:ardia-app/src/sync_engine/adapters/tabs.rs#IndentedAdapter" },
-    { form: "a trait-qualified sync adapter", file: "crates/ardia-app/src/sync_engine/adapters/tabs.rs", code: "impl ardia_state::sync_engine::scope::Adapter for QualifiedAdapter {}", missing: "rust-sync-adapter:ardia-app/src/sync_engine/adapters/tabs.rs#QualifiedAdapter" },
-    { form: "a generic sync adapter for a qualified type", file: "crates/ardia-app/src/sync_engine/adapters/tabs.rs", code: "impl<T: Send> super::Adapter for crate::fixture::GenericAdapter<T> {}", missing: "rust-sync-adapter:ardia-app/src/sync_engine/adapters/tabs.rs#GenericAdapter" },
-    { form: "nested generic bounds", file: "crates/ardia-app/src/sync_engine/adapters/tabs.rs", code: "impl<A: Adapter<Item = Vec<Option<B>>>, B, F: Fn(A) -> B> Adapter for NestedAdapter<A, B, F> {}", missing: "rust-sync-adapter:ardia-app/src/sync_engine/adapters/tabs.rs#NestedAdapter" },
-    { form: "generics over several lines", file: "crates/ardia-app/src/sync_engine/adapters/tabs.rs", code: "impl<\n    A: Adapter,\n    B: Clone,\n> Adapter\n    for MultilineAdapter<A, B>\n{}", missing: "rust-sync-adapter:ardia-app/src/sync_engine/adapters/tabs.rs#MultilineAdapter" },
-    { form: "an absolute trait path", file: "crates/ardia-app/src/sync_engine/adapters/tabs.rs", code: "impl ::ardia_state::sync_engine::scope::Adapter for AbsoluteAdapter {}", missing: "rust-sync-adapter:ardia-app/src/sync_engine/adapters/tabs.rs#AbsoluteAdapter" },
-    { form: "an impl of another trait named like Adapter doesn't count", file: "crates/ardia-app/src/sync_engine/adapters/tabs.rs", code: "impl FixtureAdapterLike for Thing {}\nimpl Adapters for Other {}", unchanged: "rust-sync-adapter:ardia-app/src/sync_engine/adapters/tabs.rs" },
-    { form: "an Adapter impl in a #[cfg(test)] module doesn't count", file: "crates/ardia-app/src/sync_engine/adapters/tests_support.rs", code: "impl Adapter for TestOnlySupportAdapter {}", unchanged: "rust-sync-adapter:ardia-app/src/sync_engine/adapters/tests_support.rs" },
-    { form: "an Adapter impl in a #[cfg(all(test, unix))] module doesn't count", file: "crates/ardia-app/src/sync_engine/growth_invariants.rs", code: "impl Adapter for TestOnlyGrowthAdapter {}", unchanged: "rust-sync-adapter:ardia-app/src/sync_engine/growth_invariants.rs" },
+    { form: "one more drop in a file with a row", file: "crates/ardia-ui/src/window/file_drop.rs", code: "fn fixture(paths: &gpui::ExternalPaths) {}", changed: "rust-external-drop:ardia-ui/src/window/file_drop.rs" },
+    { form: "a sync adapter", file: "crates/ardia-sync/src/adapters/tabs.rs", code: "impl Adapter for FixtureAdapter {}", missing: "rust-sync-adapter:ardia-sync/src/adapters/tabs.rs#FixtureAdapter" },
+    { form: "an indented sync adapter inside a module", file: "crates/ardia-sync/src/adapters/tabs.rs", code: "mod fixture {\n    impl Adapter for IndentedAdapter {}\n}", missing: "rust-sync-adapter:ardia-sync/src/adapters/tabs.rs#IndentedAdapter" },
+    { form: "a trait-qualified sync adapter", file: "crates/ardia-sync/src/adapters/tabs.rs", code: "impl ardia_state::sync_engine::scope::Adapter for QualifiedAdapter {}", missing: "rust-sync-adapter:ardia-sync/src/adapters/tabs.rs#QualifiedAdapter" },
+    { form: "a generic sync adapter for a qualified type", file: "crates/ardia-sync/src/adapters/tabs.rs", code: "impl<T: Send> super::Adapter for crate::fixture::GenericAdapter<T> {}", missing: "rust-sync-adapter:ardia-sync/src/adapters/tabs.rs#GenericAdapter" },
+    { form: "nested generic bounds", file: "crates/ardia-sync/src/adapters/tabs.rs", code: "impl<A: Adapter<Item = Vec<Option<B>>>, B, F: Fn(A) -> B> Adapter for NestedAdapter<A, B, F> {}", missing: "rust-sync-adapter:ardia-sync/src/adapters/tabs.rs#NestedAdapter" },
+    { form: "generics over several lines", file: "crates/ardia-sync/src/adapters/tabs.rs", code: "impl<\n    A: Adapter,\n    B: Clone,\n> Adapter\n    for MultilineAdapter<A, B>\n{}", missing: "rust-sync-adapter:ardia-sync/src/adapters/tabs.rs#MultilineAdapter" },
+    { form: "an absolute trait path", file: "crates/ardia-sync/src/adapters/tabs.rs", code: "impl ::ardia_state::sync_engine::scope::Adapter for AbsoluteAdapter {}", missing: "rust-sync-adapter:ardia-sync/src/adapters/tabs.rs#AbsoluteAdapter" },
+    { form: "an impl of another trait named like Adapter doesn't count", file: "crates/ardia-sync/src/adapters/tabs.rs", code: "impl FixtureAdapterLike for Thing {}\nimpl Adapters for Other {}", unchanged: "rust-sync-adapter:ardia-sync/src/adapters/tabs.rs" },
+    { form: "an Adapter impl in a #[cfg(test)] module doesn't count", file: "crates/ardia-sync/src/adapters/tests_support.rs", code: "impl Adapter for TestOnlySupportAdapter {}", unchanged: "rust-sync-adapter:ardia-sync/src/adapters/tests_support.rs" },
+    { form: "an Adapter impl in a #[cfg(all(test, unix))] module doesn't count", file: "crates/ardia-sync/src/growth_invariants.rs", code: "impl Adapter for TestOnlyGrowthAdapter {}", unchanged: "rust-sync-adapter:ardia-sync/src/growth_invariants.rs" },
     { form: "a socket method in an area with a row", file: "crates/ardia-app/src/control_protocol.rs", code: '    area: "tabs",', changed: "rust-socket-area:tabs" },
     { form: "a socket method in a new area", file: "crates/ardia-app/src/control_protocol.rs", code: '    area: "fixture",', missing: "rust-socket-area:fixture" },
     { form: "a socket area outside the grammar fails", file: "crates/ardia-app/src/control_protocol.rs", code: '    area: "has space",', outside: '"has space"' },
     { form: "a table method in an area with a row", file: "crates/ardia-app/src/control_ops/splits.rs", code: '    name: "splits.fixture",', changed: "rust-socket-area:splits" },
+    { form: "a single inline table method", file: "crates/ardia-app/src/control_ops/favicons.rs", code: 'pub const MORE: &[SocketMethod] = &[SocketMethod { name: "favicons.fixture", ..BASE }];', changed: "rust-socket-area:favicons" },
     { form: "a table method in a new area", file: "crates/ardia-app/src/control_ops/splits.rs", code: '    name: "fixture.list",', missing: "rust-socket-area:fixture" },
-    { form: "a macro table method in an area with a row", file: "crates/ardia-app/src/control_ops/splits.rs", code: '    old_now( "splits.fixture", false, "", "", list ),', changed: "rust-socket-area:splits" },
-    { form: "a macro table method in a new area", file: "crates/ardia-app/src/control_ops/splits.rs", code: '    old_now( "fixture.list", false, "", "", list ),', missing: "rust-socket-area:fixture" },
+    { form: "a method! macro entry in an area with a row", file: "crates/ardia-app/src/control_ops/handoff.rs", code: 'pub const MORE: &[SocketMethod] = &[method! {\n    "tabs.fixture", false, Now(fixture), "{}", "Fixture", json!({}),\n}];', changed: "rust-socket-area:tabs" },
+    { form: "a method! macro entry in a new area", file: "crates/ardia-app/src/control_ops/downloads.rs", code: 'pub const MORE: &[SocketMethod] = &[method!("fixture.list", false, Now(fixture), "{}", "Fixture", json!({}))];', missing: "rust-socket-area:fixture" },
   ],
 };
 
@@ -296,8 +324,17 @@ test("Rust test-only modules are skipped without hiding production modules", () 
     "crates/demo/src/unix_only.rs",
   ]);
   const added = withAdded({
-    "crates/ardia-app/src/sync_engine/adapters/tests_support.rs": "impl Adapter for FixtureOnlyAdapter {}",
-    "crates/ardia-app/src/sync_engine/store/harness/crash.rs": "impl Adapter for HarnessOnlyAdapter {}",
+    "crates/ardia-sync/src/adapters/tests_support.rs": "impl Adapter for FixtureOnlyAdapter {}",
+    "crates/ardia-sync/src/store/harness/crash.rs": "impl Adapter for HarnessOnlyAdapter {}",
   });
   assert.deepEqual(unlisted(detectedEntries(added)).missing, []);
+});
+
+test("every row is its own object, so a row pasted into another can't overwrite it", () => {
+  const raw = readFromDisk("apps/browser/src/boundaries.json");
+  assert.equal(count(raw, /^ {6}"id": /gm), inventory.rows.length);
+  for (const row of raw.split(/^ {4}\},?$/m)) {
+    const keys = matches(row, /^ {6}"(\w+)":/gm);
+    assert.deepEqual(keys, unique(keys).length === keys.length ? keys : [], `a row repeats a key: ${keys.join(", ")}`);
+  }
 });

@@ -8,8 +8,10 @@ use ardia_theme::IconTheme;
 use ardia_theme::layout::sidebar;
 use gpui::{AnyElement, IntoElement, ParentElement, SharedString, Styled, div, prelude::*};
 
-use crate::primitives::controls::shadow;
-use crate::primitives::glass::{GlassState, grouped_control_glass};
+use crate::primitives::controls::tinted_shadows;
+use crate::primitives::glass::GlassState;
+use crate::primitives::glass_states::GLASS_CONTROL_GROUP;
+use crate::primitives::tokens::shadow;
 use crate::scale::px;
 use crate::sidebar::pinned_grid::{
     glass_ring, glass_selection, selected_tile_look, sized_glass_hue, top_app_look,
@@ -20,27 +22,7 @@ use crate::window::chrome::Chrome;
 pub const SPLIT_DIVIDER_WIDTH: f32 = 1.0;
 pub const SPLIT_DIVIDER_SHARE: f32 = 0.5;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct SplitSeat {
-    pub first: bool,
-    pub last: bool,
-    pub open: bool,
-}
-
-pub fn seat_rounded<E: Styled>(element: E, seat: Option<SplitSeat>, radius: f32) -> E {
-    match seat {
-        None => element.rounded(px(radius)),
-        Some(seat) => {
-            let left = if seat.first { radius } else { 0.0 };
-            let right = if seat.last { radius } else { 0.0 };
-            element
-                .rounded_tl(px(left))
-                .rounded_bl(px(left))
-                .rounded_tr(px(right))
-                .rounded_br(px(right))
-        }
-    }
-}
+pub use crate::primitives::controls::SplitSeat;
 
 pub fn split_runs<T: PartialEq>(splits: &[Option<T>], columns: usize) -> Vec<Range<usize>> {
     let columns = columns.max(1);
@@ -124,14 +106,14 @@ pub fn split_frame(
     let tokens = row_look::tokens_of(c);
     let quiet = row_look::quiet(c);
     let glass = c.look.glass && !quiet;
-    let radius = sidebar::PINNED_TILE_RADIUS;
+    let radius = ardia_theme::tokens::radius::pinned();
     let height = sidebar::pinned_tile_height();
     let setting = c.state.settings.shown_selected_top_app();
     let bare = split_bare(c, members);
     let backed = card_backed(quiet, open, bare);
     let theme = IconTheme::Default;
     let selection = (open && !quiet).then(|| {
-        let look = top_app_look(selected_tile_look(theme, c), setting, c.p);
+        let look = top_app_look(selected_tile_look(theme, c.look), setting, c.p);
         if glass {
             glass_ring(glass_selection(look), theme)
         } else {
@@ -166,16 +148,18 @@ pub fn split_frame(
         .w(px(width))
         .h(px(height))
         .when(glass && backed, |this| {
-            this.child(grouped_control_glass(
-                c.look,
-                radius,
-                if open && setting != SelectedTopApp::Outline {
-                    GlassState::Active
-                } else {
-                    GlassState::Rest
-                },
-                glass_group,
-            ))
+            this.group(GLASS_CONTROL_GROUP).child(
+                crate::primitives::glass_states::grouped_tile_glass(
+                    c.look,
+                    radius,
+                    if open && setting != SelectedTopApp::Outline {
+                        GlassState::Active
+                    } else {
+                        GlassState::Rest
+                    },
+                    glass_group,
+                ),
+            )
         })
         .when_some(rest, |this, fill| {
             this.child(backing().bg(fill).when(!quiet, |this| {
@@ -185,11 +169,7 @@ pub fn split_frame(
         })
         .when_some(selection, |this, look| {
             let glow = if look.inner.is_some() {
-                vec![shadow(
-                    tokens.tile_glow.opacity(if p.dark { 0.15 } else { 0.12 }),
-                    0.5,
-                    3.,
-                )]
+                tinted_shadows(p.mark, &shadow::TILE_GLOW, p.dark)
             } else {
                 Vec::new()
             };

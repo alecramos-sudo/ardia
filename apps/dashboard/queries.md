@@ -1,0 +1,21 @@
+# Dashboard: ClickHouse queries and the admin MCP
+
+## Reading telemetry fast and correctly
+
+Dashboard sections read `telemetry.otel_logs` directly instead of the `telemetry.events` view. The view converts `Timestamp`, runs `FINAL` and casts the whole `LogAttributes` map, which defeats partition and primary-key pruning.
+
+Rules for every query in `apps/dashboard/src/server/`:
+
+- **Prune.** Bound every scan with `otelDateSpan(start)` or `otelRecentDays(n)` from `sql.ts`: `toDate(Timestamp)` bounds for the `(Event, toDate(Timestamp), Uuid)` key plus `Timestamp <= now() + INTERVAL 5 MINUTE` against clients with future clocks.
+- **Keep PostHog history.** Sept 29-30 2026 lives only in `telemetry.posthog_events`. Use `FROM ${otelLogs(start)}`: it is the bare table from the Oct 1 cutover (`POSTHOG_CUTOFF_MS`) on and a union mapped to otel column names before it. `OTEL_SITE` and `OTEL_APP_SOURCE` accept `posthog-cloud` for those rows.
+- **Filter self-tests.** Use `OTEL_VALID`, `OTEL_SITE`, or `OTEL_APP_SOURCE` (and `OTEL_DAILY` specifically for `daily_active` pings); each drops `ardia-selftest`, `netnyahoo-selftest` and `0.0.0-selftest`.
+- **Deduplicate with pruned FINAL.** `otel_logs` is a `ReplacingMergeTree`, so retried inserts stay duplicated until a merge. `otelLogs(start)` and `fastEventsFrom(start)` default to `telemetry.otel_logs FINAL` paired with `do_not_merge_across_partitions_select_final = 1` and `otelDateSpan(start)` partition/primary-key pruning, preserving `telemetry.events`'s deduplication guarantee while staying fast and inside the 500 MB per-query cap. Known pre-existing exception: the `settings` section on 30d/90d still exceeds the box's memory/time limit (same as base) and needs a pre-aggregated table.
+- **Protect the box.** ClickHouse is a 4 GB server that also ingests live telemetry. Dashboard queries go through `query()` (2 in flight, coalesced, cached); admin queries go through `queryWithMeta()` (its own lane: 1 in flight, 8 waiting, `readonly=2`, `output_format_json_quote_64bit_integers=1` so 64-bit integers never round, row and time caps, fixed operation labels without raw SQL literals, and an 8 MB streaming response cap). The MCP analysis tools (`clickhouse_correlate`, `ardia_insights`) run their underlying ClickHouse reads on the admin lane (up to 2 nested queries at a time with a 120 s overall cap) while reusing the shared cache. Every session runs in UTC (`session_timezone`).
+
+## Admin MCP server (`/mcp`)
+
+A Streamable HTTP JSON-RPC endpoint for admins, mirrored by the SQL workbench at `/explorer`.
+
+- **Auth.** A dashboard session cookie, or `Authorization: Bearer ardia_mcp_...` minted on `/explorer`. Tokens are HMAC-signed with `MCP_SIGNING_SECRET` (falls back to the Hexclave server key), carry the admin's user id, expire after at most 90 days and are rechecked against the admin flag every 60 s, so removing an admin revokes their tokens. Rotating `MCP_SIGNING_SECRET` revokes all of them.
+- **Transport.** Browser `Origin` headers are checked by exact scheme + host + port against an explicit allowlist (`MCP_ALLOWED_ORIGINS` / `DASHBOARD_URL`, defaulting to `https://dash.ardia.dev`, plus localhost in dev); no CORS headers are served. Only `POST` with `Content-Type: application/json` is accepted (`GET` and other methods return `405 Allow: POST`, non-JSON returns `415`). Request bodies are stream-capped at 256 KB (`413` on overflow), serialized responses and batch aggregates are capped at 8 MB, protocol `2025-06-18` rejects JSON-RPC batches, earlier supported versions cap batches at 16 sequential messages, and malformed notifications/responses return `-32600` instead of `202`.
+- **SQL.** `mcp-sql.ts` accepts one `SELECT`/`WITH`/`SHOW`/`DESCRIBE`/`EXPLAIN`/`EXISTS` statement, rejects `SETTINGS`/`FORMAT`/`INTO OUTFILE` and every external table function family (`url`, `remote*`, `s3*`, `file`, `iceberg*`, `cluster*`, ...), including quoted names. It refuses `#` comments, `$$` heredocs and nested or unterminated comments and strings, which its lexer cannot see through, so an inline `SETTINGS` cannot hide behind them. The ClickHouse user is itself `readonly=2`, so the validator is a second line, not the only one.

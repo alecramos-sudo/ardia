@@ -1,0 +1,52 @@
+id: silent-platform-answer
+language: rust
+severity: error
+message: "a non-macOS branch drops its inputs and answers without asking: a button that waits on this answer silently does nothing on Windows and Linux"
+note: "Route the question through a path that works on every platform: confirmations through ShellEffect::Confirm (AppCoordinator::ask_confirm_with) or ardia_ui::prompt_confirmation, file and folder pickers through AppCoordinator::choose_path (crate::path_picker). If a platform truly can't do it yet, list the file in tools/lint-rules/pending.txt with the issue that tracks it (#8450, #8452)."
+files:
+  - crates/**/src/**/*.rs
+ignores:
+  - crates/**/tests/**
+  - crates/**/tests.rs
+  - crates/**/*_tests.rs
+  - crates/**/*_test.rs
+  - third_party/**
+utils:
+  non-macos-attribute:
+    kind: attribute_item
+    regex: 'cfg\(\s*not\(\s*target_os\s*=\s*"macos"\s*\)\s*\)'
+  drops-its-inputs:
+    kind: let_declaration
+    regex: '^let\s+_\s*=\s*(\([A-Za-z0-9_,\s]*\)|[A-Za-z_][A-Za-z0-9_]*)\s*;$'
+  answers-anyway:
+    any:
+      - kind: call_expression
+        regex: '\.send\('
+      - kind: call_expression
+        regex: '^refused\('
+      - kind: string_literal
+        regex: "isn't supported here yet"
+  asks-the-person:
+    kind: call_expression
+    regex: '(ask_confirm_with|ask_confirm|choose_path|prompt_confirmation|window_prompt|prompt_for_paths|prompt_for_new_path|open_alert)\s*\(|\.prompt\s*\('
+rule:
+  all:
+    - any:
+        - kind: expression_statement
+          has:
+            kind: block
+        - kind: function_item
+    - follows:
+        matches: non-macos-attribute
+    - has:
+        stopBy: end
+        matches: drops-its-inputs
+    - has:
+        stopBy: end
+        matches: answers-anyway
+    - not:
+        has:
+          stopBy: end
+          matches: asks-the-person
+    - not:
+        matches: in-test-code

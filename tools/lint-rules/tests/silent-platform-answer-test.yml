@@ -1,0 +1,14 @@
+id: silent-platform-answer
+valid:
+  - "fn ask(&self, window: &WindowId, question: Confirmation) -> oneshot::Receiver<bool> {\n    let (answer, reply) = oneshot::channel();\n    #[cfg(not(target_os = \"macos\"))]\n    {\n        let _ = window;\n        let shown = self.ask_confirm_with(None, question.title, question.message, question.confirm, \"Cancel\");\n        self.spawn(async move { let _ = answer.send(shown.await.unwrap_or(false)); });\n    }\n    reply\n}"
+  - "fn export(&self) -> CallReply {\n    let chosen = self.choose_path(PathRequest::OpenFolder);\n    let (answer, reply) = oneshot::channel();\n    self.spawn(async move { let _ = answer.send(chosen.await); });\n    reply\n}"
+  - "#[cfg(not(target_os = \"macos\"))]\nfn dismiss_quit_question(_: u64) {}"
+  - "fn icon(&self) {\n    #[cfg(not(target_os = \"macos\"))]\n    {\n        let _ = (path, points);\n        log::debug!(\"no dock icon here\");\n    }\n}"
+  - "fn ask(&self) {\n    #[cfg(target_os = \"macos\")]\n    {\n        let _ = window;\n        let _ = answer.send(None);\n    }\n}"
+  - "#[cfg(test)]\nmod tests {\n    fn fake() {\n        #[cfg(not(target_os = \"macos\"))]\n        {\n            let _ = (window, prompt);\n            let _ = answer.send(None);\n        }\n    }\n}"
+invalid:
+  - "fn prompt_in(&self, window: &WindowId, prompt: TextPrompt) -> oneshot::Receiver<Option<String>> {\n    let (answer, reply) = oneshot::channel();\n    #[cfg(not(target_os = \"macos\"))]\n    {\n        let _ = (window, prompt);\n        let _ = answer.send(None);\n    }\n    reply\n}"
+  - "fn ask(&self, window: &WindowId, question: Confirmation, cancel: &str, unshown: bool) {\n    #[cfg(not(target_os = \"macos\"))]\n    {\n        let _ = (window, question, cancel);\n        log::warn!(\"there's no dialog to ask in on this platform\");\n        let _ = answer.send(unshown);\n    }\n}"
+  - "fn choose_unpacked_extension(&self) -> CallReply {\n    #[cfg(not(target_os = \"macos\"))]\n    {\n        let _ = profile;\n        refused(\"loading unpacked extensions isn't supported here yet\")\n    }\n}"
+  - "async fn import_passwords_csv(services: Services) -> Result<Value, String> {\n    #[cfg(not(target_os = \"macos\"))]\n    {\n        let _ = services;\n        Err(\"importing passwords isn't supported here yet\".to_owned())\n    }\n}"
+  - "#[cfg(not(target_os = \"macos\"))]\nfn pick(window: WindowId, answer: oneshot::Sender<bool>) {\n    let _ = window;\n    let _ = answer.send(false);\n}"

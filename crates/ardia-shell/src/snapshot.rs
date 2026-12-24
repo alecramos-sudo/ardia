@@ -12,7 +12,9 @@ use crate::style::{CompiledStyle, StyleCache};
 pub const MAX_DEPTH: usize = 96;
 pub const MAX_NODES: usize = 50_000;
 pub const MAX_TEXT_BYTES: usize = 64 * 1024;
+pub const MAX_IMAGE_SOURCE_BYTES: usize = 6 * 1024 * 1024;
 pub const MAX_WIRE_BYTES: usize = 8 * 1024 * 1024;
+const IMAGE_KIND: u8 = 3;
 const WIDGET_KIND: u8 = 4;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -23,6 +25,7 @@ pub struct Handlers {
     pub mouse_move: Option<HandlerId>,
     pub hover: Option<HandlerId>,
     pub scroll: Option<HandlerId>,
+    pub pinch: Option<HandlerId>,
     pub key_down: Option<HandlerId>,
 }
 
@@ -38,6 +41,7 @@ impl Handlers {
             || self.mouse_move.is_some()
             || self.hover.is_some()
             || self.scroll.is_some()
+            || self.pinch.is_some()
     }
 }
 
@@ -209,7 +213,11 @@ impl Snapshot {
                 push_dropped(&mut frames, child_count, depth, reason);
                 continue;
             }
-            let text = text.map(clamp_text);
+            let text = if kind == IMAGE_KIND {
+                text.map(|value| clamp_to(value, MAX_IMAGE_SOURCE_BYTES))
+            } else {
+                text.map(clamp_text)
+            };
             let mut node_handlers = Handlers::default();
             let mut events = Vec::new();
             let is_widget = kind == WIDGET_KIND;
@@ -225,6 +233,7 @@ impl Snapshot {
                     "mouseMove" => node_handlers.mouse_move = Some(id),
                     "hover" => node_handlers.hover = Some(id),
                     "scroll" => node_handlers.scroll = Some(id),
+                    "pinch" => node_handlers.pinch = Some(id),
                     "keyDown" => {
                         node_handlers.key_down = Some(id);
                         key_handlers.push(id);
@@ -260,7 +269,7 @@ impl Snapshot {
                     }))
                 });
             let index = nodes.len() as u32;
-            let accepts_children = matches!(node_kind, NodeKind::Div);
+            let accepts_children = matches!(node_kind, NodeKind::Div | NodeKind::Widget(_));
             nodes.push(Node {
                 kind: node_kind,
                 style,
@@ -316,15 +325,19 @@ fn push_dropped(frames: &mut Vec<Frame>, child_count: u32, depth: usize, reason:
     }
 }
 
-fn clamp_text(mut text: String) -> SharedString {
-    if text.len() > MAX_TEXT_BYTES {
-        let mut cut = MAX_TEXT_BYTES;
+fn clamp_to(mut text: String, max_bytes: usize) -> SharedString {
+    if text.len() > max_bytes {
+        let mut cut = max_bytes;
         while !text.is_char_boundary(cut) {
             cut -= 1;
         }
         text.truncate(cut);
     }
     SharedString::from(text)
+}
+
+fn clamp_text(text: String) -> SharedString {
+    clamp_to(text, MAX_TEXT_BYTES)
 }
 
 #[cfg(test)]
@@ -444,5 +457,18 @@ mod tests {
         let snapshot = Snapshot::from_wire(&json, &mut cache(), 10).unwrap();
         assert_eq!(snapshot.nodes.len(), 10);
         assert_eq!(snapshot.stats.dropped_for_size, 91);
+    }
+
+    #[test]
+    fn inline_image_sources_over_text_cap_survive_snapshot_build() {
+        let payload = "A".repeat(MAX_TEXT_BYTES + 4096);
+        let src = format!("data:image/png;base64,{payload}");
+        let json = format!(r#"{{"g":1,"n":[[3,null,"{src}",null,0,null,null]]}}"#);
+        let snapshot = Snapshot::from_wire(&json, &mut cache(), MAX_NODES).unwrap();
+        let NodeKind::Image(stored) = &snapshot.nodes[0].kind else {
+            panic!("image node expected");
+        };
+        assert_eq!(stored.as_ref(), src.as_str());
+        assert!(crate::materialize::resolve_image_source(stored).is_some());
     }
 }

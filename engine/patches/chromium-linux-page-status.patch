@@ -16,7 +16,7 @@
  namespace {
  
  const extensions::Extension* GetExtensionForOrigin(
-@@ -471,6 +480,9 @@
+@@ -506,6 +515,9 @@
  }
  
  void BrowserWebContentsDelegate::HandleDragEnded() {
@@ -26,7 +26,7 @@
    window_->HandleDragEnded();
  }
  
-@@ -843,6 +855,9 @@
+@@ -868,6 +880,9 @@
  
  void BrowserWebContentsDelegate::UpdateTargetURL(content::WebContents* source,
                                                   const GURL& url) {
@@ -36,7 +36,7 @@
    std::vector<StatusBubble*> status_bubbles =
        browser_ui_controller_->GetStatusBubbles();
    for (StatusBubble* status_bubble : status_bubbles) {
-@@ -1138,6 +1153,11 @@
+@@ -1160,6 +1175,11 @@
      content::WebContents* source,
      content::RenderWidgetHost* render_widget_host,
      base::RepeatingClosure hang_monitor_restarter) {
@@ -48,7 +48,7 @@
    // Don't show the page hung dialog when a HTML popup hangs because
    // the dialog will take the focus and immediately close the popup.
    content::RenderWidgetHostView* view = render_widget_host->GetView();
-@@ -1150,6 +1170,10 @@
+@@ -1172,6 +1192,10 @@
  void BrowserWebContentsDelegate::RendererResponsive(
      content::WebContents* source,
      content::RenderWidgetHost* render_widget_host) {

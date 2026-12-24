@@ -44,7 +44,12 @@ pub struct Carried(Option<Arc<Scope>>);
 
 impl Carried {
     pub fn here() -> Self {
-        Carried(ENTERED.with(|entered| entered.borrow().clone()))
+        Carried(
+            ENTERED
+                .try_with(|entered| entered.borrow().clone())
+                .ok()
+                .flatten(),
+        )
     }
 
     pub fn run<R>(&self, job: impl FnOnce() -> R) -> R {
@@ -52,9 +57,18 @@ impl Carried {
         job()
     }
 
+    pub(crate) fn start_utility(self, name: &str, job: impl FnOnce() + Send + 'static) {
+        let _ = std::thread::Builder::new().name(name.into()).spawn(
+            ardia_platform::scheduling::background(move || self.run(job)),
+        );
+    }
+
     fn enter(&self) -> Entered {
         Entered {
-            previous: ENTERED.with(|entered| entered.replace(self.0.clone())),
+            previous: ENTERED
+                .try_with(|entered| entered.replace(self.0.clone()))
+                .ok()
+                .flatten(),
         }
     }
 
@@ -89,7 +103,10 @@ pub fn isolated() -> Entered {
 }
 
 pub(crate) fn here<R>(run: impl FnOnce(&Scope) -> R) -> R {
-    let entered = ENTERED.with(|entered| entered.borrow().clone());
+    let entered = ENTERED
+        .try_with(|entered| entered.borrow().clone())
+        .ok()
+        .flatten();
     match entered {
         Some(scope) => run(&scope),
         None => run(&PROCESS),
@@ -103,6 +120,11 @@ pub(crate) fn live_periods() -> Vec<Consent> {
         periods.extend(scope.period.read_recursive().iter().cloned());
     }
     periods
+}
+
+#[cfg(test)]
+pub(crate) fn entered_destroyed_for_test() -> bool {
+    ENTERED.try_with(|_| ()).is_err()
 }
 
 #[cfg(test)]

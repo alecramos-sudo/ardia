@@ -9,10 +9,10 @@
  
  #include "chrome/chrome_elf/nt_registry/nt_registry.h"
  #include "chrome/install_static/install_details.h"
-@@ -27,6 +29,16 @@
- // Retrieves a registry policy for the user data directory from the registry, if
- // one is set. If there's none set in either HKLM or HKCU, |user_data_dir| will
- // be unmodified.
+@@ -25,6 +27,16 @@
+ bool g_user_data_dir_set_by_policy = false;
+ bool g_temp_user_data_dir_created_for_headless = false;
+ 
 +bool UserDataDirPolicyPresent(const InstallConstants& mode) {
 +  std::wstring policies_path = L"SOFTWARE\\Policies\\";
 +  AppendChromeInstallSubDirectory(mode, false, &policies_path);
@@ -23,10 +23,10 @@
 +                             L"UserDataDir", &value);
 +}
 +
- void GetUserDataDirFromRegistryPolicyIfSet(const InstallConstants& mode,
-                                            std::wstring* user_data_dir) {
-   assert(user_data_dir);
-@@ -103,13 +115,390 @@
+ // Retrieves a registry policy for the user data directory from the registry, if
+ // one is set. If there's none set in either HKLM or HKCU, |user_data_dir| will
+ // be unmodified. Returns true if a policy value was set.
+@@ -106,13 +118,390 @@
    return true;
  }
  
@@ -420,7 +420,7 @@
  bool GetUserDataDirectoryImpl(const std::wstring& command_line,
                                const InstallConstants& mode,
                                std::wstring* result,
-@@ -135,6 +524,18 @@
+@@ -140,6 +529,18 @@
      }
    }
  
@@ -439,7 +439,7 @@
    // Headless Chrome instances are expected to run in parallel with the headful
    // Chrome and other headless Chrome instances. In order to do so, headless
    // Chrome needs a dedicated user data directory for each headless instance.
-@@ -157,8 +558,18 @@
+@@ -162,8 +563,18 @@
      user_data_dir.pop_back();
    }
  
@@ -456,9 +456,9 @@
 +    return false;
 +  }
    if (!got_valid_directory) {
+     set_by_policy = false;
      *invalid_supplied_directory = user_data_dir;
-     got_valid_directory = GetDefaultUserDataDirectory(mode, &user_data_dir);
-@@ -171,6 +582,17 @@
+@@ -177,6 +588,17 @@
    if (!got_valid_directory)
      return false;
  
@@ -474,8 +474,8 @@
 +  }
 +
    *result = MakeAbsoluteFilePath(user_data_dir);
-   return true;
- }
+   if (policy_set) {
+     *policy_set = set_by_policy;
 --- a/chrome/install_static/user_data_dir.h
 +++ b/chrome/install_static/user_data_dir.h
 @@ -5,6 +5,7 @@
@@ -556,63 +556,63 @@
 +
 +TEST_F(UserDataDir, EmptyResultsInDefault) {
    std::wstring result, invalid;
+   bool policy_set = true;
  
-   GetUserDataDirectoryImpl(L"m.exe", kFakeInstallConstants, &result, &invalid);
-@@ -61,7 +83,7 @@
-   EXPECT_EQ(std::wstring(), invalid);
+@@ -64,7 +86,7 @@
+   EXPECT_FALSE(policy_set);
  }
  
 -TEST(UserDataDir, InvalidResultsInDefault) {
 +TEST_F(UserDataDir, InvalidResultsInDefault) {
    std::wstring result, invalid;
+   bool policy_set = true;
  
-   GetUserDataDirectoryImpl(L"m.exe --user-data-dir=<>|:", kFakeInstallConstants,
-@@ -70,7 +92,7 @@
-   EXPECT_EQ(L"<>|:", invalid);
+@@ -75,7 +97,7 @@
+   EXPECT_FALSE(policy_set);
  }
  
 -TEST(UserDataDir, RegistrySettingsInHKLMOverrides) {
 +TEST_F(UserDataDir, RegistrySettingsInHKLMOverrides) {
    std::wstring result, invalid;
+   bool policy_set = false;
  
-   // Override the registry to say one value in HKLM, and confirm it takes
-@@ -92,7 +114,7 @@
-   EXPECT_EQ(std::wstring(), invalid);
+@@ -99,7 +121,7 @@
+   EXPECT_TRUE(policy_set);
  }
  
 -TEST(UserDataDir, RegistrySettingsInHKCUOverrides) {
 +TEST_F(UserDataDir, RegistrySettingsInHKCUOverrides) {
    std::wstring result, invalid;
+   bool policy_set = false;
  
-   // Override the registry to say one value in HKCU, and confirm it takes
-@@ -114,7 +136,7 @@
-   EXPECT_EQ(std::wstring(), invalid);
+@@ -145,7 +167,7 @@
+   EXPECT_FALSE(policy_set);
  }
  
 -TEST(UserDataDir, RegistrySettingsInHKLMTakesPrecedenceOverHKCU) {
 +TEST_F(UserDataDir, RegistrySettingsInHKLMTakesPrecedenceOverHKCU) {
    std::wstring result, invalid;
+   bool policy_set = false;
  
-   // Override the registry in both HKLM and HKCU, and confirm HKLM takes
-@@ -143,7 +165,7 @@
-   EXPECT_EQ(std::wstring(), invalid);
+@@ -176,7 +198,7 @@
+   EXPECT_TRUE(policy_set);
  }
  
 -TEST(UserDataDir, RegistrySettingWithPathExpansionHKCU) {
 +TEST_F(UserDataDir, RegistrySettingWithPathExpansionHKCU) {
    std::wstring result, invalid;
+   bool policy_set = false;
  
-   registry_util::RegistryOverrideManager override_manager;
-@@ -166,7 +188,7 @@
-   EXPECT_EQ(std::wstring(), invalid);
+@@ -201,7 +223,7 @@
+   EXPECT_TRUE(policy_set);
  }
  
 -TEST(UserDataDir, HasTempUserDataDirInHeadlessMode) {
 +TEST_F(UserDataDir, HasTempUserDataDirInHeadlessMode) {
    std::wstring result;
    std::wstring invalid;
-   GetUserDataDirectoryImpl(L"m.exe --headless", kFakeInstallConstants, &result,
-@@ -179,7 +201,7 @@
+   bool policy_set = true;
+@@ -216,7 +238,7 @@
    EXPECT_TRUE(::RemoveDirectory(result.c_str()));
  }
  
@@ -621,7 +621,7 @@
    const std::wstring cmd_line_user_data_dir(L"C:\\UserDataDir");
  
    std::wstring result;
-@@ -193,7 +215,7 @@
+@@ -232,7 +254,7 @@
    EXPECT_FALSE(IsTemporaryUserDataDirectoryCreatedForHeadless());
  }
  
@@ -630,10 +630,10 @@
    const std::wstring registry_user_data_dir(L"C:\\UserDataDir");
  
    registry_util::RegistryOverrideManager override_manager;
-@@ -213,9 +235,353 @@
-                            &invalid);
+@@ -254,9 +276,353 @@
    EXPECT_THAT(result, StrEq(registry_user_data_dir));
    EXPECT_THAT(invalid, IsEmpty());
+   EXPECT_TRUE(policy_set);
 +
 +  EXPECT_FALSE(IsTemporaryUserDataDirectoryCreatedForHeadless());
 +}
@@ -800,7 +800,7 @@
 +  SetReactNativeAppLibraryPresentForTesting(react_native_app_present);
 +  std::wstring result, invalid;
 +  ASSERT_TRUE(GetUserDataDirectoryImpl(command_line, kFakeInstallConstants,
-+                                       &result, &invalid));
++                                       &result, &invalid, nullptr));
 +  EXPECT_EQ(webui, result.ends_with(L"\\Ardia WebUI\\Chromium"));
 +  EXPECT_EQ(!webui, result.ends_with(kUserDataDirNameSuffix));
 +  EXPECT_EQ(std::wstring(), invalid);
@@ -814,7 +814,7 @@
 +    EXPECT_FALSE(IsWebUIShellCommandLine(command_line));
 +    std::wstring result, invalid;
 +    ASSERT_TRUE(GetUserDataDirectoryImpl(command_line, kFakeInstallConstants,
-+                                         &result, &invalid));
++                                         &result, &invalid, nullptr));
 +    EXPECT_TRUE(IsTemporaryUserDataDirectoryCreatedForHeadless());
 +    EXPECT_THAT(result, HasSubstr(L"\\Headless"));
 +    EXPECT_FALSE(result.ends_with(L"\\Ardia WebUI\\Chromium"));

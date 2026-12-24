@@ -1,10 +1,9 @@
 SPDX-License-Identifier: GPL-3.0-only
 Changes code from Helium's settings behavior page (GPL-3.0, The Helium Authors).
 
-Settings › Appearance's behavior section drops four Helium switches Ardia doesn't honour, because Ardia handles each
-of these itself: "Cycle through tabs in most recently used order with Ctrl+Tab" (helium.browser.mru_tab_cycling;
-Ardia's own Switching tabs settings decide what ⌃Tab does), the ⌘S vertical tabs shortcut, pinning new tab groups to
-the bookmarks bar, and split view drag and drop at the window edge. The prefs stay registered; only the rows go.
+Settings › Appearance drops Helium's switches for MRU cycling, the ⌘S vertical tabs shortcut, pinning new tab
+groups to the bookmarks bar, split view drag and drop, and persistent pins. Ardia owns its sidebar pins and
+skips persistent-pins-pref.patch, so the shared Settings bundle cannot resolve the pin toggle's labels.
 
 --- a/chrome/browser/resources/settings/appearance_page/appearance_behavior_page.html
 +++ b/chrome/browser/resources/settings/appearance_page/appearance_behavior_page.html
@@ -20,7 +19,7 @@ the bookmarks bar, and split view drag and drop at the window edge. The prefs st
    <settings-toggle-button class="hr" id="shiftRightClickContextMenu"
        pref-key="helium.browser.shift_right_click_context_menu"
        label="$i18n{shiftRightClickContextMenu}">
-@@ -21,21 +16,6 @@
+@@ -21,25 +16,4 @@
        label="$i18n{copyPageUrlShortcut}">
    </settings-toggle-button>
  
@@ -39,6 +38,10 @@ the bookmarks bar, and split view drag and drop at the window edge. The prefs st
 -      label="$i18n{allowSplitViewDragAndDrop}">
 -  </settings-toggle-button>
 -
-   <settings-toggle-button class="hr" id="persistentPins"
-       pref-key="helium.browser.persistent_pins"
-       label="$i18n{keepPins}"
+-  <settings-toggle-button class="hr" id="persistentPins"
+-      pref-key="helium.browser.persistent_pins"
+-      label="$i18n{keepPins}"
+-      sub-label="$i18n{keepPinsDescription}">
+-  </settings-toggle-button>
+-
+ </settings-section>

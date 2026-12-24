@@ -1,16 +1,13 @@
 use std::sync::Arc;
-use std::time::Duration;
 
 use ardia_state::actions::ProfilePatch;
 use ardia_state::settings::SettingsPatch;
 use ardia_state::{Action, ProfileId};
-use gpui::{Hsla, TestAppContext, VisualTestContext};
+use gpui::{Hsla, TestAppContext};
 
-use super::support::Browser;
+use super::support::{Browser, FRAME};
 use crate::UiHost as _;
 use crate::mock::MockUiHost;
-
-const FRAME: Duration = Duration::from_micros(16_667);
 
 fn two_tone(vivid: [f32; 3]) -> Arc<ardia_theme::ProfileTheme> {
     let [r, g, b] = vivid;
@@ -26,11 +23,11 @@ fn two_tone(vivid: [f32; 3]) -> Arc<ardia_theme::ProfileTheme> {
     )
 }
 
-fn seed(host: &MockUiHost, appearance: &str, vivid: [f32; 3]) {
+fn seed(host: &MockUiHost, style: &str, appearance: &str, vivid: [f32; 3]) {
     host.dispatch(Action::UpdateSettings {
         patch: SettingsPatch::new()
             .set("appearance", appearance)
-            .set("interfaceStyle", "classic"),
+            .set("interfaceStyle", style),
         from_sync: false,
     });
     let profiles: Vec<ProfileId> = host.store().snapshot().profile_order.to_vec();
@@ -46,17 +43,12 @@ fn seed(host: &MockUiHost, appearance: &str, vivid: [f32; 3]) {
 }
 
 fn go_fill(browser: &Browser, cx: &mut TestAppContext) -> Hsla {
-    let bounds = browser
-        .bounds(cx, "command-go")
-        .expect("the Go button is laid out");
-    let visual = VisualTestContext::from_window(browser.handle.into(), cx);
+    let bounds = browser.drawn(cx, "command-go");
+    let visual = browser.visual(cx);
     visual.run_until_parked();
-    let (quads, scale) = browser
-        .handle
-        .update(cx, |_, window, _| {
-            (window.painted_quads(), window.scale_factor())
-        })
-        .expect("open");
+    let (quads, scale) = browser.update(cx, |_, window, _| {
+        (window.painted_quads(), window.scale_factor())
+    });
     let near = |a: gpui::ScaledPixels, b: gpui::Pixels| (a.0 / scale - f32::from(b)).abs() < 0.75;
     quads
         .iter()
@@ -72,38 +64,41 @@ fn go_fill(browser: &Browser, cx: &mut TestAppContext) -> Hsla {
 
 #[gpui::test]
 fn the_go_button_takes_a_custom_themes_colour_instead_of_the_stock_pink(cx: &mut TestAppContext) {
-    for (appearance, vivid, label) in [
-        ("dark", [0.1, 0.25, 0.85], "blue-black, as reported"),
-        ("light", [0.15, 0.7, 0.3], "green-black"),
-    ] {
-        let browser = Browser::open_with(cx, |host| seed(host, appearance, vivid));
-        browser.redraw(cx);
-        browser.keys(cx, "cmd-t");
-        browser.typed(cx, "ardia");
-        for _ in 0..20 {
-            cx.executor().advance_clock(FRAME);
-            cx.run_until_parked();
+    for style in ["classic", "glass"] {
+        for (appearance, vivid, label) in [
+            ("dark", [0.1, 0.25, 0.85], "blue-black, as reported"),
+            ("light", [0.15, 0.7, 0.3], "green-black"),
+        ] {
+            let browser = Browser::open_with(cx, |host| seed(host, style, appearance, vivid));
             browser.redraw(cx);
+            browser.keys(cx, "cmd-t");
+            browser.typed(cx, "ardia");
+            for _ in 0..20 {
+                cx.executor().advance_clock(FRAME);
+                cx.run_until_parked();
+                browser.redraw(cx);
+            }
+            let shown = go_fill(&browser, cx);
+            let (dark, expected) = browser.view(cx, |view| (view.look().dark, view.look().p.go));
+            assert_eq!(shown, expected, "{style} {appearance} active Go fill");
+            let stock =
+                crate::primitives::theme_bridge::hsla(ardia_theme::tokens::roles(dark).go_button);
+            let [r, g, b] = vivid;
+            let theme =
+                crate::primitives::theme_bridge::hsla(ardia_theme::RgbaColor::new(r, g, b, 1.0));
+            assert!(
+                (shown.h - stock.h).abs() > 0.05,
+                "{appearance}, {label}: the Go button no longer paints the stock {stock:?}: {shown:?}"
+            );
+            assert!(
+                (shown.h - theme.h).abs() < 0.02,
+                "{appearance}, {label}: the Go button takes the theme's hue: {shown:?} vs {theme:?}"
+            );
+            browser
+                .handle
+                .update(cx, |_, window, _| window.remove_window())
+                .expect("open");
+            cx.run_until_parked();
         }
-        let shown = go_fill(&browser, cx);
-        let dark = browser.view(cx, |view| view.look().dark);
-        let stock =
-            crate::primitives::theme_bridge::hsla(ardia_theme::tokens::roles(dark).go_button);
-        let [r, g, b] = vivid;
-        let theme =
-            crate::primitives::theme_bridge::hsla(ardia_theme::RgbaColor::new(r, g, b, 1.0));
-        assert!(
-            (shown.h - stock.h).abs() > 0.05,
-            "{appearance}, {label}: the Go button no longer paints the stock {stock:?}: {shown:?}"
-        );
-        assert!(
-            (shown.h - theme.h).abs() < 0.02,
-            "{appearance}, {label}: the Go button takes the theme's hue: {shown:?} vs {theme:?}"
-        );
-        browser
-            .handle
-            .update(cx, |_, window, _| window.remove_window())
-            .expect("open");
-        cx.run_until_parked();
     }
 }

@@ -1,91 +1,27 @@
-use std::sync::Arc;
-
-use ardia_app::{AppCoordinator, CoordinatorConfig};
-use ardia_engine::{BrowserEngine, MockBrowserEngine};
 use ardia_state::actions::Action;
-use ardia_state::ids::IdGen;
 use ardia_state::omnibox::{SuggestOptions, SuggestionResult, build_suggestions};
-use ardia_state::persistence::session::{LoadOptions, SessionData};
 use ardia_state::settings::SettingsPatch;
 use ardia_state::windows::WindowKind;
-use ardia_state::{BrowserState, BrowserStore, ProfileId, TabId, WindowId};
-use ardia_ui::UiHost;
+use ardia_state::{TabId, WindowId};
+use ardia_ui::{HostCommand, UiHost};
+
+use crate::common::Harness;
 
 const GMAIL: &str = "https://gmail.com/";
 const INBOX: &str = "https://mail.google.com/mail/u/0/";
 
-struct Harness {
-    engine: Arc<MockBrowserEngine>,
-    app: Arc<AppCoordinator>,
-}
-
 impl Harness {
-    fn new() -> Self {
-        let store = Arc::new(BrowserStore::in_memory(
-            BrowserState::from_session(
-                SessionData::fresh(LoadOptions::default()),
-                1_795_000_000_000,
-            ),
-            IdGen::with_launch("redirects"),
-        ));
-        let engine = Arc::new(MockBrowserEngine::started());
-        let shared: Arc<dyn BrowserEngine> = engine.clone();
-        let app = AppCoordinator::new(store, shared, CoordinatorConfig::default());
-        app.set_waker(|| {});
-        app.start();
-        let harness = Harness { engine, app };
-        harness.pump();
-        harness
-    }
-
-    fn pump(&self) {
-        for _ in 0..12 {
-            self.app.poll_parked();
-            if self.app.pump().rounds == 0 && self.app.poll_parked() == 0 {
-                break;
-            }
-        }
-    }
-
-    fn window_of(&self, kind: WindowKind) -> WindowId {
-        let state = self.app.store().snapshot();
-        state
-            .window_order
-            .iter()
-            .find(|id| state.window(id.as_str()).is_some_and(|w| w.kind == kind))
-            .cloned()
-            .expect("a window")
-    }
-
-    fn window(&self) -> WindowId {
-        self.window_of(WindowKind::Main)
-    }
-
-    fn profile(&self) -> ProfileId {
-        let state = self.app.store().snapshot();
-        state
-            .window(self.window().as_str())
-            .unwrap()
-            .profile_id
-            .clone()
-    }
-
-    fn tab_in(&self, window: &WindowId) -> TabId {
-        let state = self.app.store().snapshot();
-        state
-            .active_tab(window.as_str())
-            .map(|tab| tab.id.clone())
-            .expect("an active tab")
-    }
-
     fn tab(&self) -> TabId {
-        self.tab_in(&self.window())
+        self.active(&self.window())
     }
 
     fn typed(&self, window: &WindowId, tab: &TabId, url: &str) {
         self.app.note_typed_navigation(tab, url);
-        self.app
-            .navigate(window.clone(), tab.clone(), url.to_owned());
+        self.app.send(HostCommand::Navigate(
+            window.clone(),
+            tab.clone(),
+            url.to_owned(),
+        ));
         self.pump();
     }
 
@@ -96,12 +32,11 @@ impl Harness {
     }
 
     fn visit(&self, url: &str) {
-        self.app.navigate(self.window(), self.tab(), url.to_owned());
-        self.pump();
-    }
-
-    fn act(&self, action: Action) {
-        self.app.dispatch_action(action).unwrap();
+        self.app.send(HostCommand::Navigate(
+            self.window(),
+            self.tab(),
+            url.to_owned(),
+        ));
         self.pump();
     }
 
@@ -130,7 +65,7 @@ impl Harness {
 
 #[test]
 fn typing_gma_after_a_typed_gmail_redirect_suggests_and_completes_gmail() {
-    let h = Harness::new();
+    let h = Harness::new("redirects");
     h.engine.redirect(GMAIL, INBOX);
     h.type_into_bar(GMAIL);
     let state = h.app.store().snapshot();
@@ -150,7 +85,7 @@ fn typing_gma_after_a_typed_gmail_redirect_suggests_and_completes_gmail() {
 
 #[test]
 fn a_typed_redirect_takes_the_landing_pages_title() {
-    let h = Harness::new();
+    let h = Harness::new("redirects");
     h.engine.redirect(GMAIL, INBOX);
     h.type_into_bar(GMAIL);
     let state = h.app.store().snapshot();
@@ -167,7 +102,7 @@ fn a_typed_redirect_takes_the_landing_pages_title() {
 
 #[test]
 fn incognito_records_no_typed_redirect() {
-    let h = Harness::new();
+    let h = Harness::new("redirects");
     h.engine.redirect(GMAIL, INBOX);
     h.act(Action::OpenWindow {
         kind: WindowKind::Incognito,
@@ -176,14 +111,14 @@ fn incognito_records_no_typed_redirect() {
         frame: None,
     });
     let private = h.window_of(WindowKind::Incognito);
-    let tab = h.tab_in(&private);
+    let tab = h.active(&private);
     h.typed(&private, &tab, GMAIL);
     assert!(h.recorded().is_empty());
 }
 
 #[test]
 fn command_bar_history_off_records_and_shows_no_typed_redirect() {
-    let h = Harness::new();
+    let h = Harness::new("redirects");
     h.engine.redirect(GMAIL, INBOX);
     h.type_into_bar(GMAIL);
     h.act(Action::UpdateSettings {
@@ -204,7 +139,7 @@ fn command_bar_history_off_records_and_shows_no_typed_redirect() {
 
 #[test]
 fn clearing_history_removes_typed_redirects() {
-    let h = Harness::new();
+    let h = Harness::new("redirects");
     h.engine.redirect(GMAIL, INBOX);
     h.type_into_bar(GMAIL);
     assert_eq!(h.recorded().len(), 1);
@@ -224,7 +159,7 @@ fn clearing_history_removes_typed_redirects() {
 
 #[test]
 fn removing_the_suggestion_or_its_landing_page_removes_the_typed_redirect() {
-    let h = Harness::new();
+    let h = Harness::new("redirects");
     h.engine.redirect(GMAIL, INBOX);
     h.engine
         .redirect("https://docs.new/", "https://docs.google.com/document/d/1");
@@ -251,7 +186,7 @@ fn removing_the_suggestion_or_its_landing_page_removes_the_typed_redirect() {
 
 #[test]
 fn a_same_site_www_redirect_is_not_recorded() {
-    let h = Harness::new();
+    let h = Harness::new("redirects");
     h.engine
         .redirect("https://example.com/", "https://www.example.com/home");
     h.type_into_bar("https://example.com/");
@@ -260,7 +195,7 @@ fn a_same_site_www_redirect_is_not_recorded() {
 
 #[test]
 fn typing_from_a_page_on_another_site_records_nothing() {
-    let h = Harness::new();
+    let h = Harness::new("redirects");
     h.visit("https://news.ycombinator.com/");
     h.type_into_bar("https://example.com/");
     assert!(h.recorded().is_empty());
@@ -268,7 +203,7 @@ fn typing_from_a_page_on_another_site_records_nothing() {
 
 #[test]
 fn a_search_then_a_result_click_records_nothing() {
-    let h = Harness::new();
+    let h = Harness::new("redirects");
     h.type_into_bar("https://www.google.com/search?q=private+words");
     h.visit("https://en.wikipedia.org/wiki/Words");
     assert!(h.recorded().is_empty());
@@ -276,7 +211,7 @@ fn a_search_then_a_result_click_records_nothing() {
 
 #[test]
 fn a_search_engine_that_redirects_to_another_site_records_no_search_terms() {
-    let h = Harness::new();
+    let h = Harness::new("redirects");
     h.act(Action::UpdateSettings {
         patch: SettingsPatch::new().set(
             "customSearchEngines",
@@ -305,7 +240,7 @@ fn a_search_engine_that_redirects_to_another_site_records_no_search_terms() {
 
 #[test]
 fn a_plain_navigation_that_redirects_records_nothing() {
-    let h = Harness::new();
+    let h = Harness::new("redirects");
     h.engine.redirect(GMAIL, INBOX);
     h.visit(GMAIL);
     assert!(h.recorded().is_empty());
@@ -313,7 +248,7 @@ fn a_plain_navigation_that_redirects_records_nothing() {
 
 #[test]
 fn deleting_the_profile_forgets_its_typed_redirects() {
-    let h = Harness::new();
+    let h = Harness::new("redirects");
     h.act(Action::CreateProfile {
         name: "Work".into(),
         color: None,
@@ -348,7 +283,7 @@ fn deleting_the_profile_forgets_its_typed_redirects() {
             .cloned()
             .expect("a work window")
     };
-    let tab = h.tab_in(&window);
+    let tab = h.active(&window);
     h.typed(&window, &tab, GMAIL);
     assert_eq!(
         h.app.store().snapshot().typed_redirects.of(&engine).len(),

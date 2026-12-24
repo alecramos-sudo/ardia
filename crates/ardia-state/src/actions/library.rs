@@ -3,7 +3,12 @@ use crate::ids::DownloadId;
 
 impl Tx<'_> {
     pub(super) fn upsert_download(&mut self, download: Box<Download>) -> Result<(), ActionError> {
-        let listed = self.s.downloads.get(download.id.as_str()).is_some();
+        let shown = self.s.downloads.get(download.id.as_str());
+        if shown == Some(&*download) {
+            return Ok(());
+        }
+        let listed = shown.is_some();
+        let progress = shown.is_some_and(|shown| shown.differs_only_in_progress(&download));
         let ended = self.s.downloads.has_ended(download.id.as_str());
         if !listed
             && let Some(session) = crate::downloads::download_session(self.s, &download)
@@ -19,12 +24,72 @@ impl Tx<'_> {
             return Ok(());
         }
         Arc::make_mut(&mut self.s.downloads).upsert(*download);
-        self.out.changes.note(Topics::DOWNLOADS, false);
+        if progress {
+            self.out.changes.note_download_progress();
+        } else {
+            self.out.changes.note(Topics::DOWNLOADS, false);
+        }
         Ok(())
     }
 
     pub(super) fn remove_download(&mut self, id: String) -> Result<(), ActionError> {
-        if Arc::make_mut(&mut self.s.downloads).remove(&id) {
+        let Some(row) = self.s.downloads.get(&id).cloned() else {
+            return Ok(());
+        };
+        Arc::make_mut(&mut self.s.downloads).remove(&id);
+        self.note_removed_downloads(vec![row]);
+        Ok(())
+    }
+
+    pub(super) fn note_engine_downloads_listed(
+        &mut self,
+        listing: crate::downloads::EngineListing,
+    ) -> Result<(), ActionError> {
+        let crate::downloads::EngineListing {
+            profile,
+            through,
+            heard,
+        } = listing;
+        let profile = profile.as_str();
+        if heard.iter().any(|id| self.s.downloads.restored_unheard(id)) {
+            let list = Arc::make_mut(&mut self.s.downloads);
+            heard.iter().for_each(|id| list.heard(id));
+            self.out.changes.in_memory = true;
+        }
+        let Some(through) = through else {
+            return Ok(());
+        };
+        if self.s.downloads.moves_engine_mark(profile, through) {
+            Arc::make_mut(&mut self.s.downloads).note_engine_listed(profile, through);
+            self.out.changes.note(Topics::DOWNLOADS, false);
+        }
+        Ok(())
+    }
+
+    fn note_removed_downloads(&mut self, removed: Vec<Download>) {
+        if removed.is_empty() {
+            return;
+        }
+        self.out.changes.note(Topics::DOWNLOADS, false);
+        let kept: Vec<Download> = removed.into_iter().filter(|d| !d.is_private()).collect();
+        let pending = kept
+            .iter()
+            .filter(|d| crate::downloads::is_engine_download_id(d.id.as_str()))
+            .map(|d| (d.id.to_string(), d.profile.clone().unwrap_or_default()));
+        Arc::make_mut(&mut self.s.downloads)
+            .engine_removals
+            .extend(pending);
+        self.out.removed_downloads.extend(kept);
+    }
+
+    pub(super) fn forget_engine_removals(&mut self, ids: Vec<String>) -> Result<(), ActionError> {
+        if ids
+            .iter()
+            .any(|id| self.s.downloads.engine_removals().contains_key(id))
+        {
+            let list = Arc::make_mut(&mut self.s.downloads);
+            ids.iter()
+                .for_each(|id| drop(list.engine_removals.remove(id)));
             self.out.changes.note(Topics::DOWNLOADS, false);
         }
         Ok(())
@@ -43,11 +108,18 @@ impl Tx<'_> {
             })
             .map(|d| d.id.clone())
             .collect();
-        let cleared =
+        let cleared: Vec<Download> = self
+            .s
+            .downloads
+            .items()
+            .iter()
+            .filter(|d| !d.is_active() && shown.contains(&d.id))
+            .cloned()
+            .collect();
+        if !cleared.is_empty() {
             Arc::make_mut(&mut self.s.downloads).clear_inactive_where(|d| shown.contains(&d.id));
-        if cleared > 0 {
-            self.out.changes.note(Topics::DOWNLOADS, false);
         }
+        self.note_removed_downloads(cleared);
         Ok(())
     }
 
@@ -95,12 +167,41 @@ impl Tx<'_> {
         Ok(())
     }
 
+    pub(super) fn update_visit(
+        &mut self,
+        profile: ProfileId,
+        url: String,
+        title: String,
+        favicon: Option<String>,
+    ) -> Result<(), ActionError> {
+        if profile.is_incognito() {
+            return Ok(());
+        }
+        let engine = self.s.engine_profile(&profile);
+        let differs = self
+            .s
+            .history
+            .get(&engine)
+            .and_then(|history| history.get(&url))
+            .is_some_and(|entry| {
+                (!title.is_empty() && entry.title != title)
+                    || (favicon.is_some() && entry.favicon.as_deref() != favicon.as_deref())
+            });
+        if !differs {
+            return Ok(());
+        }
+        self.history_mut(&profile)
+            .update_visit_metadata(&url, &title, favicon.as_deref());
+        Ok(())
+    }
+
     pub(super) fn remove_history(
         &mut self,
         profile: ProfileId,
         url: String,
     ) -> Result<(), ActionError> {
         self.history_mut(&profile).remove(&url);
+        super::changes::push_unique(&mut self.out.changes.history_deleted_profiles, &profile);
         self.edit_typed_redirects(&profile, |list, engine| {
             list.remove_urls(engine, std::slice::from_ref(&url))
         });
@@ -115,6 +216,9 @@ impl Tx<'_> {
         let history = self.history_mut(&profile);
         for url in &urls {
             history.remove(url);
+        }
+        if !urls.is_empty() {
+            super::changes::push_unique(&mut self.out.changes.history_deleted_profiles, &profile);
         }
         self.edit_typed_redirects(&profile, |list, engine| list.remove_urls(engine, &urls));
         Ok(())
@@ -165,6 +269,7 @@ impl Tx<'_> {
     ) -> Result<(), ActionError> {
         self.history_mut(&profile)
             .remove_between(since.unwrap_or(Millis::MIN), until.saturating_add(1));
+        super::changes::push_unique(&mut self.out.changes.history_deleted_profiles, &profile);
         self.edit_typed_redirects(&profile, |list, engine| {
             list.clear_between(engine, since, until)
         });
@@ -202,6 +307,7 @@ impl Tx<'_> {
         parent: BookmarkId,
         index: Option<usize>,
     ) -> Result<(), ActionError> {
+        self.check_bookmark_move_depth(&profile, std::slice::from_ref(&id), &parent)?;
         self.bookmarks_mut(&profile)
             .move_node(id.as_str(), &parent, index)?;
         Ok(())

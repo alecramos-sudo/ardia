@@ -1,6 +1,6 @@
 --- a/chrome/browser/devtools/BUILD.gn
 +++ b/chrome/browser/devtools/BUILD.gn
-@@ -535,6 +535,11 @@
+@@ -559,6 +559,11 @@
    if (!is_android) {
      deps += [ "//chrome/browser/ui:browser_tab_strip_tracker" ]
    }
@@ -14,7 +14,7 @@
  static_library("test_support") {
 --- a/chrome/browser/devtools/devtools_window.h
 +++ b/chrome/browser/devtools/devtools_window.h
-@@ -14,6 +14,9 @@
+@@ -15,6 +15,9 @@
  #include "base/scoped_observation.h"
  #include "base/time/time.h"
  #include "build/build_config.h"
@@ -24,7 +24,7 @@
  #include "chrome/browser/devtools/devtools_contents_resizing_strategy.h"
  #include "chrome/browser/devtools/devtools_toggle_action.h"
  #include "chrome/browser/devtools/devtools_ui_bindings.h"
-@@ -103,6 +106,9 @@
+@@ -105,6 +108,9 @@
                         public policy::PolicyService::Observer {
   public:
    static const char kDevToolsApp[];
@@ -34,7 +34,7 @@
 
    DevToolsWindow(const DevToolsWindow&) = delete;
    DevToolsWindow& operator=(const DevToolsWindow&) = delete;
-@@ -331,6 +337,14 @@
+@@ -333,6 +339,14 @@
    void AttachToBrowser(BrowserWindowInterface* browser);
 
   private:
@@ -49,7 +49,7 @@
    friend class DevToolsWindowTesting;
    friend class DevToolsWindowCreationObserver;
    friend class HatsNextWebDialogBrowserTest;
-@@ -520,6 +534,9 @@
+@@ -527,6 +541,9 @@
    void Show(const DevToolsToggleAction& action);
    void DoAction(const DevToolsToggleAction& action);
    void LoadCompleted();
@@ -63,27 +63,27 @@
 +++ b/chrome/browser/devtools/devtools_window.cc
 @@ -3,6 +3,9 @@
  // found in the LICENSE file.
-
+ 
  #include "chrome/browser/devtools/devtools_window.h"
 +#if BUILDFLAG(IS_LINUX)
 +#include "ui/aura/window.h"
 +#endif
-
+ 
  #include <algorithm>
  #include <memory>
-@@ -615,6 +618,11 @@
+@@ -661,6 +664,11 @@
+   if (!window || window->life_stage_ == kClosing) {
      return nullptr;
    }
-
++
 +#if BUILDFLAG(IS_LINUX)
 +  if (!window->linux_devtools_state_.IsCurrent() &&
 +      window->linux_devtools_state_.OwnsFrontend(window->linux_devtools_state_.Capture().epoch)) return nullptr;
 +#endif
-+
+ 
    // Not yet loaded window is treated as docked, but we should not present it
    // until we decided on docking.
-   bool is_docked_set = window->life_stage_ == kLoadCompleted ||
-@@ -877,9 +885,16 @@
+@@ -936,9 +944,16 @@
      const std::string& settings,
      DevToolsOpenedByAction toggled_by,
      const content::DevToolsManagerDelegate::DevToolsOptions& devtools_options) {
@@ -100,20 +100,20 @@
    bool do_open = force_open;
    if (!window) {
      if (!profile) {
-@@ -908,6 +923,9 @@
-       case DevToolsToggleAction::kNoOp:
-         break;
+@@ -982,6 +997,9 @@
+       return;
      }
+ #endif
 +#if BUILDFLAG(IS_LINUX)
 +    ardiacore::ScopedLinuxDevToolsOperation creation(inspected_web_contents, linux_lease);
 +#endif
      window = Create(profile, inspected_web_contents, kFrontendDefault,
                      std::string(), true, settings, panel, agent->IsAttached(),
                      /* browser_connection */ false, toggled_by);
-@@ -925,11 +943,21 @@
+@@ -1000,11 +1018,21 @@
      }
    }
-
+ 
 +#if BUILDFLAG(IS_LINUX)
 +  if (linux_created && window->linux_devtools_state_.Capture().lease != linux_lease) return;
 +  window->BindLinuxDevToolsLease(linux_lease, false);
@@ -123,7 +123,7 @@
 +
    // Update toolbar to reflect DevTools changes.
    window->UpdateBrowserToolbar();
-
+ 
    // If window is docked and visible, we hide it on toggle. If window is
    // undocked, we show (activate) it.
 +#if BUILDFLAG(IS_LINUX)
@@ -132,10 +132,10 @@
    if (!window->is_docked_ || do_open) {
      window->ScheduleShow(action);
    } else {
-@@ -1018,7 +1046,96 @@
+@@ -1093,7 +1121,96 @@
    registry.AddThrottle(std::make_unique<Throttle>(registry, window));
  }
-
+ 
 +#if BUILDFLAG(IS_LINUX)
 +void DevToolsWindow::RegisterLinuxDevToolsLifecycle() {
 +  ardiacore::InstallLinuxDevToolsDispatcher(
@@ -229,9 +229,9 @@
    if (life_stage_ == kLoadCompleted) {
      Show(action);
      return;
-@@ -1035,6 +1152,13 @@
+@@ -1110,6 +1227,13 @@
  }
-
+ 
  void DevToolsWindow::Show(const DevToolsToggleAction& action) {
 +#if BUILDFLAG(IS_LINUX)
 +  if (!linux_devtools_state_.IsCurrent()) return;
@@ -243,22 +243,22 @@
    if (life_stage_ == kClosing) {
      return;
    }
-@@ -1065,6 +1189,9 @@
+@@ -1140,6 +1264,9 @@
      CHECK(inspected_browser, base::NotFatalUntil::M161);
-
+ 
      RegisterModalDialogManager(inspected_browser);
 +#if BUILDFLAG(IS_LINUX)
 +  if (!linux_weak || !linux_weak->linux_devtools_state_.IsCurrent(linux_ticket)) return;
 +#endif
-
+ 
      // Tell inspected browser to update splitter and switch to inspected panel.
      ui::BaseWindow* inspected_window = inspected_browser->GetWindow();
-@@ -1074,25 +1201,56 @@
+@@ -1149,25 +1276,56 @@
      // Inspected tab needs to be activated, however, this cannot be done from
      // here because TabStripModel does not allow reentrancy for its public
      // methods, see http://crbug.com/452538043.
 +#if BUILDFLAG(IS_LINUX)
-+    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+     base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
 +        FROM_HERE, base::BindOnce(
 +            [](base::WeakPtr<DevToolsWindow> window,
 +               ardiacore::LinuxDevToolsTicket ticket) {
@@ -266,11 +266,11 @@
 +                window->ActivateInspectedTab();
 +            }, weak_factory_.GetWeakPtr(), linux_devtools_state_.Capture()));
 +#else
-     base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
          FROM_HERE, base::BindOnce(&DevToolsWindow::ActivateInspectedTab,
                                    weak_factory_.GetWeakPtr()));
 +#endif
-
+ 
      if (auto* devtools_ui_controller =
              DevtoolsUIController::From(inspected_browser)) {
        devtools_ui_controller->UpdateDevtools(inspected_web_contents);
@@ -293,7 +293,7 @@
 +#if BUILDFLAG(IS_LINUX)
 +  if (!linux_weak || !linux_weak->linux_devtools_state_.IsCurrent(linux_ticket)) return;
 +#endif
-
+ 
      PrefsTabHelper::CreateForWebContents(main_web_contents_);
 +#if BUILDFLAG(IS_LINUX)
 +  if (!linux_weak || !linux_weak->linux_devtools_state_.IsCurrent(linux_ticket)) return;
@@ -302,27 +302,27 @@
 +#if BUILDFLAG(IS_LINUX)
 +  if (!linux_weak || !linux_weak->linux_devtools_state_.IsCurrent(linux_ticket)) return;
 +#endif
-
+ 
      MaybeShowSharedProcessInfobar();
 +#if BUILDFLAG(IS_LINUX)
 +  if (!linux_weak || !linux_weak->linux_devtools_state_.IsCurrent(linux_ticket)) return;
 +#endif
-
+ 
      DoAction(action);
      return;
-@@ -1105,6 +1263,9 @@
-
+@@ -1180,6 +1338,9 @@
+ 
    if (!browser_) {
      CreateDevToolsBrowser();
 +#if BUILDFLAG(IS_LINUX)
 +  if (!linux_weak || !linux_weak->linux_devtools_state_.IsCurrent(linux_ticket)) return;
 +#endif
    }
-
+ 
    // Ignore action if browser does not exist and could not be created.
-@@ -1113,14 +1274,29 @@
+@@ -1188,14 +1349,29 @@
    }
-
+ 
    RegisterModalDialogManager(browser_);
 +#if BUILDFLAG(IS_LINUX)
 +  if (!linux_weak || !linux_weak->linux_devtools_state_.IsCurrent(linux_ticket)) return;
@@ -331,7 +331,7 @@
 +#if BUILDFLAG(IS_LINUX)
 +  if (!linux_weak || !linux_weak->linux_devtools_state_.IsCurrent(linux_ticket)) return;
 +#endif
-
+ 
    if (should_show_window) {
      browser_->GetWindow()->Show();
 +#if BUILDFLAG(IS_LINUX)
@@ -350,8 +350,8 @@
    }
  #endif
    DoAction(action);
-@@ -1128,6 +1304,9 @@
-
+@@ -1203,6 +1379,9 @@
+ 
  #if !BUILDFLAG(IS_ANDROID)
  void DevToolsWindow::ActivateInspectedTab() {
 +#if BUILDFLAG(IS_LINUX)
@@ -360,7 +360,7 @@
    content::WebContents* inspected_web_contents = GetInspectedWebContents();
    if (!inspected_web_contents) {
      return;
-@@ -1246,6 +1425,10 @@
+@@ -1321,6 +1500,10 @@
  #if BUILDFLAG(IS_MAC)
    inspected_browser_session_id_ = inspected_browser_session_id;
  #endif  // BUILDFLAG(IS_MAC)
@@ -371,9 +371,9 @@
    // Set up delegate, so we get fully-functional window immediately.
    // It will not appear in UI though until |life_stage_ == kLoadCompleted|.
    main_web_contents_->SetDelegate(this);
-@@ -1576,6 +1759,9 @@
+@@ -1646,6 +1829,9 @@
  }
-
+ 
  void DevToolsWindow::ActivateContents(WebContents* contents) {
 +#if BUILDFLAG(IS_LINUX)
 +  if (!linux_devtools_state_.IsCurrent()) return;
@@ -381,7 +381,7 @@
    if (is_docked_) {
      WebContents* inspected_tab = GetInspectedWebContents();
      if (inspected_tab) {
-@@ -1687,6 +1873,23 @@
+@@ -1757,6 +1943,23 @@
  void DevToolsWindow::BeforeUnloadFired(WebContents* tab,
                                         bool proceed,
                                         bool* proceed_to_fire_unload) {
@@ -405,9 +405,9 @@
    if (!intercepted_page_beforeunload_) {
      // Docked devtools window closed directly.
      if (proceed) {
-@@ -1722,6 +1925,9 @@
+@@ -1792,6 +1995,9 @@
  }
-
+ 
  void DevToolsWindow::ActivateWindow() {
 +#if BUILDFLAG(IS_LINUX)
 +  if (!linux_devtools_state_.IsCurrent()) return;
@@ -415,9 +415,9 @@
    if (life_stage_ != kLoadCompleted) {
      return;
    }
-@@ -1751,6 +1957,10 @@
+@@ -1821,6 +2027,10 @@
  }
-
+ 
  void DevToolsWindow::Close(DevToolsClosedByAction closed_by) {
 +#if BUILDFLAG(IS_LINUX)
 +  if (!linux_devtools_state_.BeginClose()) return;
@@ -426,9 +426,9 @@
    CHECK(is_docked_, base::NotFatalUntil::M161);
    life_stage_ = kClosing;
    main_web_contents_->DispatchBeforeUnload(false /* auto_cancel */);
-@@ -1791,6 +2001,16 @@
+@@ -1861,6 +2071,16 @@
  }
-
+ 
  void DevToolsWindow::SetIsDocked(bool dock_requested) {
 +#if BUILDFLAG(IS_LINUX)
 +  if (!linux_devtools_state_.IsCurrent() &&
@@ -443,7 +443,7 @@
    if (life_stage_ == kClosing) {
      return;
    }
-@@ -1836,6 +2056,9 @@
+@@ -1908,6 +2128,9 @@
      std::unique_ptr<WebContents> web_contents =
          tab_strip_model->DetachWebContentsAtForInsertion(
              tab_strip_model->GetIndexOfWebContents(main_web_contents_));
@@ -453,19 +453,19 @@
      owned_main_web_contents_ =
          std::make_unique<OwnedMainWebContents>(std::move(web_contents));
    } else if (!dock_requested && was_docked) {
-@@ -1843,6 +2066,9 @@
+@@ -1915,6 +2138,9 @@
    }
  #endif
-
+ 
 +#if BUILDFLAG(IS_LINUX)
 +  if (!linux_weak || !linux_weak->linux_devtools_state_.IsCurrent(linux_ticket)) return;
 +#endif
    Show(DevToolsToggleAction::Show());
  }
-
-@@ -2097,6 +2323,9 @@
+ 
+@@ -2247,6 +2473,9 @@
  }
-
+ 
  void DevToolsWindow::CreateDevToolsBrowser() {
 +#if BUILDFLAG(IS_LINUX)
 +  if (!linux_devtools_state_.IsCurrent()) return;
@@ -473,9 +473,9 @@
    PrefService* prefs = profile_->GetPrefs();
    bool resetPrefs = false;
    if (!prefs->GetDict(prefs::kAppWindowPlacement).Find(kDevToolsApp)) {
-@@ -2179,11 +2408,32 @@
+@@ -2329,11 +2558,32 @@
  }
-
+ 
  void DevToolsWindow::LoadCompleted() {
 +#if BUILDFLAG(IS_LINUX)
 +  if (!linux_devtools_state_.IsCurrent()) {
@@ -504,7 +504,7 @@
 +    std::move(linux_weak->linux_load_completed_callback_).Run();
 +#endif
  }
-
+ 
  void DevToolsWindow::SetLoadCompletedCallback(base::OnceClosure closure) {
 --- a/chrome/browser/devtools/devtools_window_views.cc
 +++ b/chrome/browser/devtools/devtools_window_views.cc

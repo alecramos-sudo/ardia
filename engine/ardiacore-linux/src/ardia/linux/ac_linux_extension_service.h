@@ -1,6 +1,7 @@
 #ifndef ARDIA_LINUX_AC_LINUX_EXTENSION_SERVICE_H_
 #define ARDIA_LINUX_AC_LINUX_EXTENSION_SERVICE_H_
 
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -55,6 +56,8 @@ void LinuxExtensionsCall(const LinuxExtensionWindow& window, std::string_view re
                          const std::string& name, const base::Value* args, LinuxExtensionsDone done);
 
 std::string LinuxExecuteExtensionAction(content::WebContents* contents, const base::ListValue& values);
+std::optional<base::DictValue> LinuxExtensionActionStates(content::WebContents* contents, const base::ListValue& ids);
+std::optional<base::Value> LinuxExtensionSidePanelUrl(content::WebContents* contents, const std::string& extension_id);
 
 void StartLinuxExtensions(LinuxExtensionsDelegate delegate);
 void LinuxExtensionsWindowRetired(int window);

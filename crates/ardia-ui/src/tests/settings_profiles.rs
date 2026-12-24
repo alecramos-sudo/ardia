@@ -1,25 +1,24 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use ardia_state::actions::ProfilePatch;
+use ardia_state::model::TabLayout;
 use ardia_state::settings::SettingsPatch;
 use ardia_state::windows::WindowKind;
 use ardia_state::{Action, ProfileId};
 use ardia_theme::{ProfileColor, ProfileTheme, ThemeTexture};
 use gpui::{
-    AppContext as _, Bounds, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    Pixels, PlatformInput, Point, ScrollDelta, ScrollEvent, TestAppContext, TouchPhase,
-    VisualTestContext, WindowAppearance, WindowHandle, point, px,
+    Bounds, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
+    PlatformInput, Point, ScrollDelta, ScrollEvent, TestAppContext, TouchPhase, VisualTestContext,
+    WindowAppearance, WindowHandle, point, px,
 };
 
+use super::support::settings_window;
+use super::support::{InWindow, OpenWindow, bounds};
 use crate::mock::MockUiHost;
 use crate::settings::SettingsWindowView;
 use crate::tests::support::Browser;
-use crate::{UiHost, bind_global_keybindings, open_settings_window};
-
-fn bounds(v: &mut VisualTestContext, sel: &str) -> Bounds<Pixels> {
-    v.update(|w, _| w.debug_bounds(sel))
-        .unwrap_or_else(|| panic!("{sel}"))
-}
+use crate::{UiHost, bind_global_keybindings};
 
 fn click_at(v: &mut VisualTestContext, pos: Point<Pixels>) {
     v.simulate_click(pos, Modifiers::none());
@@ -29,6 +28,13 @@ fn click_at(v: &mut VisualTestContext, pos: Point<Pixels>) {
 fn click(v: &mut VisualTestContext, sel: &str) {
     let pos = bounds(v, sel).center();
     click_at(v, pos);
+}
+
+pub(super) fn open_color_controls(v: &mut VisualTestContext) {
+    let pad = bounds(v, "theme-pad").center();
+    v.simulate_mouse_down(pad, MouseButton::Right, Modifiers::none());
+    v.simulate_mouse_up(pad, MouseButton::Right, Modifiers::none());
+    v.run_until_parked();
 }
 
 fn scroll_card(v: &mut VisualTestContext, dy: f32) {
@@ -48,11 +54,7 @@ fn open_settings(
     scroll_y: Option<f32>,
 ) -> (WindowHandle<SettingsWindowView>, VisualTestContext) {
     let shared: Arc<dyn UiHost> = host.clone();
-    let h = cx
-        .update(|cx| open_settings_window(shared, cx))
-        .expect("settings open")
-        .downcast::<SettingsWindowView>()
-        .expect("settings view");
+    let h = settings_window(cx, shared);
     cx.run_until_parked();
     let mut v = VisualTestContext::from_window(h.into(), cx);
     if profiles {
@@ -136,7 +138,7 @@ fn dual_theme(mode: &str, grain: f32, l: [f32; 3], d: [f32; 3], di: f32) -> Arc<
 fn open_personalize(b: &Browser, cx: &mut TestAppContext) -> VisualTestContext {
     b.keys(cx, "cmd-t");
     b.redraw(cx);
-    let mut v = VisualTestContext::from_window(b.handle.into(), cx);
+    let mut v = b.visual(cx);
     click(&mut v, "ntp-customize");
     v
 }
@@ -205,6 +207,8 @@ fn keeping_the_readable_theme_does_not_widen_the_profile_editor(cx: &mut TestApp
     apply("light");
     v.run_until_parked();
     scroll_card(&mut v, -415.);
+    open_color_controls(&mut v);
+    click(&mut v, "theme-profile");
     let light = bounds(&mut v, "theme-preview");
     assert!(v.debug_bounds("theme-mode-note").is_none());
 
@@ -244,9 +248,7 @@ fn profile_pills_align_pick_jump_from_menu_and_reorder(cx: &mut TestAppContext) 
     let ids = host.store().snapshot().profile_order.clone();
     let before = order_names(&host);
     click(&mut v, &pill(&ids[1]));
-    let picked = handle
-        .read_with(cx, |view, _| view.profile.clone())
-        .expect("open");
+    let picked = handle.read_view(cx, |view, _| view.profile.clone());
     assert_eq!(
         (picked, order_names(&host)),
         (Some(ids[1].clone()), before.clone())
@@ -266,9 +268,7 @@ fn profile_pills_align_pick_jump_from_menu_and_reorder(cx: &mut TestAppContext) 
         }
     });
     cx.run_until_parked();
-    let shown = handle
-        .read_with(cx, |view, _| crate::settings::panes::selected_profile(view))
-        .expect("open");
+    let shown = handle.read_view(cx, |view, _| crate::settings::panes::selected_profile(view));
     assert_eq!(shown, Some(ids[2].clone()));
     v.run_until_parked();
 
@@ -291,6 +291,36 @@ fn profile_pills_align_pick_jump_from_menu_and_reorder(cx: &mut TestAppContext) 
         (after.len(), &after[0], &after[1..]),
         (before.len(), &before[2], &before[..2])
     );
+}
+
+#[gpui::test]
+fn a_long_profile_name_can_be_dragged_past_short_ones_to_both_ends(cx: &mut TestAppContext) {
+    let (host, handle, mut v) = settings(cx, |h| {
+        add_profiles(h, &["Research and writing", "Me"]);
+    });
+    draw_requested_frames(handle, &mut v);
+    let long = host.store().snapshot().profile_order[1].clone();
+    for (toward, expected) in [(400., 2), (-400., 0)] {
+        let start = pill_bounds(&mut v, &long).center();
+        v.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+        v.run_until_parked();
+        let mut at = start;
+        for step in 1..=20u8 {
+            at = point(start.x + px(toward * f32::from(step) / 20.), start.y);
+            v.simulate_mouse_move(at, MouseButton::Left, Modifiers::none());
+            v.run_until_parked();
+        }
+        v.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+        draw_requested_frames(handle, &mut v);
+        assert_eq!(
+            host.store()
+                .snapshot()
+                .profile_order
+                .iter()
+                .position(|id| *id == long),
+            Some(expected)
+        );
+    }
 }
 
 const MORE_THAN_THE_TRAY_FITS: [&str; 7] = [
@@ -476,6 +506,16 @@ fn one_gesture(
     position: Point<Pixels>,
     steps: &[(f32, f32)],
 ) {
+    one_paced_gesture(handle, v, position, steps, |_| {});
+}
+
+fn one_paced_gesture(
+    handle: WindowHandle<SettingsWindowView>,
+    v: &mut VisualTestContext,
+    position: Point<Pixels>,
+    steps: &[(f32, f32)],
+    mut between_steps: impl FnMut(&mut VisualTestContext),
+) {
     let last = steps.len();
     for (step, &(across, down)) in steps.iter().chain([(0., 0.)].iter()).enumerate() {
         let touch_phase = match step {
@@ -483,6 +523,9 @@ fn one_gesture(
             step if step == last => TouchPhase::Ended,
             _ => TouchPhase::Moved,
         };
+        if step > 0 && step < last {
+            between_steps(v);
+        }
         v.simulate_event(ScrollEvent {
             position,
             delta: ScrollDelta::Pixels(point(px(across), px(down))),
@@ -526,12 +569,7 @@ fn a_mostly_sideways_swipe_over_the_tray_scrolls_only_the_pills(cx: &mut TestApp
     draw_requested_frames(handle, &mut v);
     let tray = bounds(&mut v, "profile-tray");
     let first = pill_bounds(&mut v, &ids[0]);
-    one_gesture(
-        handle,
-        &mut v,
-        tray.center(),
-        &[(-8., -1.), (-3., -4.), (0., -2.), (-8., -1.)],
-    );
+    one_gesture(handle, &mut v, tray.center(), &MOSTLY_SIDEWAYS);
     let after = bounds(&mut v, "profile-tray");
     assert_eq!(
         after.top(),
@@ -542,6 +580,54 @@ fn a_mostly_sideways_swipe_over_the_tray_scrolls_only_the_pills(cx: &mut TestApp
         pill_bounds(&mut v, &ids[0]).left(),
         first.left() - px(19.),
         "the pills have to follow the whole sideways swipe"
+    );
+}
+
+const SCROLL_EVENT_SEPARATION: Duration = Duration::from_millis(28);
+
+const MOSTLY_SIDEWAYS: [(f32, f32); 4] = [(-8., -1.), (-3., -4.), (0., -2.), (-8., -1.)];
+
+#[gpui::test]
+fn a_sideways_swipe_keeps_its_axis_while_the_wall_clock_stalls(cx: &mut TestAppContext) {
+    let (host, handle, mut v) = settings(cx, |host| add_profiles(host, &MORE_THAN_THE_TRAY_FITS));
+    let ids = host.store().snapshot().profile_order.clone();
+    draw_requested_frames(handle, &mut v);
+    let tray = bounds(&mut v, "profile-tray");
+    let first = pill_bounds(&mut v, &ids[0]);
+    one_paced_gesture(handle, &mut v, tray.center(), &MOSTLY_SIDEWAYS, |_| {
+        std::thread::sleep(SCROLL_EVENT_SEPARATION * 2)
+    });
+    assert_eq!(
+        bounds(&mut v, "profile-tray").top(),
+        tray.top(),
+        "a loaded machine stalling between steps split one sideways swipe into new gestures"
+    );
+    assert_eq!(
+        pill_bounds(&mut v, &ids[0]).left(),
+        first.left() - px(19.),
+        "the pills have to follow the whole sideways swipe however long the test thread stalls"
+    );
+}
+
+#[gpui::test]
+fn a_pause_as_long_as_the_scroll_separation_starts_a_new_gesture(cx: &mut TestAppContext) {
+    let (host, handle, mut v) = settings(cx, |host| add_profiles(host, &MORE_THAN_THE_TRAY_FITS));
+    let ids = host.store().snapshot().profile_order.clone();
+    draw_requested_frames(handle, &mut v);
+    let tray = bounds(&mut v, "profile-tray");
+    let first = pill_bounds(&mut v, &ids[0]);
+    one_paced_gesture(handle, &mut v, tray.center(), &MOSTLY_SIDEWAYS, |v| {
+        v.executor().advance_clock(SCROLL_EVENT_SEPARATION)
+    });
+    assert_eq!(
+        bounds(&mut v, "profile-tray").top(),
+        tray.top() - px(6.),
+        "each step after a full separation is a new gesture, so its downward lean scrolls the page"
+    );
+    assert_eq!(
+        pill_bounds(&mut v, &ids[0]).left(),
+        first.left() - px(16.),
+        "only the sideways-leaning steps reach the pills once the pauses split the swipe"
     );
 }
 
@@ -766,15 +852,11 @@ fn profile_icon_picker_shared_top_apps_and_new_tab_url(cx: &mut TestAppContext) 
     let id = first_profile(&host);
     let snap = || host.store().snapshot();
     click(&mut v, "profile-icon-change");
-    let picking = handle
-        .read_with(cx, |view, cx| view.people.read(cx).picking_for().cloned())
-        .expect("open");
+    let picking = handle.read_view(cx, |view, cx| view.people.read(cx).picking_for().cloned());
     assert_eq!(picking, Some(id.clone()));
-    handle
-        .update(cx, |view, _, cx| {
-            view.people.update(cx, |l, cx| l.close(cx))
-        })
-        .expect("open");
+    handle.with_view(cx, |view, _, cx| {
+        view.people.update(cx, |l, cx| l.close(cx))
+    });
     let patch = ProfilePatch {
         icon: Some(Some("🐱".to_owned())),
         ..Default::default()
@@ -865,11 +947,11 @@ fn dragging_the_settings_noise_slider_keeps_full_grain_on_the_inactive_browser_s
     let grain = |view: &BrowserWindowView| view.backdrop.shown().map_or(0.0, |s| s.grain_intensity);
     let intensities = |cx: &mut TestAppContext| {
         browser.redraw(cx);
-        second.update(cx, |_, w, _| w.refresh()).expect("open");
+        second.with_view(cx, |_, w, _| w.refresh());
         cx.run_until_parked();
         (
             browser.view(cx, grain),
-            second.read_with(cx, |v, _| grain(v)).expect("open"),
+            second.read_view(cx, |v, _| grain(v)),
         )
     };
     assert!(theme_of(&browser.host, &profile).map_or(0.0, |t| t.look.grain) > 0.9);
@@ -894,6 +976,31 @@ fn dragging_the_settings_noise_slider_keeps_full_grain_on_the_inactive_browser_s
                 "step {step}: ({x}, {y}) vs {full:?}"
             );
         }
+    }
+}
+
+#[gpui::test]
+fn personalize_layout_cards_keep_their_bounds(cx: &mut TestAppContext) {
+    use ardia_state::model::TabLayout;
+
+    let browser = Browser::open(cx);
+    let mut v = open_personalize(&browser, cx);
+    let sidebar = "personalize-layout-sidebar";
+    let top = "personalize-layout-top";
+    let cards = |v: &mut VisualTestContext| [sidebar, top].map(|id| bounds(v, id));
+    let initial = cards(&mut v);
+    for (id, layout) in [(top, TabLayout::Top), (sidebar, TabLayout::Sidebar)] {
+        click(&mut v, id);
+        browser.redraw(cx);
+        assert_eq!(
+            browser
+                .host
+                .store()
+                .snapshot()
+                .tab_layout(browser.window.as_str()),
+            layout
+        );
+        assert_eq!(cards(&mut v), initial);
     }
 }
 
@@ -938,6 +1045,8 @@ fn texture_menus_merge_live_store_and_follow_appearance_switch(cx: &mut TestAppC
         set_theme(h, &p, Some(plum_theme(0.25, ThemeTexture::Grain)));
     });
     let mut v = open_personalize(&browser, cx);
+    open_color_controls(&mut v);
+    click(&mut v, "theme-finish");
     let btn = personalize_bounds(&mut v, &browser, "texture");
     click_at(&mut v, btn.center());
     let profile = first_profile(&browser.host);
@@ -969,14 +1078,18 @@ fn texture_menus_merge_live_store_and_follow_appearance_switch(cx: &mut TestAppC
             v.simulate_appearance_change(WindowAppearance::Light);
             click(&mut v, "settings-pane:Profiles");
             scroll_card(&mut v, -450.);
+            open_color_controls(&mut v);
+            click(&mut v, "theme-finish");
             let b = bounds(&mut v, "settings-theme-texture");
             (Some(h), v, b)
         } else {
             browser.keys(cx, "cmd-t");
             browser.redraw(cx);
-            let mut v = VisualTestContext::from_window(browser.handle.into(), cx);
+            let mut v = browser.visual(cx);
             v.simulate_appearance_change(WindowAppearance::Light);
             click(&mut v, "ntp-customize");
+            open_color_controls(&mut v);
+            click(&mut v, "theme-finish");
             let b = personalize_bounds(&mut v, &browser, "texture");
             (None, v, b)
         };
@@ -998,34 +1111,28 @@ fn floating_sidebar_holds_active_vibrancy_during_theme_key_look_hold(cx: &mut Te
         let p = first_profile(h);
         set_theme(h, &p, Some(plum_theme(1.0, ThemeTexture::Grain)));
     });
-    VisualTestContext::from_window(browser.handle.into(), cx).set_composites_visual_effects(true);
+    browser.visual(cx).set_composites_visual_effects(true);
     browser.keys(cx, "cmd-s");
-    browser
-        .handle
-        .update(cx, |v, _, _| v.dock.snap(0.0))
-        .expect("open");
+    browser.update(cx, |v, _, _| v.snap_dock(0.0));
     browser.redraw(cx);
-    let mut bv = VisualTestContext::from_window(browser.handle.into(), cx);
+    let mut bv = browser.visual(cx);
     for x in [300., 1.] {
         bv.simulate_mouse_move(point(px(x), px(400.)), None, Modifiers::none());
     }
     bv.run_until_parked();
-    browser
-        .handle
-        .update(cx, |v, _, _| v.peek.snap(1.0))
-        .expect("open");
+    browser.update(cx, |v, _, _| v.peek.snap(1.0));
     browser.redraw(cx);
 
     let (_h, mut sv) = open_settings(&browser.host, cx, false, None);
-    VisualTestContext::from_window(browser.handle.into(), cx).deactivate_window();
+    browser.visual(cx).deactivate_window();
     cx.run_until_parked();
     sv.update(|w, _| w.activate_window());
     click(&mut sv, "settings-pane:Profiles");
 
     let peek_state = |cx: &mut TestAppContext| {
         browser.redraw(cx);
-        let p = browser.bounds(cx, "peek-sidebar").expect("peek");
-        cx.update_window(browser.handle.into(), |_, w, cx| {
+        let p = browser.drawn(cx, "peek-sidebar");
+        cx.in_window(browser.handle.into(), |_, w, cx| {
             w.refresh();
             w.draw(cx).clear(cx);
             let s = w.scale_factor();
@@ -1043,7 +1150,6 @@ fn floating_sidebar_holds_active_vibrancy_during_theme_key_look_hold(cx: &mut Te
                 .map(|r| r.state)
                 .expect("region")
         })
-        .expect("open")
     };
     assert_eq!(peek_state(cx), gpui::VisualEffectState::Active);
     click(&mut sv, "settings-pane:General");
@@ -1086,12 +1192,20 @@ fn noise_slider_at_zero_preserves_untouched_clears_unsaved_and_keeps_synced_them
 
         v.update(|w, cx| {
             w.dispatch_event(mouse_event(0, high), cx);
-            assert!(theme_of(&browser.host, &profile).is_some());
+            assert!(untouched());
             w.dispatch_event(mouse_event(1, zero), cx);
             w.dispatch_event(mouse_event(2, zero), cx);
         });
         v.run_until_parked();
         assert!(theme_of(&browser.host, &profile).is_none());
+
+        click_at(&mut v, high);
+        assert!(
+            theme_of(&browser.host, &profile).is_some_and(|theme| theme.look.grain > 0.9),
+            "releasing on the grain track saves the grain"
+        );
+        set_theme(&browser.host, &profile, None);
+        v.run_until_parked();
 
         let sync_zero =
             |v: &mut VisualTestContext, rect: Bounds<Pixels>, want: &Arc<ProfileTheme>| {
@@ -1117,4 +1231,178 @@ fn noise_slider_at_zero_preserves_untouched_clears_unsaved_and_keeps_synced_them
             sync_zero(&mut v, rect, &plum_theme(0.55, ThemeTexture::Denim));
         }
     }
+}
+
+fn open_profile_menu(v: &mut VisualTestContext, profile: &ProfileId) {
+    let at = pill_bounds(v, profile).center();
+    v.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
+    v.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
+    v.run_until_parked();
+}
+
+#[gpui::test]
+fn fitted_popup_profile_choices_keep_the_clicked_profile(cx: &mut TestAppContext) {
+    let (host, handle, mut v) = settings(cx, |h| add_profiles(h, &["Work"]));
+    assert!(!host.native_menus());
+    draw_requested_frames(handle, &mut v);
+    let profile = host.store().snapshot().profile_order[1].clone();
+    open_profile_menu(&mut v, &profile);
+    click(&mut v, "menu-item:color");
+    let selected = host
+        .store()
+        .snapshot()
+        .profile(profile.as_str())
+        .unwrap()
+        .color
+        .preset()
+        .key();
+    let check = bounds(&mut v, &format!("menu-item:color:{selected}:check"));
+    let swatch = bounds(&mut v, &format!("menu-item:color:{selected}:swatch"));
+    assert!(check.right() <= swatch.left());
+    click(&mut v, "menu-item:color:green");
+    assert_eq!(
+        host.store()
+            .snapshot()
+            .profile(profile.as_str())
+            .unwrap()
+            .color
+            .preset(),
+        ProfileColor::Green
+    );
+    assert!(
+        v.update(|w, _| w.debug_bounds("menu-item:color:green"))
+            .is_none()
+    );
+}
+
+#[gpui::test]
+fn fitted_popup_settings_texture(cx: &mut TestAppContext) {
+    let (host, _, mut v) = settings(cx, |_| {});
+    assert!(!host.native_menus());
+    scroll_card(&mut v, -450.);
+    open_color_controls(&mut v);
+    click(&mut v, "theme-finish");
+    click(&mut v, "settings-theme-texture");
+    click(&mut v, "menu-item:denim");
+    assert_eq!(
+        theme_of(&host, &first_profile(&host)).unwrap().look.texture,
+        ThemeTexture::Denim
+    );
+}
+
+#[gpui::test]
+fn fitted_popup_empty_arc_menu_ignores_enter_and_closes_on_escape(cx: &mut TestAppContext) {
+    let (_, _, mut v) = settings(cx, |_| {});
+    scroll_card(&mut v, -450.);
+    open_color_controls(&mut v);
+    click(&mut v, "theme-profile");
+    click(&mut v, "theme-import-arc");
+    v.simulate_keystrokes("enter");
+    v.run_until_parked();
+    bounds(&mut v, "menu-item:none");
+    v.simulate_keystrokes("escape");
+    v.run_until_parked();
+    assert!(v.update(|w, _| w.debug_bounds("menu-item:none")).is_none());
+}
+
+#[gpui::test]
+fn fitted_popup_personalize_texture(cx: &mut TestAppContext) {
+    let browser = Browser::open_with(cx, |_| {});
+    let mut v = open_personalize(&browser, cx);
+    open_color_controls(&mut v);
+    click(&mut v, "theme-finish");
+    let btn = personalize_bounds(&mut v, &browser, "texture");
+    click_at(&mut v, btn.center());
+    click(&mut v, "menu-item:tweed");
+    assert_eq!(
+        theme_of(&browser.host, &first_profile(&browser.host))
+            .unwrap()
+            .look
+            .texture,
+        ThemeTexture::Tweed
+    );
+}
+
+#[gpui::test]
+fn native_popup_profile_and_texture_keep_host_choices(cx: &mut TestAppContext) {
+    let (host, handle, mut v) = settings(cx, |h| h.hold_menus());
+    assert!(host.native_menus());
+    draw_requested_frames(handle, &mut v);
+    let profile = first_profile(&host);
+    open_profile_menu(&mut v, &profile);
+    assert!(host.resolve_menu(Some("color:green".into())));
+    v.run_until_parked();
+    assert_eq!(
+        host.store()
+            .snapshot()
+            .profile(profile.as_str())
+            .unwrap()
+            .color
+            .preset(),
+        ProfileColor::Green
+    );
+    scroll_card(&mut v, -450.);
+    open_color_controls(&mut v);
+    click(&mut v, "theme-finish");
+    click(&mut v, "settings-theme-texture");
+    assert!(host.resolve_menu(None));
+    v.run_until_parked();
+    assert!(v.update(|w, _| w.debug_bounds("fitted-popup")).is_none());
+}
+
+#[gpui::test]
+fn fitted_popup_find_dismisses_the_menu_and_keeps_search_focused(cx: &mut TestAppContext) {
+    let (host, handle, mut v) = settings(cx, |_| {});
+    v.update(|window, _| window.activate_window());
+    draw_requested_frames(handle, &mut v);
+    open_profile_menu(&mut v, &first_profile(&host));
+    bounds(&mut v, "menu-item:rename");
+    v.simulate_keystrokes(&super::support::chord("cmd-f"));
+    v.run_until_parked();
+    assert!(handle.with_view(cx, |view, window, cx| {
+        view.search.read(cx).is_focused(window)
+    }));
+    assert!(v.update(|w, _| w.debug_bounds("fitted-popup")).is_none());
+    v.simulate_keystrokes("escape");
+    v.run_until_parked();
+    assert!(!handle.with_view(cx, |view, window, cx| {
+        view.search.read(cx).is_focused(window)
+    }));
+}
+
+#[gpui::test]
+fn personalize_layout_cards_update_settings_and_persist_to_new_windows(cx: &mut TestAppContext) {
+    let browser = Browser::open_with(cx, |h| {
+        h.dispatch(Action::UpdateSettings {
+            patch: SettingsPatch::new().set("tabLayout", TabLayout::Top),
+            from_sync: false,
+        });
+    });
+    let mut v = open_personalize(&browser, cx);
+    click(&mut v, "personalize-layout-sidebar");
+    let state = browser.host.store().snapshot();
+    assert_eq!(state.settings.tab_layout, TabLayout::Sidebar);
+    assert_eq!(state.windows[&browser.window].tab_layout, None);
+    let second = browser
+        .host
+        .store()
+        .dispatch(Action::OpenWindow {
+            kind: WindowKind::Main,
+            profile: None,
+            url: None,
+            frame: None,
+        })
+        .expect("second window opens")
+        .window
+        .expect("window id");
+    assert_eq!(
+        browser.host.store().snapshot().tab_layout(second.as_str()),
+        TabLayout::Sidebar
+    );
+
+    click(&mut v, "personalize-layout-top");
+    let state = browser.host.store().snapshot();
+    assert_eq!(state.settings.tab_layout, TabLayout::Top);
+    assert_eq!(state.windows[&browser.window].tab_layout, None);
+    assert_eq!(state.tab_layout(second.as_str()), TabLayout::Top);
 }

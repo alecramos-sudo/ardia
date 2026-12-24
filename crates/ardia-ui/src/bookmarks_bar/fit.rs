@@ -1,13 +1,23 @@
-use ardia_state::BookmarkId;
-use ardia_state::bookmarks::{BookmarkNode, BookmarkTree};
+use std::collections::HashMap;
+use std::time::Instant;
 
-pub const HEIGHT: f32 = 30.0;
+use ardia_state::bookmarks::{BookmarkNode, BookmarkTree};
+use ardia_state::settings::BookmarksBar;
+use ardia_state::windows::{BrowserWindow, WindowKind};
+use ardia_state::{BookmarkId, BrowserState, TabId};
+
+use crate::primitives::presence::Presence;
+use crate::sidebar::motion_clock;
+use crate::window::layout::ChromeLayout;
+use ardia_theme::motion::duration;
+
 pub const ITEM: f32 = 24.0;
 pub const ITEM_MAX_WIDTH: f32 = 190.0;
-pub const ITEM_GAP: f32 = 0.0;
-pub const PADDING: f32 = 8.0;
-pub const TITLE_GAP: f32 = 6.0;
-pub const RADIUS: f32 = 4.0;
+pub const ITEM_GAP: f32 = ardia_theme::layout::toolbar::BUTTON_GAP;
+pub const PADDING: f32 = ardia_theme::tokens::space::M;
+pub const HEIGHT: f32 = ITEM + 2.0 * PADDING;
+pub const CHIP_PADDING: f32 = crate::primitives::controls::TOOLBAR_CHIP_PADDING;
+pub const TITLE_GAP: f32 = crate::primitives::controls::TOOLBAR_CHIP_GAP;
 pub const FAVICON: f32 = 14.0;
 pub const ICON: f32 = 12.0;
 pub const ICON_BOX: f32 = 16.0;
@@ -19,30 +29,98 @@ pub const MENU_ROW: f32 = 28.0;
 pub const OVERFLOW_WIDTH: f32 = 28.0;
 pub const DIVIDER_HEIGHT: f32 = 14.0;
 pub const DROP_LINE: f32 = 2.0;
-pub const DROP_LINE_INSET: f32 = 4.0;
-pub const DROP_RING: f32 = 1.5;
-pub const DRAG_START: f32 = 4.0;
-pub const GHOST_OPACITY: f32 = 0.92;
+pub const DROP_LINE_INSET: f32 = ardia_theme::tokens::space::XS;
+pub const GHOST_OPACITY: f32 = ardia_theme::tokens::opacity::NEAR_OPAQUE;
 pub const MENU_OFFSET_Y: f32 = 4.0;
 pub const CASCADE_OVERLAP: f32 = 4.0;
-pub const HOVER_OPEN_MS: u64 = 160;
-pub const MENU_MARGIN: f32 = 8.0;
+pub const HOVER_OPEN_MS: u64 = duration::BASE.as_millis() as u64;
+pub const MENU_MARGIN: f32 = ardia_theme::tokens::space::M;
 pub const MENU_FAVICON: f32 = 16.0;
 pub const MENU_CHEVRON_BOX: f32 = 12.0;
-pub const SPRING_OPEN_MS: u64 = 550;
-pub const HOVER_IN_MS: u64 = 100;
-pub const HOVER_OUT_MS: u64 = 150;
+pub const SPRING_OPEN_TIMEOUT_MS: u64 = 550;
+pub const HOVER_IN_MS: u64 = duration::FAST.as_millis() as u64;
+pub const HOVER_OUT_MS: u64 = duration::BASE.as_millis() as u64;
 pub const SLIDE_OMEGA: f32 = 90.0;
 pub const SLIDE_REST: f32 = 0.25;
-pub const TOGGLE_CLOSE_MS: u64 = 300;
-pub const ROW_INSET: f32 = 6.0;
-pub const ROW_PADDING: f32 = 10.0;
-pub const ROW_RADIUS: f32 = 6.0;
-pub const ICON_SLOT: f32 = 20.0;
-pub const ICON_GAP: f32 = 10.0;
-pub const PANEL_ICON: f32 = 13.0;
+pub const TOGGLE_CLOSE_WINDOW_MS: u64 = 300;
+pub const ROW_INSET: f32 = ardia_theme::layout::panel::ROW_INSET;
+pub const ROW_PADDING: f32 = ardia_theme::layout::panel::ROW_PADDING;
+pub const ICON_SLOT: f32 = ardia_theme::layout::panel::ICON_SLOT;
+pub const ICON_GAP: f32 = ardia_theme::layout::panel::ICON_GAP;
+pub const PANEL_ICON: f32 = ardia_theme::layout::panel::ICON_SIZE;
 pub const FAVICON_LEFT: f32 = ROW_INSET + ROW_PADDING;
 pub const FOOTER_ROWS: usize = 4;
+
+pub fn bar_height(state: &BrowserState, window: &BrowserWindow, page_full_screen: bool) -> f32 {
+    let active = state.active_tab(window.id.as_str());
+    let in_split = active.is_some_and(|t| state.split_of(t.id.as_str()).is_some());
+    let shown = active.is_some()
+        && super::shown_in(state, window)
+        && !page_full_screen
+        && !in_split
+        && window.kind != WindowKind::LittleArdia;
+    let scene = Scene {
+        tab: active.map(|tab| tab.id.clone()),
+        mode: state.settings.bookmarks_bar,
+        page_full_screen,
+        in_split,
+    };
+    let now = motion_clock::now();
+    let still = motion_clock::still();
+    SLIDES.with(|slides| {
+        let mut slides = slides.borrow_mut();
+        let slide = slides.entry(window.id.as_str().to_owned()).or_default();
+        let jump = still || slide.scene.as_ref() != Some(&scene);
+        slide.scene = Some(scene);
+        slide.height = HEIGHT * slide.shown.amount(shown, now, jump);
+        slide.height
+    })
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Scene {
+    tab: Option<TabId>,
+    mode: BookmarksBar,
+    page_full_screen: bool,
+    in_split: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct BarSlide {
+    shown: Presence<()>,
+    scene: Option<Scene>,
+    height: f32,
+}
+
+crate::window::forget::window_state! {
+    static SLIDES: HashMap<String, BarSlide>;
+}
+
+pub fn sliding(window: &str, now: Instant) -> bool {
+    SLIDES.with(|slides| {
+        slides
+            .borrow()
+            .get(window)
+            .is_some_and(|slide| slide.shown.running(now))
+    })
+}
+
+pub fn drawn_height(window: &str) -> f32 {
+    SLIDES.with(|slides| {
+        slides
+            .borrow()
+            .get(window)
+            .map_or(HEIGHT, |slide| slide.height)
+    })
+}
+
+pub fn top_radius(layout: &ChromeLayout) -> f32 {
+    if layout.toolbar_row > 0.0 {
+        0.0
+    } else {
+        layout.frame.radius
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Fit {
@@ -50,7 +128,7 @@ pub struct Fit {
     pub shown: usize,
 }
 
-pub fn bar_fit(widths: &[f32], room: f32, chevron: f32, gap: f32) -> (Fit, Vec<f32>) {
+pub fn bar_fit(widths: &[f32], total: usize, room: f32, chevron: f32, gap: f32) -> (Fit, Vec<f32>) {
     let mut starts = Vec::new();
     let mut ends = Vec::new();
     let mut x = 0.0;
@@ -63,7 +141,7 @@ pub fn bar_fit(widths: &[f32], room: f32, chevron: f32, gap: f32) -> (Fit, Vec<f
         x += width + gap;
     }
     let mounted = starts.len();
-    if mounted == widths.len() && ends.iter().all(|end| *end <= room) {
+    if mounted == total && ends.iter().all(|end| *end <= room) {
         return (
             Fit {
                 mounted,
@@ -72,7 +150,7 @@ pub fn bar_fit(widths: &[f32], room: f32, chevron: f32, gap: f32) -> (Fit, Vec<f
             starts,
         );
     }
-    let limit = room - chevron;
+    let limit = room - chevron - gap;
     let mut shown = 0;
     while shown < mounted && ends[shown] <= limit {
         shown += 1;
@@ -90,7 +168,7 @@ pub fn chip_tip(title: &str, url: Option<&str>) -> String {
 
 pub fn chip_width(title_width: Option<f32>, icon: f32) -> f32 {
     match title_width {
-        Some(text) => (PADDING * 2.0 + icon + TITLE_GAP + text).min(ITEM_MAX_WIDTH),
+        Some(text) => (CHIP_PADDING * 2.0 + icon + TITLE_GAP + text).min(ITEM_MAX_WIDTH),
         None => ITEM,
     }
 }
@@ -228,7 +306,7 @@ pub fn place_menu(
     let m = MENU_MARGIN;
     let (left, mut top);
     if level == 0 {
-        left = (anchor.x - FAVICON_LEFT + PADDING)
+        left = (anchor.x - FAVICON_LEFT + CHIP_PADDING)
             .min(layer.x + layer.w - width - m)
             .max(m);
         top = anchor.y + anchor.h + MENU_OFFSET_Y;
@@ -360,8 +438,48 @@ mod tests {
     }
 
     #[test]
+    fn a_list_cut_short_by_the_gap_still_reserves_the_chevron() {
+        let (fit, _) = bar_fit(&[48.0, 48.0], 3, 100.0, OVERFLOW_WIDTH, 4.0);
+        assert_eq!(
+            fit,
+            Fit {
+                mounted: 2,
+                shown: 1
+            }
+        );
+    }
+
+    #[test]
+    fn overflow_keeps_a_chip_gap_without_hiding_an_exact_fit() {
+        for mask in 0..8 {
+            let widths = [1, 2, 4].map(|bit| {
+                if mask & bit == 0 {
+                    chip_width(None, FAVICON)
+                } else {
+                    chip_width(Some(ITEM_MAX_WIDTH), ICON_BOX)
+                }
+            });
+            let [first, second, third] = widths;
+            let required = [
+                first + ITEM_GAP + OVERFLOW_WIDTH,
+                first + second + 2.0 * ITEM_GAP + OVERFLOW_WIDTH,
+                first + second + third + 2.0 * ITEM_GAP,
+            ];
+            for room in 0..=required[2] as usize {
+                let room = room as f32;
+                let (fit, _) = bar_fit(&widths, widths.len(), room, OVERFLOW_WIDTH, ITEM_GAP);
+                let expected = required
+                    .iter()
+                    .rposition(|&width| width <= room)
+                    .map_or(0, |i| i + 1);
+                assert_eq!(fit.shown, expected, "{widths:?} in {room}");
+            }
+        }
+    }
+
+    #[test]
     fn items_fit_with_an_overflow_chevron() {
-        let (fit, starts) = bar_fit(&[50.0, 50.0, 50.0], 200.0, OVERFLOW_WIDTH, 0.0);
+        let (fit, starts) = bar_fit(&[50.0, 50.0, 50.0], 3, 200.0, OVERFLOW_WIDTH, 0.0);
         assert_eq!(
             fit,
             Fit {
@@ -370,7 +488,13 @@ mod tests {
             }
         );
         assert_eq!(starts, [0.0, 50.0, 100.0]);
-        let (fit, _) = bar_fit(&[50.0, 50.0, 50.0, 50.0, 50.0], 120.0, OVERFLOW_WIDTH, 0.0);
+        let (fit, _) = bar_fit(
+            &[50.0, 50.0, 50.0, 50.0, 50.0],
+            5,
+            120.0,
+            OVERFLOW_WIDTH,
+            0.0,
+        );
         assert_eq!(
             fit,
             Fit {
@@ -457,7 +581,7 @@ mod tests {
             h: 24.0,
         };
         let (x, y, _) = place_menu(anchor, 0, layer, MENU_WIDTH, None);
-        assert_eq!((x, y), (100.0 - FAVICON_LEFT + PADDING, 68.0));
+        assert_eq!((x, y), (100.0 - FAVICON_LEFT + CHIP_PADDING, 68.0));
         let row = Rect {
             x: 900.0,
             y: 100.0,

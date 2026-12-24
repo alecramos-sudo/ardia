@@ -9,18 +9,18 @@ so test instances never read the owner's files. On macOS no other environment va
 never sees the shell's `XDG_CONFIG_HOME`, so honouring it would make the app and the CLI disagree). The app resolves it
 in `ArdiaLaunchConfig`; the CLI resolves it the same way from `--data-dir` / `$ARDIA_DATA_DIR`.
 
-Linux is the exception, because there the folder hangs off Chromium's own user data dir, and Chromium already picks
-that from `XDG_CONFIG_HOME` (and the engine from `ARDIA_CONFIG_HOME`). The CLI has to follow the same variables just to
-find `ArdiaControl.json`, so honouring them for the config folder adds no new way for the two to disagree.
-`~/.config/ardia` is that data dir (`Local State`, `Default/`, `ArdiaControl.json`…), so the config folder is always
-`<data dir>/config`: `${XDG_CONFIG_HOME:-~/.config}/ardia/config` by default
-(`$ARDIA_CONFIG_HOME/ardia/config` when that's set, as the engine does), `<user data dir>/config` for an instance
-started with `--user-data-dir`, and `<data dir>/config` for the CLI's `--data-dir` / `$ARDIA_DATA_DIR`. Keeping it a
-folder of its own lets a dotfiles repo own it (one symlink) without Chromium's files landing in the repo, and it is
-the same rule a macOS test instance follows. The schemas go to `<data dir>/config-schema/` beside it.
+On Linux, GPUI reads `${XDG_CONFIG_HOME:-~/.config}/ardia/` (an absolute `XDG_CONFIG_HOME` only).
+The WebUI and CLI 0.11.0 use the nested `config/` folder under that root, or `$ARDIA_CONFIG_HOME/ardia/config/`
+when an absolute override is set. If the GPUI config omits `theme`, an installed Linux app also reads and watches
+the CLI theme choice and its sibling `themes/` folder. An explicit GPUI choice, including `null`, takes precedence.
+An explicit data directory keeps its own `config/` folder.
+
+`hooks.json` on Linux is the first one found in: `${XDG_CONFIG_HOME:-~/.config}/ardia/`, the nested `config/` folder
+above, `~/.config/ardia/`. The app logs when it leaves another one unused. No other file has this fallback: settings
+and plugins come only from the app's own folder.
 
 ```
-~/.config/ardia/            (Linux: ~/.config/ardia/config/)
+~/.config/ardia/
   config.json          settings and the theme choice
   hooks.json           automation hooks (spec/automation.md)
   themes/<name>.json   colour overrides
@@ -54,12 +54,24 @@ Ardia never creates the folder. `ardia config init` does, or the user does.
   `websiteEngines`, `protectedVideoInWebKit`, `offerWebKitForProtectedVideo`, `engineSwitchKeepsPage`,
   `engineSwitchAsksAboutUnsavedWork`, `engineSwitchCarriesSiteData`, `webKitFraudWarnings`. `searchEngine` must name an engine that already exists (built in, or
   one the user added in Settings).
+- `switchToExistingTab` controls **Settings › Tabs › Links › Switch to existing tabs**. It defaults to `off`.
+  Use `sameWindow` to look for an open tab in the link’s destination window or `everywhere` to include other
+  windows in the same profile and container. Links routed to Peek, Little Ardia or installed apps keep their usual
+  behavior. A window specified by a `link.opening` hook limits the search to that window. A URL rewritten by a
+  `tab.opening` hook requires an exact match.
+  For ordinary links, a page that adds a query within ten seconds of opening without adding a history entry can
+  still match its original address. Changing the path, query or fragment route (such as `#/inbox`) ends that match.
+  Jumping to a section of the same page keeps it.
 - `interfaceScale` (0.8 to 1.5 in steps of 0.05, default 1; this Mac only, not synced) is Settings › Appearance ›
   Interface size: it scales the whole app's UI, not web pages, and applies live.
-- `sidebarTextSize` (`default`, `large`, `larger`; this Mac only, not synced) and `sidebarTextContrast` (`auto`
-  follows macOS Increase Contrast, `standard`, `high`) are Settings › Appearance › Sidebar Text. Large and Larger
-  scale the sidebar's text (13 pt titles to 15 and 17), favicons and row metrics, a theme's `metrics` included; the
-  rest of the app keeps its sizes.
+- `sidebarTextSize` (`default`, `large`, `larger`, or a whole number of points from 11 to 20; this Mac only, not
+  synced) and `sidebarTextContrast` (`auto` follows macOS Increase Contrast, `standard`, `high`) are Settings ›
+  Appearance › Size and text. Default is 13 pt titles, Large 15 and Larger 17; any other size from 11 to 20 pt is a
+  custom size. A size that matches a preset is saved by its name (`17` saves as `larger`), so older builds and configs
+  keep reading it; anything else (`10`, `21`, `14.5`, `"huge"`, `null`) is refused and leaves the size as it was. The
+  size scales the sidebar's text, favicons and row metrics, a theme's `metrics` included; the rest of the app keeps
+  its sizes. Settings has a slider (Left, Right, Up, Down, Home and End step it once it has keyboard focus), a menu
+  of every size, and a reset button.
 - `shortcuts` maps a command id from the command catalog to one shortcut, written `cmd+shift+t` (modifiers
   `cmd`/`command`, `opt`/`option`/`alt`, `ctrl`/`control`, `shift`, `fn`, then one key: a character, `f1`–`f20`,
   `space`, `tab`, `return`, `escape`, `delete`, `up`, `down`, `left`, `right`, `home`, `end`, `pageup`,
@@ -73,9 +85,33 @@ Ardia never creates the folder. `ardia config init` does, or the user does.
   `["mouse:5"]`, optionally followed by `"control"`, `"option"`, `"shift"`, `"command"`. It sits beside the command's
   key shortcut (setting one never takes the other), runs only on the Mac for now, and is what Settings › Shortcuts
   records when you press the middle or a side button over a shortcut field.
+- `dragWindowFromAnySite` (`false`) lets a drag on a blank part of the top 54 pt of any http or https page move the
+  window on the Mac, whatever the page frame is. Off, that works only on borderless pages and plain layout elements.
+  Links, buttons, text, images and anything the page drags or listens to for the mouse keep the press.
+- `littleArdiaStaysOnTop` (`true`, not synced) is Settings › Tabs › Links › Keep Little Ardia on top of other
+  windows, shown on the Mac, Windows and Linux with X11. Set it to `false` to open new Little Ardia windows at the
+  normal level, so they go behind the app you click. Windows already open keep their level, and the pin in Little
+  Ardia's bar changes one window. Wayland has no way to keep a window on top, so there the key does nothing.
+- `appIconTintWithTheme` (`true`; this Mac only, not synced) is Settings › Appearance › Look › Tint the Default icon
+  with the profile color, shown on the Mac under App Icon. On, the Winter (default) Dock icon takes the active
+  profile's theme color and follows profile switches. Off, it stays the neutral icon that ships with Ardia across
+  every profile, and turning it back on re-tints it at once. Other icons, Tinted and Clear icon styles, and dev
+  builds never tint.
+- `slidingTabHighlight` (`true`) slides the selected tab's highlight to the tab you switch to, in the sidebar and in
+  tabs across the top. Off, it appears there at once. Reduce Motion always turns it off.
 - `mouseGestures` (`false`) turns on Edge-style mouse gestures on the Mac: hold the right button over a page and draw
   (← Back, → Forward, ↑↓ Reload, ↓→ Close Tab, ←↑ Reopen Closed Tab, →↑ New Tab, ↑← Previous Tab, ↑→ Next Tab). A
   right-click that doesn't draw still opens the page's menu, on release.
+- `middleClickAutoscroll` (`false`) turns on Chromium's middle-click autoscroll on the Mac, as Chrome has on Windows
+  and Linux: press the middle button on a page, then move the pointer to scroll. The engine reads it only at launch,
+  so a change takes effect after Ardia quits and reopens.
+- On macOS, `openLinksInApps` (`true`, synced) is Settings › Tabs › Links › Open links in installed apps.
+  Ardia opens links in an installed app when the origin and profile match, just like Open in App. This applies
+  to links from other apps when Ardia is the default browser and plain mouse clicks on `_blank` links that
+  open a foreground tab or a new window. An Air Traffic rule or hook that opens a link as a new window
+  takes precedence, and Shift-clicks keep opening a window or Peek.
+  Typed or pasted addresses, keyboard and scripted opens, named targets, ⌘-clicks, middle clicks, private
+  windows, WebKit tabs and links inside the app's own window keep opening as before. Set it to `false` to turn it off.
 - `launchActions` is a list of up to 20 Ardia command ids (`"newTab"`, or `"selectTab:2"` for a variant) that the app
   runs itself, once per launch, after the session is restored and the first window is up, in the focused window: no
   CLI control and no LaunchAgent needed. `"launchActions": ["newTab"]` keeps your tabs and lands on a new tab.
@@ -87,11 +123,21 @@ Ardia never creates the folder. `ardia config init` does, or the user does.
 - `theme` is a theme name (`^[a-z0-9][a-z0-9_-]*$`, the file `themes/<name>.json`) or `null`. A bad value, or a
   `config.json` that doesn't parse, keeps the theme that is showing.
 - `sidebarMediaControls` (the sidebar's media card and a pinned tab's media controls) and `adaptTextToColor`
-  (an edited theme colour's text follows its colours), both `true` by default, `pageScrollBars` (`"system"`
-  by default, following the OS, or `"thin"` for slim overlay scroll bars even with a mouse plugged in, except
-  when macOS is set to show scroll bars Always)
+  (an edited theme colour's text follows its colours), both `true` by default, `pageScrollBars` (`"thin"`
+  by default, slim overlay scroll bars even with a mouse plugged in, except when macOS is set to show scroll
+  bars Always, or `"system"` to follow the OS; only macOS applies it, Linux and Windows pages always follow the OS)
   and `bookmarksImportDismissed` have no row in Settings. They keep a choice made in 0.2.46, whose Settings had
   them (the last as `hideBookmarksBarImport`); this file is the way to change them now.
+- `addressBarAction` (`"copyLink"` by default, or `"bookmark"`, `"share"`, `"findOnPage"`) is Settings ›
+  Appearance › Toolbar › Address bar quick action. It sets what the button at the end of the address bar does.
+  In Site Controls, Customize address bar shows the current choice and opens this setting.
+  `bookmark` falls back to Copy Link when `showBookmarks` is false; `share` and `findOnPage` fall back
+  to Copy Link on pages with no site origin, and `share` also off the Mac, which has the only share sheet.
+  Copy Link, Share and Find on Page act on an open Peek, as their commands do. Both layouts (toolbar and
+  sidebar address bar) follow it.
+- `copyUrlHintsShown` counts how many times the Copy URL shortcut hint has shown after copying the address from the bar. The
+  hint shows 3 times, then copying only says "Copied URL". This Mac only, not synced; set it to 3 or more to turn the hint
+  off, or 0 to see it again.
 - Unknown keys inside `settings` are reported and ignored. Other top-level keys are ignored.
 
 ### Address bar providers
@@ -156,20 +202,22 @@ stays off until that's decided.
 
 ### The command bar's start
 
-`settings.commandBarStart` sets what a new tab's command bar (⌘T, with New Tab opening the command bar) lists before
-you type. It has no Settings row: plugins (github.com/ardia-browser/plugins) and people write it here.
+`settings.newTabCommandBar` controls how the new tab command bar opens. Appearance offers `expanded` (the default)
+and `compact`. Compact shows the search field and can also show pinned tab rows. Typing opens the full command bar.
+
+`settings.commandBarShowPinned` controls pinned tab rows before typing in either mode. A boolean takes precedence over
+`commandBarStart.openTabs.hidePinned`. When both are unset, Expanded shows pinned tabs and Compact hides them.
+
+`settings.commandBarStart` configures the list before typing. Plugins and users can set it in the config file.
 
 ```json
 "commandBarStart": { "openTabs": { "hidePinned": true, "hideTopApps": true, "limit": 5 } }
 ```
 
-- `openTabs.hidePinned` leaves out pinned tabs (the sidebar's pinned rows), `openTabs.hideTopApps` leaves out Top Apps
-  (the tiles). Typing still finds every open tab.
+- `openTabs.hidePinned` sets the pinned-tab default when `commandBarShowPinned` is unset. `openTabs.hideTopApps` leaves
+  out Top Apps (the tiles) in Expanded. Compact lists only pinned tab rows when enabled. Typing still finds open tabs.
 - `openTabs.limit` (0–20, default 8) is how many open tabs it lists; 0 lists none.
 - Any other key, or a value of the wrong type, makes the whole setting invalid. `{}` is Ardia's default.
-- Code: `state/omnibox/commandBarStart.ts`, used by `useOpenTabsStart` (`components/omnibox/dropdownStart.ts`).
-  Telemetry: `settings_snapshot` carries `setting_commandBarStart_hidePinned`, `_hideTopApps` and `_limit` with their
-  defaults.
 
 ### Press motion and folder style
 
@@ -301,7 +349,7 @@ Sizes and corner radii, in points.
 | `radius.pinned` | 0–24 | 10 | pinned tiles |
 | `radius.tile` | 0–24 | 8 | list and menu rows, fields, cards, icon tiles |
 | `radius.control` | 0–12 | 4 | small controls: steppers, chips, keys |
-| `radius.toolbar` | 0–24 | 7 | toolbar button plates |
+| `radius.toolbar` | 0–24 | 8 | toolbar button plates |
 | `radius.panel` | 0–28 | 12 | popovers, menus and panels |
 | `radius.sheet` | 0–32 | 16 | sheets, the tab switcher, search and other large panels |
 

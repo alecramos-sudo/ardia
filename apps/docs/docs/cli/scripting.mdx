@@ -11,6 +11,8 @@ order: 6
 
 Everything the `ardia` command prints can feed another program, so it fits into shell scripts, cron jobs, keyboard tools and editors.
 
+For complex browser tasks, start with [`ardia browse script --close`](/cli/browse#multi-step-tasks). Collect and filter results in one script, then pass the returned JSON to your shell.
+
 ## JSON output
 
 Most commands take `--json`:
@@ -72,7 +74,7 @@ The command never retries a request whose outcome is unknown, because it may hav
 set -u
 
 if ! ardia windows >/dev/null 2>&1; then
-  echo "Ardia isn't running, or Settings › Advanced › Let programs control Ardia is off." >&2
+  echo "Ardia isn't running, or the Command Line plugin is off in Settings › Plugins." >&2
   exit 1
 fi
 
@@ -148,7 +150,7 @@ ardia tabs --usage --flat --json \
   | xargs -r ardia tabs sleep
 ```
 
-`sleep` never touches a tab a window is showing, so this is safe to run while you work.
+`sleep` never touches a tab a window is showing, so the page in front of you stays put. An unpinned tab that is in use, such as one you typed in or one playing sound, stays awake and the script still succeeds: `ardia tabs sleep` prints `refused` for it. A pinned tab unloads even if you typed in it, unless its page asks first.
 
 ### 3. Find duplicate tabs
 

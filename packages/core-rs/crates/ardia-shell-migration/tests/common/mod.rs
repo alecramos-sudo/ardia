@@ -273,3 +273,71 @@ pub fn populate(root: &Path, sealer: &FakeDpapi) -> Populated {
     vault.add(&format!("{PREFIX}half-written#g1#1"), None, b"orphan continuation");
     Populated { layout, vault, secrets }
 }
+
+#[cfg(unix)]
+pub struct CopiesLockFd<'a> {
+    inner: &'a dyn Sealer,
+    lock: PathBuf,
+    copy: RefCell<Option<fs::File>>,
+}
+
+#[cfg(unix)]
+impl<'a> CopiesLockFd<'a> {
+    pub fn new(inner: &'a dyn Sealer, webui_data: &Path) -> CopiesLockFd<'a> {
+        CopiesLockFd {
+            inner,
+            lock: webui_data.join(names::LOCK_NAME),
+            copy: RefCell::new(None),
+        }
+    }
+
+    pub fn spawned_child_copy(&self) -> Option<fs::File> {
+        self.copy.borrow_mut().take()
+    }
+
+    fn copy_while_held(&self) {
+        if self.copy.borrow().is_none() {
+            *self.copy.borrow_mut() = open_copy_of(&self.lock);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn open_copy_of(path: &Path) -> Option<fs::File> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::os::unix::fs::MetadataExt;
+    let wanted = fs::metadata(path).ok()?;
+    let open: Vec<i32> = fs::read_dir("/dev/fd")
+        .ok()?
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+        .collect();
+    open.into_iter().find_map(|fd| {
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd, &mut stat) } != 0 {
+            return None;
+        }
+        if stat.st_dev as u64 != wanted.dev() || stat.st_ino as u64 != wanted.ino() {
+            return None;
+        }
+        let copied = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+        (copied >= 0).then(|| fs::File::from(unsafe { OwnedFd::from_raw_fd(copied) }))
+    })
+}
+
+#[cfg(unix)]
+impl Sealer for CopiesLockFd<'_> {
+    fn seal(&self, plain: &[u8], purpose: &str) -> io::Result<Vec<u8>> {
+        self.copy_while_held();
+        self.inner.seal(plain, purpose)
+    }
+
+    fn open(&self, sealed: &[u8], purpose: &str) -> Option<Zeroizing<Vec<u8>>> {
+        self.copy_while_held();
+        self.inner.open(sealed, purpose)
+    }
+
+    fn open_unbound(&self, sealed: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+        self.copy_while_held();
+        self.inner.open_unbound(sealed)
+    }
+}

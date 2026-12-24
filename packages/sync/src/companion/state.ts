@@ -2,13 +2,14 @@ import { Clock } from "../hlc.ts";
 import { canonical } from "../canon.ts";
 import { restoreJournal } from "../scope.ts";
 import { dropBase, putBase, putRecord } from "../scopeKeys.ts";
-import { emptyScope, type LogFile, type ScopeState } from "../scopeState.ts";
+import { emptyScope, type Listing, type LogFile, type ScopeState } from "../scopeState.ts";
 import type { Ack, BookmarkOp, PendingLogin, PendingSend } from "./adapters.ts";
 
 export type Host = {
+  now?(): string;
   chainStatus(): string;
-  read(scope: string, knownJSON: string): string;
-  write(scope: string, payload: string): string;
+  read(scope: string, knownJSON: string, mode?: "recovery"): string;
+  write(scope: string, payload: string, notAfterMs?: number): string;
   remove(scope: string, idsJSON: string): string;
   persistJournal(scope: string, batchesJSON: string): string;
   saveState(stateJSON: string, seqsJSON: string): string;
@@ -31,6 +32,7 @@ export type CompanionState = {
   removals?: Record<string, string[]>;
   ghosts?: { id: string; since: number }[];
   sent?: Record<string, number>;
+  publishedSends?: Record<string, number>;
 };
 
 let companion: CompanionState | null = null;
@@ -43,6 +45,12 @@ export const host = (): Host => {
   if (!h) throw new Error("the sync host isn't registered");
   return h;
 };
+
+export async function readCarrier(scope: string, known: string[], mode?: "recovery"): Promise<Listing> {
+  const listing = JSON.parse(host().read(scope, JSON.stringify(known), mode)) as Listing | { error: "TimeoutError" | "AbortError" };
+  if ("error" in listing) throw Object.assign(new Error(listing.error), { name: listing.error });
+  return listing;
+}
 
 export function loaded(): CompanionState {
   if (!companion) throw new Error("the companion isn't loaded");
@@ -64,6 +72,11 @@ export function companionLoad(input: { device: string; folder?: string; state?: 
   state.floors ??= {};
   state.pulled ??= {};
   state.scopes ??= {};
+  for (const scope of Object.values(state.scopes)) {
+    if (!scope.removedRecoveryInspected) continue;
+    scope.recoveryInspected ??= scope.removedRecoveryInspected;
+    delete scope.removedRecoveryInspected;
+  }
   state.visited ??= {};
   state.due ??= {};
   state.removals ??= {};
@@ -166,9 +179,12 @@ function fingerprint(c: CompanionState): string {
     .sort()
     .map((name) => {
       const s = c.scopes[name]!;
-      return [name, s.seq, s.journal?.length ?? 0, s.outbox.length, Object.keys(s.files).length, s.pending, Object.keys(s.damaged).length, s.unapplied.length, s.joined, JSON.stringify(s.vv), JSON.stringify(s.extra), JSON.stringify(s.seen), JSON.stringify(s.skippedOversized)].join("|");
+      return [
+        name, s.seq, s.journal, s.recoveryInspected, s.outbox.length, Object.keys(s.files).length,
+        s.pending, Object.keys(s.damaged).length, s.unapplied.length, s.joined, s.vv, s.extra, s.seen, s.skippedOversized,
+      ];
     });
-  return JSON.stringify([c.folder, c.clock, scopes, c.sends, c.acks, c.bookmarks, c.logins, c.floors, c.pulled, c.visited, c.due, c.removals, c.ghosts, c.sent]);
+  return JSON.stringify([c.folder, c.clock, scopes, c.sends, c.acks, c.bookmarks, c.logins, c.floors, c.pulled, c.visited, c.due, c.removals, c.ghosts, c.sent, c.publishedSends]);
 }
 
 export function save(force = false): boolean {
@@ -181,6 +197,7 @@ export function save(force = false): boolean {
     return true;
   }
   const seqs = Object.fromEntries(Object.entries(c.scopes).map(([scope, s]) => [scope, s.seq]));
+  savedPrint = "";
   if (host().saveState(json, JSON.stringify(seqs)) !== "ok") return false;
   savedJSON = json;
   savedPrint = print;

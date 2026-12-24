@@ -1,4 +1,3 @@
-use crate::color::RgbaColor;
 use crate::profile_theme::ThemeTexture;
 use std::sync::OnceLock;
 
@@ -160,10 +159,6 @@ impl GrainTile {
         (channel * (1.0 - a) + rgb).clamp(0.0, 1.0)
     }
 
-    pub fn premultiplied_black_rgba(&self) -> Vec<u8> {
-        self.alpha.iter().flat_map(|&a| [0, 0, 0, a]).collect()
-    }
-
     pub fn checksum(&self) -> u64 {
         self.alpha.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
             (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
@@ -280,30 +275,6 @@ pub fn film_grain_opacity(opacity: f32) -> f32 {
     }
 }
 
-pub fn film_grain_points(scale: f32) -> f32 {
-    FILM_TILE_POINTS
-        * if scale.is_finite() {
-            scale.max(0.25)
-        } else {
-            1.0
-        }
-}
-
-pub fn apply_film_grain(base: RgbaColor, opacity: f32, hash: f32) -> RgbaColor {
-    let k = 1.0 - film_grain_opacity(opacity) * (1.0 - hash.clamp(0.0, 1.0));
-    RgbaColor::new(
-        (base.r * k).clamp(0.0, 1.0),
-        (base.g * k).clamp(0.0, 1.0),
-        (base.b * k).clamp(0.0, 1.0),
-        base.a,
-    )
-}
-
-pub fn multiply_grain(base: RgbaColor, tile_alpha: u8, opacity: f32) -> RgbaColor {
-    let k = 1.0 - film_grain_opacity(opacity) * f32::from(tile_alpha) / 255.0;
-    RgbaColor::new(base.r * k, base.g * k, base.b * k, base.a)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -404,19 +375,9 @@ mod tests {
                 assert!((0.0..1.0).contains(&h));
             }
         }
-        let base = RgbaColor::gray(0.5);
-        assert_eq!(apply_film_grain(base, 0.0, 0.3), base);
-        assert!(apply_film_grain(base, 1.0, 0.0).r == 0.0);
-        assert_eq!(film_grain_points(0.1), 32.0);
-        assert_eq!(film_grain_points(f32::NAN), 128.0);
         assert_eq!(film_grain_opacity(f32::INFINITY), 0.0);
         let tile = GrainTile::get(GrainTexture::Film);
         assert_eq!(tile.alpha_at(-1, -1), tile.alpha[TILE_SIDE * TILE_SIDE - 1]);
-        assert_eq!(
-            tile.premultiplied_black_rgba().len(),
-            TILE_SIDE * TILE_SIDE * 4
-        );
-        assert_eq!(multiply_grain(base, 0, 1.0), base);
     }
 
     #[test]

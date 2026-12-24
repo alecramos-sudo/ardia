@@ -1,0 +1,82 @@
+id: no-pointer-address-map-key
+language: rust
+severity: error
+message: "a map keyed by a raw address mixes up two objects once the first is freed and the allocator reuses its address"
+note: "Key side tables by an id the object owns (a window or tab id, or a generation from an AtomicU64), or hold a Weak next to the address and check it on lookup. Ignored on purpose: ardia-shell snapshot.rs keys an Arc it keeps in styles for the whole build, and ardia-ui symbol_glyphs.rs keys &'static PNG bytes, so neither address can be reused while the map holds it."
+files:
+  - crates/**/*.rs
+ignores:
+  - crates/**/tests/**
+  - crates/**/tests.rs
+  - crates/**/*_tests.rs
+  - crates/**/test_support.rs
+  - third_party/**
+  - crates/ardia-shell/src/snapshot.rs
+  - crates/ardia-ui/src/primitives/symbol_glyphs.rs
+utils:
+  address-as-usize:
+    all:
+      - kind: type_cast_expression
+      - regex: \bas\s+usize$
+      - has:
+          stopBy: end
+          any:
+            - kind: pointer_type
+            - pattern: $P.as_ptr()
+            - pattern: Arc::as_ptr($$$)
+            - pattern: Rc::as_ptr($$$)
+            - pattern: std::ptr::from_ref($$$)
+  key-argument:
+    inside:
+      kind: arguments
+      stopBy:
+        not:
+          any:
+            - kind: reference_expression
+            - kind: parenthesized_expression
+      inside:
+        kind: call_expression
+        has:
+          field: function
+          kind: field_expression
+          has:
+            field: field
+            regex: ^(?:insert|entry|get|get_mut|remove|contains|contains_key)$
+rule:
+  all:
+    - any:
+        - all:
+            - matches: address-as-usize
+            - matches: key-argument
+            - not:
+                follows:
+                  stopBy: end
+                  regex: ^,$
+            - not:
+                inside:
+                  stopBy:
+                    kind: arguments
+                  follows:
+                    stopBy: end
+                    regex: ^,$
+        - all:
+            - kind: let_declaration
+            - has:
+                field: pattern
+                pattern: $KEY
+            - has:
+                field: value
+                matches: address-as-usize
+            - inside:
+                kind: block
+                has:
+                  stopBy: end
+                  kind: identifier
+                  pattern: $KEY
+                  matches: key-argument
+                  not:
+                    follows:
+                      stopBy: end
+                      regex: ^,$
+    - not:
+        matches: in-test-code

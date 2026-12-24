@@ -20,7 +20,7 @@
  // static
  NativeTheme* NativeTheme::GetInstanceForNativeUi() {
    static base::NoDestructor<NativeUiTheme> s_native_theme;
-@@ -634,6 +647,7 @@
+@@ -640,6 +653,7 @@
  bool NativeTheme::CalculateUseOverlayScrollbar() const {
    if (OsSettingsProviderSuppliesOverlayScrollbarPreference()) {
      return ShouldUseOverlayScrollbar(

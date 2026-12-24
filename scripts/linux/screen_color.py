@@ -1,15 +1,18 @@
-"""usage: screen_color.py --display DISPLAY --rgb R,G,B [--tolerance N]
+"""usage: screen_color.py --display DISPLAY --rgb R,G,B [--tolerance N] [--ppm FILE]
 
 Reads the root window of an X display through libX11 and prints, as JSON, its
 size and how many of its pixels are within N (default 6) of R,G,B on every
 channel. The Linux smoke test uses it to prove a hosted page reached the
-screen, not just that its tab finished loading."""
+screen, not just that its tab finished loading. --ppm also writes the whole
+root window to FILE as an 8-bit binary PPM, for checks that need to see where
+something is drawn."""
 
 import argparse
 import array
 import ctypes
 import ctypes.util
 import json
+import pathlib
 import sys
 
 Z_PIXMAP = 2
@@ -46,14 +49,18 @@ def _channel(pixel, mask):
     return value if width == 8 else round(value * 255 / ((1 << width) - 1))
 
 
-def count_matching(data, width, height, bytes_per_line, masks, rgb, tolerance, little_endian=True):
+def _words(data, width, height, bytes_per_line, little_endian):
     if bytes_per_line < width * 4 or len(data) < bytes_per_line * height:
         raise ValueError(f'{len(data)} bytes can not hold {height} rows of {width} 32-bit pixels at {bytes_per_line} bytes a row')
     words = array.array('I')
     words.frombytes(bytes(data[:bytes_per_line * height]))
     if little_endian != (sys.byteorder == 'little'):
         words.byteswap()
-    stride = bytes_per_line // 4
+    return words, bytes_per_line // 4
+
+
+def count_matching(data, width, height, bytes_per_line, masks, rgb, tolerance, little_endian=True):
+    words, stride = _words(data, width, height, bytes_per_line, little_endian)
     red_mask, green_mask, blue_mask = masks
     want_r, want_g, want_b = rgb
     seen = {}
@@ -69,6 +76,15 @@ def count_matching(data, width, height, bytes_per_line, masks, rgb, tolerance, l
                 seen[pixel] = hit
             matched += hit
     return matched
+
+
+def to_ppm(data, width, height, bytes_per_line, masks, little_endian=True):
+    words, stride = _words(data, width, height, bytes_per_line, little_endian)
+    red_mask, green_mask, blue_mask = masks
+    rgb = {pixel: bytes((_channel(pixel, red_mask), _channel(pixel, green_mask), _channel(pixel, blue_mask)))
+           for pixel in set(words)}
+    rows = (b''.join(map(rgb.__getitem__, words[row * stride:row * stride + width])) for row in range(height))
+    return f'P6\n{width} {height}\n255\n'.encode() + b''.join(rows)
 
 
 def parse_rgb(text):
@@ -134,6 +150,7 @@ def main(argv=None):
     parser.add_argument('--display', required=True)
     parser.add_argument('--rgb', required=True, type=parse_rgb)
     parser.add_argument('--tolerance', type=int, default=6)
+    parser.add_argument('--ppm', type=pathlib.Path)
     args = parser.parse_args(argv)
     try:
         root = read_root(args.display)
@@ -142,6 +159,9 @@ def main(argv=None):
         return 1
     matched = count_matching(root['data'], root['width'], root['height'], root['bytes_per_line'],
                              root['masks'], args.rgb, args.tolerance, root['little_endian'])
+    if args.ppm:
+        args.ppm.write_bytes(to_ppm(root['data'], root['width'], root['height'], root['bytes_per_line'],
+                                    root['masks'], root['little_endian']))
     print(json.dumps({'width': root['width'], 'height': root['height'], 'matched': matched}))
     return 0
 

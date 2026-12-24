@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { copyFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 
+import { testFolder } from "../lib/test-folder.mjs";
 import { checkBundledUbo, phishingListOn } from "./ubo-phishing.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -20,9 +20,8 @@ test("the phishing list counts as on only when assets.json lists it without off"
   assert.throws(() => phishingListOn("not json"));
 });
 
-test("the uBlock Origin ubo.sh builds turns the phishing list on by default", { timeout: 300_000 }, (t) => {
-  const vendor = mkdtempSync(join(tmpdir(), "ubo-phishing-"));
-  t.after(() => rmSync(vendor, { recursive: true, force: true }));
+test("the uBlock Origin ubo.sh builds turns the phishing list on by default", { timeout: 300_000 }, () => {
+  const vendor = testFolder("ubo-phishing-");
   mkdirSync(join(vendor, "ubo"), { recursive: true });
   const zip = `uBlock0_${version}.chromium.zip`;
   const cached = process.env.CARGO_TARGET_DIR && join(process.env.CARGO_TARGET_DIR, "gpui-ubo/ubo", zip);

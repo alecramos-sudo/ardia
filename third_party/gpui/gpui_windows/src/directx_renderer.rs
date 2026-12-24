@@ -38,7 +38,6 @@ pub(crate) struct FontInfo {
 pub(crate) struct DirectXRenderer {
     hwnd: HWND,
     pub(crate) atlas: Arc<DirectXAtlas>,
-    pub(crate) devices: Option<DirectXRendererDevices>,
     pub(crate) resources: Option<DirectXResources>,
     pub(crate) globals: DirectXGlobalElements,
     pub(crate) pipelines: DirectXRenderPipelines,
@@ -61,10 +60,10 @@ pub(crate) struct DirectXRenderer {
     pub(crate) fast_composition: crate::fast::composition::DirectXComposition,
     pub(crate) fast_recovery: crate::fast::device_recovery::RecoveryState,
     pub(crate) fast_partial: crate::fast::partial::Partial,
+    pub(crate) devices: Option<DirectXRendererDevices>,
 }
 
 /// Direct3D objects
-#[derive(Clone)]
 pub(crate) struct DirectXRendererDevices {
     pub(crate) adapter: IDXGIAdapter1,
     pub(crate) dxgi_factory: IDXGIFactory6,
@@ -102,6 +101,7 @@ pub(crate) struct DirectXRenderPipelines {
 }
 
 pub(crate) struct DirectXGlobalElements {
+    pub(crate) rasterizer: ID3D11RasterizerState,
     pub(crate) global_params_buffer: Option<ID3D11Buffer>,
     pub(crate) batch_params_buffer: Option<ID3D11Buffer>,
     pub(crate) sampler: Option<ID3D11SamplerState>,
@@ -216,6 +216,7 @@ impl DirectXRendererDevices {
             dxgi_factory,
             device,
             device_context,
+            ..
         } = directx_devices;
         let dxgi_device = if disable_direct_composition {
             None
@@ -237,6 +238,15 @@ impl DirectXRendererDevices {
     }
 }
 
+impl Drop for DirectXRendererDevices {
+    fn drop(&mut self) {
+        unsafe {
+            self.device_context.ClearState();
+            self.device_context.Flush();
+        }
+    }
+}
+
 impl DirectXRenderer {
     pub(crate) fn new(
         hwnd: HWND,
@@ -250,6 +260,7 @@ impl DirectXRenderer {
         let devices = DirectXRendererDevices::new(directx_devices, disable_direct_composition)
             .context("Creating DirectX devices")?;
         let atlas = Arc::new(DirectXAtlas::new(&devices.device, &devices.device_context));
+        crate::fast::atlas_pool::connect(&directx_devices.fast_idle_flush, &atlas);
         crate::fast::dynamic_textures::init(&devices.device, &devices.device_context);
 
         let resources = DirectXResources::new(&devices, 1, 1, hwnd, disable_direct_composition)
@@ -340,6 +351,7 @@ impl DirectXRenderer {
                 Some(slice::from_ref(&resources.render_target_view)),
                 resources.depth_stencil_view.as_ref(),
             );
+            device_context.RSSetState(&self.globals.rasterizer);
             device_context.RSSetViewports(Some(slice::from_ref(&resources.viewport)));
             device_context
                 .VSSetConstantBuffers(0, Some(slice::from_ref(&self.globals.global_params_buffer)));
@@ -379,57 +391,68 @@ impl DirectXRenderer {
         })
     }
 
-    fn handle_device_lost_impl(&mut self, directx_devices: &DirectXDevices) -> Result<()> {
+    pub(crate) fn release_lost_device(&mut self, directx_devices: &DirectXDevices) -> Result<()> {
         crate::fast::layers::release_tiles(self);
         crate::fast::composition::release(self);
-        let disable_direct_composition = self.disable_direct_composition;
         self.target_generation = self.target_generation.wrapping_add(1);
         self.pending_backdrop = None;
         self.settled_backdrop.clear();
+        self.resources = None;
+        self.direct_composition = None;
+        crate::fast::draw_state::DrawState::forget(&mut self.fast_frame.state);
+        crate::fast::frame::FrameState::adapter_changed(
+            &mut self.fast_frame,
+            &self.atlas,
+            &directx_devices.adapter,
+        );
+        self.fast_partial = crate::fast::partial::Partial::for_adapter(&directx_devices.adapter);
+        self.atlas
+            .handle_device_lost(&directx_devices.device, &directx_devices.device_context);
+        crate::fast::atlas_pool::connect(&directx_devices.fast_idle_flush, &self.atlas);
+        let moved = self.move_pipelines(&directx_devices.device);
+        self.devices = None;
+        moved
+    }
 
-        unsafe {
-            #[cfg(debug_assertions)]
-            if let Some(devices) = &self.devices {
-                report_live_objects(&devices.device)
-                    .context("Failed to report live objects after device lost")
-                    .log_err();
-            }
+    fn move_pipelines(&mut self, device: &ID3D11Device) -> Result<()> {
+        self.globals =
+            DirectXGlobalElements::new(device).context("Creating DirectXGlobalElements")?;
+        self.pipelines =
+            DirectXRenderPipelines::new(device).context("Creating DirectXRenderPipelines")?;
+        Ok(())
+    }
 
-            self.resources.take();
-            if let Some(devices) = &self.devices {
-                devices.device_context.OMSetRenderTargets(None, None);
-                devices.device_context.ClearState();
-                devices.device_context.Flush();
-                #[cfg(debug_assertions)]
-                report_live_objects(&devices.device)
-                    .context("Failed to report live objects after device lost")
-                    .log_err();
-            }
+    fn handle_device_lost_impl(&mut self, directx_devices: &DirectXDevices) -> Result<()> {
+        let disable_direct_composition = self.disable_direct_composition;
 
-            self.direct_composition.take();
-            self.devices.take();
+        #[cfg(debug_assertions)]
+        let old_device = self.devices.as_ref().map(|devices| devices.device.clone());
+        #[cfg(debug_assertions)]
+        if let Some(device) = &old_device {
+            report_live_objects(device)
+                .context("Failed to report live objects after device lost")
+                .log_err();
+        }
+
+        self.release_lost_device(directx_devices)?;
+
+        #[cfg(debug_assertions)]
+        if let Some(device) = old_device {
+            report_live_objects(&device)
+                .context("Failed to report live objects after device lost")
+                .log_err();
         }
 
         let devices = DirectXRendererDevices::new(directx_devices, disable_direct_composition)
             .context("Recreating DirectX devices")?;
-        crate::fast::frame::FrameState::adapter_changed(
-            &mut self.fast_frame,
-            &self.atlas,
-            &devices.adapter,
-        );
-        self.fast_partial = crate::fast::partial::Partial::for_adapter(&devices.adapter);
         let resources = DirectXResources::new(
             &devices,
-            self.width,
-            self.height,
+            self.width.max(1),
+            self.height.max(1),
             self.hwnd,
             disable_direct_composition,
         )
         .context("Creating DirectX resources")?;
-        let globals = DirectXGlobalElements::new(&devices.device)
-            .context("Creating DirectXGlobalElements")?;
-        let pipelines = DirectXRenderPipelines::new(&devices.device)
-            .context("Creating DirectXRenderPipelines")?;
 
         let direct_composition = if disable_direct_composition {
             None
@@ -440,9 +463,6 @@ impl DirectXRenderer {
             Some(composition)
         };
 
-        self.atlas
-            .handle_device_lost(&devices.device, &devices.device_context);
-
         unsafe {
             devices.device_context.OMSetRenderTargets(
                 Some(slice::from_ref(&resources.render_target_view)),
@@ -451,8 +471,6 @@ impl DirectXRenderer {
         }
         self.devices = Some(devices);
         self.resources = Some(resources);
-        self.globals = globals;
-        self.pipelines = pipelines;
         self.direct_composition = direct_composition;
         crate::fast::composition::recreate(self)?;
         self.skip_draws = true;
@@ -498,11 +516,11 @@ impl DirectXRenderer {
         &mut self,
         scene: &Scene,
         background_appearance: WindowBackgroundAppearance,
-    ) -> Result<()> {
-        if let Some(frame) = self.render_frame(scene, background_appearance, &|_| false)? {
-            self.present_frame(frame)?;
-        }
-        Ok(())
+    ) -> Result<bool> {
+        let Some(frame) = self.render_frame(scene, background_appearance, &|_| false)? else {
+            return Ok(false);
+        };
+        Ok(self.present_frame(frame)?.presented)
     }
 
     pub(crate) fn present_frame(&mut self, frame: RenderedFrame) -> Result<PresentedFrame> {
@@ -759,7 +777,10 @@ impl DirectXRenderer {
     pub(crate) fn resize(&mut self, new_size: Size<DevicePixels>) -> Result<()> {
         let width = new_size.width.0.max(1) as u32;
         let height = new_size.height.0.max(1) as u32;
-        if self.width == width && self.height == height {
+        if self.width == width
+            && self.height == height
+            && crate::fast::device_recovery::can_draw(self)
+        {
             return Ok(());
         }
         self.width = width;
@@ -1143,6 +1164,67 @@ impl DirectXRenderer {
     pub(crate) fn mark_drawable(&mut self) {
         self.skip_draws = false;
     }
+
+    pub(crate) fn trim_for_minimize(&mut self) {
+        self.release_for_minimize();
+        if let Some(devices) = self.devices.as_ref() {
+            unsafe { devices.device_context.Flush() };
+            trim_dxgi_device(&devices.device);
+        }
+    }
+
+    pub(crate) fn release_for_minimize(&mut self) {
+        if self.devices.is_none() || self.resources.is_none() {
+            return;
+        }
+        crate::fast::layers::release_tiles(self);
+        crate::fast::atlas_pool::release_unused(&self.atlas);
+        self.fast_partial.reset();
+        self.fast_frame.state.forget();
+        self.fast_recovery.clear_pending_resize();
+        if let Some(devices) = self.devices.as_ref() {
+            self.pipelines.shrink_buffers(&devices.device).log_err();
+        }
+        if let Err(error) = self.resize(size(DevicePixels(1), DevicePixels(1))) {
+            log::debug!("shrinking minimized swap chain failed: {error:#}");
+        }
+        if let Some(devices) = self.devices.as_ref() {
+            unbind_pipeline_resources(devices);
+        }
+    }
+
+    pub(crate) fn release_cached_resources(&mut self) {
+        if self.devices.is_none() {
+            return;
+        }
+        crate::fast::layers::release_tiles(self);
+        crate::fast::atlas_pool::release_unused(&self.atlas);
+        self.fast_partial.reset();
+        self.fast_frame.state.forget();
+        if let Some(devices) = self.devices.as_ref() {
+            self.pipelines.shrink_buffers(&devices.device).log_err();
+            unbind_pipeline_resources(devices);
+        }
+    }
+}
+
+pub(crate) fn trim_dxgi_device(device: &ID3D11Device) {
+    if let Ok(dxgi) = device.cast::<IDXGIDevice3>() {
+        unsafe { dxgi.Trim() };
+    }
+}
+
+fn unbind_pipeline_resources(devices: &DirectXRendererDevices) {
+    let empty_srvs: [Option<ID3D11ShaderResourceView>; 4] = [None, None, None, None];
+    unsafe {
+        devices.device_context.OMSetRenderTargets(None, None);
+        devices
+            .device_context
+            .VSSetShaderResources(0, Some(&empty_srvs));
+        devices
+            .device_context
+            .PSSetShaderResources(0, Some(&empty_srvs));
+    }
 }
 
 impl DirectXResources {
@@ -1171,7 +1253,6 @@ impl DirectXResources {
             depth_stencil_view,
             viewport,
         ) = create_resources(devices, &swap_chain, width, height)?;
-        set_rasterizer_state(&devices.device, &devices.device_context)?;
 
         Ok(Self {
             swap_chain,
@@ -1281,6 +1362,26 @@ impl DirectXRenderPipelines {
             poly_sprites,
             native_view_erases,
         })
+    }
+
+    pub(crate) fn shrink_buffers(&mut self, device: &ID3D11Device) -> Result<()> {
+        self.shadow_pipeline.instances.shrink_to_initial(device)?;
+        self.quad_pipeline.instances.shrink_to_initial(device)?;
+        self.path_tile_pipeline
+            .instances
+            .shrink_to_initial(device)?;
+        self.path_curves.shrink_to_initial(device)?;
+        self.path_paints.shrink_to_initial(device)?;
+        self.underline_pipeline
+            .instances
+            .shrink_to_initial(device)?;
+        self.mono_sprites.instances.shrink_to_initial(device)?;
+        self.subpixel_sprites.instances.shrink_to_initial(device)?;
+        self.poly_sprites.instances.shrink_to_initial(device)?;
+        self.native_view_erases
+            .instances
+            .shrink_to_initial(device)?;
+        Ok(())
     }
 }
 
@@ -1497,9 +1598,9 @@ impl DirectXGlobalElements {
         let sampler = unsafe {
             let desc = D3D11_SAMPLER_DESC {
                 Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
-                AddressU: D3D11_TEXTURE_ADDRESS_WRAP,
-                AddressV: D3D11_TEXTURE_ADDRESS_WRAP,
-                AddressW: D3D11_TEXTURE_ADDRESS_WRAP,
+                AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
                 MipLODBias: 0.0,
                 MaxAnisotropy: 1,
                 ComparisonFunc: D3D11_COMPARISON_ALWAYS,
@@ -1513,6 +1614,7 @@ impl DirectXGlobalElements {
         };
 
         Ok(Self {
+            rasterizer: create_rasterizer_state(device)?,
             global_params_buffer,
             batch_params_buffer,
             sampler,
@@ -1537,7 +1639,7 @@ pub(crate) fn native_view_erases(
         .iter()
         .map(|native_view| {
             let placement = shows_native_view(native_view.id)
-                .then(|| NativeViewPlacement::new(native_view))
+                .then(|| NativeViewDevicePlacement::new(native_view, i32::saturating_sub))
                 .flatten();
             match placement {
                 Some(placement) => NativeViewErase {
@@ -1619,6 +1721,7 @@ pub(crate) struct StructuredBuffer<T> {
     pub(crate) label: &'static str,
     pub(crate) buffer: ID3D11Buffer,
     pub(crate) capacity: usize,
+    initial_capacity: usize,
     pub(crate) view: Option<ID3D11ShaderResourceView>,
     pub(crate) _marker: std::marker::PhantomData<T>,
 }
@@ -1631,9 +1734,22 @@ impl<T> StructuredBuffer<T> {
             label,
             buffer,
             capacity,
+            initial_capacity: capacity,
             view,
             _marker: std::marker::PhantomData,
         })
+    }
+
+    pub(crate) fn shrink_to_initial(&mut self, device: &ID3D11Device) -> Result<()> {
+        if self.capacity <= self.initial_capacity {
+            return Ok(());
+        }
+        let buffer = create_buffer(device, std::mem::size_of::<T>(), self.initial_capacity)?;
+        let view = create_buffer_view(device, &buffer)?;
+        self.buffer = buffer;
+        self.view = view;
+        self.capacity = self.initial_capacity;
+        Ok(())
     }
 
     pub(crate) fn write(
@@ -1992,7 +2108,7 @@ pub(crate) fn create_depth_stencil_texture_and_view(
 }
 
 #[inline]
-fn set_rasterizer_state(device: &ID3D11Device, device_context: &ID3D11DeviceContext) -> Result<()> {
+fn create_rasterizer_state(device: &ID3D11Device) -> Result<ID3D11RasterizerState> {
     let desc = D3D11_RASTERIZER_DESC {
         FillMode: D3D11_FILL_SOLID,
         CullMode: D3D11_CULL_NONE,
@@ -2005,13 +2121,9 @@ fn set_rasterizer_state(device: &ID3D11Device, device_context: &ID3D11DeviceCont
         MultisampleEnable: true.into(),
         AntialiasedLineEnable: false.into(),
     };
-    let rasterizer_state = unsafe {
-        let mut state = None;
-        device.CreateRasterizerState(&desc, Some(&mut state))?;
-        state.unwrap()
-    };
-    unsafe { device_context.RSSetState(&rasterizer_state) };
-    Ok(())
+    let mut state = None;
+    unsafe { device.CreateRasterizerState(&desc, Some(&mut state))? };
+    state.context("Creating rasterizer state returned no state")
 }
 
 // https://learn.microsoft.com/en-us/windows/win32/api/d3d11/ns-d3d11-d3d11_blend_desc
@@ -2243,6 +2355,70 @@ fn report_live_objects(device: &ID3D11Device) -> Result<()> {
         debug_device.ReportLiveDeviceObjects(D3D11_RLDO_DETAIL)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DirectXRendererDevices, RENDER_TARGET_FORMAT, create_rasterizer_state};
+    use crate::DirectXDevices;
+    use std::slice;
+    use windows::Win32::Graphics::{
+        Direct3D11::{
+            D3D11_BIND_RENDER_TARGET, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+            ID3D11RenderTargetView,
+        },
+        Dxgi::Common::DXGI_SAMPLE_DESC,
+    };
+
+    #[test]
+    fn dropping_a_windows_devices_releases_what_it_left_bound() -> anyhow::Result<()> {
+        let devices = DirectXDevices::new()?;
+        let context = devices.device_context.clone();
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: 4,
+            Height: 4,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: RENDER_TARGET_FORMAT,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let window = DirectXRendererDevices::new(&devices, true)?;
+        let mut texture = None;
+        let mut view = None;
+        unsafe {
+            devices
+                .device
+                .CreateTexture2D(&desc, None, Some(&mut texture))?;
+            devices.device.CreateRenderTargetView(
+                texture.as_ref().unwrap(),
+                None,
+                Some(&mut view),
+            )?;
+            context.OMSetRenderTargets(Some(slice::from_ref(&view)), None);
+            context.RSSetState(&create_rasterizer_state(&devices.device)?);
+        }
+        let bound_target = || {
+            let mut targets: [Option<ID3D11RenderTargetView>; 1] = [None];
+            unsafe { context.OMGetRenderTargets(Some(&mut targets), None) };
+            let [target] = targets;
+            target
+        };
+        assert!(bound_target().is_some());
+        assert!(unsafe { context.RSGetState() }.is_ok());
+
+        drop(window);
+
+        assert!(bound_target().is_none());
+        assert!(unsafe { context.RSGetState() }.is_err());
+        Ok(())
+    }
 }
 
 pub(crate) const BUFFER_COUNT: usize = 3;

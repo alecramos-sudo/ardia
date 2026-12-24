@@ -18,6 +18,7 @@ pub struct Request {
     pub id: Value,
     pub method: String,
     pub params: Value,
+    pub activation: ardia_engine::LinkActivation,
 }
 
 fn usable_id(id: &Value) -> bool {
@@ -53,17 +54,12 @@ fn whole_numbers(value: &mut Value) -> bool {
 }
 
 pub fn parse_request(line: &[u8]) -> Result<Request, (Value, ControlError)> {
+    let bad = |id, message: &str| (id, ControlError::new("bad_request", message));
     let Ok(doc) = serde_json::from_slice::<Value>(line) else {
-        return Err((
-            Value::Null,
-            ControlError::new("bad_request", "The line isn't JSON."),
-        ));
+        return Err(bad(Value::Null, "The line isn't JSON."));
     };
     let Value::Object(mut doc) = doc else {
-        return Err((
-            Value::Null,
-            ControlError::new("bad_request", "A request is a JSON object."),
-        ));
+        return Err(bad(Value::Null, "A request is a JSON object."));
     };
     let id = doc.get("id").cloned().unwrap_or(Value::Null);
     if !usable_id(&id) {
@@ -78,10 +74,7 @@ pub fn parse_request(line: &[u8]) -> Result<Request, (Value, ControlError)> {
         ));
     }
     let Some(method) = doc.get("method").and_then(Value::as_str).map(str::to_owned) else {
-        return Err((
-            id,
-            ControlError::new("bad_request", "A request needs a method."),
-        ));
+        return Err(bad(id, "A request needs a method."));
     };
     let params = match doc.remove("params") {
         None => Value::Object(Map::new()),
@@ -92,13 +85,20 @@ pub fn parse_request(line: &[u8]) -> Result<Request, (Value, ControlError)> {
             params
         }
         Some(_) => {
-            return Err((
-                id,
-                ControlError::new("bad_request", "params must be an object."),
-            ));
+            return Err(bad(id, "params must be an object."));
         }
     };
-    Ok(Request { id, method, params })
+    let activation = if matches!(method.as_str(), "open_url" | OPEN_URLS) {
+        ardia_engine::LinkActivation::from_wire(doc.get("activationToken"), doc.get("focus"))
+    } else {
+        Default::default()
+    };
+    Ok(Request {
+        id,
+        method,
+        params,
+        activation,
+    })
 }
 
 pub fn hello(version: &str) -> Value {
@@ -158,20 +158,15 @@ pub const CATALOG: &[MethodSpec] = &[
         area: "control",
         mutates: false,
         description: "Say which control protocol the client speaks and who it is; answers Ardia's version and protocol.",
-        params: || {
-            json!({ "type": "object", "properties": {
-                "protocol": { "type": "integer", "minimum": 1 },
-                "caller": { "type": "object", "properties": { "name": { "type": "string" }, "app": { "type": "string" } } }
-            }, "additionalProperties": false })
-        },
+        params: crate::program_control_caller::hello_params,
         result: "{ app, version, protocol, minClientProtocol }",
     },
     MethodSpec {
         name: "caller",
         area: "control",
         mutates: false,
-        description: "Show this connection's caller in the control pill.",
-        params: none,
+        description: "Show or update this connection's caller and task title in the control pill.",
+        params: crate::program_control_caller::caller_params,
         result: "{ ok }",
     },
     MethodSpec {
@@ -433,8 +428,8 @@ pub const CATALOG: &[MethodSpec] = &[
         area: "windows",
         mutates: true,
         description: "Open a new window for a launch, private when asked, with up to 64 links or search text in its tabs.",
-        params: || json!({ "type": "object", "properties": { "private": { "type": "boolean" }, "urls": { "type": "array", "items": { "type": "string" }, "maxItems": 64 } }, "additionalProperties": false }),
-        result: "{ opened }",
+        params: crate::launch_open::window_params_schema,
+        result: "Without more, { opened, links }. Instance handoffs with more, including more: false, return { accepted, continuation? }.",
     },
     MethodSpec {
         name: OPEN_QUEUED,
@@ -530,23 +525,21 @@ pub const CATALOG: &[MethodSpec] = &[
     },
 ];
 
+fn spec_row(spec: &MethodSpec) -> Value {
+    json!({ "name": spec.name, "area": spec.area, "mutates": spec.mutates, "description": spec.description, "params": (spec.params)(), "result": spec.result })
+}
+
 pub fn catalog() -> Value {
-    Value::Array(
-        CATALOG
-            .iter()
-            .map(|spec| {
-                json!({
-                    "name": spec.name,
-                    "area": spec.area,
-                    "mutates": spec.mutates,
-                    "description": spec.description,
-                    "params": (spec.params)(),
-                    "result": spec.result,
-                })
-            })
-            .chain(crate::control_ops::table::listed().map(|m| m.catalog_row()))
-            .collect(),
-    )
+    static CACHED: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
+        Value::Array(
+            CATALOG
+                .iter()
+                .map(spec_row)
+                .chain(crate::control_ops::table::listed().map(|m| m.catalog_row()))
+                .collect(),
+        )
+    });
+    CACHED.clone()
 }
 
 pub fn is_method(name: &str) -> bool {
@@ -801,6 +794,24 @@ mod tests {
             unknown_method("teleport").message,
             "There's no method teleport."
         );
+    }
+
+    #[test]
+    fn launch_handoff_catalog_distinguishes_handoff_from_legacy_windows() {
+        let listed = catalog();
+        let method = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["name"] == OPEN_WINDOW)
+            .unwrap();
+        let forms = &method["params"]["oneOf"];
+        assert_eq!(forms[0]["additionalProperties"], false);
+        assert!(forms[0]["properties"].get("more").is_none());
+        assert_eq!(forms[1]["required"], json!(["private", "more"]));
+        assert_eq!(forms[1]["then"]["required"], json!(["urls"]));
+        assert_eq!(forms[1]["then"]["properties"]["urls"]["minItems"], 1);
+        assert!(method["result"].as_str().unwrap().contains("more: false"));
     }
 
     #[test]

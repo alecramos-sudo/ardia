@@ -59,6 +59,95 @@ inline std::vector<Row> RoundedRows(int left,
   return rows;
 }
 
+struct Corners {
+  int top_left = 0;
+  int top_right = 0;
+  int bottom_right = 0;
+  int bottom_left = 0;
+
+  bool operator==(const Corners&) const = default;
+
+  bool IsSquare() const {
+    return top_left <= 0 && top_right <= 0 && bottom_right <= 0 &&
+           bottom_left <= 0;
+  }
+};
+
+inline Corners AtLeast(const Corners& corners, int radius) {
+  return {std::max(corners.top_left, radius),
+          std::max(corners.top_right, radius),
+          std::max(corners.bottom_right, radius),
+          std::max(corners.bottom_left, radius)};
+}
+
+inline int ConcentricCorner(int window_radius, int from_side, int from_end) {
+  if (window_radius <= 0) {
+    return 0;
+  }
+  const int gap = std::max({from_side, from_end, 0});
+  return gap < window_radius ? window_radius - gap : 0;
+}
+
+inline Corners WindowCorners(int x,
+                             int y,
+                             int width,
+                             int height,
+                             int window_width,
+                             int window_height,
+                             int window_radius) {
+  const int right_gap = window_width - (x + width);
+  const int bottom_gap = window_height - (y + height);
+  return {ConcentricCorner(window_radius, x, y),
+          ConcentricCorner(window_radius, right_gap, y),
+          ConcentricCorner(window_radius, right_gap, bottom_gap),
+          ConcentricCorner(window_radius, x, bottom_gap)};
+}
+
+inline int EdgeInset(int top_radius, int bottom_radius, int row, int rows) {
+  const int from_bottom = rows - 1 - row;
+  return std::max(
+      top_radius > 0 && row < top_radius ? RowInset(top_radius, row) : 0,
+      bottom_radius > 0 && from_bottom < bottom_radius
+          ? RowInset(bottom_radius, from_bottom)
+          : 0);
+}
+
+inline std::vector<Row> CorneredRows(int left,
+                                     int top,
+                                     int right,
+                                     int bottom,
+                                     const Corners& corners) {
+  std::vector<Row> rows;
+  const int width = right - left;
+  const int height = bottom - top;
+  if (width <= 0 || height <= 0) {
+    return rows;
+  }
+  const Corners fitted = {FittedRadius(width, height, corners.top_left),
+                          FittedRadius(width, height, corners.top_right),
+                          FittedRadius(width, height, corners.bottom_right),
+                          FittedRadius(width, height, corners.bottom_left)};
+  int row = 0;
+  while (row < height) {
+    const int left_inset =
+        EdgeInset(fitted.top_left, fitted.bottom_left, row, height);
+    const int right_inset =
+        EdgeInset(fitted.top_right, fitted.bottom_right, row, height);
+    int end = row + 1;
+    while (end < height &&
+           EdgeInset(fitted.top_left, fitted.bottom_left, end, height) ==
+               left_inset &&
+           EdgeInset(fitted.top_right, fitted.bottom_right, end, height) ==
+               right_inset) {
+      ++end;
+    }
+    rows.push_back(
+        {left + left_inset, top + row, right - right_inset, top + end});
+    row = end;
+  }
+  return rows;
+}
+
 }
 
 #endif

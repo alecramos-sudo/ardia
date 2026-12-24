@@ -3,9 +3,9 @@
 
 The Mac step (engine/patches/build/03-helium.py) with helium-windows in place of helium-macos: helium-chromium $HELIUM_TAG plus
 helium-windows (scripts/windows/engine/helium-pins.ini pins both by commit; the checkouts are $CB/helium and $CB/helium-windows).
-The stages, the omitted downloads, the guard and the Mac step's skips of helium-chromium patches are the same.
-helium-macos's own skips are replaced by WINDOWS_REPO_SKIP and WINDOWS_SKIP joins the shared ones, and scripts/windows/engine/ardia_resources_win.txt adds the Windows icons after
-the Mac step's resources. --helium-macos takes the helium-windows checkout, and the shared step runs its one-platform-repo path
+The stages, the omitted downloads, the guard and the skips of helium-chromium patches (every platform's, one list in the
+Mac step's SKIP) are the same. The helium-macos series' skips are replaced by WINDOWS_REPO_SKIP for helium-windows' own
+series, and scripts/windows/engine/ardia_resources_win.txt adds the Windows icons after the Mac step's resources. --helium-macos takes the helium-windows checkout, and the shared step runs its one-platform-repo path
 (--platform mac) on any host, so a Linux host doesn't take helium-linux and its skips. The Windows pins are its own:
 helium-chromium may stay behind the Mac's until helium-windows follows; the guard still fails on a shared skip
 the Windows series doesn't have.
@@ -31,12 +31,6 @@ spec = importlib.util.spec_from_file_location('helium_mac', MAC_DIR / '03-helium
 mac = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mac)
 
-WINDOWS_SKIP = {
-    'ungoogled-chromium/windows/windows-disable-encryption.patch':
-        'a --disable-encryption switch that stores cookies and passwords unencrypted',
-    'helium/windows/rbe-linux-workers.patch': 'Helium\'s remote build setup',
-}
-
 WINDOWS_REPO_SKIP = {
     'helium/windows/updater/winsparkle-drop-3rdparty-deps.patch': 'WinSparkle; the app has its own updater',
     'helium/windows/updater/winsparkle-api-extensions.patch': 'WinSparkle; the app has its own updater',
@@ -46,11 +40,11 @@ WINDOWS_REPO_SKIP = {
 
 WINDOWS_GUARD_MARKERS = [('os_crypt', False), ('DPAPI', False), ('app_bound', True), ('elevation_service', False)]
 
-WINDOWS_GUARD_MOUNTED = {
-    'components/sync/service/sync_client.cc': 'Helium sync hands its backends the browser\'s own encryptor; it reads it, never replaces it',
-}
-
 WINDOWS_GUARD_ALLOWED = {
+    ('chromium/components/sync/service/sync_client.cc', 'os_crypt',
+     '#include "components/os_crypt/async/common/encryptor.h"'),
+    ('chromium/components/sync/service/sync_client.cc', 'os_crypt',
+     '    scoped_refptr<os_crypt_async::Encryptor> encryptor) {'),
     ('helium/macos/prevent-reset-on-keychain-unavailability.patch', 'os_crypt',
      '+++ b/components/os_crypt/common/keychain_password_mac.h'),
     ('helium/macos/prevent-reset-on-keychain-unavailability.patch', 'os_crypt',
@@ -64,6 +58,41 @@ WINDOWS_GUARD_ALLOWED = {
     ('helium/core/sync/service-backends.patch', 'os_crypt', '+namespace os_crypt_async {'),
     ('helium/core/sync/service-backends.patch', 'os_crypt',
      '+      scoped_refptr<os_crypt_async::Encryptor> encryptor);'),
+    ('helium/core/sync/provider/coordinator.patch', 'os_crypt', '+    "//components/os_crypt/async/browser",'),
+    ('helium/core/sync/provider/sync-client.patch', 'os_crypt',
+     '+#include "components/os_crypt/async/common/encryptor.h"'),
+    ('helium/core/sync/provider/sync-client.patch', 'os_crypt',
+     '+    scoped_refptr<os_crypt_async::Encryptor> encryptor) {'),
+    ('helium/core/sync/provider/sync-client.patch', 'os_crypt',
+     '+      scoped_refptr<os_crypt_async::Encryptor> encryptor) override;'),
+    ('chromium/chrome/browser/sync/private_sync/private_sync_coordinator.cc', 'os_crypt',
+     '#include "components/os_crypt/async/browser/os_crypt_async.h"'),
+    ('chromium/chrome/browser/sync/private_sync/private_sync_coordinator.cc', 'os_crypt',
+     '#include "components/os_crypt/async/common/encryptor.h"'),
+    ('chromium/chrome/browser/sync/private_sync/private_sync_coordinator.cc', 'os_crypt',
+     '    scoped_refptr<os_crypt_async::Encryptor> encryptor,'),
+    ('chromium/chrome/browser/sync/private_sync/private_sync_coordinator.cc', 'os_crypt',
+     '        *g_browser_process->os_crypt_async());'),
+    ('chromium/chrome/browser/sync/private_sync/private_sync_coordinator.cc', 'os_crypt',
+     '  scoped_refptr<os_crypt_async::Encryptor> encryptor;'),
+    ('chromium/chrome/browser/sync/private_sync/private_sync_coordinator.cc', 'os_crypt',
+     '    os_crypt_async::OSCryptAsync& os_crypt)'),
+    ('chromium/chrome/browser/sync/private_sync/private_sync_coordinator.cc', 'os_crypt',
+     '    : prefs_(prefs), providers_(providers), os_crypt_(os_crypt) {'),
+    ('chromium/chrome/browser/sync/private_sync/private_sync_coordinator.cc', 'os_crypt',
+     '    scoped_refptr<os_crypt_async::Encryptor> encryptor) {'),
+    ('chromium/chrome/browser/sync/private_sync/private_sync_coordinator.cc', 'os_crypt',
+     '  os_crypt_->GetInstance('),
+    ('chromium/chrome/browser/sync/private_sync/private_sync_coordinator.h', 'os_crypt',
+     'namespace os_crypt_async {'),
+    ('chromium/chrome/browser/sync/private_sync/private_sync_coordinator.h', 'os_crypt',
+     '}  // namespace os_crypt_async'),
+    ('chromium/chrome/browser/sync/private_sync/private_sync_coordinator.h', 'os_crypt',
+     '                         os_crypt_async::OSCryptAsync& os_crypt);'),
+    ('chromium/chrome/browser/sync/private_sync/private_sync_coordinator.h', 'os_crypt',
+     '      scoped_refptr<os_crypt_async::Encryptor> encryptor);'),
+    ('chromium/chrome/browser/sync/private_sync/private_sync_coordinator.h', 'os_crypt',
+     '  const raw_ref<os_crypt_async::OSCryptAsync> os_crypt_;'),
     ('ungoogled-chromium/windows/windows-disable-event-log.patch', 'elevation_service',
      '+++ b/chrome/elevation_service/BUILD.gn'),
     ('ungoogled-chromium/windows/windows-disable-event-log.patch', 'elevation_service',
@@ -133,11 +162,9 @@ def stage_resources_windows(ctx):
 
 def install():
     mac.__doc__ = __doc__
-    mac.SKIP = dict(mac.SKIP, **WINDOWS_SKIP)
-    mac.MAC_REPO_SKIP = WINDOWS_REPO_SKIP
+    mac.PLATFORM_REPO_SKIP = {'helium-macos': WINDOWS_REPO_SKIP}
     mac.GUARD_MARKERS = mac.GUARD_MARKERS + WINDOWS_GUARD_MARKERS
     mac.GUARD_ALLOWED = mac.GUARD_ALLOWED | WINDOWS_GUARD_ALLOWED
-    mac.GUARD_MOUNTED = dict(mac.GUARD_MOUNTED, **WINDOWS_GUARD_MOUNTED)
     mac.pins = windows_pins
     mac.helium_patches = windows_helium_patches
     mac.HANDLERS['pins'] = stage_pins_windows

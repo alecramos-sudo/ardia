@@ -2,17 +2,19 @@ use std::collections::{HashMap, HashSet};
 
 use ardia_state::{BrowserState, GroupId, TabId};
 
-pub const STRIP_HEIGHT: f32 = 42.0;
-pub const MID: f32 = 21.0;
-pub const ITEM_HEIGHT: f32 = 32.0;
+pub const STRIP_HEIGHT: f32 = ardia_theme::layout::tab_strip::CARD_TOP;
+pub const MID: f32 = STRIP_HEIGHT / 2.0;
+pub const ITEM_HEIGHT: f32 = ardia_theme::layout::tab_strip::ITEM_HEIGHT;
 pub const ITEM_TOP: f32 = MID - ITEM_HEIGHT / 2.0;
 pub const TAB_TOP: f32 = 3.0;
+pub const SELECTED_SINK: f32 = 3.0;
 pub const FLARE: f32 = 15.0;
 pub const RIM_HEIGHT: f32 = 27.5;
 pub const RIM_WIDTH: f32 = 0.5;
 pub const PINNED_CELL: f32 = 34.0;
-pub const PINNED_SPACING: f32 = 2.0;
-pub const PINNED_FACE_INSET: f32 = 2.0;
+pub const PINNED_SPACING: f32 = ardia_theme::tokens::space::XXS;
+pub const DOCK_PITCH: f32 = PINNED_CELL + PINNED_SPACING;
+pub const PINNED_FACE_INSET: f32 = ardia_theme::tokens::space::XXS;
 pub const DOCK_GAP: f32 = 4.5;
 pub const COMPACT_CHIP: f32 = 32.0;
 pub const TITLED_CHIP: f32 = 96.0;
@@ -22,7 +24,7 @@ pub const TITLE_FADE_MAX: f32 = 24.0;
 pub const CLOSE_MIN_CHIP: f32 = 84.0;
 pub const MAX_CHIP: f32 = 173.0;
 pub const SELECTED_STEPS: [f32; 3] = [MAX_CHIP, 150.0, 128.0];
-pub const GAP: f32 = 4.0;
+pub const GAP: f32 = ardia_theme::tokens::space::XS;
 pub const CHIP_PAD_LEFT: f32 = 9.5;
 pub const CHIP_PAD_RIGHT: f32 = 6.0;
 pub const FAVICON: f32 = 16.0;
@@ -34,11 +36,12 @@ pub const GROUP_CHIP_PAD_LEFT: f32 = 8.5;
 pub const GROUP_CHIP_PAD_RIGHT: f32 = 7.0;
 pub const GROUP_TITLE_GAP: f32 = 12.5;
 pub const GROUP_TITLE_MAX: f32 = 120.0;
-pub const GROUP_TITLE_TIGHT: f32 = 80.0;
 pub const GROUP_DIVIDER_LENGTH: f32 = 15.0;
-pub const GROUP_TRAY_ALPHA: f32 = 0.18;
-pub const GROUP_TRAY_HOVER_ALPHA: f32 = 0.24;
-pub const GROUP_NAME_INSET: f32 = 2.0;
+pub const GROUP_DIVIDER_WIDTH: f32 = 0.5;
+pub const GROUP_TAIL_WIDTH: f32 = TAIL_EXPANDED - 2.25;
+pub const GROUP_TRAY_ALPHA: f32 = ardia_theme::tokens::opacity::TINT_WASH;
+pub const GROUP_TRAY_HOVER_ALPHA: f32 = ardia_theme::tokens::opacity::MARKER;
+pub const GROUP_NAME_INSET: f32 = ardia_theme::tokens::space::XXS;
 pub const GROUP_ICON: f32 = 13.0;
 pub const GROUP_MARGIN_LEFT: f32 = 3.5;
 pub const GROUP_MARGIN_RIGHT: f32 = 4.0;
@@ -46,13 +49,13 @@ pub const MEMBERS_INSET: f32 = 6.5;
 pub const TAIL_COLLAPSED: f32 = 4.5;
 pub const TAIL_EXPANDED: f32 = 30.25;
 pub const FOLDER_HEIGHT: f32 = 24.0;
-pub const FOLDER_PAD_LEFT: f32 = 8.0;
-pub const FOLDER_PAD_RIGHT: f32 = 6.0;
-pub const FOLDER_TITLE_GAP: f32 = 8.0;
+pub const FOLDER_PAD_LEFT: f32 = ardia_theme::tokens::space::M;
+pub const FOLDER_PAD_RIGHT: f32 = ardia_theme::tokens::space::S;
+pub const FOLDER_TITLE_GAP: f32 = ardia_theme::tokens::space::M;
 pub const FOLDER_TITLE_MAX: f32 = 80.0;
-pub const NEW_TAB_ICON: f32 = 13.0;
-pub const OVERFLOW_BOX: f32 = 22.0;
-pub const OVERFLOW_GLYPH: f32 = 10.0;
+pub const NEW_TAB_ICON: f32 = crate::primitives::controls::ROW_GLYPH;
+pub const OVERFLOW_BOX: f32 = ardia_theme::tokens::icon_button::S.box_size;
+pub const OVERFLOW_GLYPH: f32 = ardia_theme::tokens::icon_button::S.glyph;
 pub const NEW_TAB_ROOM: f32 = ITEM_HEIGHT + GAP + OVERFLOW_BOX;
 
 pub fn new_tab_room(show_tab_menu_button: bool) -> f32 {
@@ -63,9 +66,7 @@ pub fn new_tab_room(show_tab_menu_button: bool) -> f32 {
     }
 }
 
-pub fn tab_radius() -> f32 {
-    crate::sidebar::row_look::chrome_radius()
-}
+pub use crate::sidebar::row_look::chrome_radius as tab_radius;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SelectedGrid {
@@ -88,22 +89,22 @@ pub fn selected_grid(width: f32, device: f32) -> SelectedGrid {
     }
 }
 
-pub fn overflow_radius() -> f32 {
-    (tab_radius() - (ITEM_HEIGHT - OVERFLOW_BOX) / 2.0).max(0.0)
+pub const SPEAKER_BOX: f32 = 16.;
+
+pub fn strip_control_radius(side: f32) -> f32 {
+    let inset = ardia_theme::tokens::centered_inset(ITEM_HEIGHT, side);
+    ardia_theme::tokens::icon_button::nested_radius(tab_radius(), inset, side)
 }
-pub const CLOSE_BOX: f32 = 20.0;
-pub const CLOSE_GLYPH: f32 = 9.0;
+
+pub const CLOSE_BOX: f32 = ardia_theme::tokens::icon_button::XS.box_size;
+pub const CLOSE_GLYPH: f32 = ardia_theme::tokens::icon_button::XS.glyph;
 pub const EDGE_FADE: f32 = 88.0;
-pub const LIGHTS_GAP: f32 = 8.0;
+pub const LIGHTS_GAP: f32 = ardia_theme::tokens::space::M;
 pub const TRAFFIC_LIGHTS_WIDTH: f32 = 78.0;
 pub const PROFILE_ROOM: f32 = 140.0;
-pub const DOWNLOADS_BOX: f32 = 34.0;
-pub const CONTROLS_GAP: f32 = 2.0;
+pub const CONTROLS_INSET: f32 = ardia_theme::tokens::space::M;
+pub const CONTROLS_GAP: f32 = ardia_theme::tokens::space::XXS;
 pub const DROP_RING_WIDTH: f32 = 1.5;
-
-pub fn tab_close_radius() -> f32 {
-    (tab_radius() - (ITEM_HEIGHT - CLOSE_BOX) / 2.0).max(0.0)
-}
 
 pub fn pinned_face_radius() -> f32 {
     (tab_radius() - PINNED_FACE_INSET).max(0.0)
@@ -436,11 +437,9 @@ pub fn group_layout(
 }
 
 pub fn dock_width(cells: usize) -> f32 {
-    if cells == 0 {
-        0.0
-    } else {
-        cells as f32 * (PINNED_CELL + PINNED_SPACING) - PINNED_SPACING
-    }
+    cells
+        .checked_sub(1)
+        .map_or(0.0, |last| last as f32 * DOCK_PITCH + PINNED_CELL)
 }
 
 pub fn dock_span(cells: usize) -> f32 {
@@ -783,10 +782,6 @@ pub fn strip_fit(entries: &[Entry], active: &TabId, page_width: f32, measures: &
     }
 }
 
-pub fn under_pressure(fit: Fit) -> bool {
-    fit.selected_min < MAX_CHIP || fit.titled_min < TITLED_CHIP
-}
-
 pub fn new_tab_pinned(
     chip: f32,
     tabs_end: f32,
@@ -982,14 +977,13 @@ mod tests {
             layout.tabs_shrink,
             NEW_TAB_ROOM
         ));
-        assert!(under_pressure(fit));
     }
 
     #[test]
     fn hiding_the_tab_menu_button_gives_its_room_back_to_the_tabs() {
         assert_eq!(new_tab_room(true), NEW_TAB_ROOM);
         assert_eq!(new_tab_room(false), ITEM_HEIGHT);
-        assert_eq!(overflow_radius(), 5.0);
+        assert_eq!(strip_control_radius(OVERFLOW_BOX), 5.0);
         let with_button = Measures {
             group_chip: &chip,
             folder_chip: &chip,
@@ -1065,7 +1059,8 @@ mod tests {
         assert_eq!(dock_width(2), 70.0);
         assert_eq!(dock_span(2), 74.5);
         assert_eq!(dock_span(0), 0.0);
-        assert_eq!(tab_close_radius(), 4.0);
+        assert_eq!(strip_control_radius(CLOSE_BOX), 4.0);
+        assert_eq!(strip_control_radius(SPEAKER_BOX), 4.0);
         assert_eq!(title_fade(173.0), 24.0);
         assert_eq!(title_fade(40.0), TITLE_FADE_MIN);
     }

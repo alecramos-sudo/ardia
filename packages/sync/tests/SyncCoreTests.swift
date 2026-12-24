@@ -1,4 +1,5 @@
 import Foundation
+import os
 import XCTest
 @testable import ArdiaSyncCore
 
@@ -225,6 +226,27 @@ final class SyncVaultTests: XCTestCase {
     try vault.deleteChain()
     XCTAssertFalse(vault.chainExists())
     XCTAssertEqual(try other.read(scope: "app", skipping: []).files.count, 1)
+  }
+
+  func testStagedWriteExpiresWhileWaitingForFileCoordination() throws {
+    try vault.createChain()
+    let deadline = Date(timeIntervalSince1970: 1_800_000_000)
+    let clock = OSAllocatedUnfairLock(initialState: deadline.addingTimeInterval(-0.001))
+    vault.coordination = SyncCoordination(timeout: 20) { _, _ in
+      clock.withLock { $0 = deadline.addingTimeInterval(1.999) }
+    }
+    let payload = Data("expired share".utf8)
+
+    let id = try vault.write(scope: "p:work", payload: payload, notAfterMs: deadline.timeIntervalSince1970 * 1000) {
+      clock.withLock { $0 }
+    }
+
+    XCTAssertNil(id)
+    XCTAssertGreaterThan(clock.withLock { $0 }, deadline)
+    let receiver = SyncVault(folder: folder, keys: SyncKeys(entropy: entropy))
+    XCTAssertTrue(try receiver.read(scope: "p:work", skipping: []).present.isEmpty)
+    let scope = try vault.scopeURL("p:work")
+    XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: scope.path).isEmpty)
   }
 
   func testWriteNeverRecreatesADeletedChain() throws {

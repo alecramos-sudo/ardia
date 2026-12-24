@@ -14,14 +14,19 @@ Ardia can be set up from plain files in a config folder, so you can keep your se
 ## The config folder
 
 <Tabs>
-  <TabContent title="macOS">
+  <TabContent title="macOS and Linux">
     ```bash
     ~/.config/ardia/
     ```
   </TabContent>
-  <TabContent title="Linux">
+  <TabContent title="Windows">
+    ```text
+    %USERPROFILE%\.config\ardia\
+    ```
+  </TabContent>
+  <TabContent title="Flatpak">
     ```bash
-    ~/.config/ardia/config/
+    ~/.var/app/dev.ardia.Ardia/config/ardia/
     ```
   </TabContent>
 </Tabs>
@@ -93,7 +98,7 @@ A few settings only exist in the file:
 | `pressMotion` | `"still"` (default) or `"bounce"` | A springy press on tabs, tiles and buttons |
 | `folderStyle` | `"profile"` (default) or `"neutral"` | Folders with no colour of their own take the profile's colour, or stay neutral |
 | `liveFolderIcon` | `"folder"` (default) or `"service"` | Shows a live folder's service icon instead of a folder |
-| `pageScrollBars` | `"system"` (default) or `"thin"` | Slim overlay scroll bars on pages, even with a mouse |
+| `pageScrollBars` | `"thin"` (default) or `"system"` | Slim scroll bars that show while you scroll, even with a mouse, unless macOS is set to always show scroll bars. `"system"` follows macOS. macOS only; on Windows and Linux pages always follow the system |
 
 Launch actions that only open or switch things (`newTab`, `newWindow`, `newLittleArdia`, `focusCommandBar`, `toggleSidebar`, `nextTab`, `previousTab`, `selectTab`, `selectLastTab`) run right away. Any other command waits until you approve it in **Settings › Advanced › Automation rules**.
 
@@ -148,6 +153,8 @@ A theme is a file in `themes/`, picked by `theme` in `config.json`. Every key is
 
 <Accordion title="dark and light: colours">
   Colour roles for each appearance, such as `accent`, `panel` and `textPrimary`. Colours are `#RGB`, `#RRGGBB`, `#RRGGBBAA`, `rgb(r,g,b)` or `rgba(r,g,b,a)`. The schema lists every role with Ardia's default.
+
+  The command bar uses `ntpBarSolid` for its background, or `panel` (laid over the default background, so it stays solid) when `ntpBarSolid` keeps its default. `commandBarSelected` colours the selected row instead of the profile colour, and `commandBarHover` the row under the pointer.
 </Accordion>
 
 <Accordion title="type: fonts and text sizes">
@@ -238,7 +245,7 @@ ardia scripts uninstall tidy-news
 
 `test` runs the script once in a background tab of its own and reports what ran, what it logged and what threw. Ardia reads these header keys: `@name`, `@namespace`, `@version`, `@description`, `@match`, `@exclude-match`, `@include`, `@exclude`, `@run-at`, `@inject-into` and `@noframes`. There are no `GM_*` APIs. Relative imports are bundled into the script.
 
-Installed scripts run while **Let programs control Ardia** is on.
+Installed scripts run while control is on. Where Command Line is installed, that's its switch in **Settings › Plugins**. Where Command Line isn't offered, or isn't installed but control was left on, they run while **Settings › Advanced › Let programs control Ardia** is on, and turning that off stops them.
 
 <Callout type="info">
   Prefer a userscript manager? Install Tampermonkey or Violentmonkey from the Chrome Web Store and turn on **Allow User Scripts** for it. See [Chrome extensions](/plugins#chrome-extensions).

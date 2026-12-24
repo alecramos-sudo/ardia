@@ -1,4 +1,6 @@
-use dispatch2::{DispatchQueue, DispatchQueueGlobalPriority, DispatchTime, GlobalQueueIdentifier};
+use dispatch2::{
+    DispatchQoS, DispatchQueue, DispatchQueueGlobalPriority, DispatchTime, GlobalQueueIdentifier,
+};
 use gpui::{ActivityGuard, PlatformDispatcher, Priority, RunnableMeta, RunnableVariant};
 use gpui_util::ResultExt;
 use mach2::{
@@ -19,6 +21,12 @@ use std::{ffi::c_void, ptr::NonNull, time::Duration};
 
 pub struct AppleDispatcher;
 
+impl Default for AppleDispatcher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl AppleDispatcher {
     pub fn new() -> Self {
         Self
@@ -37,14 +45,13 @@ impl PlatformDispatcher for AppleDispatcher {
             Priority::RealtimeAudio => {
                 panic!("RealtimeAudio priority should use spawn_realtime, not dispatch")
             }
-            Priority::High => DispatchQueueGlobalPriority::High,
-            Priority::Medium => DispatchQueueGlobalPriority::Default,
-            Priority::Low => DispatchQueueGlobalPriority::Low,
+            Priority::High => GlobalQueueIdentifier::QualityOfService(DispatchQoS::UserInteractive),
+            Priority::Medium => GlobalQueueIdentifier::QualityOfService(DispatchQoS::Default),
+            Priority::Low => GlobalQueueIdentifier::Priority(DispatchQueueGlobalPriority::Low),
         };
 
         unsafe {
-            DispatchQueue::global_queue(GlobalQueueIdentifier::Priority(queue_priority))
-                .exec_async_f(context, trampoline);
+            DispatchQueue::global_queue(queue_priority).exec_async_f(context, trampoline);
         }
     }
 
@@ -57,9 +64,7 @@ impl PlatformDispatcher for AppleDispatcher {
 
     fn dispatch_after(&self, duration: Duration, runnable: RunnableVariant) {
         let context = runnable.into_raw().as_ptr() as *mut c_void;
-        let queue = DispatchQueue::global_queue(GlobalQueueIdentifier::Priority(
-            DispatchQueueGlobalPriority::High,
-        ));
+        let queue = DispatchQueue::global_queue(timer_queue(duration));
         let when = DispatchTime::NOW.time(duration.as_nanos() as i64);
         unsafe {
             DispatchQueue::exec_after_f(when, &queue, context, trampoline);
@@ -189,6 +194,16 @@ fn set_audio_thread_priority() -> anyhow::Result<()> {
     Ok(())
 }
 
+const COALESCED_TIMER_THRESHOLD: Duration = Duration::from_millis(100);
+
+fn timer_queue(duration: Duration) -> GlobalQueueIdentifier {
+    if duration >= COALESCED_TIMER_THRESHOLD {
+        GlobalQueueIdentifier::QualityOfService(DispatchQoS::Utility)
+    } else {
+        GlobalQueueIdentifier::Priority(DispatchQueueGlobalPriority::High)
+    }
+}
+
 extern "C" fn trampoline(context: *mut c_void) {
     let runnable =
         unsafe { Runnable::<RunnableMeta>::from_raw(NonNull::new_unchecked(context as *mut ())) };
@@ -198,4 +213,29 @@ extern "C" fn trampoline(context: *mut c_void) {
     gpui::profiler::update_running_task(spawned, location);
     runnable.run();
     gpui::profiler::save_task_timing();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_timers_coalesce_at_utility_while_short_ones_stay_high() {
+        assert!(matches!(
+            timer_queue(Duration::from_millis(16)),
+            GlobalQueueIdentifier::Priority(DispatchQueueGlobalPriority::High)
+        ));
+        assert!(matches!(
+            timer_queue(Duration::from_millis(99)),
+            GlobalQueueIdentifier::Priority(DispatchQueueGlobalPriority::High)
+        ));
+        assert!(matches!(
+            timer_queue(Duration::from_millis(100)),
+            GlobalQueueIdentifier::QualityOfService(DispatchQoS::Utility)
+        ));
+        assert!(matches!(
+            timer_queue(Duration::from_secs(5)),
+            GlobalQueueIdentifier::QualityOfService(DispatchQoS::Utility)
+        ));
+    }
 }

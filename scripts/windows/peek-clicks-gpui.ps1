@@ -77,7 +77,7 @@ public static class PeekInput {
 
   static uint Send(INPUT input) {
     uint sent = SendInput(1, new[] { input }, Marshal.SizeOf(typeof(INPUT)));
-    System.Threading.Thread.Sleep(40);
+    System.Threading.Thread.Sleep(25);
     return sent;
   }
 
@@ -88,7 +88,7 @@ public static class PeekInput {
 
   public static uint Click(int x, int y, ushort[] keys) {
     SetCursorPos(x, y);
-    System.Threading.Thread.Sleep(60);
+    System.Threading.Thread.Sleep(30);
     uint sent = 0;
     try {
       foreach (var key in keys) sent += Send(Key(key, false));
@@ -130,7 +130,12 @@ function Pump-Http {
   while ($script:httpTask -and $script:httpTask.IsCompleted) {
     try {
       $ctx = $script:httpTask.GetAwaiter().GetResult()
-      $page = if ($ctx.Request.Url.AbsolutePath -eq "/target") { $targetPage } else { $linksPage }
+      $page = switch ($ctx.Request.Url.AbsolutePath) {
+        "/target" { $targetPage }
+        "/links-elsewhere" { $linksPage.Replace("/target", "$elsewhere/target") }
+        "/links-new-tab" { $linksPage.Replace("href=`"/target`"", "target=`"_blank`" href=`"$elsewhere/target`"") }
+        default { $linksPage }
+      }
       $body = [System.Text.Encoding]::UTF8.GetBytes($page)
       $ctx.Response.StatusCode = 200
       $ctx.Response.ContentType = "text/html; charset=utf-8"
@@ -146,7 +151,7 @@ function Wait-Pumping([int]$milliseconds) {
   $until = (Get-Date).AddMilliseconds($milliseconds)
   while ((Get-Date) -lt $until) {
     Pump-Http
-    Start-Sleep -Milliseconds 50
+    Start-Sleep -Milliseconds 25
   }
 }
 
@@ -175,7 +180,7 @@ function Invoke-Control([string]$method, [hashtable]$params) {
   while (-not $readTask.IsCompleted) {
     Pump-Http
     if ((Get-Date) -gt $deadline) { throw "control pipe timed out waiting for reply to $method" }
-    Start-Sleep -Milliseconds 50
+    $null = $readTask.Wait(50)
   }
   $line = $readTask.GetAwaiter().GetResult()
   if (-not $line) { throw "control pipe closed while waiting for reply to $method" }
@@ -199,18 +204,21 @@ function Downloaded-Targets {
   return @(Get-ChildItem -LiteralPath $downloads -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -like "target*" } | ForEach-Object { $_.FullName })
 }
 
-function Open-Links {
-  $opened = Invoke-Control "new_tab" @{ url = "$base/links?n=$([guid]::NewGuid().ToString('N'))" }
+function Open-Links([string]$path) {
+  $opened = Invoke-Control "new_tab" @{ url = "$base/$($path)?n=$([guid]::NewGuid().ToString('N'))" }
   if (-not $opened.tab) { throw "new_tab returned no tab id" }
   $deadline = (Get-Date).AddSeconds(30)
   while ((Get-Date) -lt $deadline) {
     if ($script:proc.HasExited) { throw "Ardia.exe exited with code $($script:proc.ExitCode)" }
     $tab = Find-Tab $opened.tab
     if ($tab -and $tab.title -eq "Peek Links" -and -not $tab.loading) {
-      Wait-Pumping 1200
-      return $opened.tab
+      $rect = [PeekInput]::PageRect($script:proc.Id)
+      if (($rect.Right - $rect.Left) -ge 100 -and ($rect.Bottom - $rect.Top) -ge 100) {
+        Wait-Pumping 250
+        return $opened.tab
+      }
     }
-    Wait-Pumping 150
+    Wait-Pumping 80
   }
   throw "tab $($opened.tab) did not load the links page"
 }
@@ -228,17 +236,25 @@ function Send-Click([string[]]$keys, [string]$where) {
   if ($sent -ne $expected) { throw "SendInput sent $sent of $expected events" }
 }
 
-function Run-Case([string]$modifier, [string[]]$keys, [string]$expect) {
-  $label = "peek=$modifier, $(if ($keys.Count) { $keys -join '+' } else { 'plain' }) click"
+function Run-Case([string]$modifier, [string[]]$keys, [string]$expect, [switch]$OtherSite, [switch]$Pinned, [switch]$NewTabLink) {
+  $label = "peek=$modifier, $(if ($keys.Count) { $keys -join '+' } else { 'plain' }) click$(if ($OtherSite) { ' to another site' })$(if ($Pinned) { ' in a pinned tab' })$(if ($NewTabLink) { ' that asks for a new tab' })"
   Invoke-Control "settings.set" @{ values = @{ peekModifier = $modifier } } | Out-Null
-  $tab = Open-Links
+  $target = "$(if ($OtherSite) { $elsewhere } else { $base })/target"
+  $tab = Open-Links $(if ($NewTabLink) { "links-new-tab" } elseif ($OtherSite) { "links-elsewhere" } else { "links" })
+  if ($Pinned) {
+    Invoke-Control "run" @{ command = "togglePinnedRow" } | Out-Null
+    $pinDeadline = (Get-Date).AddSeconds(5)
+    while (-not (Find-Tab $tab).pinned -and (Get-Date) -lt $pinDeadline) { Wait-Pumping 80 }
+    if (-not (Find-Tab $tab).pinned) { throw "$label could not pin the tab" }
+    Wait-Pumping 300
+  }
   Send-Click @() "blank"
-  Wait-Pumping 400
+  Wait-Pumping 150
   $tabsBefore = (All-Tabs).Count
   $downloadsBefore = Downloaded-Targets
   Send-Click $keys "link"
-  $settle = if ($expect -eq "stay" -or $expect -eq "noPeek") { 5 } else { 10 }
-  $deadline = (Get-Date).AddSeconds($settle)
+  $negative = $expect -eq "stay" -or $expect -eq "noPeek"
+  $deadline = if ($negative) { (Get-Date).AddMilliseconds(1500) } else { (Get-Date).AddSeconds(10) }
   $peek = $null
   $page = $null
   $tabsNow = $tabsBefore
@@ -247,11 +263,12 @@ function Run-Case([string]$modifier, [string[]]$keys, [string]$expect) {
     $page = Find-Tab $tab
     $tabsNow = (All-Tabs).Count
     if ($expect -eq "peek" -and $peek) { break }
-    if ($expect -eq "navigate" -and $page -and $page.url -like "*/target") { break }
+    if ($expect -eq "navigate" -and $page -and $page.url -eq $target) { break }
     if ($expect -eq "newTab" -and $tabsNow -gt $tabsBefore) { break }
-    Wait-Pumping 200
+    if ($negative -and ($peek -or ($page -and $page.url -notlike "*/links*") -or ($expect -eq "stay" -and $tabsNow -ne $tabsBefore))) { break }
+    Wait-Pumping 80
   }
-  Wait-Pumping 500
+  if (-not $negative) { Wait-Pumping 150 }
   $peek = Peek-Over $tab
   $page = Find-Tab $tab
   $tabsNow = (All-Tabs).Count
@@ -260,13 +277,13 @@ function Run-Case([string]$modifier, [string[]]$keys, [string]$expect) {
   $stayed = $page -and $page.url -like "*/links*"
   switch ($expect) {
     "peek" {
-      if (-not $peek -or $peek.url -notlike "*/target") { throw "$label opened no peek of /target ($shown)" }
+      if (-not $peek -or $peek.url -ne $target) { throw "$label opened no peek of $target ($shown)" }
       if (-not $stayed) { throw "$label moved the page as well as peeking ($shown)" }
       if ($tabsNow -ne $tabsBefore) { throw "$label opened a tab as well as peeking ($shown)" }
     }
     "navigate" {
       if ($peek) { throw "$label opened a peek ($shown)" }
-      if (-not $page -or $page.url -notlike "*/target") { throw "$label did not follow the link, so the click never landed ($shown)" }
+      if (-not $page -or $page.url -ne $target) { throw "$label did not follow the link, so the click never landed ($shown)" }
     }
     "newTab" {
       if ($peek) { throw "$label opened a peek ($shown)" }
@@ -286,7 +303,7 @@ function Run-Case([string]$modifier, [string[]]$keys, [string]$expect) {
   $results.Add("PASS  $label -> $expect ($shown)")
   if ($peek) { Invoke-Control "peek.close" @{ tab = $tab } | Out-Null }
   if (Find-Tab $tab) { Invoke-Control "close_tab" @{ tab = $tab } | Out-Null }
-  Wait-Pumping 300
+  Wait-Pumping 100
 }
 
 try {
@@ -333,8 +350,10 @@ try {
   $httpPort = ([System.Net.IPEndPoint]$listener.LocalEndpoint).Port
   $listener.Stop()
   $base = "http://127.0.0.1:$httpPort"
+  $elsewhere = "http://localhost:$httpPort"
   $script:http = New-Object System.Net.HttpListener
   $script:http.Prefixes.Add("$base/")
+  $script:http.Prefixes.Add("$elsewhere/")
   $script:http.Start()
   $script:httpTask = $script:http.GetContextAsync()
 
@@ -363,7 +382,7 @@ try {
     if ($script:proc.HasExited) { throw "Ardia.exe exited early with code $($script:proc.ExitCode)" }
     $pipeName = Find-ControlPipe $dataDir $sid
     if ($pipeName) { break }
-    Start-Sleep -Milliseconds 250
+    Start-Sleep -Milliseconds 100
   }
   if (-not $pipeName) { throw "Ardia.exe did not expose a control pipe within $TimeoutSeconds s" }
 
@@ -373,20 +392,28 @@ try {
   $script:writer.NewLine = "`n"
   $script:reader = New-Object System.IO.StreamReader($pipe, $utf8, $false, 4096, $true)
 
-  $hello = Invoke-Control "hello" @{ protocol = 4 }
+  $hello = $null
+  while (-not $hello) {
+    try { $hello = Invoke-Control "hello" @{ protocol = 4 } } catch { if ("$_" -notmatch "Ardia didn't answer in time" -or (Get-Date) -ge $deadline) { throw } }
+  }
   if ($hello.app -ne "Ardia") { throw "hello returned app='$($hello.app)'" }
   $statusDeadline = (Get-Date).AddSeconds(30)
   $status = $null
   while ((Get-Date) -lt $statusDeadline) {
-    $status = Invoke-Control "status" @{}
+    try { $status = Invoke-Control "status" @{} } catch { if ("$_" -notmatch "Ardia didn't answer in time") { throw } }
     if ($status.started -and $status.windows -ge 1) { break }
-    Wait-Pumping 250
+    Wait-Pumping 100
   }
   if (-not $status.started) { throw "status did not report a started window" }
 
   Run-Case "shift" @() "navigate"
   Run-Case "shift" @("shift") "peek"
   Run-Case "shift" @("ctrl") "noPeek"
+  Run-Case "shift" @() "navigate" -OtherSite
+  Run-Case "shift" @() "peek" -OtherSite -Pinned
+  Run-Case "shift" @() "navigate" -Pinned
+  Run-Case "shift" @() "peek" -OtherSite -Pinned -NewTabLink
+  Run-Case "shift" @() "peek" -OtherSite -NewTabLink
   Run-Case "alt" @() "navigate"
   Run-Case "alt" @("alt") "peek"
   Run-Case "off" @() "navigate"
@@ -396,7 +423,7 @@ try {
 
   Invoke-Control "quit" @{} | Out-Null
   $exitDeadline = (Get-Date).AddSeconds(30)
-  while (-not $script:proc.HasExited -and (Get-Date) -lt $exitDeadline) { Wait-Pumping 200 }
+  while (-not $script:proc.HasExited -and (Get-Date) -lt $exitDeadline) { Wait-Pumping 100 }
 } catch {
   $results.Add("FAIL  $($_.Exception.Message)")
   throw

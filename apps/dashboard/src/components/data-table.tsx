@@ -53,37 +53,37 @@ export function DataTable<T>({
 
   const visible = limit && !showAll ? sorted.slice(0, limit) : sorted;
 
-  if (!rows.length) return <p className="py-6 text-center text-sm text-muted-foreground">{empty}</p>;
+  if (!rows.length) return <p className="py-6 text-center text-xs text-muted-foreground">{empty}</p>;
 
   return (
     <div className="grid gap-2">
       <div className="-mx-1 overflow-x-auto px-1">
-        <Table className={cn("tnum", dense ? "text-xs" : "text-sm")}>
+        <Table className={cn("tnum", dense ? "text-xs" : "text-[13px]")}>
           <TableHeader>
-            <TableRow className="hover:bg-transparent">
+            <TableRow className="border-b border-border hover:bg-transparent">
               {columns.map((column) => {
                 const active = sort?.key === column.key;
                 return (
                   <TableHead
                     key={column.key}
                     aria-sort={active ? (sort!.desc ? "descending" : "ascending") : undefined}
-                    className={cn("h-9 whitespace-nowrap", column.align === "right" && "text-right", column.className)}
+                    className={cn("h-8 whitespace-nowrap px-2.5 text-[11px] font-medium text-muted-foreground", column.align === "right" && "text-right", column.className)}
                   >
                     {column.sort ? (
                       <button
                         type="button"
                         onClick={() => setSort(active ? { key: column.key, desc: !sort!.desc } : { key: column.key, desc: true })}
                         className={cn(
-                          "inline-flex items-center gap-1 label-mono text-muted-foreground hover:text-foreground",
+                          "inline-flex cursor-pointer items-center gap-1 transition-colors duration-150 hover:text-foreground",
                           column.align === "right" && "flex-row-reverse",
                           active && "text-foreground",
                         )}
                       >
                         {column.header}
-                        {active ? sort!.desc ? <ArrowDown className="size-3" /> : <ArrowUp className="size-3" /> : <ChevronsUpDown className="size-3 opacity-40" />}
+                        {active ? sort!.desc ? <ArrowDown className="size-3" /> : <ArrowUp className="size-3" /> : <ChevronsUpDown className="size-3 opacity-35" />}
                       </button>
                     ) : (
-                      <span className="label-mono text-muted-foreground">{column.header}</span>
+                      <span>{column.header}</span>
                     )}
                   </TableHead>
                 );
@@ -99,7 +99,10 @@ export function DataTable<T>({
                 <Fragment key={key}>
                   <TableRow
                     data-state={isOpen || selected === key ? "selected" : undefined}
-                    className={cn(activate && "cursor-pointer")}
+                    className={cn(
+                      "border-b border-border/60 transition-colors duration-100 last:border-b-0",
+                      activate && "cursor-pointer hover:bg-surface-weak",
+                    )}
                     onClick={activate ?? undefined}
                     onKeyDown={
                       activate
@@ -116,14 +119,14 @@ export function DataTable<T>({
                     aria-selected={onSelect ? selected === key : undefined}
                   >
                     {columns.map((column) => (
-                      <TableCell key={column.key} className={cn(dense ? "py-1.5" : "py-2", column.align === "right" && "text-right", column.className)}>
+                      <TableCell key={column.key} className={cn("px-2.5", dense ? "py-2" : "py-2.5", column.align === "right" && "text-right", column.className)}>
                         {column.cell(row)}
                       </TableCell>
                     ))}
                   </TableRow>
                   {expand && isOpen ? (
                     <TableRow className="hover:bg-transparent">
-                      <TableCell colSpan={columns.length} className="bg-muted/40 p-0">
+                      <TableCell colSpan={columns.length} className="bg-surface-weak p-0">
                         {expand(row)}
                       </TableCell>
                     </TableRow>
@@ -138,7 +141,7 @@ export function DataTable<T>({
         <button
           type="button"
           onClick={() => setShowAll((v) => !v)}
-          className="self-start rounded-md px-2 py-1 text-xs text-muted-foreground hover:bg-accent hover:text-foreground"
+          className="cursor-pointer self-start rounded-md px-2 py-1 text-xs font-medium text-muted-foreground transition-colors duration-150 hover:bg-surface-subtle hover:text-foreground"
         >
           {showAll ? "Show fewer" : `Show all ${rows.length}`}
         </button>

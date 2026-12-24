@@ -4,8 +4,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use ardia_engine::{BrowserEngine, EngineQuery, Reply as EngineReply};
-use ardia_state::windows::WindowKind;
 use ardia_state::{Action, BrowserStore, NewTab, WindowId};
 use ardia_ui::report::identity::anonymous_identity;
 use ardia_ui::report::state::{
@@ -23,6 +21,8 @@ use serde_json::{Map, Value, json};
 
 use crate::live::now_ms;
 use crate::net::{NetError, Reply, Transport};
+
+mod window;
 
 pub const ENDPOINT_ENV: &str = "ARDIA_FEEDBACK_URL";
 
@@ -321,13 +321,6 @@ pub trait EngineTracer: Send + Sync {
     fn end(&self, keep: bool, done: TraceEnded);
 }
 
-pub fn begin_reply(engine: &dyn BrowserEngine) -> Option<EngineReply<bool>> {
-    let busy = engine
-        .query(EngineQuery::IsTracing)
-        .map_or(true, |v| v.as_bool().unwrap_or(false));
-    (!busy).then(|| engine.begin_tracing())
-}
-
 pub struct MainThreadTracer {
     pub coordinator: std::sync::Weak<crate::coordinator::AppCoordinator>,
 }
@@ -337,12 +330,13 @@ impl EngineTracer for MainThreadTracer {
         let Some(coordinator) = self.coordinator.upgrade() else {
             return done(false);
         };
-        coordinator.post(
-            move |c| match c.engine().and_then(|e| begin_reply(e.as_ref())) {
-                None => done(false),
-                Some(reply) => c.spawn(async move { done(reply.await.unwrap_or(false)) }),
-            },
-        );
+        coordinator.post(move |c| match c.engine() {
+            None => done(false),
+            Some(engine) => {
+                let reply = engine.begin_tracing();
+                c.spawn(async move { done(reply.await.unwrap_or(false)) });
+            }
+        });
     }
 
     fn end(&self, keep: bool, done: TraceEnded) {
@@ -395,8 +389,38 @@ pub struct ReportHub {
     local: Mutex<Option<crate::report_local::Exported>>,
     data_dir: Option<PathBuf>,
     draft_restored: AtomicBool,
-    last_saved_draft: Mutex<Option<String>>,
-    draft_saver: Mutex<Option<std::sync::mpsc::Sender<Option<String>>>>,
+    draft_saver: Mutex<DraftSaver>,
+    workers: Mutex<Vec<std::thread::JoinHandle<()>>>,
+}
+
+#[derive(Default)]
+struct DraftSaver {
+    last: Option<String>,
+    queue: Option<std::sync::mpsc::Sender<DraftWrite>>,
+}
+
+enum DraftWrite {
+    Save(Option<String>),
+    #[cfg(test)]
+    Flush(std::sync::mpsc::Sender<()>),
+}
+
+fn write_saved_draft(data: &ardia_state::persistence::DataDir, json: Option<String>) {
+    let written = match json {
+        Some(json) => data
+            .write_atomic(crate::report_draft::SAVED_DRAFT_DOC, json.as_bytes())
+            .map_err(|e| e.to_string()),
+        None => data
+            .path(crate::report_draft::SAVED_DRAFT_DOC)
+            .map_err(|e| e.to_string())
+            .and_then(|path| match std::fs::remove_file(path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
+                _ => Ok(()),
+            }),
+    };
+    if let Err(problem) = written {
+        log::debug!("report draft couldn't be saved: {problem}");
+    }
 }
 
 pub fn system_line() -> String {
@@ -445,9 +469,38 @@ impl ReportHub {
             local: Mutex::new(None),
             data_dir,
             draft_restored: AtomicBool::new(false),
-            last_saved_draft: Mutex::new(None),
-            draft_saver: Mutex::new(None),
+            draft_saver: Mutex::new(DraftSaver::default()),
+            workers: Mutex::new(Vec::new()),
         })
+    }
+
+    fn track_worker(&self, worker: std::thread::JoinHandle<()>) {
+        let mut workers = self.workers.lock();
+        workers.retain(|running| !running.is_finished());
+        workers.push(worker);
+    }
+
+    #[cfg(test)]
+    fn settle(&self) {
+        loop {
+            let running = std::mem::take(&mut *self.workers.lock());
+            if running.is_empty() {
+                break;
+            }
+            for worker in running {
+                worker.join().expect("a report worker finished");
+            }
+        }
+        let (done, flushed) = std::sync::mpsc::channel();
+        let queued = self
+            .draft_saver
+            .lock()
+            .queue
+            .as_ref()
+            .is_some_and(|queue| queue.send(DraftWrite::Flush(done)).is_ok());
+        if queued {
+            flushed.recv().expect("the draft saver wrote its queue");
+        }
     }
 
     fn restore_draft_once(&self) -> Option<bool> {
@@ -462,7 +515,7 @@ impl ReportHub {
             )
             .ok()
             .flatten();
-        *self.last_saved_draft.lock() = bytes
+        self.draft_saver.lock().last = bytes
             .as_deref()
             .and_then(|b| std::str::from_utf8(b).ok())
             .map(str::to_owned);
@@ -489,6 +542,7 @@ impl ReportHub {
         if !self.draft_restored.load(Ordering::Acquire) {
             return;
         }
+        let mut saver = self.draft_saver.lock();
         let view = self.view();
         let identity_id = match &view.upload {
             UploadState::Failed {
@@ -507,53 +561,46 @@ impl ReportHub {
                 .as_deref()
                 .map(|id| crate::report_draft::SavedIdentity { id, install }),
         );
-        {
-            let mut last = self.last_saved_draft.lock();
-            if *last == json {
-                return;
-            }
-            last.clone_from(&json);
+        if saver.last == json {
+            return;
         }
-        let mut saver = self.draft_saver.lock();
-        if saver.is_none() {
-            let (tx, rx) = std::sync::mpsc::channel::<Option<String>>();
+        if saver.queue.is_none() {
+            let (queue, writes) = std::sync::mpsc::channel();
             let spawned = std::thread::Builder::new()
                 .name("ardia-report-draft".into())
                 .spawn(move || {
                     let data = ardia_state::persistence::DataDir::new(dir);
-                    while let Ok(mut latest) = rx.recv() {
-                        while let Ok(newer) = rx.try_recv() {
-                            latest = newer;
-                        }
-                        let written = match latest {
-                            Some(json) => data
-                                .write_atomic(crate::report_draft::SAVED_DRAFT_DOC, json.as_bytes())
-                                .map_err(|e| e.to_string()),
-                            None => data
-                                .path(crate::report_draft::SAVED_DRAFT_DOC)
-                                .map_err(|e| e.to_string())
-                                .and_then(|path| match std::fs::remove_file(path) {
-                                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                                        Err(e.to_string())
+                    while let Ok(first) = writes.recv() {
+                        let mut latest = None;
+                        for write in std::iter::once(first).chain(writes.try_iter()) {
+                            match write {
+                                DraftWrite::Save(json) => latest = Some(json),
+                                #[cfg(test)]
+                                DraftWrite::Flush(done) => {
+                                    if let Some(json) = latest.take() {
+                                        write_saved_draft(&data, json);
                                     }
-                                    _ => Ok(()),
-                                }),
-                        };
-                        if let Err(problem) = written {
-                            log::debug!("report draft couldn't be saved: {problem}");
+                                    let _ = done.send(());
+                                }
+                            }
+                        }
+                        if let Some(json) = latest {
+                            write_saved_draft(&data, json);
                         }
                     }
                 });
             match spawned {
-                Ok(_) => *saver = Some(tx),
+                Ok(_) => saver.queue = Some(queue),
                 Err(problem) => {
                     log::debug!("report draft saver couldn't start: {problem}");
                     return;
                 }
             }
         }
-        if let Some(tx) = saver.as_ref() {
-            let _ = tx.send(json);
+        if let Some(queue) = saver.queue.as_ref()
+            && queue.send(DraftWrite::Save(json.clone())).is_ok()
+        {
+            saver.last = json;
         }
     }
 
@@ -626,7 +673,8 @@ impl ReportHub {
             change(Arc::make_mut(&mut view));
         }
         self.save_draft();
-        for listener in self.notify.lock().clone() {
+        let listeners = self.notify.lock().clone();
+        for listener in listeners {
             listener();
         }
     }
@@ -700,7 +748,8 @@ impl ReportHub {
                         v.local_events = lines;
                     }
                 });
-            });
+            })
+            .map(|handle| self.track_worker(handle));
         if let Err(problem) = spawned {
             log::debug!("local events couldn't be read: {problem}");
         }
@@ -876,15 +925,6 @@ impl ReportHub {
         self.set(|v| *v = ReportView::default());
     }
 
-    fn window_is_private(&self, window: &WindowId) -> bool {
-        self.store.as_ref().is_some_and(|store| {
-            store
-                .snapshot()
-                .window(window.as_str())
-                .is_some_and(|w| w.kind == WindowKind::Incognito || w.profile_id.is_incognito())
-        })
-    }
-
     fn ensure_draft_dir(&self) -> PathBuf {
         let mut slot = self.draft_dir.lock();
         if let Some(dir) = slot.as_ref().filter(|d| d.is_dir()) {
@@ -951,6 +991,9 @@ impl ReportHub {
 
     pub fn recording_tick(self: &Arc<Self>, seconds: f64) {
         let view = self.view();
+        if self.recorded_window_closed(&view) {
+            return self.stop_recording();
+        }
         if let RecordingState::Recording {
             seconds: shown,
             include_pages,
@@ -1079,7 +1122,8 @@ impl ReportHub {
                 let worker = Arc::clone(&hub);
                 let spawned = std::thread::Builder::new()
                     .name("ardia-report-trace".into())
-                    .spawn(move || worker.save_trace(raw, &dir, seconds));
+                    .spawn(move || worker.save_trace(raw, &dir, seconds))
+                    .map(|handle| hub.track_worker(handle));
                 if spawned.is_err() {
                     hub.set(|v| v.trace = TraceState::Failed);
                 }
@@ -1310,7 +1354,8 @@ impl ReportHub {
                         consent.as_ref(),
                     );
                 }
-            });
+            })
+            .map(|handle| self.track_worker(handle));
         if let Err(problem) = spawned {
             log::warn!("report couldn't send: {problem}");
             self.set(|v| v.upload = before_send);
@@ -1382,6 +1427,8 @@ impl crate::coordinator::AppCoordinator {
 mod tests {
     use super::*;
     use crate::net::stub::{StubTransport, json as reply};
+    use ardia_engine::BrowserEngine;
+    use ardia_state::windows::WindowKind;
     use ardia_ui::report::state::ReportSource;
     use std::cell::RefCell;
 
@@ -1503,10 +1550,7 @@ mod tests {
 
     impl EngineTracer for DirectTracer {
         fn begin(&self, done: TraceBegun) {
-            let started = begin_reply(self.0.as_ref())
-                .and_then(|reply| futures::executor::block_on(reply).ok())
-                .unwrap_or(false);
-            done(started);
+            done(futures::executor::block_on(self.0.begin_tracing()).unwrap_or(false));
         }
 
         fn end(&self, keep: bool, done: TraceEnded) {
@@ -1525,14 +1569,6 @@ mod tests {
             source: ReportSource::Menu,
         });
         hub
-    }
-
-    fn eventually(what: &str, check: impl Fn() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !check() {
-            assert!(Instant::now() < deadline, "timed out waiting for {what}");
-            std::thread::sleep(Duration::from_millis(10));
-        }
     }
 
     #[test]
@@ -1591,6 +1627,75 @@ mod tests {
         assert_eq!(hub.view().recording, RecordingState::None);
         assert!(!plan.path.exists());
         assert!(hub.files().is_empty());
+    }
+
+    #[test]
+    fn closing_the_recorded_window_stops_the_recording_and_keeps_it() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = Arc::new(crate::test_fixtures::fresh_store(
+            ardia_state::ids::IdGen::with_launch("report-window"),
+        ));
+        let open = || {
+            store
+                .dispatch(Action::OpenWindow {
+                    kind: WindowKind::Main,
+                    profile: None,
+                    url: None,
+                    frame: None,
+                })
+                .expect("window")
+                .window
+                .expect("id")
+        };
+        let (recorded, other) = (open(), open());
+        let engine = Arc::new(ardia_engine::MockBrowserEngine::started());
+        let hub = ReportHub::new(
+            None,
+            Some(store.clone()),
+            Some(dir.path().to_path_buf()),
+            Some(Arc::new(DirectTracer(engine.clone()))),
+        );
+        let show = |window: &WindowId| {
+            hub.command(ReportCommand::Open {
+                window: window.clone(),
+                source: ReportSource::Menu,
+            });
+        };
+        show(&recorded);
+        hub.command(ReportCommand::SetKind(ardia_ui::report::ReportKind::Slow));
+        hub.command(ReportCommand::SetTrace(true));
+        let plan = hub.plan_recording().expect("plan");
+        let backend = MockBackend::new();
+        hub.recording_started(false, backend.clone());
+        hub.recording_tick(1.0);
+        assert!(backend.stops.lock().is_empty());
+        store
+            .dispatch(Action::CloseWindow { window: other })
+            .expect("close");
+        hub.recording_tick(2.0);
+        assert!(backend.stops.lock().is_empty(), "another window closed");
+        let other = open();
+        store
+            .dispatch(Action::CloseWindow { window: recorded })
+            .expect("close");
+        hub.recording_tick(3.0);
+        hub.recording_tick(4.0);
+        std::fs::write(&plan.path, b"mp4").expect("write");
+        let mut stops = std::mem::take(&mut *backend.stops.lock());
+        assert_eq!(stops.len(), 1, "stopped once");
+        assert_eq!(backend.cancels.load(Ordering::SeqCst), 0);
+        stops.remove(0)(Some(Finished {
+            path: plan.path.to_string_lossy().into_owned(),
+            seconds: 3.0,
+            bytes: 3,
+            thumbnail: None,
+            picture_in_picture: false,
+            withheld_windows: 0,
+        }));
+        assert!(!engine.is_tracing(), "the trace ends with the recording");
+        show(&other);
+        assert_eq!(hub.view().window, Some(other));
+        assert!(hub.view().recording.recorded().is_some());
     }
 
     #[test]
@@ -1657,30 +1762,25 @@ mod tests {
         assert!(hub.view().draft.trace);
         hub.plan_recording().expect("plan");
         assert_eq!(hub.view().trace, TraceState::Tracing);
-        let tracing = || {
-            engine
-                .query(EngineQuery::IsTracing)
-                .ok()
-                .and_then(|v| v.as_bool())
-                == Some(true)
-        };
-        eventually("tracing to begin", tracing);
+        assert!(engine.is_tracing(), "tracing began");
         let backend = MockBackend::new();
         hub.recording_started(false, backend);
         hub.recording_tick(5.0);
         assert_eq!(hub.view().trace, TraceState::Tracing);
         hub.recording_tick(f64::from(TRACE_MAX_SECONDS));
-        eventually("the trace to settle", || {
-            !matches!(hub.view().trace, TraceState::Tracing | TraceState::Saving)
-        });
+        hub.settle();
         assert_eq!(hub.view().trace, TraceState::Failed);
-        assert!(!tracing());
+        assert!(!engine.is_tracing());
         hub.command(ReportCommand::DiscardRecording);
         let _ = futures::executor::block_on(engine.begin_tracing());
         hub.plan_recording().expect("plan while busy");
-        eventually("a busy engine to fail the trace", || {
-            hub.view().trace == TraceState::Failed
-        });
+        assert_eq!(
+            hub.view().trace,
+            TraceState::Failed,
+            "a busy engine fails the trace"
+        );
+        hub.command(ReportCommand::DiscardRecording);
+        assert!(engine.is_tracing(), "the other trace keeps running");
     }
 
     #[test]
@@ -1748,12 +1848,7 @@ mod tests {
         ));
         hub.command(ReportCommand::SetWatch(true));
         hub.command(ReportCommand::Send);
-        let deadline = Instant::now() + SEND_WAIT;
-        while (hub.view().sent.is_none() || started.client.watch_status().is_none())
-            && Instant::now() < deadline
-        {
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        hub.settle();
         let sent = hub.view().sent.clone().expect("sent");
         assert!(sent.watch_until.is_some());
         let (report, _, turned_on) = started.client.watch_status().expect("the watch started");
@@ -2203,9 +2298,11 @@ mod tests {
         first.command(ReportCommand::SetKind(ReportKind::Idea));
         first.command(ReportCommand::SetTitle("Tabs vanish".into()));
         first.command(ReportCommand::SetDescription("After a restart.".into()));
-        eventually("the draft to be saved", || {
-            std::fs::read_to_string(&saved).is_ok_and(|t| t.contains("After a restart."))
-        });
+        first.settle();
+        assert!(
+            std::fs::read_to_string(&saved).is_ok_and(|t| t.contains("After a restart.")),
+            "the typed draft is saved"
+        );
         drop(first);
 
         let second = ReportHub::new(None, None, Some(dir.clone()), None);
@@ -2222,11 +2319,12 @@ mod tests {
             window: WindowId::new("w"),
             source: ReportSource::Menu,
         });
-        eventually("three sheet opens in the local copy", || {
-            started.client.persist_now(Duration::from_secs(1));
-            opened_events(&dir).len() == 3
-        });
+        assert!(
+            started.client.persist_now(SEND_WAIT),
+            "the sheet opens reached the local copy"
+        );
         let opened = opened_events(&dir);
+        assert_eq!(opened.len(), 3, "three sheet opens in the local copy");
         let shape = |e: &Value| {
             (
                 e["source"].as_str().unwrap_or_default().to_owned(),
@@ -2247,7 +2345,44 @@ mod tests {
         );
 
         second.command(ReportCommand::Finish);
-        eventually("the finished draft to be forgotten", || !saved.exists());
+        second.settle();
+        assert!(!saved.exists(), "the finished draft is forgotten");
+    }
+
+    #[test]
+    fn a_background_update_racing_finish_never_brings_the_draft_back() {
+        let dir = tempfile::tempdir().expect("dir");
+        let saved = dir.path().join(crate::report_draft::SAVED_DRAFT_DOC);
+        let hub = opened(dir.path(), None);
+        for round in 0..40 {
+            hub.command(ReportCommand::SetTitle(format!("Tabs vanish {round}")));
+            hub.settle();
+            assert!(saved.exists(), "round {round} saved the draft");
+            let start = Arc::new(std::sync::Barrier::new(5));
+            let racers: Vec<_> = (0..4)
+                .map(|n| {
+                    let hub = Arc::clone(&hub);
+                    let start = Arc::clone(&start);
+                    std::thread::spawn(move || {
+                        start.wait();
+                        for _ in 0..3 {
+                            hub.set(|v| v.local_events = Some(n));
+                        }
+                    })
+                })
+                .collect();
+            start.wait();
+            hub.command(ReportCommand::Finish);
+            for racer in racers {
+                racer.join().expect("racer");
+            }
+            hub.settle();
+            assert!(!saved.exists(), "round {round} forgot the finished draft");
+            hub.command(ReportCommand::Open {
+                window: WindowId::new("w"),
+                source: ReportSource::Menu,
+            });
+        }
     }
 
     #[test]

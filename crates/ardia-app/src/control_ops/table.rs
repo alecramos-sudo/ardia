@@ -1,7 +1,10 @@
+use std::collections::HashMap;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use super::kit::{bad, failed};
 use crate::coordinator::AppCoordinator;
 use crate::ipc::ControlError;
 
@@ -28,6 +31,24 @@ pub struct SocketMethod {
     pub wait: Option<Duration>,
 }
 
+macro_rules! method {
+    (@wait) => { None };
+    (@wait $wait:expr) => { $wait };
+    ($name:literal, $mutates:literal, $run:ident($f:path) $(wait $wait:expr)?, $result:expr, $description:expr, $params:expr $(,)?) => {
+        $crate::control_ops::table::SocketMethod {
+            name: $name,
+            mutates: $mutates,
+            description: $description,
+            params: || $params,
+            result: $result,
+            run: $crate::control_ops::table::Run::$run($f),
+            wait: $crate::control_ops::table::method!(@wait $($wait)?),
+        }
+    };
+}
+
+pub(crate) use method;
+
 impl SocketMethod {
     pub fn area(&self) -> &'static str {
         self.name.split('.').next().unwrap_or(self.name)
@@ -45,13 +66,15 @@ impl SocketMethod {
     }
 
     pub fn checked(&self, params: &Value) -> Result<(), ControlError> {
-        let empty = json!({});
-        let params = if params.is_null() { &empty } else { params };
-        match super::schema::schema_problem(&(self.params)(), params, "params") {
-            Some(problem) => Err(ControlError::new(
-                "bad_request",
-                format!("{}: {problem}", self.name),
-            )),
+        static EMPTY_OBJECT: LazyLock<Value> = LazyLock::new(|| json!({}));
+        let params = if params.is_null() {
+            &*EMPTY_OBJECT
+        } else {
+            params
+        };
+        let schema = cached_schema(self);
+        match super::schema::schema_problem(schema, params, "params") {
+            Some(problem) => Err(bad(format!("{}: {problem}", self.name))),
             None => Ok(()),
         }
     }
@@ -76,6 +99,7 @@ const AREAS: &[&[SocketMethod]] = &[
     super::menus::METHODS,
     super::windows::METHODS,
     super::tab_engine::METHODS,
+    super::tab_fork::METHODS,
     super::interceptors::METHODS,
     super::devtools::METHODS,
     super::prompts::METHODS,
@@ -88,18 +112,18 @@ const AREAS: &[&[SocketMethod]] = &[
     super::favicons::METHODS,
     super::air_traffic::METHODS,
     super::files::METHODS,
+    super::focus::METHODS,
+    super::handoff::METHODS,
+    super::challenge::METHODS,
     super::page_window_drag::METHODS,
     super::features::METHODS,
+    super::dev::METHODS,
+    super::debug::METHODS,
+    super::crawler::METHODS,
 ];
 
-const NEW_IN_GPUI: &[&[SocketMethod]] = &[super::crawler::METHODS];
-
-pub fn ported() -> impl Iterator<Item = &'static SocketMethod> {
-    AREAS.iter().flat_map(|area| area.iter())
-}
-
 pub fn methods() -> impl Iterator<Item = &'static SocketMethod> {
-    ported().chain(NEW_IN_GPUI.iter().flat_map(|area| area.iter()))
+    AREAS.iter().flat_map(|area| area.iter())
 }
 
 pub fn connection_closed(connection: u64) {
@@ -110,8 +134,20 @@ pub fn listed() -> impl Iterator<Item = &'static SocketMethod> {
     methods().filter(|m| !super::menus::UNLISTED.contains(&m.name))
 }
 
+static BY_NAME: LazyLock<HashMap<&'static str, &'static SocketMethod>> =
+    LazyLock::new(|| methods().map(|m| (m.name, m)).collect());
+
+static SCHEMAS: LazyLock<HashMap<&'static str, Value>> =
+    LazyLock::new(|| methods().map(|m| (m.name, (m.params)())).collect());
+
+fn cached_schema(method: &SocketMethod) -> &'static Value {
+    SCHEMAS
+        .get(method.name)
+        .expect("every SocketMethod in table has a cached schema")
+}
+
 pub fn find(name: &str) -> Option<&'static SocketMethod> {
-    methods().find(|m| m.name == name)
+    BY_NAME.get(name).copied()
 }
 
 pub fn answer_now(
@@ -123,19 +159,34 @@ pub fn answer_now(
     method.checked(params)?;
     match method.run {
         Run::Now(run) => run(coordinator, connection, params),
-        Run::Later(_) => Err(ControlError::new(
-            "failed",
-            format!(
-                "{} answers later, and this path answers only at once.",
-                method.name
-            ),
-        )),
+        Run::Later(_) => Err(failed(format!(
+            "{} answers later, and this path answers only at once.",
+            method.name
+        ))),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listed_and_unlisted_methods_match_the_wire_contract() {
+        use sha2::{Digest, Sha256};
+
+        let listed = crate::control_protocol::catalog();
+        let unlisted: Vec<_> = methods()
+            .filter(|method| super::super::menus::UNLISTED.contains(&method.name))
+            .map(SocketMethod::catalog_row)
+            .collect();
+        let mut catalog = json!({ "listed": listed, "unlisted": unlisted });
+        catalog.sort_all_objects();
+        assert_eq!(
+            format!("{:x}", Sha256::digest(catalog.to_string())),
+            "d1f251b080f2cc730c9d97a11d17adbbb3aa889a2892203820acbe5c53a8be44",
+            "review changes to the ordered socket catalog and its schemas before updating the digest"
+        );
+    }
 
     #[test]
     fn every_method_that_asks_the_user_waits_long_enough_for_a_person_to_answer() {
@@ -179,5 +230,83 @@ mod tests {
                 method.name
             );
         }
+    }
+
+    fn whole_decimal_counts(run: impl FnOnce()) -> (u64, u64) {
+        let _started = crate::telemetry::test_client::start_isolated(true);
+        let _ = ardia_telemetry::counts::take(ardia_telemetry::consent_now().as_ref());
+        run();
+        let counts = ardia_telemetry::counts::take(ardia_telemetry::consent_now().as_ref());
+        let field = |name: &str| counts.get(name).and_then(Value::as_u64).unwrap_or(0);
+        (
+            field("cli_whole_decimals"),
+            field("cli_whole_decimals_unconverted"),
+        )
+    }
+
+    fn send() -> &'static SocketMethod {
+        find("devtools.send").expect("devtools.send")
+    }
+
+    #[test]
+    fn a_whole_decimal_parse_request_converted_is_never_counted_as_unconverted() {
+        let counts = whole_decimal_counts(|| {
+            let request = crate::control_protocol::parse_request(
+                br#"{"id":1,"method":"devtools.send","params":{"session":3.0,"method":"Page.reload"}}"#,
+            )
+            .expect("parsed");
+            assert_eq!(request.params["session"].as_i64(), Some(3));
+            assert!(send().checked(&request.params).is_ok());
+        });
+        assert_eq!(counts, (1, 0));
+    }
+
+    #[test]
+    fn a_whole_decimal_that_skips_parse_request_is_counted_when_its_check_accepts_it() {
+        for session in ["3.0", "1e0", "30e-1"] {
+            let params: Value = serde_json::from_str(&format!(
+                r#"{{"session":{session},"method":"Page.reload"}}"#
+            ))
+            .expect("json");
+            let counts = whole_decimal_counts(|| {
+                assert!(send().checked(&params).is_ok(), "{session}");
+                assert!(send().checked(&params).is_ok(), "{session}");
+            });
+            assert_eq!(counts, (0, 2), "{session}");
+        }
+    }
+
+    #[test]
+    fn integers_fractions_and_refused_requests_are_never_counted_as_unconverted() {
+        let counts = whole_decimal_counts(|| {
+            assert!(
+                send()
+                    .checked(&json!({ "session": 3, "method": "Page.reload" }))
+                    .is_ok()
+            );
+            assert!(
+                send()
+                    .checked(&json!({ "session": 3.5, "method": "Page.reload" }))
+                    .is_err()
+            );
+            assert!(
+                send()
+                    .checked(&json!({ "session": 0.0, "method": "Page.reload" }))
+                    .is_err()
+            );
+            assert!(
+                send()
+                    .checked(&json!({ "session": 3.0, "method": 4 }))
+                    .is_err()
+            );
+            assert!(
+                send()
+                    .checked(
+                        &json!({ "session": 3, "method": "Page.reload", "params": { "x": 1.0 } })
+                    )
+                    .is_ok()
+            );
+        });
+        assert_eq!(counts, (0, 0));
     }
 }

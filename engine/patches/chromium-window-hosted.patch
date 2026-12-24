@@ -1,6 +1,6 @@
 --- a/chrome/browser/ui/browser.cc
 +++ b/chrome/browser/ui/browser.cc
-@@ -612,7 +612,18 @@ void Browser::OnTabStripModelChanged(TabStripModel* tab_strip_model,
+@@ -613,7 +613,18 @@ void Browser::OnTabStripModelChanged(TabStripModel* tab_strip_model,
    OnActiveTabChanged(change, selection);
  }
  
@@ -29,7 +29,7 @@
  
  #include <algorithm>
  
-@@ -648,6 +649,12 @@ void UnloadController::OnTabStripModelChanged(
+@@ -690,6 +691,12 @@ void UnloadController::OnTabStripModelChanged(
  }
  
  void UnloadController::TabStripEmpty() {

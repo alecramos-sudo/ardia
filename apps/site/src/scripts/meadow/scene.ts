@@ -1,7 +1,13 @@
 import { GpuClock, Scaler } from "./budget";
+import { BayHunt, drawIceberg } from "./iceberg";
+import { lakeContact, placeBay, placeLake, type Lake } from "./lake";
+import { LakeIce } from "./ice";
+import { skatePosition, skateTrail } from "./skater";
+import { GiftButtons } from "./gift-buttons";
+import { HolidayProp } from "./holiday";
 import { GrassBrush } from "./brush";
 import { ColorProbe, TextTones } from "./legibility";
-import { DAY_MOVE_MS, easeInOutSine, SUNRISE_HOLD_MS, sunriseElapsed, sunriseProgress } from "./clock";
+import { DAY_MOVE_MS, DEFAULT_TIMING, easeInOutSine, HERO_TIMING, sunriseElapsed, sunriseProgress } from "./clock";
 import { CYCLE_SECONDS, CYCLE_STOPS, cycleDelta, dayAt, MOON_RANGE, SUN_RANGE, SUNRISE_FROM, SUNRISE_TO, wrapCycle } from "./cycle";
 import { type Daylight, daylightAt } from "./daylight";
 import { bindTexture, createFramebuffer, createTexture, type Program, ProgramBatch } from "./gl";
@@ -9,6 +15,7 @@ import {
   CAMERA_HEIGHT,
   directionFrom,
   framingFor,
+  winterFraming,
   type Framing,
   GRASS_FAR,
   GRASS_NEAR,
@@ -20,22 +27,35 @@ import {
 } from "./layout";
 import { invert, lookFrom, type Mat4, multiply, perspective, transformPoint } from "./matrix";
 import { CreeperCharge } from "./creeper";
-import { type KeepOut, MOB_CONTACTS, MOB_CUBE, MOB_CUBE_VERTICES, MOB_FLOATS, MOB_PART_LIMIT, MOB_PX, Mobs } from "./mobs";
+import { FramePacer, restsWhenIdle } from "./pacing";
+import { type KeepOut, meadowHeight, MOB_CONTACTS, MOB_CUBE, MOB_CUBE_VERTICES, MOB_FLOATS, MOB_PART_LIMIT, MOB_PX, Mobs, winterCast } from "./mobs";
 import { PARTICLE_STRIDE, Particles } from "./particles";
 import { SHADERS } from "./shaders";
+import { PolarLandscape } from "./polar-landscape";
+import { Wanderer } from "./wanderer";
+import type { Snowfall } from "./snow";
+import { SnowSurface } from "./snow-surface";
 import { WetPaint } from "./smear";
+import { terrainIndices, terrainInset } from "./terrain";
 
 export interface MeadowOptions {
   canvas: HTMLCanvasElement;
   hero: HTMLElement;
   reducedMotion: boolean;
   onFirstFrame: () => void;
+  winter?: boolean;
+  hunt?: BayHunt;
+  flakes?: Snowfall;
+  contained?: boolean;
   opening?: [from: number, to: number];
+  siteHero?: boolean;
   creeperCharge?: boolean;
   onCreeperBoom?: () => void;
+  restWhenUnfocused?: boolean;
 }
 
 export interface Meadow {
+  measureText(): void;
   dispose(): void;
   travelTo(cycle: number): void;
 }
@@ -50,7 +70,9 @@ interface Tier {
   brushRadius: number;
 }
 
-type ProgramName = "bakeHeight" | "bakeAux" | "terrain" | "sky" | "grass" | "paint" | "final" | "probe" | "cells";
+const inkLook = () => document.documentElement.dataset.look === "ink";
+
+type ProgramName = "bakeHeight" | "bakeAux" | "terrain" | "sky" | "grass" | "paint" | "final" | "probe" | "cells" | "mist" | "blades";
 type DeferredProgramName = "mob" | "particles";
 type Phase = "compile" | "bake" | "live" | "failed";
 type DayMode = "sunrise" | "cycle" | "drag" | "settle" | "rest";
@@ -73,6 +95,8 @@ interface StaticGpu {
   particleVao: WebGLVertexArrayObject;
   particleBuffer: WebGLBuffer;
   terrainIndexCount: number;
+  terrainInset: number;
+  terrainFraming?: Framing;
   heightTex: WebGLTexture;
   materialTex: WebGLTexture;
   auxTex: WebGLTexture;
@@ -80,7 +104,7 @@ interface StaticGpu {
   bakeFramebuffer: WebGLFramebuffer;
   auxFramebuffer: WebGLFramebuffer;
   brushTex: WebGLTexture;
-  smearTex: WebGLTexture;
+  smearTex: WebGLTexture | null;
 }
 
 interface Gpu extends StaticGpu {
@@ -109,6 +133,20 @@ interface CellTable {
   shape: WebGLTexture;
   stroke: WebGLTexture;
   framebuffer: WebGLFramebuffer;
+  verified: boolean;
+}
+
+interface FloatTable {
+  textures: WebGLTexture[];
+  framebuffer: WebGLFramebuffer;
+  verified: boolean;
+  drawn: boolean;
+}
+
+interface BladeTable extends FloatTable {
+  columns: number;
+  rows: number;
+  area: [number, number, number, number];
 }
 
 interface Targets {
@@ -135,7 +173,10 @@ const SHARE_ROW_SLACK = 8;
 const TAP_PX = 10;
 const DRAG_THRESHOLD_PX = 5;
 const AMBIENT_FRAME_MS = 1000 / 30;
-const AMBIENT_EARLY_MS = 4;
+const BUSY_FRAME_MS = 1000 / 60;
+const MIST_UNIT = 6;
+const BLADE_ROOT_UNIT = 7;
+const BLADE_SHAPE_UNIT = 8;
 const MAX_HELD_FRAMES = 2;
 const ACTIVE_HOLD_MS = 700;
 const CYCLE_RAMP_SECONDS = 2.5;
@@ -158,12 +199,12 @@ const MOON_MIN_SUM = 520;
 const MOB_COMPILE_AFTER_FRAMES = 2;
 const STROKE_CELL_PX = 16;
 const RELIEF_PER_CSS_PX = 0.55;
-const PAINT_REVEAL_MS = 900;
 const CELL_MARGIN = 7;
 const KEEP_OUT_TITLE = '[data-meadow-keep-out="title"]';
-const KEEP_OUT_COPY = '[data-meadow-keep-out="copy"], [data-meadow-keep-out="row"] > *';
+const DOWNLOAD_ROW = '[data-meadow-keep-out="row"]';
+const KEEP_OUT_COPY = '[data-meadow-keep-out="copy"]';
 const TERRAIN_READ_SIZE: [number, number] = [384, 768];
-const INTERACTIVE = "a, button, input, textarea, select, label, summary, [data-send-panel]";
+const INTERACTIVE = "a, button, input, textarea, select, label, summary, [data-download-picker], [data-send-panel], [data-floe]";
 const SLIVER_PX = 48;
 function degrees(value: number) {
   return (value * Math.PI) / 180;
@@ -183,7 +224,8 @@ function pickTier(): Tier {
 }
 
 export function createMeadow(options: MeadowOptions): Meadow | null {
-  const { canvas, hero, reducedMotion } = options;
+  const { canvas, hero, reducedMotion, siteHero } = options;
+  const timing = siteHero ? HERO_TIMING : DEFAULT_TIMING;
   const gl = canvas.getContext("webgl2", {
     antialias: false,
     alpha: false,
@@ -195,12 +237,18 @@ export function createMeadow(options: MeadowOptions): Meadow | null {
   if (!gl) return null;
 
   const tier = pickTier();
+  if (options.winter) tier.blades = Math.round(tier.blades * 0.026);
   const brush = new GrassBrush(BRUSH_COLUMNS, BRUSH_ROWS);
-  const wet = new WetPaint(SMEAR_COLUMNS, SMEAR_ROWS);
+  const snow = options.winter ? new SnowSurface() : null;
+  const wet = snow ? null : new WetPaint(SMEAR_COLUMNS, SMEAR_ROWS);
   const particles = new Particles();
+  const flakes = options.flakes;
+  const ledge = flakes && hero.querySelector<SVGSVGElement>("[data-drift]");
+  const cap = ledge?.querySelector("path");
+  const spill = ledge?.querySelector("[data-spill]");
   const pointer = { x: 0, y: 0, active: false, touch: false, downX: 0, downY: 0, downAt: 0, down: false, drag: null as Body | null, lastX: 0, lastY: 0 };
   const windOn = !reducedMotion;
-  const look = { x: 0, y: 0, settled: true };
+  const look = { x: 0, y: 0, aimX: 0, aimY: 0, settled: true };
   const [openFrom, openTo] = options.opening ?? [SUNRISE_FROM, SUNRISE_TO];
   const startCycle = reducedMotion ? openTo : openFrom;
   const day = { c: startCycle, target: startCycle, mode: (reducedMotion ? "rest" : "sunrise") as DayMode, from: 0, to: 0, start: 0, ramp: 0 };
@@ -215,19 +263,23 @@ export function createMeadow(options: MeadowOptions): Meadow | null {
   let gpu: Gpu | null = null;
   let targets: Targets | null = null;
   let cellTable: CellTable | null = null;
+  let mistTable: FloatTable | null = null;
+  let bladeTable: BladeTable | null = null;
   let cellTablesOff = !gl.getExtension("EXT_color_buffer_float");
+  const maxTableSize = gl.getParameter(gl.MAX_TEXTURE_SIZE) as number;
   let bakeStrip = 0;
   let raf = 0;
   let ambientTimer = 0;
   let paused = false;
-  let lastRenderAt = 0;
+  const pacer = new FramePacer();
   let activeUntil = 0;
   let previousFrameBusy = false;
   let lost = false;
   let heroVisible = true;
+  let windowFocused = !options.restWhenUnfocused || document.hasFocus();
   let firstFrameSent = false;
   let lastNow = 0;
-  let windTime = 0;
+  let sceneTime = 0;
   const skipReveal = reducedMotion || "__poster" in window;
   let paintRevealStart = -1;
   let paintReveal = skipReveal ? 1 : 0;
@@ -238,8 +290,8 @@ export function createMeadow(options: MeadowOptions): Meadow | null {
   let brushUploaded = false;
   let smearUploaded = false;
   let needsRender = true;
-  let framing: Framing = framingFor(1.6);
-  const veil = { left: 0, top: 0, right: 0, bottom: 0 };
+  const frameFor = snow ? winterFraming : framingFor;
+  let framing: Framing = frameFor(1.6);
   const titleVeil = { left: 0, top: 0, right: 0, bottom: 0 };
   let titleMist = 0;
   const bar = document.querySelector<HTMLElement>("[data-bar]");
@@ -270,7 +322,30 @@ export function createMeadow(options: MeadowOptions): Meadow | null {
   let globalDragStyled = false;
   let savedRootCursor = "";
   let savedRootUserSelect = "";
-  const mobs = new Mobs(reducedMotion);
+  let lake: Lake | null = null;
+  let bay: Lake | null = null;
+  let landscape: PolarLandscape | undefined;
+  let walker: Wanderer | undefined;
+  let lakeTime = 0;
+  const chase = options.hunt ?? new BayHunt();
+  const floe = options.winter && !reducedMotion ? hero.querySelector<HTMLElement>("[data-floe]") : null;
+  let floeX = NaN;
+  let floeY = NaN;
+  if (floe) floe.onclick = () => {
+    chase.tip();
+    floe.hidden = true;
+    markActive();
+  };
+  const ice = new LakeIce();
+  const bladesTrail = new Float32Array(24);
+  let sealTarget: { x: number; y: number; radius: number } | null = null;
+  let waterTap = -10;
+  let snowTime = 0;
+  let ripple = { x: 0, z: 0, start: -10 };
+  let holiday: HolidayProp[] = [];
+  let gifts: GiftButtons | undefined;
+  const mobs = new Mobs(reducedMotion, options.winter, siteHero);
+  if (snow) mobs.setSnowProbe((x, z) => snow.crosses(x, meadowHeight(x, z), z, snowTime));
   const charge = options.creeperCharge && !reducedMotion ? new CreeperCharge(hero, () => options.onCreeperBoom?.()) : null;
   let mobBatch: ProgramBatch<DeferredProgramName> | null = null;
   let mobGpu: MobGpu | null = null;
@@ -278,12 +353,16 @@ export function createMeadow(options: MeadowOptions): Meadow | null {
   let mobsOff = false;
   let mobFraming: Framing | null = null;
   let mobWidth = 0;
+  let downloads: KeepOut[] = [];
   let framesSinceFirst = 0;
   let terrainRead: TerrainRead | null = null;
   let terrainReady = false;
   if (import.meta.env.DEV) {
     Object.assign(window, {
       __meadowMobs: mobs,
+      __meadowFlakes: flakes,
+      __meadowHunt: chase,
+      __meadowIce: ice,
       __meadowScaler: scaler,
       __meadowDay: day,
       __meadowBodies: bodies,
@@ -299,6 +378,8 @@ export function createMeadow(options: MeadowOptions): Meadow | null {
 
   const fail = (error: unknown) => {
     phase = "failed";
+    gifts?.sync();
+    if (floe) floe.hidden = true;
     canvas.dataset.meadow = "failed";
     console.warn(error);
   };
@@ -315,6 +396,8 @@ export function createMeadow(options: MeadowOptions): Meadow | null {
         final: [SHADERS.fullscreenVs, SHADERS.finalFs],
         probe: [SHADERS.fullscreenVs, SHADERS.probeFs],
         cells: [SHADERS.fullscreenVs, SHADERS.cellFs],
+        mist: [SHADERS.fullscreenVs, SHADERS.mistFs],
+        blades: [SHADERS.fullscreenVs, SHADERS.bladeFs],
       });
       staticGpu = buildStaticGpu();
       phase = "compile";
@@ -346,15 +429,6 @@ export function createMeadow(options: MeadowOptions): Meadow | null {
         uv[index + 1] = v;
       }
     }
-    const indices = new Uint32Array(rows * ((columns + 1) * 2 + 1));
-    let cursorIndex = 0;
-    for (let row = 0; row < rows; row++) {
-      for (let col = 0; col <= columns; col++) {
-        indices[cursorIndex++] = (row + 1) * (columns + 1) + col;
-        indices[cursorIndex++] = row * (columns + 1) + col;
-      }
-      indices[cursorIndex++] = 0xffffffff;
-    }
     const terrainVao = gl.createVertexArray()!;
     gl.bindVertexArray(terrainVao);
     gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
@@ -362,13 +436,12 @@ export function createMeadow(options: MeadowOptions): Meadow | null {
     gl.enableVertexAttribArray(0);
     gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, gl.createBuffer());
-    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, indices, gl.STATIC_DRAW);
 
     const particleVao = gl.createVertexArray()!;
     gl.bindVertexArray(particleVao);
     const particleBuffer = gl.createBuffer()!;
     gl.bindBuffer(gl.ARRAY_BUFFER, particleBuffer);
-    gl.bufferData(gl.ARRAY_BUFFER, particles.data.byteLength, gl.DYNAMIC_DRAW);
+    gl.bufferData(gl.ARRAY_BUFFER, Math.max(particles.data.byteLength, flakes?.data.byteLength ?? 0), gl.DYNAMIC_DRAW);
     gl.enableVertexAttribArray(0);
     gl.vertexAttribPointer(0, 4, gl.FLOAT, false, PARTICLE_STRIDE, 0);
     gl.enableVertexAttribArray(1);
@@ -385,7 +458,7 @@ export function createMeadow(options: MeadowOptions): Meadow | null {
     const bakeFramebuffer = createFramebuffer(gl, [heightTex, materialTex]);
     const auxFramebuffer = createFramebuffer(gl, [auxTex, horizonTex]);
     const brushTex = createTexture(gl, BRUSH_COLUMNS, BRUSH_ROWS, gl.RGBA16F, gl.RGBA, gl.FLOAT);
-    const smearTex = createTexture(gl, SMEAR_COLUMNS, SMEAR_ROWS, gl.RG16F, gl.RG, gl.FLOAT);
+    const smearTex = wet ? createTexture(gl, SMEAR_COLUMNS, SMEAR_ROWS, gl.RG16F, gl.RG, gl.FLOAT) : null;
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
 
     return {
@@ -394,7 +467,8 @@ export function createMeadow(options: MeadowOptions): Meadow | null {
       terrainVao,
       particleVao,
       particleBuffer,
-      terrainIndexCount: indices.length,
+      terrainIndexCount: 0,
+      terrainInset: Infinity,
       heightTex,
       materialTex,
       auxTex,
@@ -523,9 +597,17 @@ export function createMeadow(options: MeadowOptions): Meadow | null {
     return bakeStrip >= BAKE_STRIPS * 2;
   };
 
+  const releaseTable = (table: FloatTable | null) => {
+    if (!table) return;
+    for (const texture of table.textures) gl.deleteTexture(texture);
+    gl.deleteFramebuffer(table.framebuffer);
+  };
+
   const releaseTargets = () => {
     probe?.dispose();
     probe = null;
+    releaseTable(mistTable);
+    mistTable = null;
     if (!targets) return;
     gl.deleteTexture(targets.sceneColor);
     gl.deleteTexture(targets.sceneFlow);
@@ -544,7 +626,7 @@ export function createMeadow(options: MeadowOptions): Meadow | null {
     if (canvas.width !== width || canvas.height !== height) {
       canvas.width = width;
       canvas.height = height;
-      framing = framingFor(width / height, stack.clear, stack.horizon);
+      framing = frameFor(width / height, stack.clear, stack.horizon);
       particles.resize(cssWidth, cssHeight);
       needsRender = true;
     }
@@ -563,6 +645,7 @@ export function createMeadow(options: MeadowOptions): Meadow | null {
     const paintFramebuffer = createFramebuffer(gl, [paint]);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     targets = { width: paintWidth, height: paintHeight, sceneColor, sceneFlow, depth, sceneFramebuffer, paint, paintFramebuffer };
+    mistTable = createFloatTable(paintWidth, paintHeight, gl.R32F, 1);
     if (gpu) probe = new ColorProbe(gl, gpu.programs.probe, paintWidth, paintHeight);
     probedCycle = -1;
   };
@@ -584,10 +667,74 @@ export function createMeadow(options: MeadowOptions): Meadow | null {
     return texture;
   };
 
+  const createFloatTable = (width: number, height: number, format: number, count: number): FloatTable | null => {
+    if (cellTablesOff || width > maxTableSize || height > maxTableSize) return null;
+    const textures: WebGLTexture[] = [];
+    for (let i = 0; i < count; i++) {
+      const texture = gl.createTexture()!;
+      gl.bindTexture(gl.TEXTURE_2D, texture);
+      gl.texStorage2D(gl.TEXTURE_2D, 1, format, width, height);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      textures.push(texture);
+    }
+    const framebuffer = createFramebuffer(gl, textures);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    return { textures, framebuffer, verified: false, drawn: false };
+  };
+
+  const framebufferComplete = (framebuffer: WebGLFramebuffer) => {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
+    const complete = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    return complete;
+  };
+
+  const verifyTable = (table: FloatTable | null) => {
+    if (!table || table.verified) return true;
+    table.verified = framebufferComplete(table.framebuffer);
+    return table.verified;
+  };
+
+  const ensureBladeTable = (columns: number, rows: number, area: BladeTable["area"]) => {
+    const same =
+      bladeTable &&
+      bladeTable.columns === columns &&
+      bladeTable.rows === rows &&
+      bladeTable.area.every((value, i) => value === area[i]);
+    if (same) return bladeTable!.drawn ? bladeTable : null;
+    releaseTable(bladeTable);
+    const table = createFloatTable(columns, rows, gl.RGBA32F, 2);
+    bladeTable = table && { ...table, columns, rows, area };
+    return null;
+  };
+
+  const drawTables = (g: Gpu, t: Targets, area: BladeTable["area"]) => {
+    if (mistTable?.verified && !mistTable.drawn) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, mistTable.framebuffer);
+      gl.viewport(0, 0, t.width, t.height);
+      g.programs.mist.use().vec2("uTargetSize", t.width, t.height);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      mistTable.drawn = true;
+    }
+    if (bladeTable?.verified && !bladeTable.drawn) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, bladeTable.framebuffer);
+      gl.viewport(0, 0, bladeTable.columns, bladeTable.rows);
+      g.programs.blades
+        .use()
+        .vec2("uGrid", bladeTable.columns, bladeTable.rows)
+        .vec4("uGrassArea", area[0], area[1], area[2], area[3]);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      bladeTable.drawn = true;
+    }
+  };
+
   const ensureCellTable = (dpr: number) => {
     if (cellTablesOff) return null;
     const { width, height } = canvas;
-    if (cellTable && cellTable.canvasWidth === width && cellTable.canvasHeight === height && cellTable.dpr === dpr) return cellTable;
+    if (cellTable && cellTable.canvasWidth === width && cellTable.canvasHeight === height && cellTable.dpr === dpr) {
+      return cellTable.verified ? cellTable : null;
+    }
     releaseCellTable();
     const cellSize = STROKE_CELL_PX * dpr;
     const columns = Math.ceil(width / cellSize) + CELL_MARGIN * 2 + 1;
@@ -595,13 +742,33 @@ export function createMeadow(options: MeadowOptions): Meadow | null {
     const shape = floatTarget(columns, rows);
     const stroke = floatTarget(columns, rows);
     const framebuffer = createFramebuffer(gl, [shape, stroke]);
-    const complete = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    cellTable = { canvasWidth: width, canvasHeight: height, dpr, columns, rows, shape, stroke, framebuffer };
-    if (complete) return cellTable;
+    cellTable = { canvasWidth: width, canvasHeight: height, dpr, columns, rows, shape, stroke, framebuffer, verified: false };
+    return null;
+  };
+
+  const verifyTables = () => {
+    verifyCellTable();
+    const mistReady = verifyTable(mistTable);
+    const bladesReady = verifyTable(bladeTable);
+    if (mistReady && bladesReady) return;
+    releaseTable(mistTable);
+    releaseTable(bladeTable);
+    mistTable = null;
+    bladeTable = null;
+    cellTablesOff = true;
+    releaseCellTable();
+  };
+
+  const verifyCellTable = () => {
+    if (!cellTable || cellTable.verified) return;
+    if (framebufferComplete(cellTable.framebuffer)) {
+      cellTable.verified = true;
+      needsRender = true;
+      return;
+    }
     releaseCellTable();
     cellTablesOff = true;
-    return null;
   };
 
   const grassArea = (aspect: number) => {
@@ -887,9 +1054,9 @@ export function createMeadow(options: MeadowOptions): Meadow | null {
 
   const updateDay = (now: number, dt: number) => {
     if (day.mode === "sunrise") {
-      const elapsed = sunriseElapsed(now);
-      day.c = day.target = mix(openFrom, openTo, sunriseProgress(elapsed));
-      if (elapsed > SUNRISE_HOLD_MS + DAY_MOVE_MS) resumeCycle();
+      const elapsed = siteHero ? sceneTime * 1000 : sunriseElapsed(now);
+      day.c = day.target = mix(openFrom, openTo, sunriseProgress(elapsed, timing));
+      if (elapsed > timing.sunriseHoldMs + timing.sunriseMs) resumeCycle();
       return;
     }
     if (day.mode === "settle") {
@@ -900,7 +1067,7 @@ export function createMeadow(options: MeadowOptions): Meadow | null {
     }
     if (day.mode === "cycle") {
       day.ramp = Math.min(1, day.ramp + dt / CYCLE_RAMP_SECONDS);
-      const advance = (easeInOutSine(day.ramp) * dt) / CYCLE_SECONDS;
+      const advance = (easeInOutSine(day.ramp) * dt * timing.cycleRate) / CYCLE_SECONDS;
       day.target = wrapCycle(day.target + advance);
       day.c = wrapCycle(day.c + advance);
       return;
@@ -914,13 +1081,13 @@ export function createMeadow(options: MeadowOptions): Meadow | null {
   };
 
   const isBusy = (now: number) => {
-    if (charge?.busy) return true;
-    if (needsRender || paintReveal < 1 || (!mobGpu && !mobsOff) || terrainRead || day.mode === "sunrise" || day.mode === "drag" || day.mode === "settle") return true;
+    if (charge?.busy || (windowFocused && (mobs.familyMoving || ice.opening > 0))) return true;
+    if (needsRender || paintReveal < 1 || (!mobGpu && !mobsOff) || terrainRead || (!siteHero && day.mode === "sunrise") || day.mode === "drag" || day.mode === "settle") return true;
     if (Math.abs(cycleDelta(day.c, day.target)) > 1e-4) return true;
     if (Math.abs(tones.mist - titleMist) > 0.002) return true;
-    if (mobGpu && mobs.searching) return true;
+    if (mobGpu && (mobs.searching || holiday.some((prop) => prop.moving))) return true;
     if (reducedMotion) return !!probe && (probe.pending || probedCycle !== day.c);
-    return now < activeUntil || !look.settled || !brush.settled || !wet.settled || particles.busy;
+    return now < activeUntil || !look.settled || !brush.settled || (wet && !wet.settled) || particles.busy;
   };
 
   const fireflyShade = (x: number, y: number) => tones.shadeAt(x, y, FIREFLY_TEXT_REACH);
@@ -969,12 +1136,27 @@ export function createMeadow(options: MeadowOptions): Meadow | null {
     scrollLeft = window.scrollX;
   }
 
+  const applyLake = (program: Program) => {
+    if (!snow) return;
+    program.vec4("uLake", lake?.x ?? 0, lake?.z ?? 0, lake?.rx ?? 0, lake?.rz ?? 0).vec3("uLakePlane", [lake?.y ?? 0, lake?.skew ?? 0, lake?.incline ?? 0]);
+    program.vec4("uBay", bay?.x ?? 0, bay?.z ?? 0, bay?.rx ?? 0, bay?.rz ?? 0).vec2("uBayPlane", bay?.y ?? 0, bay?.skew ?? 0);
+  };
+
+  const applyContacts = (program: Program) =>
+    program
+      .vec4s("uMobs", mobs.contacts, mobs.contactCount)
+      .int("uMobCount", mobGpu ? mobs.contactCount : 0)
+      .vec2("uMobShadow", mobs.shadow[0], mobs.shadow[1]);
+
+  const applyMist = (program: Program) => {
+    const ready = !!mistTable?.drawn;
+    if (ready) bindTexture(gl, MIST_UNIT, mistTable!.textures[0]);
+    return program.int("uMistTable", ready ? 1 : 0).int("uMistTex", MIST_UNIT);
+  };
+
   const applyShared = (program: Program, light: Daylight, skySpan: number) => {
-    const padX = 24;
-    const padY = 10;
     const feather = 64;
     return program
-      .vec4("uVeil", (veil.left - padX) / cssWidth, 1 - (veil.bottom + padY) / cssHeight, (veil.right + padX) / cssWidth, 1 - (veil.top - padY) / cssHeight)
       .vec2("uVeilFeather", feather / cssWidth, feather / cssHeight)
       .vec4("uTitleVeil", titleVeil.left / cssWidth, 1 - titleVeil.bottom / cssHeight, titleVeil.right / cssWidth, 1 - titleVeil.top / cssHeight)
       .float("uTitleMist", titleMist)
@@ -996,7 +1178,18 @@ export function createMeadow(options: MeadowOptions): Meadow | null {
       .float("uHaze", light.haze)
       .float("uMist", light.mist)
       .float("uNight", light.night)
-      .float("uTime", windTime);
+      .int("uInk", inkLook() ? 1 : 0)
+      .float("uTime", sceneTime * timing.windRate);
+  };
+
+  const drawParticles = (g: Gpu, data: Float32Array, count: number) => {
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    gl.bindVertexArray(g.particleVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, g.particleBuffer);
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, data, 0, (count * PARTICLE_STRIDE) / 4);
+    gl.drawArrays(gl.POINTS, 0, count);
+    gl.disable(gl.BLEND);
   };
 
   const render = (now: number, dt: number, busy: boolean) => {
@@ -1009,24 +1202,27 @@ export function createMeadow(options: MeadowOptions): Meadow | null {
     const dpr = width / cssWidth;
     if (paintReveal < 1 && hero.dataset.meadow === "ready") {
       if (paintRevealStart < 0) paintRevealStart = now;
-      paintReveal = Math.min(1, Math.max(0, (now - paintRevealStart) / PAINT_REVEAL_MS));
+      paintReveal = Math.min(1, Math.max(0, (now - paintRevealStart) / timing.revealMs));
     }
     const revealAt = paintReveal;
     updateDay(now, dt);
     readScroll();
-    const scroll = reducedMotion ? 0 : Math.min(1, Math.max(0, scrollTop / cssHeight));
+    const scroll = reducedMotion || options.contained ? 0 : Math.min(1, Math.max(0, scrollTop / cssHeight));
 
     if (!pointer.drag && !pendingDrag) {
-      const follow = 1 - Math.exp(-dt * 4);
       const hovering = !reducedMotion && pointer.active && !pointer.touch;
-      const targetX = Math.max(-1, Math.min(1, hovering ? (pointer.x / cssWidth) * 2 - 1 : 0));
-      const targetY = Math.max(-1, Math.min(1, hovering ? 1 - (pointer.y / cssHeight) * 2 : 0));
-      look.x += (targetX - look.x) * follow;
-      look.y += (targetY - look.y) * follow;
+      const reach = siteHero ? 0.56 : 1;
+      const targetX = reach * Math.max(-1, Math.min(1, hovering ? (pointer.x / cssWidth) * 2 - 1 : 0));
+      const targetY = reach * Math.max(-1, Math.min(1, hovering ? 1 - (pointer.y / cssHeight) * 2 : 0));
+      const follow = 1 - Math.exp(-dt * (hovering || !siteHero ? 4 : 2.8));
+      look.aimX += (targetX - look.aimX) * (siteHero ? follow : 1);
+      look.aimY += (targetY - look.aimY) * (siteHero ? follow : 1);
+      look.x += (look.aimX - look.x) * follow;
+      look.y += (look.aimY - look.y) * follow;
       look.settled = Math.abs(targetX - look.x) + Math.abs(targetY - look.y) < 0.03;
     }
 
-    eye = [look.x * 0.22, CAMERA_HEIGHT + look.y * 0.05 + scroll * 0.85, -scroll * 0.6];
+    eye = [look.x * (snow ? Math.min(0.165, aspect * 0.11) : 0.22), CAMERA_HEIGHT + look.y * 0.05 + scroll * 0.85, -scroll * 0.6];
     let yaw = framing.yaw - look.x * degrees(0.75);
     let pitch = framing.pitch + look.y * degrees(0.45) - scroll * degrees(4);
     if (charge) {
@@ -1042,7 +1238,7 @@ export function createMeadow(options: MeadowOptions): Meadow | null {
     const tanHalfV = Math.tan(framing.verticalFov / 2);
     const area = grassArea(aspect);
     const { p, moon } = dayAt(day.c);
-    const light = daylightAt(p, framing, moon);
+    const light = daylightAt(p, framing, moon, options.winter, inkLook());
     const skySpan = Math.max(0.15, Math.sin(pitch + framing.verticalFov / 2));
     const pixelAngle = (2 * tanHalfV) / t.height;
 
@@ -1056,14 +1252,64 @@ export function createMeadow(options: MeadowOptions): Meadow | null {
     bodies.moon.y = moonPoint ? moonPoint.y : -999;
     bodies.moon.up = !!moonPoint && moonSeen && light.moonElevation > BODY_UP && light.night > 0.3;
     let mobParts = 0;
-    if (mobGpu) {
-      if (framing !== mobFraming || cssWidth !== mobWidth) {
-        mobs.layout(framing, aspect, cssWidth, cssHeight);
-        mobFraming = framing;
-        mobWidth = cssWidth;
+    if ((mobGpu || snow) && (framing !== mobFraming || cssWidth !== mobWidth)) {
+      mobs.layout(framing, aspect, cssWidth, cssHeight);
+      if (snow) {
+        lake = placeLake(mobs, cssWidth, cssHeight, holiday.length > 0, downloads);
+        bay = placeBay(mobs, cssWidth, cssHeight);
+        if (floe && bay) {
+          const span = Math.max(48, Math.round(0.7 * bay.rx / bay.unit / (1 + 0.42 * bay.rz / bay.z)));
+          floe.style.width = span + "px";
+          floe.style.height = Math.max(44, Math.round(span * 0.67)) + "px";
+        }
+        landscape = new PolarLandscape(mobs, cssWidth, cssHeight, framing, holiday.length > 0, downloads);
+        walker = new Wanderer(mobs, cssWidth, cssHeight, walker?.elapsed, holiday.length > 0);
+        mobs.setBay(bay);
+        mobs.setLake(lake);
       }
-      mobs.step(reducedMotion ? 0 : dt, light.night);
+      mobFraming = framing;
+      mobWidth = cssWidth;
+    }
+    const motion = reducedMotion || !mobGpu ? 0 : dt;
+    if (snow) {
+      snowTime = now;
+      lakeTime += motion;
+      ice.advance(motion);
+    }
+    const hunt = bay && chase.advance(motion * chase.ambientRate(Math.max(0, 1 - (lakeTime - waterTap) / 1.25)));
+    if (floe && !chase.tipped) {
+      sealTarget = null;
+      if (bay && hunt && hunt.swimming > 0.1) {
+        const dz = hunt.seal[1] * bay.rz;
+        const at = project(bay.x + hunt.seal[0] * bay.rx + (bay.skew ?? 0) * dz, bay.y + 0.044 * bay.rx, bay.z + dz);
+        if (at) sealTarget = { x: at.x, y: at.y, radius: Math.max(18, 0.19 * bay.rx / bay.unit) };
+      }
+      const center = bay && mobGpu && project(bay.x + 0.28 * bay.rx + 0.42 * bay.rz * (bay.skew ?? 0), bay.y, bay.z + 0.42 * bay.rz);
+      if (floe.hidden !== !center) floe.hidden = !center;
+      if (center && (floeX !== Math.round(center.x) || floeY !== Math.round(center.y))) {
+        floeX = Math.round(center.x);
+        floeY = Math.round(center.y);
+        floe.style.transform = `translate(${floeX}px, ${floeY}px) translate(-50%, -75%)`;
+      }
+    }
+    if (mobGpu) {
+      const deliveryTime = gifts?.advance(motion, reducedMotion);
+      const cast = snow ? winterCast(lakeTime, deliveryTime, reducedMotion) : undefined;
+      if (lake) mobs.setDaylight(p, light.night, lakeTime * timing.wildlifeRate);
+      mobs.step(motion, light.night, timing.wildlifeRate, cast?.family);
+      walker?.step(mobs, motion * timing.wildlifeRate, cast?.walker);
+      const powder = flakes?.powder;
+      powder?.begin(mobs, motion);
       mobParts = Math.min(MOB_PART_LIMIT, mobs.fill(light.keyDir, Math.max(light.keyColor[0], light.keyColor[1], light.keyColor[2])));
+      powder?.surface("adult", mobs.adultParts.crown);
+      powder?.surface("chick", mobs.chickParts.crown);
+      powder?.surface("walker", mobs.walkerParts.crown);
+      if (lake) mobParts = ice.draw(mobs, mobParts, lake, light.night, powder);
+      if (bay && hunt) mobParts = drawIceberg(mobs, mobParts, bay, lakeTime * timing.windRate, hunt, powder);
+      if (landscape) mobParts = landscape.draw(mobs, mobParts, deliveryTime ?? lakeTime, powder, reducedMotion, gifts, cast?.sky);
+      gifts?.sync();
+      for (const prop of holiday) mobParts = prop.draw(mobs, mobParts, project, dt, reducedMotion, powder);
+      if (flakes) mobParts = flakes.powder.coat(mobs, mobParts, flakes.intensity);
     }
     let creeperParts = 0;
     if (charge) {
@@ -1110,7 +1356,7 @@ export function createMeadow(options: MeadowOptions): Meadow | null {
       const pointerSpeed = dt > 0 ? Math.hypot(pointer.x - pointer.lastX, pointer.y - pointer.lastY) / dt : 0;
       pointer.lastX = pointer.x;
       pointer.lastY = pointer.y;
-      if (touch.active) particles.sparkle(Math.min(dt, 1 / 30), pointer.x, pointer.y, pointerSpeed, light.night);
+      if (touch.active && !options.winter) particles.sparkle(Math.min(dt, 1 / 30), pointer.x, pointer.y, pointerSpeed, light.night);
       const brushWidth = (cssWidth * area.slope) / (tanHalfV * aspect);
       const brushHeight = focal * (CAMERA_HEIGHT - 0.24) * (1 / area.near - 1 / area.far);
       const step = Math.min(dt, 1 / 30);
@@ -1123,23 +1369,34 @@ export function createMeadow(options: MeadowOptions): Meadow | null {
         gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, BRUSH_COLUMNS, BRUSH_ROWS, gl.RGBA, gl.FLOAT, brush.field);
         brushUploaded = brush.resting;
       }
-      const smearing = pointer.active && !pointer.drag;
-      if (smearing || !wet.settled) wet.step(step, { x: pointer.x, y: pointer.y, active: smearing }, cssWidth, cssHeight, tier.phone ? 70 : 90);
-      if (!wet.settled || !smearUploaded) {
-        gl.bindTexture(gl.TEXTURE_2D, g.smearTex);
-        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, SMEAR_COLUMNS, SMEAR_ROWS, gl.RG, gl.FLOAT, wet.field);
-        smearUploaded = wet.settled;
+      if (wet) {
+        const smearing = pointer.active && !pointer.drag;
+        if (smearing || !wet.settled) wet.step(step, { x: pointer.x, y: pointer.y, active: smearing }, cssWidth, cssHeight, tier.phone ? 70 : 90);
+        if (!wet.settled || !smearUploaded) {
+          gl.bindTexture(gl.TEXTURE_2D, g.smearTex);
+          gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, SMEAR_COLUMNS, SMEAR_ROWS, gl.RG, gl.FLOAT, wet.field);
+          smearUploaded = wet.settled;
+        }
       }
-      particles.step(step, light.night, { x: pointer.x, y: pointer.y, active: pointer.active });
+      particles.step(step, light.night, { x: pointer.x, y: pointer.y, active: pointer.active }, timing.windRate);
     } else if (!brushUploaded) {
       gl.bindTexture(gl.TEXTURE_2D, g.brushTex);
       gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, BRUSH_COLUMNS, BRUSH_ROWS, gl.RGBA, gl.FLOAT, brush.field);
-      gl.bindTexture(gl.TEXTURE_2D, g.smearTex);
-      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, SMEAR_COLUMNS, SMEAR_ROWS, gl.RG, gl.FLOAT, wet.field);
       brushUploaded = true;
     }
 
-    clock.start(busy);
+    const bandHeight = Math.min(t.height * 0.7, (t.height / 2 / tanHalfV) * CAMERA_HEIGHT * (1 / area.near - 1 / area.far) * 0.45);
+    const columns = Math.max(8, Math.round(Math.sqrt((tier.blades * t.width) / Math.max(1, bandHeight))));
+    const bladeCount = tier.phone ? tier.blades : tier.blades * Math.min(1.3, Math.max(0.5, (cssWidth * cssHeight) / (1440 * 900)));
+    const rows = Math.max(8, Math.round(bladeCount / columns));
+    const bladeArea: BladeTable["area"] = [area.near, area.far, area.rootWidth, area.slope];
+    const blades = ensureBladeTable(columns, rows, bladeArea);
+
+    if (busy && !reducedMotion) clock.start();
+    gl.disable(gl.BLEND);
+    gl.disable(gl.DEPTH_TEST);
+    gl.bindVertexArray(g.emptyVao);
+    drawTables(g, t, bladeArea);
     gl.bindFramebuffer(gl.FRAMEBUFFER, t.sceneFramebuffer);
     gl.viewport(0, 0, t.width, t.height);
     gl.disable(gl.BLEND);
@@ -1147,15 +1404,22 @@ export function createMeadow(options: MeadowOptions): Meadow | null {
     gl.depthFunc(gl.LESS);
     gl.depthMask(true);
     gl.clearDepth(1);
-    gl.clear(gl.DEPTH_BUFFER_BIT);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
 
-    const bandHeight = Math.min(t.height * 0.7, (t.height / 2 / tanHalfV) * CAMERA_HEIGHT * (1 / area.near - 1 / area.far) * 0.45);
-    const columns = Math.max(8, Math.round(Math.sqrt((tier.blades * t.width) / Math.max(1, bandHeight))));
-    const bladeCount = tier.phone ? tier.blades : tier.blades * Math.min(1.3, Math.max(0.5, (cssWidth * cssHeight) / (1440 * 900)));
-    const rows = Math.max(8, Math.round(bladeCount / columns));
     bindTexture(gl, 0, g.brushTex);
     bindTexture(gl, 1, g.horizonTex);
-    applyShared(programs.grass.use(), light, skySpan)
+    if (blades) {
+      bindTexture(gl, BLADE_ROOT_UNIT, blades.textures[0]);
+      bindTexture(gl, BLADE_SHAPE_UNIT, blades.textures[1]);
+    }
+    const grass = applyContacts(applyMist(applyShared(programs.grass.use(), light, skySpan)));
+    applyLake(grass);
+    snow?.bind(gl, grass, reducedMotion ? 0 : now);
+    grass
+      .int("uWinter", options.winter ? 1 : 0)
+      .int("uBladeTable", blades ? 1 : 0)
+      .int("uBladeRoots", BLADE_ROOT_UNIT)
+      .int("uBladeShapes", BLADE_SHAPE_UNIT)
       .mat4("uViewProj", viewProj)
       .vec2("uGrid", columns, rows)
       .vec4("uGrassArea", area.near, area.far, area.rootWidth, area.slope)
@@ -1163,16 +1427,14 @@ export function createMeadow(options: MeadowOptions): Meadow | null {
       .vec2("uWindDir", WIND_DIR[0], WIND_DIR[1])
       .float("uPixelAngle", pixelAngle)
       .int("uBrushTex", 0)
-      .int("uHorizonTex", 1)
-      .vec4s("uMobs", mobs.contacts, mobs.contactCount)
-      .int("uMobCount", mobGpu ? mobs.contactCount : 0)
-      .vec2("uMobShadow", mobs.shadow[0], mobs.shadow[1]);
+      .int("uHorizonTex", 1);
     gl.bindVertexArray(g.grassVao);
     gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, GRASS_SEGMENTS * 2 + 1, columns * rows);
 
     if (mobGpu && mobParts > 0) {
       bindTexture(gl, 2, g.heightTex);
       applyShared(mobGpu.program.use(), light, skySpan)
+        .int("uWinter", options.winter ? 1 : 0)
         .mat4("uViewProj", viewProj)
         .int("uHorizonTex", 1)
         .int("uHeightTex", 2)
@@ -1188,7 +1450,26 @@ export function createMeadow(options: MeadowOptions): Meadow | null {
     bindTexture(gl, 1, g.materialTex);
     bindTexture(gl, 2, g.auxTex);
     bindTexture(gl, 3, g.horizonTex);
-    applyShared(programs.terrain.use(), light, skySpan)
+    const terrain = applyMist(applyShared(programs.terrain.use(), light, skySpan));
+    if (options.winter) applyContacts(terrain);
+    applyLake(terrain);
+    if (lake) {
+      const [sx, sz] = skatePosition(ice.skateTime, lake);
+      skateTrail(ice.skateTime, lake, bladesTrail, ice.jump);
+      terrain.vec4s("uSkateTrail[0]", bladesTrail, 6);
+      terrain.vec4("uWildlife", sx, sz, hunt?.orca[0] ?? 0, hunt?.orca[1] ?? 0)
+        .vec4("uFracture", ice.x, ice.z, ice.stress, ice.opening)
+        .vec2("uPlume", hunt?.reach ?? 0, hunt?.concentration ?? 0)
+        .vec4("uSeal", hunt?.seal[0] ?? 0, hunt?.seal[1] ?? 0, hunt?.swimming ?? 0, hunt?.surfacing ?? 0)
+        .vec4("uRipple", ripple.x, ripple.z, lakeTime - ripple.start, lakeTime * timing.windRate);
+      if (walker) {
+        terrain.vec4("uWalk", walker.start, walker.end, walker.from, walker.to)
+          .vec4("uSteps", walker.z, walker.stride, walker.fade, walker.curve);
+      }
+    }
+    snow?.bind(gl, terrain, reducedMotion ? 0 : now);
+    terrain
+      .int("uWinter", options.winter ? 1 : 0)
       .mat4("uViewProj", viewProj)
       .int("uHeightTex", 0)
       .int("uMaterialTex", 1)
@@ -1197,6 +1478,15 @@ export function createMeadow(options: MeadowOptions): Meadow | null {
       .float("uGrassFar", area.far)
       .float("uHillScale", framing.hillScale);
     gl.bindVertexArray(g.terrainVao);
+    const [gridWidth, gridHeight] = tier.gridSize;
+    const inset = tier.phone ? terrainInset(gridWidth, inverseViewProj, eye) : 0;
+    if (inset < g.terrainInset || (framing !== g.terrainFraming && inset !== g.terrainInset)) {
+      const indices = terrainIndices(gridWidth, gridHeight, inset);
+      gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, indices, gl.STATIC_DRAW);
+      g.terrainIndexCount = indices.length;
+      g.terrainInset = inset;
+    }
+    g.terrainFraming = framing;
     gl.drawElements(gl.TRIANGLE_STRIP, g.terrainIndexCount, gl.UNSIGNED_INT, 0);
 
     gl.depthFunc(gl.LEQUAL);
@@ -1226,6 +1516,7 @@ export function createMeadow(options: MeadowOptions): Meadow | null {
       gl.bufferSubData(gl.ARRAY_BUFFER, 0, charge.data, 0, creeperParts * MOB_FLOATS);
       gl.drawArraysInstanced(gl.TRIANGLES, 0, MOB_CUBE_VERTICES, creeperParts);
     }
+    if (!flakes) gl.invalidateFramebuffer(gl.FRAMEBUFFER, [gl.DEPTH_ATTACHMENT]);
     gl.disable(gl.DEPTH_TEST);
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, t.paintFramebuffer);
@@ -1238,6 +1529,36 @@ export function createMeadow(options: MeadowOptions): Meadow | null {
       .vec2("uTexel", 1 / t.width, 1 / t.height)
       .float("uRadius", 2.3 * (t.width / cssWidth));
     gl.drawArrays(gl.TRIANGLES, 0, 3);
+    let snowfall = false;
+    if (flakes && particleProgram) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, t.sceneFramebuffer);
+      const count = flakes.step(dt, framing, {
+        view: viewProj, inverse: inverseViewProj, eye, project, lake, bay,
+        width: cssWidth, height: cssHeight, scale: t.width / cssWidth,
+      });
+      if (flakes.powder.spill) spill?.setAttribute("d", flakes.powder.spill);
+      else if (spill?.hasAttribute("d")) spill.removeAttribute("d");
+      if (flakes.drift.changed) cap?.setAttribute("d", flakes.drift.path());
+      if (count) {
+        snowfall = true;
+        gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.depthMask(false);
+        gl.enable(gl.DEPTH_TEST);
+        particleProgram.use()
+          .mat4("uViewProj", viewProj)
+          .vec3("uSky", light.skyLow)
+          .vec3("uKey", light.keyColor)
+          .vec3("uLightDir", light.keyDir)
+          .float("uNight", light.night);
+        drawParticles(g, flakes.data, count);
+        gl.disable(gl.DEPTH_TEST);
+        gl.depthMask(true);
+        gl.bindVertexArray(g.emptyVao);
+        gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1]);
+      }
+      gl.invalidateFramebuffer(gl.FRAMEBUFFER, [gl.DEPTH_ATTACHMENT]);
+    }
     captureProbe(now, t);
 
     const cells = ensureCellTable(dpr);
@@ -1260,7 +1581,8 @@ export function createMeadow(options: MeadowOptions): Meadow | null {
     gl.viewport(0, 0, width, height);
     bindTexture(gl, 0, t.paint);
     bindTexture(gl, 1, t.sceneFlow);
-    bindTexture(gl, 2, g.smearTex);
+    if (g.smearTex) bindTexture(gl, 2, g.smearTex);
+    if (snowfall) bindTexture(gl, 2, t.sceneColor);
     bindTexture(gl, 3, g.horizonTex);
     const moonShare = Math.min(1, Math.max(0, (light.night - 0.35) / 0.3));
     const handover = moonShare * moonShare * (3 - 2 * moonShare);
@@ -1271,9 +1593,12 @@ export function createMeadow(options: MeadowOptions): Meadow | null {
     const lightDir = [Math.cos(lightAngle) * 0.62, Math.sin(lightAngle) * 0.62, 0.78];
     const specColor = [mix(1, 0.45, handover), mix(0.9, 0.55, handover), mix(0.72, 0.75, handover)];
     applyShared(programs.final.use(), light, skySpan)
+      .int("uWinter", snow ? 1 : 0)
       .int("uPaint", 0)
       .int("uFlow", 1)
-      .int("uSmear", 2)
+      .int("uSmear", g.smearTex ? 2 : 0)
+      .int("uFlakes", snowfall ? 2 : 0)
+      .int("uSnowfall", snowfall ? 1 : 0)
       .int("uHorizonTex", 3)
       .vec2("uResolution", width, height)
       .float("uDpr", dpr)
@@ -1294,14 +1619,8 @@ export function createMeadow(options: MeadowOptions): Meadow | null {
     if (!reducedMotion && paintReveal >= 0.8 && particleProgram) {
       const count = particles.fill(dpr, light.night, fireflyShade);
       if (count > 0) {
-        gl.enable(gl.BLEND);
-        gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-        gl.bindVertexArray(g.particleVao);
-        gl.bindBuffer(gl.ARRAY_BUFFER, g.particleBuffer);
-        gl.bufferSubData(gl.ARRAY_BUFFER, 0, particles.data, 0, (count * PARTICLE_STRIDE) / 4);
         particleProgram.use().vec2("uResolution", width, height);
-        gl.drawArrays(gl.POINTS, 0, count);
-        gl.disable(gl.BLEND);
+        drawParticles(g, particles.data, count);
       }
     }
     clock.stop();
@@ -1341,7 +1660,8 @@ export function createMeadow(options: MeadowOptions): Meadow | null {
       if (phase === "live" && (firstFrameSent || performance.now() - sliceStart < BAKE_BUDGET_MS)) {
         if (day.mode !== "drag") readProbe();
         const busy = isBusy(now);
-        if ((busy || now - lastRenderAt >= AMBIENT_FRAME_MS - AMBIENT_EARLY_MS) && !gpuBehind()) renderLive(now, busy);
+        const interval = busy ? BUSY_FRAME_MS : AMBIENT_FRAME_MS;
+        if (pacer.due(now, interval) && !gpuBehind()) renderLive(now, interval, busy);
       }
     } catch (error) {
       fail(error);
@@ -1350,17 +1670,15 @@ export function createMeadow(options: MeadowOptions): Meadow | null {
     schedule();
   };
 
-  const renderLive = (now: number, busy: boolean) => {
+  const renderLive = (now: number, interval: number, busy: boolean) => {
     const dt = Math.min(0.1, Math.max(0, (now - lastNow) / 1000));
     lastNow = now;
-    if (windOn && firstFrameSent) windTime += dt;
+    if (windOn && firstFrameSent) sceneTime += dt;
     ensureSize();
     const started = performance.now();
     render(now, dt, busy);
-    const capture = (window as unknown as { __lgMeadowCapture?: (c: HTMLCanvasElement) => void }).__lgMeadowCapture;
-    if (capture) capture(canvas);
     needsRender = false;
-    lastRenderAt = now;
+    pacer.rendered(now, interval);
     if (terrainRead) pollTerrainRead(terrainRead);
     if (mobBatch?.ready) finishMobs(mobBatch);
     else if (!mobBatch && !mobGpu && !mobsOff && firstFrameSent && ++framesSinceFirst > MOB_COMPILE_AFTER_FRAMES) {
@@ -1369,7 +1687,7 @@ export function createMeadow(options: MeadowOptions): Meadow | null {
     }
     inFlight = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
     if (!reducedMotion) {
-      if (clock.available) clock.collect((ms, busyFrame) => busyFrame && scaler.gpu(ms, now));
+      if (clock.available) clock.collect((ms) => scaler.gpu(ms, now));
       else if (busy && previousFrameBusy && dt > 0) scaler.frame(dt * 1000, performance.now() - started, now);
     }
     previousFrameBusy = busy;
@@ -1377,13 +1695,15 @@ export function createMeadow(options: MeadowOptions): Meadow | null {
 
   const gpuBehind = () => {
     if (!inFlight) return false;
-    if (gl.getSyncParameter(inFlight, gl.SYNC_STATUS) !== gl.SIGNALED && heldFrames < MAX_HELD_FRAMES) {
+    const drained = gl.getSyncParameter(inFlight, gl.SYNC_STATUS) === gl.SIGNALED;
+    if (!drained && heldFrames < MAX_HELD_FRAMES) {
       heldFrames++;
       return true;
     }
     gl.deleteSync(inFlight);
     inFlight = null;
     heldFrames = 0;
+    if (drained) verifyTables();
     return false;
   };
 
@@ -1399,8 +1719,9 @@ export function createMeadow(options: MeadowOptions): Meadow | null {
       if (!heroVisible) return pause();
       const now = performance.now();
       if (!isBusy(now)) {
-        if (reducedMotion) return pause();
-        const wait = lastRenderAt + AMBIENT_FRAME_MS - now - 6;
+        if (!windowFocused && document.hasFocus()) windowFocused = true;
+        if (restsWhenIdle({ reducedMotion, windowFocused, scrollPending: scrollStale })) return pause();
+        const wait = pacer.slot + AMBIENT_FRAME_MS - now - 6;
         if (wait > 0) {
           previousFrameBusy = false;
           ambientTimer = window.setTimeout(() => {
@@ -1433,10 +1754,14 @@ export function createMeadow(options: MeadowOptions): Meadow | null {
 
   const localPoint = (clientX: number, clientY: number) => {
     readScroll();
+    if (document.documentElement.hasAttribute("data-takeover")) {
+      const rect = canvas.getBoundingClientRect();
+      return { x: (clientX - rect.left) * cssWidth / rect.width, y: (clientY - rect.top) * cssHeight / rect.height };
+    }
     return { x: clientX - (heroDocLeft - scrollLeft), y: clientY - (heroDocTop - scrollTop) };
   };
   const isInteractive = (target: EventTarget | null) => target instanceof Element && !!target.closest(INTERACTIVE);
-  const isCopy = (target: EventTarget | null) => target instanceof Element && !!target.closest(".hero-text");
+  const isCopy = (target: EventTarget | null) => target instanceof Element && !!target.closest(snow ? ".hero-head" : ".hero-text");
   const isBlocked = (target: EventTarget | null) => isInteractive(target) || (target instanceof Element && !!bar?.contains(target));
   const isTap = (x: number, y: number) => Math.hypot(x - pointer.downX, y - pointer.downY) < TAP_PX && performance.now() - pointer.downAt < 400;
   const findTouch = (list: TouchList, id: number) => {
@@ -1451,7 +1776,38 @@ export function createMeadow(options: MeadowOptions): Meadow | null {
   };
   const inHero = (x: number, y: number) => y >= 0 && y <= cssHeight && x >= 0 && x <= cssWidth;
 
+  const tapLake = (x: number, y: number) => {
+    if (!lake || reducedMotion || !viewProj || !inHero(x, y)) return;
+    if (sealTarget && !chase.tipped && Math.hypot(x - sealTarget.x, y - sealTarget.y) <= sealTarget.radius) {
+      floe?.click();
+      return;
+    }
+    const ray = transformPoint(inverseViewProjection, 2 * x / cssWidth - 1, 1 - 2 * y / cssHeight, -1);
+    const hit = lakeContact(lake, eye, ray);
+    if (hit) ice.tap(hit.x, hit.z);
+  };
+
+  const pressSnow = (x: number, y: number) => {
+    if (!snow || !viewProj || !inHero(x, y)) return snow?.lift();
+    const ray = transformPoint(inverseViewProjection, 2 * x / cssWidth - 1, 1 - 2 * y / cssHeight, -1);
+    const water = bay && lakeContact(bay, eye, ray);
+    const contact = water || (lake && lakeContact(lake, eye, ray));
+    const surface = water ? bay : lake;
+    if (contact && surface) {
+      snow.lift();
+      if (!reducedMotion && lakeTime - ripple.start > 0.22) {
+        if (water) waterTap = lakeTime;
+        const dz = contact.z * surface.rz;
+        ripple = { x: surface.x + contact.x * surface.rx + (surface.skew ?? 0) * dz, z: surface.z + dz, start: lakeTime };
+      }
+    } else {
+      snow.press(x, y, cssWidth, cssHeight, eye, viewProj, inverseViewProjection, mobs, reducedMotion ? 0 : performance.now());
+    }
+    needsRender = true;
+    wake();
+  };
   const onPointerDown = (event: PointerEvent) => {
+    if (event.target === floe && event.button === 0) event.preventDefault();
     if (event.pointerType === "touch" || event.button !== 0 || isBlocked(event.target)) return;
     const { x, y } = localPoint(event.clientX, event.clientY);
     if (!inHero(x, y)) return;
@@ -1463,6 +1819,9 @@ export function createMeadow(options: MeadowOptions): Meadow | null {
     } else if (isCopy(event.target)) {
       pointer.down = false;
       return;
+    } else if (snow) {
+      snow.lift();
+      pressSnow(x, y);
     }
     markActive();
   };
@@ -1480,6 +1839,12 @@ export function createMeadow(options: MeadowOptions): Meadow | null {
       if (pendingDrag.pointerId === event.pointerId && Math.hypot(x - pointer.downX, y - pointer.downY) >= DRAG_THRESHOLD_PX) commitDrag(x, y);
       return;
     }
+    if (inside && !event.buttons && event.isPrimary && !isBlocked(event.target)) flakes?.stir(x, y, event.timeStamp);
+    if (snow && pointer.down) {
+      if (!(event.buttons & 1)) pointer.down = false;
+      if (pointer.down && !isBlocked(event.target) && !isCopy(event.target)) pressSnow(x, y);
+      else snow.lift();
+    }
     if (inside || wasActive) markActive();
     if (!inside || isBlocked(event.target)) setCursor("");
     else if (hitBody(x, y)) setCursor("grab");
@@ -1487,6 +1852,7 @@ export function createMeadow(options: MeadowOptions): Meadow | null {
     else setCursor("");
   };
   const onPointerUp = (event: PointerEvent) => {
+    snow?.lift();
     if (event.pointerType === "touch") return;
     const { x, y } = localPoint(event.clientX, event.clientY);
     const dragSession = activeDrag ?? pendingDrag;
@@ -1497,11 +1863,15 @@ export function createMeadow(options: MeadowOptions): Meadow | null {
       }
       return;
     }
-    if (!reducedMotion && pointer.down && isTap(x, y) && !isBlocked(event.target)) particles.burst(x, y, nightNow());
+    if (!reducedMotion && pointer.down && isTap(x, y) && !isBlocked(event.target)) {
+      if (snow) tapLake(x, y);
+      else particles.burst(x, y, nightNow());
+    }
     pointer.down = false;
     markActive();
   };
   const onPointerCancel = (event: PointerEvent) => {
+    snow?.lift();
     if (event.pointerType === "touch") return;
     const dragSession = activeDrag ?? pendingDrag;
     if (dragSession && !dragSession.touch && dragSession.pointerId === event.pointerId) {
@@ -1510,6 +1880,7 @@ export function createMeadow(options: MeadowOptions): Meadow | null {
     pointer.down = false;
   };
   const onLostPointerCapture = (event: PointerEvent) => {
+    snow?.lift();
     const dragSession = activeDrag ?? pendingDrag;
     if (dragSession && !dragSession.touch && dragSession.pointerId === event.pointerId) {
       finishDrag(pointer.x, pointer.y, false, true);
@@ -1517,12 +1888,16 @@ export function createMeadow(options: MeadowOptions): Meadow | null {
     }
   };
   const onPointerLeave = () => {
+    snow?.lift();
     pointer.active = false;
     if (activeDrag || pendingDrag) return;
     setCursor("");
     markActive();
   };
   const onWindowBlur = () => {
+    snow?.lift();
+    delete hero.dataset.brushing;
+    windowFocused = !options.restWhenUnfocused;
     pointer.active = false;
     pointer.down = false;
     if (activeDrag || pendingDrag) finishDrag(pointer.x, pointer.y, false, true);
@@ -1530,20 +1905,26 @@ export function createMeadow(options: MeadowOptions): Meadow | null {
     markActive();
   };
   const onTouchStart = (event: TouchEvent) => {
+    snow?.lift();
     const touch = event.touches[0];
     if (!touch || event.touches.length > 1) {
+      pointer.down = false;
+      delete hero.dataset.brushing;
       if ((activeDrag ?? pendingDrag)?.touch) finishDrag(pointer.x, pointer.y, false, true);
       return;
     }
     const { x, y } = localPoint(touch.clientX, touch.clientY);
     Object.assign(pointer, { x, y, active: true, touch: true, down: true, downX: x, downY: y, downAt: performance.now() });
     markActive();
-    if (isBlocked(event.target)) return;
+    if (isBlocked(event.target) || (snow && isCopy(event.target))) {
+      pointer.down = false;
+      return;
+    }
     const body = hitBody(x, y);
     if (body) {
       event.preventDefault();
       beginPendingDrag(body, touch.identifier, true, x, y);
-    } else if (!reducedMotion && y > grassTopCss) {
+    } else if (!snow && !reducedMotion && y > grassTopCss) {
       hero.dataset.brushing = "";
     }
   };
@@ -1563,9 +1944,30 @@ export function createMeadow(options: MeadowOptions): Meadow | null {
       if (Math.hypot(x - pointer.downX, y - pointer.downY) >= DRAG_THRESHOLD_PX) commitDrag(x, y);
       return;
     }
+    if (snow && pointer.down && event.touches.length === 1) {
+      const dx = Math.abs(x - pointer.downX);
+      const dy = Math.abs(y - pointer.downY);
+      if (!hero.hasAttribute("data-brushing")) {
+        if (dx + dy < DRAG_THRESHOLD_PX) return;
+        if (dy > dx || !event.cancelable) {
+          pointer.down = false;
+          snow.lift();
+          return;
+        }
+        hero.dataset.brushing = "";
+        pressSnow(pointer.downX, pointer.downY);
+      }
+      if (event.cancelable) event.preventDefault();
+      pressSnow(x, y);
+    }
     markActive();
   };
   const onTouchEnd = (event: TouchEvent) => {
+    if (snow && pointer.down && !activeDrag && !pendingDrag && !hero.hasAttribute("data-brushing") && isTap(pointer.x, pointer.y)) {
+      tapLake(pointer.downX, pointer.downY);
+      pressSnow(pointer.downX, pointer.downY);
+    }
+    snow?.lift();
     delete hero.dataset.brushing;
     const dragSession = activeDrag ?? pendingDrag;
     if (dragSession?.touch) {
@@ -1578,17 +1980,22 @@ export function createMeadow(options: MeadowOptions): Meadow | null {
       }
       return;
     }
-    if (!reducedMotion && pointer.down && isTap(pointer.x, pointer.y) && !isBlocked(event.target)) particles.burst(pointer.x, pointer.y, nightNow());
+    if (!options.winter && !reducedMotion && pointer.down && isTap(pointer.x, pointer.y) && !isBlocked(event.target)) particles.burst(pointer.x, pointer.y, nightNow());
     pointer.down = false;
     pointer.active = false;
     markActive();
   };
   const onTouchCancel = () => {
+    snow?.lift();
     delete hero.dataset.brushing;
     if ((activeDrag ?? pendingDrag)?.touch) finishDrag(pointer.x, pointer.y, false, true);
     pointer.down = false;
     pointer.active = false;
     markActive();
+  };
+  const onWindowFocus = () => {
+    windowFocused = true;
+    wake();
   };
   const onScroll = () => {
     scrollStale = true;
@@ -1606,6 +2013,9 @@ export function createMeadow(options: MeadowOptions): Meadow | null {
   const onLost = (event: Event) => {
     event.preventDefault();
     lost = true;
+    gifts?.sync();
+    if (floe) floe.hidden = true;
+    snow?.dispose(gl);
     cancelAnimationFrame(raf);
     raf = 0;
     clearTimeout(ambientTimer);
@@ -1614,6 +2024,8 @@ export function createMeadow(options: MeadowOptions): Meadow | null {
     staticGpu = null;
     targets = null;
     cellTable = null;
+    mistTable = null;
+    bladeTable = null;
     probe = null;
     batch = null;
     mobGpu = null;
@@ -1639,7 +2051,6 @@ export function createMeadow(options: MeadowOptions): Meadow | null {
   };
 
   const textBlock = hero.querySelector<HTMLElement>(".hero-text");
-  const lede = hero.querySelector<HTMLElement>(".lede");
   const untransformedBox = (element: HTMLElement) => {
     let left = 0;
     let top = 0;
@@ -1663,14 +2074,12 @@ export function createMeadow(options: MeadowOptions): Meadow | null {
   const measureText = () => {
     const heroHeight = canvas.offsetHeight;
     if (!textBlock || heroHeight <= 0) return;
-    const veiled = [lede].filter((element): element is HTMLElement => !!element?.offsetParent).map(untransformedBox);
-    if (veiled.length) {
-      veil.left = Math.min(...veiled.map((box) => box.left));
-      veil.top = Math.min(...veiled.map((box) => box.top));
-      veil.right = Math.max(...veiled.map((box) => box.right));
-      veil.bottom = Math.max(...veiled.map((box) => box.bottom));
-    }
     tones.measure();
+    if (flakes && ledge) {
+      const box = ledge.getBoundingClientRect();
+      const origin = canvas.getBoundingClientRect();
+      flakes.ledge(box.left - origin.left, box.top - origin.top, box.width, ledge.parentElement?.offsetHeight ?? 0);
+    }
     const lines = [...hero.querySelectorAll<HTMLElement>(".hero-title .line > span")].filter((element) => !!element.offsetParent).map(untransformedBox);
     if (lines.length) {
       titleVeil.left = Math.min(...lines.map((box) => box.left));
@@ -1680,20 +2089,25 @@ export function createMeadow(options: MeadowOptions): Meadow | null {
     }
     const boxesOf = (selector: string): KeepOut[] =>
       [...hero.querySelectorAll<HTMLElement>(selector)].filter((element) => !!element.offsetParent && element.offsetWidth > 0).map(untransformedBox);
-    const copy = boxesOf(KEEP_OUT_COPY);
+    downloads = boxesOf(DOWNLOAD_ROW);
+    const copy = [...boxesOf(KEEP_OUT_COPY), ...downloads];
     const column = copy.length ? { left: 0, top: Math.min(...copy.map((box) => box.top)), right: Math.max(...copy.map((box) => box.right)), bottom: heroHeight } : null;
     const headBlock = hero.querySelector<HTMLElement>(".hero-head") ?? textBlock;
     const blockBottom = untransformedBox(headBlock).bottom;
     const shareRow = headBlock.querySelector<HTMLElement>(".send-more");
     const shareBottom = shareRow?.offsetParent ? untransformedBox(shareRow).bottom : 0;
     const clearEdge = shareBottom && blockBottom - shareBottom <= SHARE_ROW_SLACK ? shareBottom - SHARE_ROW_SLACK : blockBottom;
-    const firstScreen = Math.min(heroHeight, window.innerHeight - Math.max(0, heroDocTop));
+    const firstScreen = options.contained ? heroHeight : Math.min(heroHeight, window.innerHeight - Math.max(0, heroDocTop));
     const fold = { left: -Infinity, top: firstScreen, right: Infinity, bottom: Infinity };
+    if (snow) mobFraming = null;
+    if (!hero.querySelector("[data-delivery]")) gifts = undefined;
+    else gifts ??= new GiftButtons([...hero.querySelectorAll<HTMLButtonElement>("[data-delivery]")], project);
+    holiday = [...hero.querySelectorAll<HTMLButtonElement>("[data-surprise]")].map((button) => new HolidayProp(button, untransformedBox(button)));
     mobs.setKeepOut([...boxesOf(KEEP_OUT_TITLE), ...copy, fold], column);
     const next = { clear: clearEdge / heroHeight, horizon: (firstScreen * STACKED_HORIZON_SCREEN) / heroHeight };
     if (Math.abs(next.clear - stack.clear) < 0.002 && Math.abs(next.horizon - stack.horizon) < 0.002) return;
     stack = next;
-    framing = framingFor(canvas.width / Math.max(1, canvas.height), stack.clear, stack.horizon);
+    framing = frameFor(canvas.width / Math.max(1, canvas.height), stack.clear, stack.horizon);
   };
   let visibilityObserver: IntersectionObserver | null = null;
   let coveredTop = -1;
@@ -1732,15 +2146,25 @@ export function createMeadow(options: MeadowOptions): Meadow | null {
   document.addEventListener("visibilitychange", onVisibility);
   resizeObserver.observe(canvas);
   if (textBlock) resizeObserver.observe(textBlock);
+  if (ledge) resizeObserver.observe(ledge);
   observeVisibility();
+  const onSurprise = (event: Event) => {
+    if (!(event.target instanceof Element)) return;
+    if (event.target.closest("[data-delivery]")) gifts?.hold();
+    else if (!event.target.closest("[data-surprise]")) return;
+    needsRender = true;
+    markActive();
+  };
   const listeners: [EventTarget, string, EventListener, AddEventListenerOptions][] = [
     [window, "scroll", onScroll, { passive: true }],
+    [hero, "click", onSurprise, { passive: true }],
     [window, "pointerdown", onPointerDown as EventListener, { passive: false }],
     [window, "pointermove", onPointerMove as EventListener, { passive: true }],
     [window, "pointerup", onPointerUp as EventListener, { passive: true }],
     [window, "pointercancel", onPointerCancel as EventListener, { passive: true }],
     [hero, "lostpointercapture", onLostPointerCapture as EventListener, { passive: true }],
     [window, "blur", onWindowBlur, { passive: true }],
+    [window, "focus", onWindowFocus, { passive: true }],
     [document.documentElement, "pointerleave", onPointerLeave, { passive: true }],
     [hero, "touchstart", onTouchStart as EventListener, { passive: false }],
     [hero, "touchmove", onTouchMove as EventListener, { passive: false }],
@@ -1756,7 +2180,17 @@ export function createMeadow(options: MeadowOptions): Meadow | null {
 
   return {
     travelTo,
+    measureText() {
+      measureText();
+      needsRender = true;
+      wake();
+    },
     dispose() {
+      gifts?.sync();
+      if (floe) {
+        floe.hidden = true;
+        floe.onclick = null;
+      }
       cancelAnimationFrame(raf);
       raf = 0;
       clearTimeout(ambientTimer);
@@ -1776,10 +2210,15 @@ export function createMeadow(options: MeadowOptions): Meadow | null {
       document.removeEventListener("visibilitychange", onVisibility);
       for (const [target, type, listener] of listeners) target.removeEventListener(type, listener);
       delete hero.dataset.brushing;
+      cap?.removeAttribute("d");
+      spill?.removeAttribute("d");
+      snow?.dispose(gl);
       charge?.dispose();
       tones.reset();
       releaseTargets();
       releaseCellTable();
+      releaseTable(bladeTable);
+      bladeTable = null;
       if (inFlight) gl.deleteSync(inFlight);
       inFlight = null;
     },

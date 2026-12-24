@@ -1,12 +1,11 @@
-use std::sync::Arc;
-
 use ardia_state::shortcuts::{Platform, Shortcut};
-use ardia_state::windows::WindowKind;
 use gpui::{Modifiers, TestAppContext, VisualTestContext, WindowHandle};
 
+use super::support::OpenWindow;
+use super::support::open_settings as settings;
+use crate::UiHost;
 use crate::mock::MockUiHost;
 use crate::settings::SettingsWindowView;
-use crate::{UiHost, bind_global_keybindings, open_settings_window};
 
 struct Sharing {
     on: Option<ardia_telemetry::consent::Consent>,
@@ -50,21 +49,6 @@ fn taken(sharing: &Sharing) -> (u64, u64) {
         field("auto_hide_tabs_keys_changed"),
         field("auto_hide_tabs_keys_cleared"),
     )
-}
-
-fn settings(cx: &mut TestAppContext) -> (Arc<MockUiHost>, WindowHandle<SettingsWindowView>) {
-    cx.update(bind_global_keybindings);
-    let host = MockUiHost::fresh();
-    host.open_window(WindowKind::Main, Some("https://example.com"))
-        .expect("a main window");
-    let shared: Arc<dyn UiHost> = host.clone();
-    let handle = cx
-        .update(|cx| open_settings_window(shared, cx))
-        .expect("settings open")
-        .downcast::<SettingsWindowView>()
-        .expect("a settings window");
-    cx.run_until_parked();
-    (host, handle)
 }
 
 fn bounds_of(
@@ -113,9 +97,7 @@ fn hide_tabs_keys(host: &MockUiHost) -> Option<Shortcut> {
 }
 
 fn recording(cx: &mut TestAppContext, handle: WindowHandle<SettingsWindowView>) -> Option<String> {
-    handle
-        .read_with(cx, |view, _| view.recording().map(|s| s.to_string()))
-        .expect("open")
+    handle.read_view(cx, |view, _| view.recording().map(|s| s.to_string()))
 }
 
 #[gpui::test]
@@ -156,15 +138,13 @@ fn the_hide_tabs_field_in_tabs_records_clears_and_counts_like_the_old_row(cx: &m
     assert_eq!(taken(&sharing), (0, 1), "removing it counts as cleared");
 
     click(cx, handle, "settings-pane:Shortcuts");
-    handle
-        .update(cx, |view, window, cx| {
-            view.handle(
-                crate::msg::Msg::Recording(Some(gpui::SharedString::new_static("toggleSidebar"))),
-                window,
-                cx,
-            )
-        })
-        .expect("open");
+    handle.with_view(cx, |view, window, cx| {
+        view.handle(
+            crate::msg::Msg::Recording(Some(gpui::SharedString::new_static("toggleSidebar"))),
+            window,
+            cx,
+        )
+    });
     cx.run_until_parked();
     assert_eq!(recording(cx, handle).as_deref(), Some("toggleSidebar"));
     cx.simulate_keystrokes(handle.into(), &crate::tests::support::chord("cmd-shift-u"));
@@ -188,11 +168,9 @@ fn the_auto_hide_row_warns_when_its_shortcut_is_taken(cx: &mut TestAppContext) {
         });
     }
     click(cx, handle, "settings-pane:Tabs");
-    let description = handle
-        .read_with(cx, |view, _| {
-            crate::settings::panes::auto_hide_conflicts(view)
-        })
-        .expect("open");
+    let description = handle.read_view(cx, |view, _| {
+        crate::settings::panes::auto_hide_conflicts(view)
+    });
     assert_eq!(
         description.as_deref(),
         Some("This shortcut conflicts with another shortcut: New Tab")

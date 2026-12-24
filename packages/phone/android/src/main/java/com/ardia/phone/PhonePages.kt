@@ -72,7 +72,11 @@ object PhonePages {
 
     @Synchronized
     fun downloadNotices(context: Context): DownloadNotifications = notices ?: DownloadNotifications(context.applicationContext ?: context).also { notices = it }
-    val fullscreen = FullscreenHost()
+    val fullscreen = FullscreenHost().apply {
+        onUsage = { pageId, action ->
+            pageSink?.invoke(mapOf("name" to "pages.videoAssistant", "action" to action, "isPrivate" to (page(pageId)?.isPrivate != false)))
+        }
+    }
 
     var pageSink: EventSink? = null
     var downloadSink: EventSink? = null
@@ -173,14 +177,15 @@ object PhonePages {
     }
 
     fun detach(activity: Activity) {
-        if (host?.get() === activity) {
+        val wasHost = host?.get() === activity
+        if (wasHost) {
             host = null
             hostVisibility.watch(null)
             shared?.leaveFront()
         }
         if (drawWatched?.get() === activity.window.decorView) watchDraws(null)
         shared?.detach(activity)
-        PictureInPicture.detached(activity)
+        PictureInPicture.detached(activity, stillHosted = !wasHost && host?.get() != null)
     }
 
     fun hostActivity(): Activity? = host?.get()
@@ -203,7 +208,7 @@ object PhonePages {
         if (hostIsResumed()) shared?.prepareNewWebView()
     }
 
-    fun open(context: Context, pageId: String, url: String?, title: String?, isPrivate: Boolean, savedState: String?, waitForSavedState: Boolean = false): Page? {
+    fun open(context: Context, pageId: String, url: String?, title: String?, isPrivate: Boolean, savedState: String?, waitForSavedState: Boolean = false, primed: Boolean = false): Page? {
         val engine = engine(context)
         val existing = engine.existing(pageId)
         val setup = when {
@@ -212,7 +217,7 @@ object PhonePages {
             else -> setup(url, title, isPrivate, savedState)
         }
         val page = try {
-            engine.open(pageId, setup)
+            engine.open(pageId, setup, primed)
         } catch (refused: PrivatePagesUnavailableException) {
             throw privatePagesUnavailable()
         }
@@ -518,7 +523,7 @@ object PhonePages {
         val activity = host?.get() as? androidx.lifecycle.LifecycleOwner ?: return false
         if (!activity.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) return false
         val view = views[pageId]?.get() ?: return false
-        if (!view.isAttachedToWindow || !view.isShown || view.width <= 0 || view.height <= 0) return false
+        if (view.primed || !view.isAttachedToWindow || !view.isShown || view.width <= 0 || view.height <= 0) return false
         if (!view.getGlobalVisibleRect(onScreenRect)) return false
         return onScreenRect.width().toLong() * onScreenRect.height() * 2 >= view.width.toLong() * view.height
     }
@@ -561,10 +566,15 @@ object PhonePages {
         val id = page.id
         watchers[id] = scope.launch {
             launch {
+                var sent: Map<String, Any?>? = null
                 page.state.collect {
                     translations?.remember(it.url, page.isPrivate)
                     visuals.changed(id, PageVisuals.Change.State)
-                    send(id, "page.state", "state" to PagePayloads.state(app, it, page.isPrivate))
+                    val payload = PagePayloads.state(app, it, page.isPrivate)
+                    if (payload != sent) {
+                        sent = payload
+                        send(id, "page.state", "state" to payload)
+                    }
                 }
             }
             launch { page.find.drop(1).filter { it == null || it.isDone }.collect { send(id, "page.find", "result" to PagePayloads.find(it)) } }
@@ -589,7 +599,7 @@ object PhonePages {
     private fun event(page: Page, event: PageEvent) {
         val id = page.id
         when (event) {
-            is PageEvent.Visited -> send(id, "page.visited", "url" to event.url, "title" to event.title, "kind" to PagePayloads.visitKind(event.kind))
+            is PageEvent.Visited -> send(id, "page.visited", "url" to event.url, "title" to PagePayloads.pageTitle(event.title), "kind" to PagePayloads.visitKind(event.kind))
             is PageEvent.OpenWindow -> {
                 val popupId = UUID.randomUUID().toString()
                 popups[popupId] = event.popup

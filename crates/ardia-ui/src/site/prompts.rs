@@ -12,7 +12,9 @@ use gpui::{
 use crate::icon_picker::symbols::SymbolWeight;
 use crate::msg::Msg;
 use crate::primitives::a11y::{Accessible, Role};
-use crate::primitives::controls::{TextButton, TextLook, spinner};
+use crate::primitives::controls::{ButtonKind, PushButton, spinner};
+use crate::primitives::presence::Showing;
+use crate::primitives::tokens::typography::TextRole;
 use crate::primitives::tokens::{line_height, type_size};
 use crate::scale::px;
 use crate::site::model::{
@@ -21,33 +23,68 @@ use crate::site::model::{
 };
 use crate::site::parts::{
     self, BLOCKED_POPUPS_WIDTH, Click, DEVICE_CHOOSER_WIDTH, ENGINE_OFFER_WIDTH,
-    EXTERNAL_APP_WIDTH, PERMISSION_WIDTH, PanelRow, PromptBody, UNAVAILABLE_OPACITY, appear,
-    check_row, panel_separator, pill, prompt_body, prompt_popover, sym, sym_weight, well,
+    EXTERNAL_APP_WIDTH, PERMISSION_WIDTH, PanelRow, PromptBody, UNAVAILABLE_OPACITY, check_row,
+    panel_separator, pill, prompt_body, prompt_popover, sym, sym_weight, well,
 };
 use crate::site::{PageAnchor, PageSurface, SiteMsg, SiteUi, page_surface_left};
 use crate::window::chrome::Chrome;
 use crate::window::layout::Rect;
 
+mod stack;
+
+pub use stack::page_prompts;
+use stack::{PROMPT_RISE, shown};
+
 pub struct PromptPlace {
     pub page: Rect,
     pub anchor: PageAnchor,
+    pub toolbar_button: Option<(f32, f32)>,
+    pub corner_plate: Option<Rect>,
     pub new_tab_shown: bool,
 }
 
 impl PromptPlace {
-    fn at(&self, surface: PageSurface, width: f32) -> (f32, f32) {
-        (
-            self.page.x + page_surface_left(self.anchor, surface, self.page.w, width),
-            self.page.y + panel::POPOVER_MARGIN,
-        )
+    fn top_for(&self, left: f32, width: f32) -> f32 {
+        crate::window::caption_buttons::top_below_corner_plate(
+            self.corner_plate,
+            left,
+            width,
+            self.page.y,
+        ) + panel::POPOVER_MARGIN
+    }
+
+    pub(crate) fn at(&self, surface: PageSurface, width: f32) -> (f32, f32) {
+        if surface == PageSurface::SiteButton
+            && let Some((x, y)) = self.toolbar_button
+        {
+            let left = self.page.x
+                + crate::site::fit_left(x - self.page.x - width + 14.0, self.page.w, width);
+            return (left, self.top_for(left, width).max(y));
+        }
+        let left = self.page.x + page_surface_left(self.anchor, surface, self.page.w, width);
+        (left, self.top_for(left, width))
+    }
+
+    fn fit(&self, width: f32) -> f32 {
+        width.min((self.page.w - 2.0 * crate::site::PAGE_MARGIN).max(0.0))
+    }
+
+    fn room_below(&self, top: f32) -> f32 {
+        (self.page.bottom() - top - panel::POPOVER_MARGIN).max(0.0)
     }
 
     fn right(&self, width: f32) -> (f32, f32) {
-        (
-            self.page.right() - width - panel::POPOVER_MARGIN,
-            self.page.y + panel::POPOVER_MARGIN,
-        )
+        let left = self.page.right() - width - panel::POPOVER_MARGIN;
+        (left, self.top_for(left, width))
     }
+}
+
+fn bounded(
+    panel: crate::primitives::controls::PagePanel,
+    place: &PromptPlace,
+    top: f32,
+) -> crate::primitives::controls::PagePanel {
+    panel.flex().flex_col().max_h(px(place.room_below(top)))
 }
 
 fn guarded(c: &Chrome, key: &str, then: Vec<Msg>) -> Click {
@@ -64,14 +101,14 @@ fn answer(tab: &TabId, answer: SiteAnswer) -> Msg {
     Msg::Site(SiteMsg::Answer(tab.clone(), answer))
 }
 
-fn placed(id: &'static str, key: String, at: (f32, f32), body: AnyElement) -> AnyElement {
+fn placed(id: &'static str, at: (f32, f32), body: AnyElement) -> AnyElement {
     div()
         .id(id)
         .debug_selector(move || id.into())
         .absolute()
         .left(px(at.0))
         .top(px(at.1))
-        .child(appear(gpui::ElementId::Name(key.into()), body, false))
+        .child(body)
         .into_any_element()
 }
 
@@ -84,6 +121,7 @@ pub fn permission_prompt(
     ui: &SiteUi,
     place: &PromptPlace,
     ask: &PermissionAsk,
+    showing: Showing,
 ) -> AnyElement {
     let key = permission_key(ask);
     ui.note_visible(&key);
@@ -119,18 +157,25 @@ pub fn permission_prompt(
             ],
         },
     );
-    let popover = prompt_popover(
-        c,
-        "permission-prompt",
-        PERMISSION_WIDTH,
-        body,
-        Some(guarded(c, &key, vec![resolve(PermissionResult::Dismiss)])),
+    let width = place.fit(PERMISSION_WIDTH);
+    let at = place.at(PageSurface::Prompt, width);
+    let popover = bounded(
+        prompt_popover(
+            c,
+            "permission-prompt",
+            width,
+            body,
+            Some(guarded(c, &key, vec![resolve(PermissionResult::Dismiss)])),
+        ),
+        place,
+        at.1,
     );
-    placed(
+    shown(
         "site-permission-prompt",
         key,
-        place.at(PageSurface::Prompt, PERMISSION_WIDTH),
+        at,
         popover.into_any_element(),
+        showing,
     )
 }
 
@@ -140,6 +185,7 @@ pub fn password_prompt(
     place: &PromptPlace,
     tab: &TabId,
     ask: &PasswordAsk,
+    showing: Showing,
 ) -> AnyElement {
     let p = c.p;
     let key = format!("password:{}", ask.key());
@@ -174,7 +220,6 @@ pub fn password_prompt(
                             name.clone()
                         },
                     )
-                    .on_surface()
                     .leading(if selected {
                         sym_weight(c, "checkmark", 10., 14., SymbolWeight::Semibold, p.text)
                     } else {
@@ -193,21 +238,18 @@ pub fn password_prompt(
         )
     } else {
         let mut lines = vec![
-            div()
+            TextRole::SupportingEmphasis
+                .apply(div())
                 .truncate()
-                .text_size(px(type_size::small()))
-                .line_height(px(line_height::small()))
-                .font_weight(FontWeight::MEDIUM)
                 .text_color(p.text)
                 .child(model::password_username_line(ask, &username))
                 .into_any_element(),
         ];
         if ask.password_length > 0 {
             lines.push(
-                div()
+                TextRole::Supporting
+                    .apply(div())
                     .truncate()
-                    .text_size(px(type_size::small()))
-                    .line_height(px(line_height::small()))
                     .text_color(p.text_secondary)
                     .child(model::password_dots(ask.password_length))
                     .into_any_element(),
@@ -255,11 +297,11 @@ pub fn password_prompt(
             })],
         ),
     ));
-    let width = if ask.update {
+    let width = place.fit(if ask.update {
         popover_width::S
     } else {
         popover_width::M
-    };
+    });
     let body = prompt_body(
         c,
         PromptBody {
@@ -271,22 +313,28 @@ pub fn password_prompt(
             buttons,
         },
     );
-    let popover = prompt_popover(
-        c,
-        "password-prompt",
-        width,
-        body,
-        Some(guarded(
+    let at = place.right(width);
+    let popover = bounded(
+        prompt_popover(
             c,
-            &key,
-            vec![resolve(PasswordPromptAction::Dismiss)],
-        )),
+            "password-prompt",
+            width,
+            body,
+            Some(guarded(
+                c,
+                &key,
+                vec![resolve(PasswordPromptAction::Dismiss)],
+            )),
+        ),
+        place,
+        at.1,
     );
-    placed(
+    shown(
         "site-password-prompt",
         key,
-        place.right(width),
+        at,
         popover.into_any_element(),
+        showing,
     )
 }
 
@@ -296,6 +344,7 @@ pub fn autofill_prompt(
     place: &PromptPlace,
     tab: &TabId,
     ask: &AutofillAsk,
+    showing: Showing,
 ) -> AnyElement {
     let p = c.p;
     let key = format!("autofill:{}", ask.id);
@@ -315,9 +364,8 @@ pub fn autofill_prompt(
                 .gap(px(space::XS))
                 .when_some(section.label, |this, label| {
                     this.child(
-                        div()
-                            .text_size(px(type_size::caption()))
-                            .line_height(px(line_height::caption()))
+                        TextRole::Caption
+                            .apply(div())
                             .text_color(p.text_secondary)
                             .child(label),
                     )
@@ -346,9 +394,8 @@ pub fn autofill_prompt(
     let mut detail = vec![well(c, false, space::M, None, sections)];
     if let Some(footer) = ask.footer.clone().filter(|f| !f.is_empty()) {
         detail.push(
-            div()
-                .text_size(px(type_size::caption()))
-                .line_height(px(line_height::caption()))
+            TextRole::Caption
+                .apply(div())
                 .text_color(p.text_secondary)
                 .child(footer)
                 .into_any_element(),
@@ -380,22 +427,29 @@ pub fn autofill_prompt(
             ],
         },
     );
-    let popover = prompt_popover(
-        c,
-        "autofill-prompt",
-        popover_width::M,
-        body,
-        Some(guarded(
+    let width = place.fit(popover_width::M);
+    let at = place.right(width);
+    let popover = bounded(
+        prompt_popover(
             c,
-            &key,
-            vec![resolve(AutofillPromptAction::Dismiss)],
-        )),
+            "autofill-prompt",
+            width,
+            body,
+            Some(guarded(
+                c,
+                &key,
+                vec![resolve(AutofillPromptAction::Dismiss)],
+            )),
+        ),
+        place,
+        at.1,
     );
-    placed(
+    shown(
         "site-autofill-prompt",
         key,
-        place.right(popover_width::M),
+        at,
         popover.into_any_element(),
+        showing,
     )
 }
 
@@ -405,6 +459,7 @@ pub fn verification_prompt(
     place: &PromptPlace,
     tab: &TabId,
     ask: &VerificationAsk,
+    showing: Showing,
 ) -> AnyElement {
     let key = format!("verification:{}", ask.token);
     ui.note_visible(&key);
@@ -438,18 +493,19 @@ pub fn verification_prompt(
             ],
         },
     );
-    let popover = prompt_popover(
-        c,
-        "verification-prompt",
-        popover_width::S,
-        body,
-        Some(close),
+    let width = place.fit(popover_width::S);
+    let at = place.right(width);
+    let popover = bounded(
+        prompt_popover(c, "verification-prompt", width, body, Some(close)),
+        place,
+        at.1,
     );
-    placed(
+    shown(
         "site-verification-prompt",
         key,
-        place.right(popover_width::S),
+        at,
         popover.into_any_element(),
+        showing,
     )
 }
 
@@ -459,6 +515,7 @@ pub fn external_app_prompt(
     place: &PromptPlace,
     tab: &TabId,
     ask: &ExternalAppAsk,
+    showing: Showing,
 ) -> AnyElement {
     let key = format!("external:{}", ask.id);
     ui.note_visible(&key);
@@ -525,18 +582,25 @@ pub fn external_app_prompt(
             ],
         },
     );
-    let popover = prompt_popover(
-        c,
-        "external-app-prompt",
-        EXTERNAL_APP_WIDTH,
-        body,
-        Some(guarded(c, &key, vec![resolve(false)])),
+    let width = place.fit(EXTERNAL_APP_WIDTH);
+    let at = place.at(PageSurface::Prompt, width);
+    let popover = bounded(
+        prompt_popover(
+            c,
+            "external-app-prompt",
+            width,
+            body,
+            Some(guarded(c, &key, vec![resolve(false)])),
+        ),
+        place,
+        at.1,
     );
-    placed(
+    shown(
         "site-external-app-prompt",
         key,
-        place.at(PageSurface::Prompt, EXTERNAL_APP_WIDTH),
+        at,
         popover.into_any_element(),
+        showing,
     )
 }
 
@@ -546,6 +610,7 @@ pub fn engine_offer_prompt(
     place: &PromptPlace,
     tab: &TabId,
     offer: &EngineOfferAsk,
+    showing: Showing,
 ) -> AnyElement {
     let key = format!("engine:{}", offer.site);
     let remember = ui.offer_remember;
@@ -611,33 +676,40 @@ pub fn engine_offer_prompt(
             ],
         },
     );
-    let popover = prompt_popover(
-        c,
-        "engine-offer-prompt",
-        ENGINE_OFFER_WIDTH,
-        body,
-        Some(parts::emit_click(
+    let width = place.fit(ENGINE_OFFER_WIDTH);
+    let at = place.at(PageSurface::Prompt, width);
+    let popover = bounded(
+        prompt_popover(
             c,
-            vec![answer(
-                tab,
-                SiteAnswer::EngineOffer {
-                    accept: false,
-                    remember: false,
-                },
-            )],
-        )),
+            "engine-offer-prompt",
+            width,
+            body,
+            Some(parts::emit_click(
+                c,
+                vec![answer(
+                    tab,
+                    SiteAnswer::EngineOffer {
+                        accept: false,
+                        remember: false,
+                    },
+                )],
+            )),
+        ),
+        place,
+        at.1,
     );
-    placed(
+    shown(
         "site-engine-offer-prompt",
         key,
-        place.at(PageSurface::Prompt, ENGINE_OFFER_WIDTH),
+        at,
         popover.into_any_element(),
+        showing,
     )
 }
 
 pub fn blocked_popups_prompt(
     c: &Chrome,
-    place: &PromptPlace,
+    place: crate::site::seat::PanelPlace,
     tab: &TabId,
     popups: &[BlockedPopupItem],
 ) -> Option<AnyElement> {
@@ -671,7 +743,6 @@ pub fn blocked_popups_prompt(
         .iter()
         .map(|item| {
             PanelRow::new(format!("popup:{}", item.id), model::popup_title(&item.url))
-                .on_surface()
                 .icon("arrow.up.forward.app")
                 .on_click(parts::emit_click(
                     c,
@@ -681,11 +752,10 @@ pub fn blocked_popups_prompt(
         })
         .collect();
     let more = (popups.len() > 5).then(|| {
-        div()
+        TextRole::Caption
+            .apply(div())
             .pl(px(panel::TEXT_COLUMN))
             .pt(px(space::XXS))
-            .text_size(px(type_size::caption()))
-            .line_height(px(line_height::caption()))
             .text_color(p.text_secondary)
             .child(format!("and {} more", popups.len() - 5))
             .into_any_element()
@@ -698,12 +768,19 @@ pub fn blocked_popups_prompt(
         .children(more)
         .into_any_element();
     let popover = prompt_popover(c, "blocked-popups", BLOCKED_POPUPS_WIDTH, content, None);
-    Some(placed(
-        "site-blocked-popups",
-        format!("popups:{}", first.id),
-        place.at(PageSurface::SiteButton, BLOCKED_POPUPS_WIDTH),
-        popover.into_any_element(),
-    ))
+    let card = crate::primitives::appear::rise(
+        gpui::ElementId::Name(format!("popups:{}", first.id).into()),
+        popover,
+        PROMPT_RISE,
+    );
+    Some(
+        place.hold(
+            div()
+                .id("site-blocked-popups")
+                .debug_selector(|| "site-blocked-popups".into())
+                .child(card),
+        ),
+    )
 }
 
 fn signal(c: &Chrome, level: i32) -> AnyElement {
@@ -720,7 +797,11 @@ fn signal(c: &Chrome, level: i32) -> AnyElement {
                 .h(px(3.0 + i as f32 * bar))
                 .rounded(px(bar / 2.0))
                 .bg(c.p.icon)
-                .opacity(if i < level { 1.0 } else { 0.25 })
+                .opacity(if i < level {
+                    1.0
+                } else {
+                    crate::primitives::tokens::opacity::MARKER
+                })
         }))
         .into_any_element()
 }
@@ -745,16 +826,15 @@ fn notice(
                 .flex_col()
                 .gap(px(space::XS))
                 .child(
-                    div()
-                        .text_size(px(type_size::small()))
-                        .line_height(px(line_height::small()))
+                    TextRole::Supporting
+                        .apply(div())
                         .text_color(p.text_secondary)
                         .child(text),
                 )
                 .when_some(link, |this, (title, msg)| {
                     this.child(
-                        TextButton::new("device-notice-link", title, p)
-                            .look(TextLook::Link)
+                        PushButton::new("device-notice-link", title, p)
+                            .kind(ButtonKind::Link)
                             .on_click(c.emit.click(msg)),
                     )
                 }),
@@ -768,6 +848,7 @@ pub fn device_chooser(
     place: &PromptPlace,
     tab: &TabId,
     chooser: &DeviceAsk,
+    showing: Showing,
 ) -> AnyElement {
     let p = c.p;
     let key = format!("device:{}", chooser.id);
@@ -833,7 +914,6 @@ pub fn device_chooser(
                     None
                 };
                 let mut row = PanelRow::new(format!("device:{index}"), option.name.clone())
-                    .on_surface()
                     .selected(is_selected)
                     .on_click(parts::emit_click(
                         c,
@@ -902,8 +982,8 @@ pub fn device_chooser(
                 .when(chooser.can_refresh, |this| {
                     this.child(
                         div().debug_selector(|| "device-rescan".into()).child(
-                            TextButton::new("device-rescan", "Scan Again", p)
-                                .look(TextLook::Link)
+                            PushButton::new("device-rescan", "Scan Again", p)
+                                .kind(ButtonKind::Link)
                                 .on_click(
                                     c.emit
                                         .click(answer(tab, SiteAnswer::RescanDevices(chooser.id))),
@@ -917,6 +997,7 @@ pub fn device_chooser(
                 .id("device-options")
                 .a11y(Role::ListBox, "Devices")
                 .max_h(px(200.))
+                .min_h(px(0.))
                 .mx(px(-panel::INSET))
                 .overflow_y_scroll()
                 .flex()
@@ -984,27 +1065,34 @@ pub fn device_chooser(
     } else {
         Vec::new()
     };
-    let popover = prompt_popover(c, "device-chooser", DEVICE_CHOOSER_WIDTH, body, None)
-        .on_key_down(
-            move |event, window, cx| match event.keystroke.key.as_str() {
-                "escape" => {
-                    cx.stop_propagation();
-                    escape.send(cancel.clone(), window, cx)
+    let width = place.fit(DEVICE_CHOOSER_WIDTH);
+    let at = place.at(PageSurface::Prompt, width);
+    let popover = bounded(
+        prompt_popover(c, "device-chooser", width, body, None),
+        place,
+        at.1,
+    )
+    .on_key_down(
+        move |event, window, cx| match event.keystroke.key.as_str() {
+            "escape" => {
+                cx.stop_propagation();
+                escape.send(cancel.clone(), window, cx)
+            }
+            "enter" => {
+                cx.stop_propagation();
+                for msg in enter_msgs.iter().cloned() {
+                    enter.send(msg, window, cx)
                 }
-                "enter" => {
-                    cx.stop_propagation();
-                    for msg in enter_msgs.iter().cloned() {
-                        enter.send(msg, window, cx)
-                    }
-                }
-                _ => {}
-            },
-        );
-    placed(
+            }
+            _ => {}
+        },
+    );
+    shown(
         "site-device-chooser",
         key,
-        place.at(PageSurface::Prompt, DEVICE_CHOOSER_WIDTH),
+        at,
         popover.into_any_element(),
+        showing,
     )
 }
 
@@ -1020,51 +1108,13 @@ pub fn asks_to_open_an_app(tab: &Tab) -> bool {
     })
 }
 
-pub fn page_prompts(
-    c: &Chrome,
-    ui: &SiteUi,
-    place: &PromptPlace,
-    tab: &Tab,
+pub fn page_ask_waits_on_screen(
     page: &SitePage,
-) -> Option<AnyElement> {
-    let mut layers: Vec<AnyElement> = Vec::new();
-    if !place.new_tab_shown
-        && let Some(ask) = &page.permission
-    {
-        layers.push(permission_prompt(c, ui, place, ask));
-    }
-    if let Some(ask) = &page.password {
-        layers.push(password_prompt(c, ui, place, &tab.id, ask));
-    }
-    if let Some(ask) = &page.autofill {
-        layers.push(autofill_prompt(c, ui, place, &tab.id, ask));
-    }
-    if let Some(ask) = &page.verification {
-        layers.push(verification_prompt(c, ui, place, &tab.id, ask));
-    }
-    if let Some(ask) = &page.external_app
-        && (!place.new_tab_shown || !c.host.new_tab_shown(&tab.id))
-    {
-        layers.push(external_app_prompt(c, ui, place, &tab.id, ask));
-    }
-    if !place.new_tab_shown {
-        if let Some(offer) = &page.engine_offer {
-            layers.push(engine_offer_prompt(c, ui, place, &tab.id, offer));
-        }
-        if let Some(chooser) = &page.device {
-            layers.push(device_chooser(c, ui, place, &tab.id, chooser));
-        }
-    }
-    if layers.is_empty() {
-        return None;
-    }
-    Some(
-        div()
-            .id("site-prompts")
-            .debug_selector(|| "site-prompts".into())
-            .absolute()
-            .size_full()
-            .children(layers)
-            .into_any_element(),
-    )
+    tab: &Tab,
+    new_tab_shown: impl FnOnce() -> bool,
+) -> bool {
+    let new_tab_page = crate::content::toolbar::is_new_tab_page(Some(tab));
+    let new_tab_over_page = new_tab_page && page.external_app.is_some() && new_tab_shown();
+    page.on_screen(new_tab_page, new_tab_over_page)
+        .waits_for_answer()
 }

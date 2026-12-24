@@ -8,7 +8,7 @@
  
  #include <memory>
  
-@@ -32,6 +33,12 @@
+@@ -36,6 +37,12 @@
  
  using content::WebContents;
  
@@ -21,7 +21,7 @@
  namespace media_router {
  
  namespace {
-@@ -51,6 +58,10 @@
+@@ -55,6 +62,10 @@
  
  bool MediaRouterDialogControllerViews::ShowMediaRouterDialogForPresentation(
      std::unique_ptr<StartPresentationContext> context) {
@@ -32,7 +32,7 @@
    // Block tab fullscreen to prevent UI spoofing. The GMC device picker is a
    // trusted browser surface that should not coexist with attacker-controlled
    // fullscreen content.
-@@ -116,6 +127,10 @@
+@@ -120,6 +131,10 @@
      return;
    }
    browser = browser_after_drop;

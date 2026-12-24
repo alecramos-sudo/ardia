@@ -1,32 +1,16 @@
 use std::time::Duration;
 
 use ardia_state::{Action, GroupId, TabId};
-use gpui::{
-    EntityInputHandler, Modifiers, Pixels, Point, TestAppContext, VisualTestContext, point, px,
-};
+use gpui::EntityInputHandler;
+use gpui::{Modifiers, Pixels, Point, TestAppContext, VisualTestContext, point, px};
 
 use super::nested_fold::set_folded;
-use super::support::Browser;
+use super::support::{Browser, OpenWindow, SteppedClock};
 use crate::sidebar::group_list::{
     group_panel_input_focused, group_panel_key, group_panel_palette, group_panel_query,
     group_panel_rows, group_panel_search_input, group_panel_selected_row,
 };
 use crate::sidebar::hover_card::{holds_card, shown_tab};
-
-struct SteppedClock;
-
-impl SteppedClock {
-    fn start() -> SteppedClock {
-        crate::sidebar::motion_clock::step_by_hand();
-        SteppedClock
-    }
-}
-
-impl Drop for SteppedClock {
-    fn drop(&mut self) {
-        crate::sidebar::motion_clock::run_freely();
-    }
-}
 
 struct Folded {
     browser: Browser,
@@ -83,8 +67,7 @@ impl Folded {
         folded
             .browser
             .handle
-            .update(cx, |view, window, cx| view.natives.focus(&page, window, cx))
-            .expect("the window is open");
+            .with_view(cx, |view, window, cx| view.natives.focus(&page, window, cx));
         cx.run_until_parked();
         assert!(folded.page_focused(cx), "the page starts with the keyboard");
         folded
@@ -111,14 +94,11 @@ impl Folded {
     }
 
     fn visual(&self, cx: &mut TestAppContext) -> VisualTestContext {
-        VisualTestContext::from_window(self.browser.handle.into(), cx)
+        self.browser.visual(cx)
     }
 
     fn header(&self, cx: &mut TestAppContext) -> Point<Pixels> {
-        self.browser
-            .bounds(cx, "group-header")
-            .expect("the header")
-            .center()
+        self.browser.drawn(cx, "group-header").center()
     }
 
     fn hover_header(&self, cx: &mut TestAppContext) -> VisualTestContext {
@@ -147,19 +127,56 @@ impl Folded {
 
     fn tab_focused(&self, cx: &mut TestAppContext, tab: &TabId) -> bool {
         let page = tab.clone();
-        self.browser
-            .handle
-            .update(cx, |view, window, cx| {
-                view.natives
-                    .focus_handle(&page, cx)
-                    .is_some_and(|handle| handle.is_focused(window))
-            })
-            .expect("the window is open")
+        self.browser.update(cx, |view, window, cx| {
+            view.natives
+                .focus_handle(&page, cx)
+                .is_some_and(|handle| handle.is_focused(window))
+        })
     }
 
     fn shown(&self) -> bool {
         shown_tab(&self.window()) == Some(self.key())
     }
+}
+
+#[gpui::test]
+fn a_shown_group_panel_replaces_a_pending_custom_icon_without_another_hover(
+    cx: &mut TestAppContext,
+) {
+    use crate::primitives::favicon::{Favicon, cached_data_uri, start_data_uri_decoder};
+    use crate::sidebar::group_list::{group_panel_body, panel::GroupPanel};
+
+    let folded = Folded::open(cx);
+    let tab = folded.browser.state().groups[&folded.group].tab_ids[0].clone();
+    let uri = "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='16' height='16'><rect width='16' height='16' fill='blue'/></svg>";
+    folded.browser.act(
+        cx,
+        Action::SetTabIcon {
+            tab: tab.clone(),
+            icon: Some(uri.to_owned()),
+        },
+    );
+    let mut visual = folded.hover_header(cx);
+    let panel = group_panel_body(&folded.window(), &folded.key())
+        .unwrap()
+        .downcast::<GroupPanel>()
+        .unwrap();
+    visual.update(|_, cx| {
+        assert!(matches!(
+            panel.read(cx).favicon_of(&tab),
+            Some(Favicon::Letter(_))
+        ));
+        start_data_uri_decoder(cx, |_, _| {});
+        assert!(cached_data_uri(uri).is_none());
+    });
+    visual.run_until_parked();
+    let image = cached_data_uri(uri).expect("the background decoder finished");
+    visual.update(|_, cx| {
+        assert!(matches!(
+            panel.read(cx).favicon_of(&tab),
+            Some(Favicon::Image(shown)) if std::sync::Arc::ptr_eq(shown, &image)
+        ));
+    });
 }
 
 fn wait_for_panel(visual: &mut VisualTestContext) {
@@ -291,15 +308,11 @@ fn a_page_whose_editing_state_is_unknown_keeps_the_keyboard(cx: &mut TestAppCont
 #[gpui::test]
 fn another_focused_control_keeps_the_keyboard(cx: &mut TestAppContext) {
     let folded = Folded::open(cx);
-    let other = folded
-        .browser
-        .handle
-        .update(cx, |_, window, cx| {
-            let other = cx.focus_handle();
-            window.focus(&other, cx);
-            other
-        })
-        .expect("the window is open");
+    let other = folded.browser.handle.with_view(cx, |_, window, cx| {
+        let other = cx.focus_handle();
+        window.focus(&other, cx);
+        other
+    });
     let mut visual = folded.hover_header(cx);
     assert!(
         !folded.field_focused(&mut visual),
@@ -468,13 +481,7 @@ fn coming_back_to_the_folder_shows_the_groups_current_tabs(cx: &mut TestAppConte
     glide(&mut visual, header, panel);
     let_frames_pass(&mut visual);
     let gone = folded.browser.state().groups[&folded.group].tab_ids[0].clone();
-    folded.browser.act(
-        cx,
-        Action::CloseTabs {
-            tabs: vec![gone.clone()],
-            last_closes_window: false,
-        },
-    );
+    folded.browser.close_tabs(cx, vec![gone.clone()]);
     let mut visual = folded.visual(cx);
     let_frames_pass(&mut visual);
 
@@ -534,13 +541,7 @@ fn enter_after_the_panel_drops_a_tab_opens_the_highlighted_row(cx: &mut TestAppC
         Some(rows[2].clone()),
         "the last row is highlighted"
     );
-    folded.browser.act(
-        cx,
-        Action::CloseTabs {
-            tabs: vec![rows[0].clone()],
-            last_closes_window: false,
-        },
-    );
+    folded.browser.close_tabs(cx, vec![rows[0].clone()]);
     let mut visual = folded.visual(cx);
     let_frames_pass(&mut visual);
 
@@ -561,14 +562,11 @@ fn enter_after_the_panel_drops_a_tab_opens_the_highlighted_row(cx: &mut TestAppC
 fn coming_back_to_the_folder_shows_the_panel_in_the_current_appearance(cx: &mut TestAppContext) {
     let folded = Folded::open(cx);
     let appearance = |browser: &Browser, cx: &mut TestAppContext, mode: &str| {
-        browser.act(
+        browser.patch(
             cx,
-            Action::UpdateSettings {
-                patch: ardia_state::settings::SettingsPatch::new()
-                    .set("appearance", mode)
-                    .set("spacesFollowAppearance", false),
-                from_sync: false,
-            },
+            ardia_state::settings::SettingsPatch::new()
+                .set("appearance", mode)
+                .set("spacesFollowAppearance", false),
         );
         browser.redraw(cx);
     };
@@ -677,8 +675,7 @@ fn tab_while_the_panel_fades_out_skips_its_search_field(cx: &mut TestAppContext)
     folded
         .browser
         .handle
-        .update(cx, |view, window, cx| window.focus(&view.focus, cx))
-        .expect("the window is open");
+        .with_view(cx, |view, window, cx| window.focus(&view.focus, cx));
     for _ in 0..32 {
         visual.simulate_keystrokes("tab");
         visual.run_until_parked();
@@ -776,4 +773,65 @@ fn opening_the_group_under_its_panel_puts_the_panel_away(cx: &mut TestAppContext
     visual.simulate_input("ga");
     let_frames_pass(&mut visual);
     assert_eq!(folded.query(&mut visual), Some("ga".to_owned()));
+}
+
+#[gpui::test]
+fn leaving_the_panel_onto_the_page_dismisses_it_and_returns_focus(cx: &mut TestAppContext) {
+    let folded = Folded::with_focused_page(cx);
+    let header = folded.header(cx);
+    let page = folded.browser.drawn(cx, "page").center();
+    let mut visual = folded.hover_header(cx);
+    let panel = visual.debug_bounds("group-panel").expect("panel").center();
+    glide(&mut visual, header, panel);
+    let_frames_pass(&mut visual);
+    assert!(folded.shown(), "the panel stays up while hovered");
+    assert!(
+        folded.field_focused(&mut visual),
+        "the panel field has the keyboard while hovered"
+    );
+
+    glide(&mut visual, panel, page);
+    let_frames_pass(&mut visual);
+    assert!(
+        !folded.shown(),
+        "leaving the panel onto the page dismisses it"
+    );
+    assert!(
+        visual.debug_bounds("group-panel").is_none(),
+        "the panel fades away after the pointer leaves it"
+    );
+    assert!(
+        folded.page_focused(cx),
+        "the page gets the keyboard back once the pointer leaves the panel"
+    );
+}
+
+#[gpui::test]
+fn clicking_the_page_while_the_panel_is_open_dismisses_it_immediately(cx: &mut TestAppContext) {
+    let folded = Folded::with_focused_page(cx);
+    let page = folded.browser.drawn(cx, "page").center();
+    let mut visual = folded.hover_header(cx);
+    assert!(folded.shown(), "the panel is open");
+    assert!(
+        folded.field_focused(&mut visual),
+        "the panel field has the keyboard"
+    );
+
+    visual.simulate_mouse_move(page, None, Modifiers::none());
+    visual.simulate_mouse_down(page, gpui::MouseButton::Left, Modifiers::none());
+    visual.simulate_mouse_up(page, gpui::MouseButton::Left, Modifiers::none());
+    visual.run_until_parked();
+    assert!(
+        !folded.shown(),
+        "clicking outside the panel dismisses it without waiting for the leave grace"
+    );
+    assert!(
+        folded.page_focused(cx),
+        "clicking the page returns the keyboard to the page right away"
+    );
+    let_frames_pass(&mut visual);
+    assert!(
+        visual.debug_bounds("group-panel").is_none(),
+        "the panel finishes leaving after an outside click"
+    );
 }

@@ -1,22 +1,19 @@
 pub mod emoji;
-mod emoji_data;
 pub mod symbols;
 
+use crate::primitives::tokens::typography::TextRole;
 use std::sync::Arc;
-use std::time::Duration;
 
-use ardia_theme::tokens::{radius, space};
+use ardia_theme::tokens::{icon_button, radius, space};
 use gpui::{
-    Animation, AnimationExt, App, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    FontWeight, Hsla, IntoElement, MouseButton, ParentElement, Render, ScrollHandle, SharedString,
-    Styled, Subscription, Window, div, point, prelude::*, rgba,
+    Animation, AnimationExt, App, Context, Entity, EventEmitter, FocusHandle, Focusable, Hsla,
+    IntoElement, MouseButton, ParentElement, Render, ScrollHandle, SharedString, Styled,
+    Subscription, Window, div, point, prelude::*,
 };
 
 use crate::host::UiHost;
 use crate::look::Palette;
-use crate::primitives::a11y::Accessible;
-use crate::primitives::controls::tooltip;
-use crate::primitives::icons::{Icon, icon};
+use crate::primitives::controls::{search_field_box, tooltip};
 use crate::primitives::text_input::{InputEvent, InputStyle, TextInput, focus_input};
 use crate::scale::px;
 
@@ -31,22 +28,23 @@ pub mod tokens {
     pub const EMOJI: f32 = 20.0;
     pub const SYMBOL: f32 = 15.0;
     pub const SYMBOL_BOX: f32 = 20.0;
-    pub const PAD: f32 = 8.0;
-    pub const ANCHOR_GAP: f32 = 6.0;
-    pub const WINDOW_MARGIN: f32 = 8.0;
-    pub const SIDEBAR_GAP: f32 = 6.0;
-    pub const HAIRLINE: f32 = 0.5;
+    pub const PAD: f32 = ardia_theme::tokens::space::M;
+    pub const ANCHOR_GAP: f32 = ardia_theme::tokens::space::S;
+    pub const WINDOW_MARGIN: f32 = ardia_theme::tokens::space::M;
+    pub const SIDEBAR_GAP: f32 = ardia_theme::tokens::space::S;
+    pub const HAIRLINE: f32 = crate::primitives::tokens::HAIRLINE;
     pub const WIDTH: f32 = COLUMNS as f32 * CELL + PAD * 2.0 + HAIRLINE * 2.0;
     pub const GRID_WIDTH: f32 = COLUMNS as f32 * CELL;
     pub const GRID_HEIGHT: f32 = ROWS as f32 * CELL;
-    pub const TOP_ROW: f32 = 30.0;
-    pub const SEARCH_HEIGHT: f32 = 28.0;
-    pub const JUMP_BOX: f32 = 24.0;
+    pub const TOP_ROW: f32 = ardia_theme::tokens::icon_button::TOOLBAR.box_size;
+    pub const JUMP_BOX: f32 = ardia_theme::tokens::icon_button::M.box_size;
     pub const ACTION_HEIGHT: f32 = 24.0;
-    pub const GAP: f32 = 8.0;
-    pub const CELL_HOVER_DARK: u32 = 0xFFFF_FF40;
-    pub const CELL_HOVER_LIGHT: u32 = 0x8688_8D40;
-    pub const APPEAR_MS: u64 = 150;
+    pub const GAP: f32 = ardia_theme::tokens::space::M;
+    pub const APPEAR: std::time::Duration = ardia_theme::motion::duration::BASE;
+
+    pub const fn panel_padding(glass: bool) -> f32 {
+        if glass { PAD + HAIRLINE } else { PAD }
+    }
 
     pub const fn height(with_actions: bool) -> f32 {
         let actions = if with_actions {
@@ -111,6 +109,11 @@ impl GridRow {
         }
     }
 }
+
+const PICKER_TABS: [(PickerTab, &str, &str); 2] = [
+    (PickerTab::Emoji, "face.smiling", "Emoji"),
+    (PickerTab::Symbols, "star.square.on.square", "Symbols"),
+];
 
 fn section_symbol(title: &str) -> Option<&'static str> {
     Some(match title {
@@ -338,7 +341,7 @@ impl IconPickerView {
             PickerTab::Emoji
         };
         let search = cx.new(|cx| TextInput::new(placeholder(tab), cx));
-        search.update(cx, |input, cx| input.set_style(input_style(&p), cx));
+        search.update(cx, |input, cx| input.set_style(InputStyle::palette(&p), cx));
         let input = cx.subscribe_in(&search, window, Self::on_input);
         focus_input(&search, window, cx);
         let mut view = IconPickerView {
@@ -377,7 +380,7 @@ impl IconPickerView {
         if self.p != p {
             self.p = p;
             self.search
-                .update(cx, |input, cx| input.set_style(input_style(&p), cx));
+                .update(cx, |input, cx| input.set_style(InputStyle::palette(&p), cx));
             cx.notify();
         }
     }
@@ -468,24 +471,22 @@ impl IconPickerView {
                 .child(SharedString::from(item.icon.clone()))
                 .into_any_element(),
         };
-        div()
-            .id(SharedString::from(format!("icon-cell:{}", item.icon)))
-            .a11y_button(item.label.clone())
-            .aria_selected(selected)
-            .size(px(tokens::CELL))
-            .flex_none()
-            .rounded(px(radius::tile()))
-            .flex()
-            .items_center()
-            .justify_center()
-            .when(selected, |this| this.bg(hover))
-            .hover(move |style| style.bg(hover))
-            .tooltip(tooltip(SharedString::from(item.label.clone()), &p))
-            .on_click(cx.listener(move |_, _, _, cx| {
-                cx.emit(IconPickerEvent::Choose(Some(chosen.clone())))
-            }))
-            .child(body)
-            .into_any_element()
+        crate::primitives::controls::IconButton::toolbar_surface_on(
+            div(),
+            SharedString::from(format!("icon-cell:{}", item.icon)),
+            item.label.clone(),
+            tokens::CELL,
+            radius::control(),
+            selected,
+            (hover, hover),
+        )
+        .aria_selected(selected)
+        .tooltip(tooltip(SharedString::from(item.label.clone()), &p))
+        .on_click(
+            cx.listener(move |_, _, _, cx| cx.emit(IconPickerEvent::Choose(Some(chosen.clone())))),
+        )
+        .child(body)
+        .into_any_element()
     }
 
     fn grid(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -512,13 +513,11 @@ impl IconPickerView {
                     .top(px(*top))
                     .w(px(tokens::GRID_WIDTH));
                 match row {
-                    GridRow::Title(title) => placed
+                    GridRow::Title(title) => TextRole::CaptionStrong
+                        .apply(placed)
                         .h(px(tokens::HEADER))
                         .pt(px(space::ML))
                         .pl(px(space::XS))
-                        .text_size(px(crate::primitives::tokens::type_size::caption()))
-                        .line_height(px(crate::primitives::tokens::line_height::caption()))
-                        .font_weight(FontWeight::SEMIBOLD)
                         .text_color(p.text_secondary)
                         .child(*title)
                         .into_any_element(),
@@ -547,13 +546,7 @@ impl IconPickerView {
                     .h(px(total.max(height)))
                     .children(visible)
                     .when(empty, |this| {
-                        this.child(
-                            div()
-                                .p(px(space::M))
-                                .text_size(px(crate::primitives::tokens::type_size::small()))
-                                .text_color(p.text_tertiary)
-                                .child(crate::i18n::t("No matches")),
-                        )
+                        this.child(crate::primitives::list::empty_line("No matches", &p))
                     }),
             )
             .into_any_element()
@@ -574,32 +567,22 @@ impl IconPickerView {
                     let offset = self.headers.get(i).copied().unwrap_or(0.0);
                     let name = section.symbol.unwrap_or("circle.fill");
                     let active = i == at;
-                    div()
-                        .id(SharedString::from(format!("icon-jump:{i}")))
-                        .size(px(tokens::JUMP_BOX))
-                        .rounded(px(radius::control()))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .when(active, |this| this.bg(p.toolbar_pressed))
-                        .hover(move |style| style.bg(p.toolbar_hover))
-                        .active(move |style| style.bg(p.toolbar_pressed))
-                        .tooltip(tooltip(
-                            SharedString::from(section.title.unwrap_or_default()),
-                            &p,
-                        ))
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            view.scroll.set_offset(point(px(0.), px(-offset)));
-                            cx.notify();
-                        }))
-                        .child(symbol(
-                            self.host.as_ref(),
-                            name,
-                            11.,
-                            tokens::JUMP_BOX,
-                            SymbolWeight::Regular,
-                            if active { p.text } else { p.icon },
-                        ))
+                    let title = section.title.unwrap_or_default();
+                    crate::primitives::controls::IconButton::new(
+                        SharedString::from(format!("icon-jump:{i}")),
+                        crate::primitives::icons::Icon::HalfCircle,
+                        &p,
+                    )
+                    .symbol(self.host.clone(), name)
+                    .size(icon_button::M)
+                    .label(title)
+                    .tooltip(title, &p)
+                    .toggled(active.then_some(p.toolbar_pressed))
+                    .when(active, |button| button.color(p.text))
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.scroll.set_offset(point(px(0.), px(-offset)));
+                        cx.notify();
+                    }))
                 }))
                 .into_any_element(),
         )
@@ -618,66 +601,36 @@ impl IconPickerView {
                 .children(self.actions.iter().map(|action| {
                     let choice = action.choice.clone();
                     let primary = action.primary;
-                    let (fill, hover, pressed, ink) = if primary {
-                        (p.text, p.text, p.text, p.on_go)
-                    } else {
-                        (p.url_pill, p.toolbar_hover, p.toolbar_pressed, p.text)
-                    };
-                    div()
-                        .id(SharedString::from(format!("icon-action:{}", action.title)))
-                        .a11y_button(action.title.clone())
-                        .flex_1()
-                        .h(px(tokens::ACTION_HEIGHT))
-                        .rounded(px(tokens::ACTION_HEIGHT / 2.0))
-                        .px(px(space::M))
-                        .bg(fill)
-                        .hover(move |style| {
-                            let style = style.bg(hover);
-                            if primary {
-                                style.opacity(CHIP_DIM)
-                            } else {
-                                style
-                            }
-                        })
-                        .active(move |style| {
-                            let style = style.bg(pressed);
-                            if primary {
-                                style.opacity(CHIP_DIM)
-                            } else {
-                                style
-                            }
-                        })
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .gap(px(space::XS))
-                        .on_click(cx.listener(move |_, _, _, cx| {
+                    let ink = if primary { p.on_go } else { p.text };
+                    crate::primitives::controls::action_chip(
+                        SharedString::from(format!("icon-action:{}", action.title)),
+                        action.title.clone(),
+                        tokens::ACTION_HEIGHT,
+                        ardia_theme::tokens::capsule(tokens::ACTION_HEIGHT),
+                        primary,
+                        &p,
+                        cx.listener(move |_, _, _, cx| {
                             cx.emit(IconPickerEvent::Choose(choice.clone()))
-                        }))
-                        .when_some(action.icon, |this, name| {
-                            this.child(symbol(
-                                self.host.as_ref(),
-                                name,
-                                10.5,
-                                14.,
-                                SymbolWeight::Semibold,
-                                ink,
-                            ))
-                        })
-                        .child(
-                            div()
-                                .text_size(px(crate::primitives::tokens::type_size::small()))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(ink)
-                                .child(action.title.clone()),
-                        )
+                        }),
+                    )
+                    .flex_1()
+                    .min_w_0()
+                    .when_some(action.icon, |this, name| {
+                        this.child(symbol(
+                            self.host.as_ref(),
+                            name,
+                            10.5,
+                            14.,
+                            SymbolWeight::Semibold,
+                            ink,
+                        ))
+                    })
+                    .child(action.title.clone())
                 }))
                 .into_any_element(),
         )
     }
 }
-
-const CHIP_DIM: f32 = 0.85;
 
 fn placeholder(tab: PickerTab) -> &'static str {
     match tab {
@@ -686,45 +639,29 @@ fn placeholder(tab: PickerTab) -> &'static str {
     }
 }
 
-fn input_style(p: &Palette) -> InputStyle {
-    InputStyle {
-        text: p.text,
-        placeholder: p.placeholder,
-        caret: p.caret,
-        selection: p.selection,
-        font_size: crate::primitives::tokens::type_size::body(),
-        weight: FontWeight::NORMAL,
-    }
-}
-
 pub fn cell_hover(dark: bool) -> Hsla {
-    rgba(if dark {
-        tokens::CELL_HOVER_DARK
+    crate::primitives::theme_bridge::hsla(if dark {
+        ardia_theme::tokens::system::CELL_HOVER_DARK
     } else {
-        tokens::CELL_HOVER_LIGHT
+        ardia_theme::tokens::system::CELL_HOVER_LIGHT
     })
-    .into()
 }
 
 impl Render for IconPickerView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.p;
         let place = self.place;
-        let tabs = [
-            (PickerTab::Emoji, "face.smiling", "Emoji"),
-            (PickerTab::Symbols, "star.square.on.square", "Symbols"),
-        ];
         let grid = self.grid(cx);
         let jumps = self.jumps(cx);
         let actions = self.action_row(cx);
-        crate::primitives::controls::glass_panel("icon-picker", p.glass, radius::sheet(), &p)
+        p.sheet_panel("icon-picker", radius::sheet())
             .debug_selector(|| "icon-picker".into())
             .track_focus(&self.focus)
             .absolute()
             .top(px(place.top))
             .left(px(place.left))
             .w(px(tokens::WIDTH))
-            .p(px(tokens::PAD))
+            .p(px(tokens::panel_padding(p.glass)))
             .flex()
             .flex_col()
             .gap(px(tokens::GAP))
@@ -736,43 +673,28 @@ impl Render for IconPickerView {
                     .flex()
                     .items_center()
                     .gap(px(space::S))
-                    .child(
-                        div()
-                            .flex_1()
-                            .h(px(tokens::SEARCH_HEIGHT))
-                            .rounded(px(radius::tile()))
-                            .px(px(space::M))
-                            .bg(p.field)
-                            .flex()
-                            .items_center()
-                            .gap(px(space::XS))
-                            .child(icon(Icon::Search, 12., p.text_secondary))
-                            .child(div().flex_1().child(self.search.clone())),
-                    )
-                    .children(tabs.into_iter().map(|(tab, name, title)| {
+                    .child(search_field_box(&self.search, &p).flex_1().min_w_0())
+                    .children(PICKER_TABS.into_iter().map(|(tab, name, title)| {
                         let active = self.tab == tab;
-                        div()
-                            .id(SharedString::from(format!("icon-tab:{title}")))
-                            .a11y_button(title)
-                            .aria_selected(active)
-                            .size(px(30.))
-                            .rounded(px(radius::toolbar()))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .when(active, |this| this.bg(p.toolbar_pressed))
-                            .hover(move |style| style.bg(p.toolbar_hover))
-                            .active(move |style| style.bg(p.toolbar_pressed))
-                            .tooltip(tooltip(SharedString::new_static(title), &p))
-                            .on_click(cx.listener(move |view, _, _, cx| view.set_tab(tab, cx)))
-                            .child(symbol(
-                                self.host.as_ref(),
-                                name,
-                                15.,
-                                20.,
-                                SymbolWeight::Regular,
-                                p.icon,
-                            ))
+                        crate::primitives::controls::IconButton::toolbar_surface(
+                            SharedString::from(format!("icon-tab:{title}")),
+                            title,
+                            icon_button::TOOLBAR.box_size,
+                            radius::toolbar(),
+                            active,
+                            &p,
+                        )
+                        .aria_selected(active)
+                        .tooltip(tooltip(SharedString::new_static(title), &p))
+                        .on_click(cx.listener(move |view, _, _, cx| view.set_tab(tab, cx)))
+                        .child(symbol(
+                            self.host.as_ref(),
+                            name,
+                            icon_button::TOOLBAR.glyph,
+                            tokens::SYMBOL_BOX,
+                            SymbolWeight::Regular,
+                            p.icon,
+                        ))
                     })),
             )
             .child(grid)
@@ -781,8 +703,7 @@ impl Render for IconPickerView {
             .opacity_group()
             .with_animation(
                 "icon-picker-appear",
-                Animation::new(Duration::from_millis(tokens::APPEAR_MS))
-                    .with_easing(|t| ardia_theme::motion::ease_out_cubic(f64::from(t)) as f32),
+                Animation::new(tokens::APPEAR).with_easing(ardia_theme::motion::ease::out_cubic),
                 move |panel, t| {
                     let rise = if place.upward { 4.0 } else { -4.0 };
                     panel.opacity(t).top(px(place.top + rise * (1.0 - t)))
@@ -807,6 +728,19 @@ mod tests {
     }
 
     #[test]
+    fn grid_is_centred_with_or_without_a_panel_border() {
+        for glass in [false, true] {
+            let border = if glass {
+                0.0
+            } else {
+                crate::primitives::controls::POPOVER_BORDER
+            };
+            let inset = tokens::panel_padding(glass) + border;
+            assert_eq!(tokens::GRID_WIDTH + 2.0 * inset, tokens::WIDTH);
+        }
+    }
+
+    #[test]
     fn symbols_filter_by_name_and_title() {
         let all = picker_sections(PickerTab::Symbols, &[], symbols());
         assert_eq!(all.len(), 1);
@@ -817,6 +751,22 @@ mod tests {
         assert_eq!(work[0].icons[0].label, "Work");
         let none = picker_sections(PickerTab::Symbols, &search_terms("qqq"), symbols());
         assert!(grid_rows(&none).is_empty());
+    }
+
+    #[test]
+    fn every_tab_and_section_jump_draws_its_own_bundled_glyph_without_system_symbols() {
+        let sections = picker_sections(PickerTab::Emoji, &[], symbols());
+        let jumps = sections.iter().map(|section| section.symbol.unwrap());
+        for name in PICKER_TABS.iter().map(|(_, name, _)| *name).chain(jumps) {
+            symbols::assert_draws_own_bundled_glyph(name);
+        }
+    }
+
+    #[test]
+    fn every_tab_and_folder_symbol_draws_its_own_bundled_glyph_without_system_symbols() {
+        for symbol in crate::sidebar::icon_picker::SIDEBAR_SYMBOLS {
+            symbols::assert_draws_own_bundled_glyph(symbol.name);
+        }
     }
 
     #[test]

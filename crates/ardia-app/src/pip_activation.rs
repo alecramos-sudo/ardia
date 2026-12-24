@@ -66,6 +66,41 @@ impl Leaving {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CameForward {
+    ForArdia,
+    ForLittleArdia,
+    WaitedForLittleArdia,
+}
+
+impl CameForward {
+    pub fn new(little_expected: bool, may_bring_a_link: bool, just_left: bool) -> Self {
+        if little_expected || (may_bring_a_link && !just_left) {
+            Self::ForLittleArdia
+        } else {
+            Self::ForArdia
+        }
+    }
+
+    pub fn next(self, little_opened: bool, pip_took_the_key: bool) -> NextFocus {
+        match self {
+            Self::ForArdia => NextFocus::Browser,
+            _ if little_opened && pip_took_the_key => NextFocus::LittleArdia,
+            _ if little_opened => NextFocus::Leave,
+            Self::ForLittleArdia => NextFocus::WaitForLittleArdia,
+            Self::WaitedForLittleArdia => NextFocus::Browser,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NextFocus {
+    Browser,
+    LittleArdia,
+    Leave,
+    WaitForLittleArdia,
+}
+
 pub fn note_hand_back(again: bool, consent: Option<&ardia_telemetry::Consent>) {
     log::info!("an activation over the Picture in Picture handed focus back (again: {again})");
     ardia_telemetry::counts::add_for(consent, "pip_activation_hand_backs", 1);
@@ -96,456 +131,7 @@ pub fn browser_to_focus(front_to_back: &[BrowserShown]) -> Option<usize> {
         .or_else(|| (!front_to_back.is_empty()).then_some(0))
 }
 
-pub fn install(coordinator: &std::sync::Arc<crate::coordinator::AppCoordinator>) {
-    #[cfg(target_os = "macos")]
-    mac::install(coordinator);
-    #[cfg(not(target_os = "macos"))]
-    let _ = coordinator;
-}
-
-#[cfg(target_os = "macos")]
-pub(crate) fn claim_webkit_return(needs_activation: bool) {
-    mac::claim_webkit_return(needs_activation);
-}
-
-#[cfg(target_os = "macos")]
-mod mac {
-    use std::cell::{Cell, RefCell};
-    use std::ffi::c_void;
-    use std::ptr::NonNull;
-    use std::sync::{Arc, Weak as ArcWeak};
-
-    use block2::RcBlock;
-    use objc2::rc::Retained;
-    use objc2::runtime::AnyObject;
-    use objc2::{class, msg_send};
-    use objc2_foundation::NSString;
-
-    use super::*;
-    use crate::coordinator::AppCoordinator;
-
-    const COMMAND_FLAG: usize = 1 << 20;
-
-    unsafe extern "C" {
-        fn ardia_pip_is_video_window(window: *mut c_void) -> bool;
-        fn ardia_pip_consume_activation() -> bool;
-    }
-
-    fn main_async(work: impl FnOnce() + 'static) {
-        crate::counted::main_queue::soon_on_main(crate::counted::token(), work);
-    }
-
-    fn main_after(seconds: f64, work: impl FnOnce() + 'static) {
-        crate::counted::main_queue::later_on_main(
-            crate::counted::token(),
-            std::time::Duration::from_secs_f64(seconds),
-            work,
-        );
-    }
-
-    #[derive(Default)]
-    struct Watch {
-        coordinator: Option<ArcWeak<AppCoordinator>>,
-        background: bool,
-        leaving: Leaving,
-        app_left_for: Option<Retained<AnyObject>>,
-        command_watch: u64,
-        webkit_return: Option<(u64, f64)>,
-        pending_focus: Option<u64>,
-        last_key_browser: Option<objc2::rc::Weak<AnyObject>>,
-    }
-
-    thread_local! {
-        static WATCH: RefCell<Watch> = RefCell::new(Watch::default());
-        static INSTALLED: Cell<bool> = const { Cell::new(false) };
-    }
-
-    fn with<T>(body: impl FnOnce(&mut Watch) -> T) -> T {
-        WATCH.with(|watch| body(&mut watch.borrow_mut()))
-    }
-
-    fn uptime() -> f64 {
-        let info: Option<Retained<AnyObject>> =
-            unsafe { msg_send![class!(NSProcessInfo), processInfo] };
-        info.map_or(0.0, |info| unsafe { msg_send![&*info, systemUptime] })
-    }
-
-    fn app() -> *mut AnyObject {
-        unsafe { msg_send![class!(NSApplication), sharedApplication] }
-    }
-
-    fn command_down() -> bool {
-        let flags: usize = unsafe { msg_send![class!(NSEvent), modifierFlags] };
-        flags & COMMAND_FLAG != 0
-    }
-
-    fn is_pip(window: &AnyObject) -> bool {
-        unsafe { ardia_pip_is_video_window(window as *const AnyObject as *mut c_void) }
-    }
-
-    fn visible(window: &AnyObject) -> bool {
-        unsafe { msg_send![window, isVisible] }
-    }
-
-    fn on_active_space(window: &AnyObject) -> bool {
-        unsafe { msg_send![window, isOnActiveSpace] }
-    }
-
-    fn ordered_windows() -> Vec<Retained<AnyObject>> {
-        let app = app();
-        if app.is_null() {
-            return Vec::new();
-        }
-        let ordered: Option<Retained<AnyObject>> = unsafe { msg_send![app, orderedWindows] };
-        let Some(ordered) = ordered else {
-            return Vec::new();
-        };
-        let count: usize = unsafe { msg_send![&*ordered, count] };
-        (0..count)
-            .filter_map(|index| unsafe { msg_send![&*ordered, objectAtIndex: index] })
-            .collect()
-    }
-
-    fn scene(background: bool) -> Scene {
-        let app = app();
-        if app.is_null() {
-            return Scene {
-                background,
-                active: false,
-                command_down: false,
-                modal: false,
-                key_is_pip_or_elsewhere: false,
-                pip_on_this_space: false,
-            };
-        }
-        let active: bool = unsafe { msg_send![app, isActive] };
-        let modal: Option<Retained<AnyObject>> = unsafe { msg_send![app, modalWindow] };
-        let key: Option<Retained<AnyObject>> = unsafe { msg_send![app, keyWindow] };
-        let key_is_pip_or_elsewhere = key.is_none_or(|key| is_pip(&key) || !on_active_space(&key));
-        let pip_on_this_space = ordered_windows()
-            .iter()
-            .any(|w| visible(w) && on_active_space(w) && is_pip(w));
-        Scene {
-            background,
-            active,
-            command_down: command_down(),
-            modal: modal.is_some(),
-            key_is_pip_or_elsewhere,
-            pip_on_this_space,
-        }
-    }
-
-    pub fn install(coordinator: &Arc<AppCoordinator>) {
-        if objc2::MainThreadMarker::new().is_none() {
-            return;
-        }
-        let background = coordinator.config().background;
-        if background {
-            return;
-        }
-        with(|w| {
-            w.coordinator = Some(Arc::downgrade(coordinator));
-            w.background = background;
-        });
-        if INSTALLED.replace(true) {
-            return;
-        }
-        observe_app("NSApplicationDidResignActiveNotification", resigned_active);
-        observe_app("NSApplicationDidBecomeActiveNotification", became_active);
-        observe_workspace_activations();
-        observe_keys();
-    }
-
-    fn observe_keys() {
-        unsafe {
-            let center: Option<Retained<AnyObject>> =
-                msg_send![class!(NSNotificationCenter), defaultCenter];
-            let Some(center) = center else {
-                return;
-            };
-            let block = RcBlock::new(|note: NonNull<AnyObject>| {
-                let window: Option<Retained<AnyObject>> = msg_send![note.as_ref(), object];
-                let Some(window) = window else {
-                    return;
-                };
-                let coordinator = with(|w| w.coordinator.as_ref().and_then(ArcWeak::upgrade));
-                let main_browser = coordinator.is_some_and(|coordinator| {
-                    coordinator
-                        .window_of_native(Retained::as_ptr(&window) as usize)
-                        .is_some_and(|id| {
-                            coordinator
-                                .store()
-                                .snapshot()
-                                .window(id.as_str())
-                                .is_some_and(|w| w.kind.shows_sidebar())
-                        })
-                });
-                if main_browser {
-                    with(|w| w.last_key_browser = Some(objc2::rc::Weak::from_retained(&window)));
-                }
-            });
-            let name = NSString::from_str("NSWindowDidBecomeKeyNotification");
-            let nothing: *const AnyObject = std::ptr::null();
-            let observer: Option<Retained<AnyObject>> = msg_send![
-                &*center,
-                addObserverForName: &*name,
-                object: nothing,
-                queue: nothing,
-                usingBlock: &*block
-            ];
-            std::mem::forget(observer);
-        }
-    }
-
-    fn observe_app(name: &str, handler: fn()) {
-        unsafe {
-            let center: Option<Retained<AnyObject>> =
-                msg_send![class!(NSNotificationCenter), defaultCenter];
-            let Some(center) = center else {
-                return;
-            };
-            let block = RcBlock::new(move |_: NonNull<AnyObject>| handler());
-            let name = NSString::from_str(name);
-            let nothing: *const AnyObject = std::ptr::null();
-            let observer: Option<Retained<AnyObject>> = msg_send![
-                &*center,
-                addObserverForName: &*name,
-                object: nothing,
-                queue: nothing,
-                usingBlock: &*block
-            ];
-            std::mem::forget(observer);
-        }
-    }
-
-    fn observe_workspace_activations() {
-        unsafe {
-            let workspace: Option<Retained<AnyObject>> =
-                msg_send![class!(NSWorkspace), sharedWorkspace];
-            let Some(workspace) = workspace else {
-                return;
-            };
-            let center: Option<Retained<AnyObject>> = msg_send![&*workspace, notificationCenter];
-            let Some(center) = center else {
-                return;
-            };
-            let block = RcBlock::new(|note: NonNull<AnyObject>| {
-                let info: Option<Retained<AnyObject>> = msg_send![note.as_ref(), userInfo];
-                let key = NSString::from_str("NSWorkspaceApplicationKey");
-                let app: Option<Retained<AnyObject>> =
-                    info.and_then(|info| msg_send![&*info, objectForKey: &*key]);
-                if let Some(app) = app.filter(is_other_application) {
-                    let active: bool = !self::app().is_null() && msg_send![self::app(), isActive];
-                    with(|w| {
-                        if !active && w.leaving.watching_command(uptime()) {
-                            w.app_left_for = Some(app);
-                        }
-                    });
-                }
-            });
-            let name = NSString::from_str("NSWorkspaceDidActivateApplicationNotification");
-            let nothing: *const AnyObject = std::ptr::null();
-            let observer: Option<Retained<AnyObject>> = msg_send![
-                &*center,
-                addObserverForName: &*name,
-                object: nothing,
-                queue: nothing,
-                usingBlock: &*block
-            ];
-            std::mem::forget(observer);
-        }
-    }
-
-    fn is_other_application(app: &Retained<AnyObject>) -> bool {
-        let pid: i32 = unsafe { msg_send![&**app, processIdentifier] };
-        pid > 0 && pid as u32 != std::process::id()
-    }
-
-    fn frontmost_other_application() -> Option<Retained<AnyObject>> {
-        let workspace: Option<Retained<AnyObject>> =
-            unsafe { msg_send![class!(NSWorkspace), sharedWorkspace] };
-        let frontmost: Option<Retained<AnyObject>> =
-            unsafe { msg_send![&*workspace?, frontmostApplication] };
-        frontmost.filter(is_other_application)
-    }
-
-    fn resigned_active() {
-        let left_at = uptime();
-        let command = command_down();
-        let destination = frontmost_other_application();
-        let generation = with(|w| {
-            w.leaving.resigned(left_at, command);
-            w.app_left_for = destination;
-            w.webkit_return = None;
-            w.pending_focus = None;
-            w.command_watch += 1;
-            w.command_watch
-        });
-        main_after(COMMAND_WATCH_SECONDS, move || watch_command(generation));
-    }
-
-    fn watch_command(generation: u64) {
-        let watching =
-            with(|w| w.command_watch == generation && w.leaving.watching_command(uptime()));
-        if !watching {
-            return;
-        }
-        if command_down() {
-            with(|w| w.leaving.command_held_since_leaving = true);
-        }
-        main_after(COMMAND_WATCH_SECONDS, move || watch_command(generation));
-    }
-
-    pub fn claim_webkit_return(needs_activation: bool) {
-        with(|watch| {
-            watch.pending_focus = None;
-            if needs_activation {
-                watch.webkit_return = Some((watch.command_watch, uptime()));
-            }
-        });
-    }
-
-    fn became_active() {
-        let chromium_claimed = unsafe { ardia_pip_consume_activation() };
-        let generation = with(|watch| {
-            let webkit_claimed = watch
-                .webkit_return
-                .take()
-                .is_some_and(|(generation, when)| {
-                    generation == watch.command_watch && uptime() - when < JUST_NOW_SECONDS
-                });
-            watch.pending_focus =
-                (!chromium_claimed && !webkit_claimed).then_some(watch.command_watch);
-            watch.pending_focus
-        });
-        let Some(generation) = generation else {
-            return;
-        };
-        main_async(move || {
-            let coordinator = with(|watch| {
-                if watch.pending_focus != Some(generation) {
-                    return None;
-                }
-                watch.pending_focus = None;
-                watch.coordinator.as_ref().and_then(ArcWeak::upgrade)
-            });
-            let Some(coordinator) = coordinator else {
-                return;
-            };
-            if !gives_focus_back() && !coordinator.webkit_focus_held_full_screen(pip_key_window()) {
-                focus_browser_past_pip();
-            }
-        });
-    }
-
-    fn pip_key_window() -> Option<usize> {
-        let app = app();
-        if app.is_null() {
-            return None;
-        }
-        let key: Option<Retained<AnyObject>> = unsafe { msg_send![app, keyWindow] };
-        key.filter(|key| visible(key) && on_active_space(key) && is_pip(key))
-            .map(|key| Retained::as_ptr(&key) as usize)
-    }
-
-    fn gives_focus_back() -> bool {
-        let background = with(|w| w.background);
-        let scene = scene(background);
-        let app = with(|w| w.app_left_for.clone());
-        let usable = app.as_ref().is_some_and(|app| {
-            let gone: bool = unsafe { msg_send![&**app, isTerminated] };
-            !gone
-        });
-        let consent = crate::counted::token();
-        let now = uptime();
-        let again = match with(|w| w.leaving.hand_back(now, &scene, usable)) {
-            HandBack::No => return false,
-            HandBack::Uncertain => return true,
-            HandBack::Give { again } => again,
-        };
-        if again {
-            note_hand_back(true, consent.as_ref());
-            return true;
-        }
-        if app
-            .as_ref()
-            .is_some_and(|app| crate::little_handoff::activate_other_app(app))
-        {
-            with(|w| w.leaving.gave_focus_back_at = Some(now));
-            note_hand_back(false, consent.as_ref());
-        } else {
-            log::info!("the app left for didn't take the activation back");
-        }
-        true
-    }
-
-    fn focus_browser_past_pip() {
-        let (background, coordinator) = with(|w| {
-            (
-                w.background,
-                w.coordinator.as_ref().and_then(ArcWeak::upgrade),
-            )
-        });
-        if !scene(background).pip_took_the_key() {
-            return;
-        }
-        let Some(coordinator) = coordinator else {
-            return;
-        };
-        let last_key = with(|w| w.last_key_browser.as_ref().and_then(objc2::rc::Weak::load))
-            .map(|window| Retained::as_ptr(&window) as usize);
-        let browsers: Vec<Retained<AnyObject>> = ordered_windows()
-            .into_iter()
-            .filter(|w| {
-                let mini: bool = unsafe { msg_send![&**w, isMiniaturized] };
-                visible(w)
-                    && !mini
-                    && coordinator
-                        .window_of_native(Retained::as_ptr(w) as usize)
-                        .is_some_and(|id| browser_kind(&coordinator, &id))
-            })
-            .collect();
-        let shown: Vec<BrowserShown> = browsers
-            .iter()
-            .map(|w| BrowserShown {
-                on_active_space: on_active_space(w),
-                last_key: last_key == Some(Retained::as_ptr(w) as usize),
-            })
-            .collect();
-        let Some(picked) = browser_to_focus(&shown) else {
-            return;
-        };
-        let browser = browsers[picked].clone();
-        let consent = crate::counted::token();
-        let generation = with(|watch| watch.command_watch);
-        let nothing: *const AnyObject = std::ptr::null();
-        let _: () = unsafe { msg_send![&*browser, makeKeyAndOrderFront: nothing] };
-        let browser = objc2::rc::Weak::from_retained(&browser);
-        main_after(RETURN_CHECK_SECONDS, move || {
-            if with(|watch| watch.command_watch != generation) {
-                return;
-            }
-            let app = app();
-            let active = !app.is_null() && unsafe { msg_send![app, isActive] };
-            let Some(browser) = browser.load() else {
-                return;
-            };
-            if !active {
-                return;
-            }
-            let key: bool = unsafe { msg_send![&*browser, isKeyWindow] };
-            note_return(on_active_space(&browser) && key, consent.as_ref());
-        });
-    }
-
-    fn browser_kind(coordinator: &AppCoordinator, window: &ardia_state::WindowId) -> bool {
-        coordinator
-            .store()
-            .snapshot()
-            .window(window.as_str())
-            .is_some_and(|w| w.kind.shows_sidebar())
-    }
-}
+pub use crate::platform::pip_activation::*;
 
 #[cfg(test)]
 mod tests {
@@ -566,6 +152,51 @@ mod tests {
         let mut leaving = Leaving::default();
         leaving.resigned(at, false);
         leaving
+    }
+
+    #[test]
+    fn ardia_comes_forward_for_little_ardia_when_one_or_a_link_is_expected() {
+        for just_left in [false, true] {
+            assert_eq!(
+                CameForward::new(true, false, just_left),
+                CameForward::ForLittleArdia
+            );
+            assert_eq!(
+                CameForward::new(false, false, just_left),
+                CameForward::ForArdia
+            );
+        }
+        assert_eq!(
+            CameForward::new(false, true, false),
+            CameForward::ForLittleArdia
+        );
+        assert_eq!(
+            CameForward::new(false, true, true),
+            CameForward::ForArdia,
+            "an activation just after leaving still gives focus back"
+        );
+    }
+
+    #[test]
+    fn the_browser_comes_forward_only_when_no_little_ardia_opened() {
+        use CameForward::{ForArdia, ForLittleArdia, WaitedForLittleArdia};
+        for pip_took_the_key in [false, true] {
+            for opened in [false, true] {
+                assert_eq!(ForArdia.next(opened, pip_took_the_key), NextFocus::Browser);
+            }
+            assert_eq!(
+                ForLittleArdia.next(false, pip_took_the_key),
+                NextFocus::WaitForLittleArdia
+            );
+            assert_eq!(
+                WaitedForLittleArdia.next(false, pip_took_the_key),
+                NextFocus::Browser
+            );
+        }
+        for came in [ForLittleArdia, WaitedForLittleArdia] {
+            assert_eq!(came.next(true, true), NextFocus::LittleArdia);
+            assert_eq!(came.next(true, false), NextFocus::Leave);
+        }
     }
 
     #[test]

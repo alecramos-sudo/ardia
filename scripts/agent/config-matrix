@@ -33,12 +33,17 @@ theme, key window, nesting depth, tab count, active page), picked by a pairwise 
 
 Every filtered test run must run at least one test: a filter that matches nothing fails the script.
 
+Outside CI, on a Mac whose `xcrun -sdk macosx metal` fails, every cargo test adds `--features <dep>/runtime_shaders` for
+ardia-ui's GPUI dependencies (scripts/lib/runtime-shaders.sh, shared with gpui-checks.sh and check-fast.sh), so the
+shaders compile at run time. GPUI_CHECKS_RUNTIME_SHADERS=1|0 forces it on or off.
+
 Results: OUT/report.json (OUT/report-*.json per fast part), OUT/findings.tsv, and with --live OUT/live/findings.json plus *-pair.png
 (old | port | difference).
 EOF
 }
 
 tree=$(cd "$(dirname "$0")/../.." && pwd)
+. "$tree/scripts/lib/runtime-shaders.sh"
 target=""
 out="/tmp/config-matrix/$(date +%Y%m%d-%H%M%S)"
 full=0
@@ -107,8 +112,8 @@ if [[ $live == 1 ]]; then
   fi
   python3 "$tree/scripts/agent/config_matrix/live.py" --write-geometry-seeds "$out/geometry-seeds" ${local_seed:+--seed-from "$local_seed"} \
     || { echo "writing the geometry seeds failed" >&2; exit 1; }
-  ( cd "$tree" && ARDIA_MATRIX_GEOMETRY="$out/geometry.json" ARDIA_MATRIX_GEOMETRY_SEEDS="$out/geometry-seeds" cargo test -p ardia-ui --lib \
-      tests::config_matrix::dump_live_command_bar_geometry -- --ignored --exact > "$out/geometry.log" 2>&1 ) \
+  ( cd "$tree" && set_shader_flags ardia-ui && ARDIA_MATRIX_GEOMETRY="$out/geometry.json" ARDIA_MATRIX_GEOMETRY_SEEDS="$out/geometry-seeds" \
+      "${CARGO:-cargo}" test -p ardia-ui --lib ${shader_flags[@]+"${shader_flags[@]}"} tests::config_matrix::dump_live_command_bar_geometry -- --ignored --exact > "$out/geometry.log" 2>&1 ) \
     || { echo "the command-bar geometry dump failed (see $out/geometry.log)" >&2; exit 1; }
   tests_ran "$out/geometry.log" "the command-bar geometry dump" || exit 1
   [[ -s $out/geometry.json ]] || { echo "the geometry dump wrote no $out/geometry.json" >&2; exit 1; }
@@ -130,9 +135,10 @@ if [[ $live == 1 ]]; then
 fi
 
 cd "$tree"
+set_shader_flags ardia-ui || exit 1
 if [[ $full == 0 ]]; then
   set +e
-  ARDIA_MATRIX_OUT="$out" "${CARGO:-cargo}" test -p ardia-ui --lib config_matrix -- --test-threads 1 --nocapture 2>&1 \
+  ARDIA_MATRIX_OUT="$out" "${CARGO:-cargo}" test -p ardia-ui --lib ${shader_flags[@]+"${shader_flags[@]}"} config_matrix -- --test-threads 1 --nocapture 2>&1 \
     | tee "$out/log.txt" | grep -E "^test |MATRIX fast|^new:|no longer|panicked"
   status=${PIPESTATUS[0]}
   set -e
@@ -145,7 +151,7 @@ if [[ $full == 0 ]]; then
   exit 0
 fi
 
-bin=$(cargo test -p ardia-ui --lib --no-run --message-format=json 2>/dev/null \
+bin=$("${CARGO:-cargo}" test -p ardia-ui --lib ${shader_flags[@]+"${shader_flags[@]}"} --no-run --message-format=json 2>/dev/null \
   | python3 -c 'import json,sys
 for line in sys.stdin:
     m = json.loads(line)

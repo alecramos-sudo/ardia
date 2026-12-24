@@ -24,26 +24,17 @@ struct Scene {
 
 fn scene(cx: &mut TestAppContext, tiles: usize, balanced: bool) -> Scene {
     let browser = Browser::open(cx);
-    browser.act(
+    browser.patch(
         cx,
-        Action::UpdateSettings {
-            patch: ardia_state::settings::SettingsPatch::new()
-                .set("addressBar", "sidebar")
-                .set("balancedTopApps", balanced),
-            from_sync: false,
-        },
+        ardia_state::settings::SettingsPatch::new()
+            .set("addressBar", "sidebar")
+            .set("balancedTopApps", balanced),
     );
     let tile_ids: Vec<TabId> = (0..tiles)
         .map(|i| browser.new_tab(cx, &format!("https://top-app-{i}.test/")))
         .collect();
     for tab in &tile_ids {
-        browser.act(
-            cx,
-            Action::SetPin {
-                tab: tab.clone(),
-                pin: Some(TabPin::TILE),
-            },
-        );
+        browser.set_pin(cx, tab, Some(TabPin::TILE));
     }
     let mut folders = Vec::new();
     let mut names = HashMap::new();
@@ -51,14 +42,7 @@ fn scene(cx: &mut TestAppContext, tiles: usize, balanced: bool) -> Scene {
         let members: Vec<TabId> = (0..2)
             .map(|i| browser.new_tab(cx, &format!("https://{name}-{i}.test/")))
             .collect();
-        browser.act(
-            cx,
-            Action::GroupTabs {
-                tabs: members,
-                name: name.into(),
-                pinned: true,
-            },
-        );
+        browser.group_tabs(cx, members, name, true);
         let group = browser
             .state()
             .groups
@@ -66,14 +50,12 @@ fn scene(cx: &mut TestAppContext, tiles: usize, balanced: bool) -> Scene {
             .find(|g| g.name == name)
             .map(|g| g.id.clone())
             .expect("the folder exists");
-        browser.act(
+        browser.update_group(
             cx,
-            Action::UpdateGroup {
-                group: group.clone(),
-                patch: ardia_state::actions::GroupPatch {
-                    collapsed: Some(true),
-                    ..Default::default()
-                },
+            &group,
+            ardia_state::actions::GroupPatch {
+                collapsed: Some(true),
+                ..Default::default()
             },
         );
         names.insert(group.clone(), name);
@@ -82,12 +64,7 @@ fn scene(cx: &mut TestAppContext, tiles: usize, balanced: bool) -> Scene {
     let today: Vec<TabId> = (0..4)
         .map(|i| browser.new_tab(cx, &format!("https://today-{i}.test/")))
         .collect();
-    browser.act(
-        cx,
-        Action::ActivateTab {
-            tab: today[3].clone(),
-        },
-    );
+    browser.activate_tab(cx, &today[3]);
     browser.redraw(cx);
     browser.settle_rows(cx);
     Scene {
@@ -128,7 +105,9 @@ struct Seen {
 
 fn seen(scene: &Scene, visual: &mut VisualTestContext, y: f32) -> Seen {
     let window = scene.browser.window.as_str();
-    let (over, into, spot) = with_drag(window, |s| (s.over_tiles, s.into.clone(), s.spot.clone()));
+    let (over, into, spot) = with_drag(window, |s| {
+        (s.aim.over_tiles, s.aim.into.clone(), s.aim.spot.clone())
+    });
     let aim = match (&into, over, &spot) {
         (Some(group), _, _) => Aim::Into(scene.names.get(group).copied().unwrap_or("other")),
         (None, true, _) => Aim::TopApps,
@@ -181,15 +160,12 @@ struct Lifted {
 }
 
 fn lift(scene: &Scene, cx: &mut TestAppContext) -> Lifted {
-    let grid = scene
-        .browser
-        .bounds(cx, "pinned-grid")
-        .expect("the Top Apps grid");
+    let grid = scene.browser.drawn(cx, "pinned-grid");
     let kyrra = header_top(&scene.browser, &scene.folders[0]);
     let last_folder = header_top(&scene.browser, &scene.folders[2]);
     let from = tab_row(&scene.browser, cx, &scene.dragged).center();
     let x = grid.center().x;
-    let mut visual = VisualTestContext::from_window(scene.browser.handle.into(), cx);
+    let mut visual = scene.browser.visual(cx);
     crate::sidebar::motion_clock::step_by_hand();
     visual.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
     visual.run_until_parked();
@@ -521,7 +497,7 @@ fn seventh_slot(scene: &Scene, cx: &mut TestAppContext) -> Point<Pixels> {
     let tile = |cx: &mut TestAppContext, i: usize| {
         let selector: &'static str =
             Box::leak(format!("tile:{}", scene.tiles[i].as_str()).into_boxed_str());
-        scene.browser.bounds(cx, selector).expect("a Top App tile")
+        scene.browser.drawn(cx, selector)
     };
     let first = tile(cx, 0);
     let below_first = tile(cx, 3);
@@ -544,7 +520,7 @@ fn a_row_dropped_on_the_centre_of_the_painted_seventh_slot_becomes_the_last_top_
     for _ in 0..6 {
         move_to(&mut lifted.visual, centre);
     }
-    let over = with_drag(scene.browser.window.as_str(), |s| s.over_tiles);
+    let over = with_drag(scene.browser.window.as_str(), |s| s.aim.over_tiles);
     let grid = lifted.visual.debug_bounds("pinned-grid");
     lifted
         .visual
@@ -636,23 +612,14 @@ fn a_top_app_held_over_a_collapsed_pinned_folder_keeps_its_row_face(cx: &mut Tes
     let window = scene.browser.window.as_str().to_owned();
     let selector: &'static str =
         Box::leak(format!("tile:{}", scene.tiles[5].as_str()).into_boxed_str());
-    let from = scene
-        .browser
-        .bounds(cx, selector)
-        .expect("the last Top App")
-        .center();
+    let from = scene.browser.drawn(cx, selector).center();
     let trips = header_top(&scene.browser, &scene.folders[2]);
-    let x = scene
-        .browser
-        .bounds(cx, "pinned-grid")
-        .expect("the Top Apps grid")
-        .center()
-        .x;
+    let x = scene.browser.drawn(cx, "pinned-grid").center().x;
     let centre = trips
         + (ardia_theme::layout::sidebar::GROUP_BORDER
             + ardia_theme::layout::sidebar::row_height() / 2.0)
             * crate::scale::current();
-    let mut visual = VisualTestContext::from_window(scene.browser.handle.into(), cx);
+    let mut visual = scene.browser.visual(cx);
     crate::sidebar::motion_clock::step_by_hand();
     visual.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
     visual.run_until_parked();
@@ -672,13 +639,13 @@ fn a_top_app_held_over_a_collapsed_pinned_folder_keeps_its_row_face(cx: &mut Tes
         move_to(&mut visual, point(x, px(centre)));
         faces.push(with_drag(&window, |s| {
             (
-                s.into.clone(),
-                s.kind,
+                s.aim.into.clone(),
+                Some(s.kind),
                 crate::sidebar::drag::ghost_tile_face(
-                    s.over_tiles,
-                    s.into.is_some(),
-                    s.kind == Some(crate::sidebar::drag::DragKind::Tile),
-                    s.spot.as_ref(),
+                    s.aim.over_tiles,
+                    s.aim.into.is_some(),
+                    s.kind == crate::sidebar::drag::DragKind::Tile,
+                    s.aim.spot.as_ref(),
                 ),
             )
         }));
@@ -702,7 +669,7 @@ fn a_top_app_held_over_a_collapsed_pinned_folder_keeps_its_row_face(cx: &mut Tes
 fn tile_bounds(scene: &Scene, cx: &mut TestAppContext, index: usize) -> Bounds<Pixels> {
     let selector: &'static str =
         Box::leak(format!("tile:{}", scene.tiles[index].as_str()).into_boxed_str());
-    scene.browser.bounds(cx, selector).expect("a Top App tile")
+    scene.browser.drawn(cx, selector)
 }
 
 fn assert_solo_last_row(scene: &Scene, cx: &mut TestAppContext) {
@@ -721,7 +688,7 @@ struct TileDrag {
 
 fn lift_tile(scene: &Scene, cx: &mut TestAppContext, index: usize) -> TileDrag {
     let from = tile_bounds(scene, cx, index).center();
-    let mut visual = VisualTestContext::from_window(scene.browser.handle.into(), cx);
+    let mut visual = scene.browser.visual(cx);
     crate::sidebar::motion_clock::step_by_hand();
     visual.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
     visual.run_until_parked();
@@ -748,16 +715,13 @@ fn a_top_app_dragged_out_of_a_solo_last_row_opens_the_row_gap_under_the_pointer(
     let scene = scene(cx, 7, false);
     assert_solo_last_row(&scene, cx);
     let window = scene.browser.window.as_str().to_owned();
-    let resting_grid = scene
-        .browser
-        .bounds(cx, "pinned-grid")
-        .expect("the Top Apps grid");
+    let resting_grid = scene.browser.drawn(cx, "pinned-grid");
     let row = tab_row(&scene.browser, cx, &scene.today[2]);
     let mut drag = lift_tile(&scene, cx, 6);
     let at = point(drag.from.x, row.top() + px(4.));
     walk(&mut drag.visual, drag.from + point(px(0.), px(12.)), at);
     hold(&mut drag.visual, at);
-    let spot = with_drag(&window, |s| s.spot.clone());
+    let spot = with_drag(&window, |s| s.aim.spot.clone());
     let grid = drag.visual.debug_bounds("pinned-grid");
     let Some(DropSpot::BeforeRow(target)) = spot.clone() else {
         panic!("the gap opens between list rows, not {spot:?}");
@@ -866,10 +830,7 @@ fn a_top_app_brought_back_onto_the_spare_slot_lands_there_not_in_the_folder_abov
     let window = scene.browser.window.as_str().to_owned();
     let first = tile_bounds(&scene, cx, 0);
     let third = tile_bounds(&scene, cx, 2);
-    let grid = scene
-        .browser
-        .bounds(cx, "pinned-grid")
-        .expect("the Top Apps grid");
+    let grid = scene.browser.drawn(cx, "pinned-grid");
     assert!(
         third.top() == first.top() && grid.bottom() > first.bottom() + first.size.height / 2.0,
         "three Top Apps fill the first row and the folder sits alone below: grid {grid:?}"
@@ -882,7 +843,7 @@ fn a_top_app_brought_back_onto_the_spare_slot_lands_there_not_in_the_folder_abov
     hold(&mut drag.visual, below);
     walk(&mut drag.visual, below, spare);
     hold(&mut drag.visual, spare);
-    let (spot, over) = with_drag(&window, |s| (s.spot.clone(), s.over_tiles));
+    let (spot, over) = with_drag(&window, |s| (s.aim.spot.clone(), s.aim.over_tiles));
     let shown = drag.visual.debug_bounds("pinned-grid");
     drop_at(&mut drag.visual, spare);
     let seen = format!("pointer {spare:?}, spot {spot:?}, over {over}, grid {shown:?}");
@@ -945,7 +906,7 @@ fn a_row_held_at_a_collapsed_folders_bottom_edge_keeps_inside_or_after(cx: &mut 
     assert_eq!(kyrra_members.len(), 2);
     let inside_of = |aim: &Aim| kyrra_members.contains(aim);
     let header_key = crate::sidebar::drag_motion::group_row_key(&scene.folders[0]);
-    let frames = with_drag(scene.browser.window.as_str(), |s| s.frames.clone());
+    let frames = with_drag(scene.browser.window.as_str(), |s| s.aim.frames.clone());
     let header = frames
         .iter()
         .find(|f| f.tab == header_key)
@@ -1165,7 +1126,7 @@ fn a_fast_jump_from_the_seventh_slot_deep_into_the_list_drops_where_the_pointer_
     let (mut lifted, slot) = hover_the_seventh_slot(&scene, cx);
     let at = point(slot.x, deep.y);
     move_to(&mut lifted.visual, at);
-    let spot = with_drag(&window, |s| s.spot.clone());
+    let spot = with_drag(&window, |s| s.aim.spot.clone());
     release_here(&mut lifted.visual, at);
     let first = crate::sidebar::drag_motion::group_row_key(&scene.folders[0]);
     let target = spot.as_ref().expect("a deep jump keeps a drop target");
@@ -1273,12 +1234,8 @@ fn a_top_app_dragged_down_out_of_a_full_third_row_drops_into_kyrra_on_the_first_
     let scene = scene(cx, 7, false);
     let selector: &'static str =
         Box::leak(format!("tile:{}", scene.tiles[6].as_str()).into_boxed_str());
-    let from = scene
-        .browser
-        .bounds(cx, selector)
-        .expect("the seventh Top App")
-        .center();
-    let mut visual = VisualTestContext::from_window(scene.browser.handle.into(), cx);
+    let from = scene.browser.drawn(cx, selector).center();
+    let mut visual = scene.browser.visual(cx);
     crate::sidebar::motion_clock::step_by_hand();
     visual.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
     visual.run_until_parked();
@@ -1339,12 +1296,12 @@ fn leaving_kyrra_for_a_row_gap_right_after_it_lights_keeps_the_row_face(cx: &mut
     let away = point(slot.x, lit_at.y + px(24.0 * scale));
     same_frame_move(&mut lifted.visual, lit_at);
     let lit = (
-        with_drag(&window, |s| s.into.clone()),
+        with_drag(&window, |s| s.aim.into.clone()),
         lifted.visual.debug_bounds("drag-ghost-tile-face").is_some(),
     );
     same_frame_move(&mut lifted.visual, away);
     let left = (
-        with_drag(&window, |s| s.into.clone()),
+        with_drag(&window, |s| s.aim.into.clone()),
         lifted.visual.debug_bounds("drag-ghost-tile-face").is_some(),
         lifted.visual.debug_bounds("drag-ghost-row-face").is_some(),
     );

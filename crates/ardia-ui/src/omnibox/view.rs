@@ -1,14 +1,23 @@
+mod layout;
+mod slots;
+mod suggestions;
+
+use crate::chrome_slots;
+use suggestions::suggestion_list;
+
+use layout::{Footer, fit_toolbar, snap};
+pub use layout::{field_height, list_room};
 use std::time::Duration;
 
-use crate::primitives::a11y::{Accessible, Role};
 use crate::scale::px;
 use ardia_state::model::EffectiveLayout;
 use ardia_state::omnibox::site_search::SearchScope;
 use ardia_state::omnibox::suggest::Suggestion;
 use ardia_state::tabs::SecurityState;
 use ardia_state::windows::WindowKind;
+use ardia_theme::FieldSurface;
 use ardia_theme::layout::{sidebar, toolbar};
-use ardia_theme::{FieldSurface, RgbaColor};
+use ardia_theme::tokens::{icon_button, pill_height};
 use gpui::{
     Animation, AnimationExt, AnyElement, FontWeight, Hsla, IntoElement, KeyDownEvent, MouseButton,
     ParentElement, SharedString, Styled, div, prelude::*,
@@ -26,90 +35,49 @@ use crate::omnibox::pulse::{
 };
 use crate::omnibox::{CommandPanel, PanelKey, PanelMsg, other_open_tabs};
 use crate::popovers::context_menu::{MenuEntry, MenuItem, entries_menu, sections};
-use crate::primitives::controls::{IconButton, shadow, tooltip};
+use crate::primitives::controls::{IconButton, PillButton, level_shadow};
 use crate::primitives::favicon::{favicon_of, render_favicon};
-use crate::primitives::glass::GlassState;
-use crate::primitives::glass_states::{GlassBacking, GlassStates, stateful_glass_in};
 use crate::primitives::icons::{Icon, icon};
 use crate::primitives::text_input::{
-    AcceptCompletion, Backspace, InputStyle, NextLine, PreviousLine,
+    AcceptCompletion, Backspace, Copy, InputStyle, NextLine, PreviousLine,
 };
 use crate::primitives::theme_bridge::hsla;
+use crate::primitives::tokens::ease;
 use crate::window::chrome::Chrome;
 use crate::window::layout::{ARC_FIELD_GAP, ARC_FIELD_ROW, Rect};
 
-pub const ICON_SLOT: f32 = 18.0;
 pub const LEADING_ICON: f32 = 18.0;
 pub const PANEL_ROW: f32 = 55.0;
 pub const HERO_ROW: f32 = 60.0;
-pub const PANEL_ICON_LEFT: f32 = 21.0;
-pub const HERO_ICON_LEFT: f32 = 18.0;
 pub const FIELD_RIGHT: f32 = 18.0;
-pub const PANEL_GAP: f32 = 6.5;
-pub const HERO_GAP: f32 = 8.0;
 pub const DROPDOWN_ROW: f32 = 44.0;
-pub const DROPDOWN_LEFT: f32 = 13.0;
 pub const DROPDOWN_RIGHT: f32 = 9.0;
-pub const DROPDOWN_GAP: f32 = 9.0;
-pub const SITE_CONTROLS_GLYPH: f32 = 15.0;
-pub const SITE_CONTROLS_BOX: f32 = 26.0;
-pub const BOTTOM_LEFT: f32 = 14.0;
-pub const BOTTOM_HERO_LEFT: f32 = 13.0;
-pub const BOTTOM_RIGHT: f32 = 13.0;
-pub const BOTTOM_HERO_RIGHT: f32 = 15.0;
-pub const BOTTOM_HEIGHT: f32 = 52.0;
-pub const BOTTOM_HERO_HEIGHT: f32 = 43.0;
-pub const BOTTOM_HERO_BELOW: f32 = 8.0;
-pub const MIC_GLYPH: f32 = 14.0;
-pub const MIC_BOX: f32 = 30.0;
-pub const MIC_RADIUS: f32 = 7.0;
-pub const CHIP_HEIGHT: f32 = 32.0;
-pub const CHIP_LEFT: f32 = 9.0;
-pub const CHIP_RIGHT: f32 = 12.0;
-pub const CHIP_GAP: f32 = 5.0;
-pub const CHIP_GLYPH: f32 = 10.0;
-pub const CHIP_GLYPH_BOX: f32 = 14.0;
+pub const SITE_CONTROLS_GLYPH: f32 = icon_button::TOOLBAR.glyph;
+pub const SITE_CONTROLS_BOX: f32 = icon_button::L.box_size;
+pub const FOOTER_EDGE: f32 = ardia_theme::layout::command_bar::FOOTER_EDGE;
+pub const FOOTER_ABOVE: f32 = 10.0;
+pub const FOOTER_HERO_ABOVE: f32 = 5.5;
 pub const GO_BEFORE: f32 = 8.0;
+const COMPACT_PAD: f32 = 3.0;
 pub const GO_MIN_WIDTH: f32 = 99.0;
-pub const GO_HEIGHT: f32 = 32.0;
-pub const GO_PAD_X: f32 = 16.0;
-pub const GO_GAP: f32 = 6.0;
-pub const GO_GLYPH: f32 = 11.0;
-pub const GO_GLYPH_BOX: f32 = 14.0;
-pub const GO_GLYPH_ALPHA: f32 = 0x99 as f32 / 255.0;
-pub const GO_HOVER_OPACITY: f32 = 0.9;
-pub const GO_PRESSED_OPACITY: f32 = 0.78;
 pub const LIST_X: f32 = 8.0;
 pub const DROPDOWN_LIST_X: f32 = 6.0;
 pub const LIST_BELOW: f32 = 2.0;
 pub const DROPDOWN_LIST_BELOW: f32 = 6.0;
-pub const ROW_HEIGHT: f32 = 36.0;
-pub const ROW_GAP_Y: f32 = 2.0;
-pub const ROW_RADIUS: f32 = 8.0;
-pub const ROW_PAD_X: f32 = 13.0;
-pub const ROW_GAP: f32 = 11.0;
-pub const ROW_ICON: f32 = 13.0;
-pub const ROW_CALC_ICON: f32 = 14.0;
-pub const ROW_ICON_BOX: f32 = 16.0;
-pub const REMOVE_BOX: f32 = 22.0;
-pub const REMOVE_GLYPH: f32 = 10.0;
-pub const REMOVE_RADIUS: f32 = 6.0;
-pub const SELECTED_ALPHA_DARK: f32 = 0.56;
-pub const SELECTED_ALPHA_LIGHT: f32 = 0.3;
+use crate::primitives::suggestion::{self, ROW_PITCH};
+pub use crate::primitives::suggestion::{
+    ROW_CALC_ICON, ROW_GAP, ROW_GAP_Y, ROW_HEIGHT, ROW_ICON, ROW_ICON_BOX, ROW_PAD_X,
+};
 pub const SCOPE_HEIGHT: f32 = 26.0;
 pub const SCOPE_HERO_HEIGHT: f32 = 28.0;
-pub const SCOPE_RADIUS: f32 = 8.0;
 pub const SCOPE_LEFT: f32 = 7.0;
 pub const SCOPE_RIGHT: f32 = 9.0;
-pub const SCOPE_GAP: f32 = 6.0;
+pub const SCOPE_GAP: f32 = ardia_theme::tokens::space::S;
 pub const SCOPE_FAVICON: f32 = 14.0;
 pub const SCOPE_MAX_WIDTH: f32 = 220.0;
-pub const HERO_RADIUS: f32 = 20.0;
-pub const DROPDOWN_RADIUS: f32 = 12.0;
-pub const HAIRLINE: f32 = 0.5;
+pub const HERO_RADIUS: f32 = ardia_theme::layout::command_bar::NTP_RADIUS;
+pub const HAIRLINE: f32 = crate::primitives::tokens::HAIRLINE;
 pub const HERO_INSET: f32 = 0.5;
-pub const DIALOG_SHADOW_Y: f32 = 10.0;
-pub const DIALOG_SHADOW_BLUR: f32 = 24.0;
 pub fn font_panel() -> f32 {
     crate::primitives::tokens::type_size::body()
 }
@@ -121,17 +89,20 @@ pub fn font_title() -> f32 {
 pub fn font_hero() -> f32 {
     crate::primitives::tokens::type_size::large()
 }
-pub fn font_small() -> f32 {
-    crate::primitives::tokens::type_size::small()
+pub fn footer_edge(hero: bool) -> f32 {
+    if hero {
+        FOOTER_EDGE - HERO_INSET
+    } else {
+        FOOTER_EDGE
+    }
 }
-pub const GO_GLASS: GlassStates = GlassStates {
-    rest: Some(GlassState::Lit),
-    lit: GlassState::Pressed,
-    pressed: Some(GlassState::Active),
-};
-
-fn native_glass(c: &Chrome, group: SharedString, radius: f32, states: GlassStates) -> AnyElement {
-    stateful_glass_in(group, c.look, radius, states, GlassBacking::Native).into_any_element()
+pub fn footer_height(hero: bool) -> f32 {
+    let above = if hero {
+        FOOTER_HERO_ABOVE
+    } else {
+        FOOTER_ABOVE
+    };
+    above + pill_height::BAR + footer_edge(hero)
 }
 
 pub fn field_font(variant: Variant) -> f32 {
@@ -152,12 +123,8 @@ pub fn field_lift(variant: Variant) -> f32 {
 
 pub fn field_style(look: &Look, variant: Variant) -> InputStyle {
     InputStyle {
-        text: look.p.text,
-        placeholder: look.p.placeholder,
-        caret: hsla(look.theme.caret_color(FieldSurface::NtpBarSolid)),
-        selection: look.p.selection,
         font_size: field_font(variant),
-        weight: FontWeight::NORMAL,
+        ..InputStyle::themed(look, FieldSurface::NtpBarSolid)
     }
 }
 
@@ -170,28 +137,13 @@ pub fn field_row_height(variant: Variant, compact: bool) -> f32 {
     }
 }
 
-fn role(c: &Chrome, pick: impl Fn(&ardia_theme::ColorRoles) -> RgbaColor) -> Hsla {
-    hsla(pick(&c.look.theme.roles))
-}
-
-fn selected_fill(c: &Chrome) -> Hsla {
-    match c.look.theme.power_up_color {
-        Some(color) => hsla(color).opacity(if c.look.dark {
-            SELECTED_ALPHA_DARK
-        } else {
-            SELECTED_ALPHA_LIGHT
-        }),
-        None => role(c, |r| r.command_bar_selected),
-    }
-}
-
 fn incognito(c: &Chrome) -> bool {
     c.window.kind == WindowKind::Incognito
 }
 
 pub fn url_anchor(c: &Chrome) -> UrlAnchor {
     let card = c.layout.card;
-    let row = toolbar::row(c.state.settings.compact_toolbar);
+    let row = &toolbar::themed_row(c.state.settings.compact_toolbar);
     let sidebar_toggle =
         c.layout.layout != EffectiveLayout::TopStrip && c.window.kind.shows_sidebar();
     let active = c.active.map(|t| &t.id);
@@ -203,18 +155,46 @@ pub fn url_anchor(c: &Chrome) -> UrlAnchor {
         crate::window::caption_buttons::platform(),
         card.w,
     );
-    let plan = crate::content::toolbar::plan(
+    let mut plan = crate::content::toolbar::plan(
         row,
         (card.w - corner_room).max(0.0),
         c.layout.frame.radius,
         sidebar_toggle,
         casting,
         feed.actions_of(&c.window.profile_id).len(),
+        crate::content::toolbar::NewTabTrail::default(),
     );
+    if chrome_slots::any() && active.is_none_or(|id| c.state.split_of(id.as_str()).is_none()) {
+        plan.reserve_plugins(c, c.active.map(|tab| tab.as_ref()));
+    }
     UrlAnchor {
         left: card.x + plan.field_left,
         top: card.y,
         width: plan.field_width,
+    }
+}
+
+pub fn url_field_shape(c: &Chrome) -> Option<(Rect, f32)> {
+    let anchor = url_anchor(c);
+    let row = &toolbar::themed_row(c.state.settings.compact_toolbar);
+    (anchor.width > 0.0).then(|| {
+        (
+            Rect::new(
+                anchor.left,
+                anchor.top + toolbar::url_field_top(row),
+                anchor.width,
+                row.field,
+            ),
+            row.field_radius,
+        )
+    })
+}
+
+pub fn panel_radius(variant: Variant) -> f32 {
+    if variant == Variant::Dropdown {
+        ardia_theme::tokens::radius::card()
+    } else {
+        HERO_RADIUS
     }
 }
 
@@ -250,20 +230,11 @@ pub fn dropdown_field_row(c: &Chrome) -> f32 {
     }
 }
 
-pub fn hero_rect(c: &Chrome) -> Rect {
-    crate::ntp::geometry_with_heading(
-        c.layout.page(),
-        incognito(c),
-        crate::ntp::missing_toolbar(c.layout),
-    )
-    .bar
-}
-
-pub fn panel_frame(c: &Chrome, variant: Variant) -> Frame {
+pub fn panel_frame(c: &Chrome, variant: Variant, has_results: bool) -> Frame {
     let width = c.layout.width;
     match variant {
         Variant::Hero => {
-            let bar = hero_rect(c);
+            let bar = crate::ntp::hero_geometry(c, c.layout.page(), has_results).bar;
             Frame {
                 left: bar.x,
                 top: bar.y,
@@ -292,88 +263,35 @@ pub fn panel_frame(c: &Chrome, variant: Variant) -> Frame {
             } else {
                 width
             };
-            field_frame_for(
+            let frame = field_frame_for(
                 url_anchor(c),
                 insecure,
                 crate::content::toolbar::shows_incognito_badge_for_active(c),
                 reach,
-            )
+            );
+            fit_toolbar(c, frame, reach)
         }
     }
 }
 
 pub fn suggestion_icon(c: &Chrome, s: &Suggestion, tint: Hsla) -> AnyElement {
-    let glyph = |name: Icon, size: f32| {
-        div()
-            .flex_none()
-            .size(px(ROW_ICON_BOX))
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(icon(name, size, tint))
-            .into_any_element()
-    };
-    match s {
-        Suggestion::Page {
-            url,
-            title,
-            favicon,
-            ..
-        } => {
-            let shown = favicon_of(url, favicon.as_deref(), None, title);
-            render_favicon(
-                &c.resolve_page_favicon(shown, url, &c.window.profile_id),
-                ROW_ICON_BOX,
-                c.p,
-            )
-        }
-        Suggestion::Search { .. } => glyph(Icon::Search, ROW_ICON),
-        Suggestion::Calc { .. } => glyph(Icon::EqualCircle, ROW_CALC_ICON),
-        Suggestion::Action { icon: name, .. } => div()
-            .flex_none()
-            .size(px(ROW_ICON_BOX))
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(crate::primitives::icons::symbol_icon(
-                SharedString::from(
-                    name.clone()
-                        .unwrap_or_else(|| Icon::Command.symbol_name().to_owned()),
-                ),
-                Icon::Command,
-                ROW_ICON,
-                tint,
-            ))
-            .into_any_element(),
-        Suggestion::Provider {
-            url, icon, title, ..
-        } => {
-            let shown = favicon_of(url, icon.as_deref(), None, title);
-            render_favicon(
-                &c.resolve_page_favicon(shown, url, &c.window.profile_id),
-                ROW_ICON_BOX,
-                c.p,
-            )
-        }
-        Suggestion::Extension { id, .. } => {
-            let list = c.host.extensions(&c.window.id);
-            match list.find(id).and_then(|x| x.icon.clone()) {
-                Some(image) => gpui::img(image)
-                    .flex_none()
-                    .size(px(ROW_ICON_BOX))
-                    .into_any_element(),
-                None => glyph(Icon::PuzzleExtension, ROW_ICON),
-            }
-        }
-    }
+    suggestion::leading(
+        c.host.as_ref(),
+        &c.window.id,
+        &c.window.profile_id,
+        c.p,
+        s,
+        tint,
+    )
 }
 
 fn leading_icon(c: &Chrome, variant: Variant, panel: Option<&CommandPanel>) -> AnyElement {
     let current = panel.and_then(|p| p.chosen());
     let typed = panel.is_some_and(|p| !p.typed().is_empty() || p.scope.is_some());
     let slot = div()
+        .debug_selector(|| "command-leading-icon".into())
         .flex_none()
-        .w(px(ICON_SLOT))
+        .w(px(ROW_ICON_BOX))
         .flex()
         .items_center()
         .justify_center();
@@ -400,7 +318,7 @@ fn leading_icon(c: &Chrome, variant: Variant, panel: Option<&CommandPanel>) -> A
             } else {
                 c.p.text
             };
-            slot.h(px(ICON_SLOT))
+            slot.h(px(ROW_ICON_BOX))
                 .child(icon(glyph, LEADING_ICON, tint))
                 .into_any_element()
         }
@@ -429,7 +347,7 @@ fn scope_chip(c: &Chrome, scope: &SearchScope, large: bool) -> AnyElement {
         } else {
             SCOPE_HEIGHT
         }))
-        .rounded(px(SCOPE_RADIUS))
+        .rounded(px(ardia_theme::tokens::radius::control()))
         .pl(px(SCOPE_LEFT))
         .pr(px(SCOPE_RIGHT))
         .gap(px(SCOPE_GAP))
@@ -451,11 +369,7 @@ fn scope_chip(c: &Chrome, scope: &SearchScope, large: bool) -> AnyElement {
 
 fn scope_pulse(c: &Chrome, scope: &SearchScope, radius: f32) -> AnyElement {
     let neutral = c.look.theme.roles.text_primary;
-    let fallback = c
-        .look
-        .theme
-        .power_up_color
-        .unwrap_or(c.look.theme.roles.accent);
+    let fallback = c.look.theme.power_up_hue();
     let ink = hsla(pulse_ink(
         scope_brand_color(scope),
         c.look.dark,
@@ -485,15 +399,9 @@ fn scope_pulse(c: &Chrome, scope: &SearchScope, radius: f32) -> AnyElement {
             Animation::new(Duration::from_millis(total)),
             move |pulse, t| {
                 let glow = if t < rise_share {
-                    let x = t / rise_share;
-                    1.0 - (1.0 - x).powi(3)
+                    ease::out_cubic(t / rise_share)
                 } else {
-                    let x = (t - rise_share) / (1.0 - rise_share);
-                    let eased = if x < 0.5 {
-                        2.0 * x * x
-                    } else {
-                        1.0 - (-2.0 * x + 2.0).powi(2) / 2.0
-                    };
+                    let eased = ease::in_out_quad((t - rise_share) / (1.0 - rise_share));
                     1.0 + (REST - 1.0) * eased
                 };
                 pulse.opacity(glow)
@@ -519,37 +427,6 @@ fn static_field(c: &Chrome, variant: Variant) -> AnyElement {
         .into_any_element()
 }
 
-fn row_title(c: &Chrome, s: &Suggestion) -> AnyElement {
-    let (title, accessory) = suggestion_labels(s);
-    div()
-        .flex_shrink(1.)
-        .min_w_0()
-        .overflow_hidden()
-        .flex()
-        .items_center()
-        .whitespace_nowrap()
-        .text_size(px(font_title()))
-        .child(
-            div()
-                .flex_shrink(0.)
-                .max_w_full()
-                .truncate()
-                .text_color(c.p.text)
-                .child(SharedString::from(title)),
-        )
-        .when_some(accessory, |this, accessory| {
-            this.child(
-                div()
-                    .flex_shrink(1.)
-                    .min_w_0()
-                    .truncate()
-                    .text_color(c.p.text_secondary)
-                    .child(SharedString::from(format!(" — {accessory}"))),
-            )
-        })
-        .into_any_element()
-}
-
 fn suggestion_row(
     c: &Chrome,
     index: usize,
@@ -561,14 +438,11 @@ fn suggestion_row(
     let hint = trailing.or_else(|| row_hint(s));
     let removable = live && removable_url(Some(s)).is_some();
     let group = SharedString::from(format!("suggestion-row-{index}"));
-    let hover_fill = c.p.command_hover;
     let pick = c.emit.clone();
     let remove = c.emit.clone();
     let remove_shown = removable;
-    let spoken = match suggestion_labels(s) {
-        (title, Some(accessory)) => format!("{title} \u{2014} {accessory}"),
-        (title, None) => title,
-    };
+    let (title, detail) = suggestion_labels(s);
+    let spoken = suggestion::spoken(&title, detail.as_deref());
     let parsed_hint = hint.map(|hint| {
         match hint
             .strip_suffix("  \u{21e5}")
@@ -583,90 +457,54 @@ fn suggestion_row(
         Some((label, false)) => format!("{spoken} \u{2014} {label}"),
         None => spoken,
     };
-    div()
-        .id(("suggestion", index))
-        .a11y(Role::ListBoxOption, spoken)
-        .aria_selected(selected)
-        .debug_selector(move || format!("suggestion-{index}"))
-        .group(group.clone())
-        .h(px(ROW_HEIGHT))
-        .my(px(ROW_GAP_Y))
-        .rounded(px(ROW_RADIUS))
-        .px(px(ROW_PAD_X))
-        .gap(px(ROW_GAP))
-        .flex()
-        .items_center()
-        .when(selected, |this| this.bg(selected_fill(c)))
-        .when(!selected, |this| {
-            this.hover(move |style| style.bg(hover_fill))
-        })
-        .when(live, |this| {
-            this.on_click(move |_, window, cx| {
-                pick.send(Msg::Panel(PanelMsg::Pick(index)), window, cx)
-            })
-        })
-        .child(suggestion_icon(c, s, c.p.text_secondary))
-        .child(row_title(c, s))
-        .child(div().flex_1())
-        .when_some(parsed_hint, |this, (label, has_tab)| {
-            this.child(
-                div()
-                    .debug_selector(move || format!("suggestion-hint-{index}"))
-                    .flex()
-                    .items_center()
-                    .gap(px(4.))
-                    .flex_shrink(1.0)
-                    .min_w_0()
-                    .max_w(px(180.))
-                    .text_size(px(font_small()))
-                    .text_color(c.p.text_tertiary)
-                    .child(
-                        crate::primitives::fade_label::fade_label(
-                            label,
-                            c.p.text_tertiary,
-                            font_small(),
-                        )
-                        .hug(),
-                    )
-                    .when(has_tab, |this| {
-                        this.child(
-                            div()
-                                .flex_none()
-                                .child(SharedString::new_static("\u{21e5}")),
-                        )
-                    }),
-            )
-        })
-        .when(remove_shown, |this| {
-            let hover = c.p.toolbar_hover;
-            let pressed = c.p.toolbar_pressed;
-            this.child(
-                div()
-                    .id(("suggestion-remove", index))
-                    .a11y_button("Remove from History")
-                    .debug_selector(move || format!("suggestion-remove-{index}"))
-                    .flex_none()
-                    .size(px(REMOVE_BOX))
-                    .rounded(px(REMOVE_RADIUS))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .when(!selected, |this| {
-                        this.opacity(0.)
-                            .group_hover(group.clone(), |style| style.opacity(1.))
-                    })
-                    .hover(move |style| style.bg(hover))
-                    .active(move |style| style.bg(pressed))
-                    .tooltip(tooltip("Remove from History".into(), c.p))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_mouse_up(MouseButton::Left, move |_, window, cx| {
-                        cx.stop_propagation();
-                        remove.send(Msg::Panel(PanelMsg::Remove(index)), window, cx);
-                    })
-                    .child(icon(Icon::XMark, REMOVE_GLYPH, c.p.text_secondary)),
-            )
-        })
-        .into_any_element()
+    suggestion::option(
+        ("suggestion", index),
+        crate::i18n::shared(spoken.into()),
+        selected,
+        c.look,
+    )
+    .debug_selector(move || format!("suggestion-{index}"))
+    .group(group.clone())
+    .when(live, |this| {
+        this.on_click(move |_, window, cx| pick.send(Msg::Panel(PanelMsg::Pick(index)), window, cx))
+    })
+    .child(
+        div()
+            .flex_none()
+            .debug_selector(move || format!("suggestion-icon-{index}"))
+            .child(suggestion_icon(c, s, c.p.text_secondary)),
+    )
+    .child(
+        suggestion::title(c.p, title, detail, None)
+            .debug_selector(move || format!("suggestion-title-{index}")),
+    )
+    .child(div().flex_1())
+    .when_some(parsed_hint, |this, (label, has_tab)| {
+        this.child(
+            suggestion::hint(c.p, label, has_tab)
+                .debug_selector(move || format!("suggestion-hint-{index}")),
+        )
+    })
+    .when(remove_shown, |this| {
+        this.child(
+            div()
+                .debug_selector(move || format!("suggestion-remove-{index}"))
+                .flex_none()
+                .when(!selected, |this| {
+                    this.opacity(0.)
+                        .group_hover(group.clone(), |style| style.opacity(1.))
+                })
+                .child(
+                    IconButton::new(("suggestion-remove", index), Icon::XMark, c.p)
+                        .size(icon_button::S)
+                        .tooltip("Remove from History", c.p)
+                        .on_click(move |_, window, cx| {
+                            remove.send(Msg::Panel(PanelMsg::Remove(index)), window, cx);
+                        }),
+                ),
+        )
+    })
+    .into_any_element()
 }
 
 pub fn list_below(variant: Variant) -> f32 {
@@ -677,115 +515,29 @@ pub fn list_below(variant: Variant) -> f32 {
     }
 }
 
-pub fn list_height(variant: Variant, rows: usize) -> f32 {
+pub fn list_height(c: &Chrome, variant: Variant, rows: usize) -> f32 {
     if rows == 0 {
         0.0
     } else {
-        rows as f32 * (ROW_HEIGHT + 2.0 * ROW_GAP_Y) + list_below(variant)
+        rows as f32 * snap(c, ROW_PITCH) + snap(c, list_below(variant))
     }
 }
 
 pub fn panel_height(c: &Chrome, variant: Variant, list: f32) -> f32 {
     let bottom = match variant {
         Variant::Dropdown => 0.0,
-        Variant::Hero => BOTTOM_HERO_HEIGHT + BOTTOM_HERO_BELOW,
-        _ => BOTTOM_HEIGHT,
+        Variant::Hero => snap(c, footer_height(true)),
+        _ => snap(c, footer_height(false)),
     };
-    2.0 * HAIRLINE + field_row_height(variant, c.state.settings.compact_toolbar) + list + bottom
+    field_height(c, variant) + list + bottom
 }
 
-fn suggestion_list(c: &Chrome, panel: &CommandPanel, variant: Variant) -> Option<AnyElement> {
-    let look = super::motion::look().map(|look| look.list);
-    if !panel.list_shown() && look.as_ref().is_none_or(|l| l.height <= 0.0) {
-        return None;
-    }
-    let dropdown = variant == Variant::Dropdown;
-    let selected = panel.selected_index();
-    let trailing = panel.tab_scope_hint();
-    let live = super::motion::live();
-    let shown = panel.result.items.len();
-    let rows_in = look.as_ref().and_then(|l| l.rows_in);
-    let list = div()
-        .id("command-suggestions")
-        .role(Role::ListBox)
-        .flex()
-        .flex_col()
-        .flex_none()
-        .px(px(if dropdown { DROPDOWN_LIST_X } else { LIST_X }))
-        .pb(px(list_below(variant)))
-        .children(panel.result.items.iter().enumerate().map(|(index, s)| {
-            let row = suggestion_row(
-                c,
-                index,
-                s,
-                index == selected,
-                (index == 0).then(|| trailing.clone()).flatten(),
-                live,
-            );
-            match rows_in {
-                Some((from, alpha)) if index >= from => {
-                    div().opacity(alpha).child(row).into_any_element()
-                }
-                _ => row,
-            }
-        }))
-        .when_some(look.as_ref(), |this, look| {
-            this.children(look.rows_out.iter().enumerate().map(|(at, s)| {
-                div()
-                    .opacity(look.out_alpha)
-                    .child(suggestion_row(c, shown + at, s, false, None, false))
-                    .into_any_element()
-            }))
-        });
-    Some(match look {
-        Some(look) => div()
-            .id("command-suggestions-viewport")
-            .debug_selector(|| "command-suggestions-viewport".into())
-            .flex_none()
-            .h(px(look.height))
-            .overflow_hidden()
-            .child(list)
-            .into_any_element(),
-        None => list.into_any_element(),
-    })
-}
-
-fn add_chip(c: &Chrome) -> AnyElement {
-    let p = *c.p;
-    let glass = c.look.glass;
+fn add_chip(c: &Footer, compact: bool) -> AnyElement {
     let emit = c.emit.clone();
-    let group = SharedString::new_static("command-add-chip");
-    div()
-        .id("command-add")
-        .a11y_button("Open a tab or file")
-        .debug_selector(|| "command-add".into())
-        .group(group.clone())
-        .relative()
-        .flex_none()
-        .h(px(CHIP_HEIGHT))
-        .rounded(px(CHIP_HEIGHT / 2.0))
-        .pl(px(CHIP_LEFT))
-        .pr(px(CHIP_RIGHT))
-        .gap(px(CHIP_GAP))
-        .flex()
-        .items_center()
-        .cursor_pointer()
-        .when(glass, |this| {
-            this.child(native_glass(
-                c,
-                group.clone(),
-                CHIP_HEIGHT / 2.0,
-                GlassStates::TILE,
-            ))
-            .active(move |style| style.bg(p.toolbar_pressed))
-        })
-        .when(!glass, |this| {
-            this.border(px(1.))
-                .border_color(p.chip_border)
-                .hover(move |style| style.bg(p.row_hover))
-                .active(move |style| style.bg(p.toolbar_pressed))
-        })
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+    PillButton::bar("command-add", "Open a tab or file", &c.look)
+        .selector("command-add")
+        .leading(Icon::ArrowUpRight)
+        .icon_only(compact)
         .on_click(move |event, window, cx| {
             emit.send(
                 Msg::Panel(PanelMsg::AddMenu(Some(event.position()))),
@@ -793,181 +545,57 @@ fn add_chip(c: &Chrome) -> AnyElement {
                 cx,
             )
         })
-        .child(
-            div()
-                .relative()
-                .flex_none()
-                .size(px(CHIP_GLYPH_BOX))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    icon(Icon::ArrowUpRight, CHIP_GLYPH, p.chip_text)
-                        .weight(crate::icon_picker::symbols::SymbolWeight::Medium),
-                ),
-        )
-        .child(
-            div()
-                .relative()
-                .text_size(px(font_panel()))
-                .text_color(p.chip_text)
-                .child(crate::i18n::t("Open a tab or file")),
-        )
         .into_any_element()
 }
 
-fn dictate_button(c: &Chrome, id: &'static str) -> AnyElement {
-    let glyph = hsla(c.look.theme.quiet_bar_glyph());
+fn dictate_button(c: &Footer, id: &'static str) -> AnyElement {
     let emit = c.emit.clone();
-    if !c.look.glass {
-        return IconButton::new(id, Icon::Mic, c.p)
-            .square(MIC_BOX, MIC_RADIUS)
-            .glyph(MIC_GLYPH)
-            .color(glyph)
-            .tooltip("Dictate", c.p)
-            .on_click(move |_, window, cx| emit.send(Msg::Panel(PanelMsg::Dictate), window, cx))
-            .into_any_element();
-    }
-    let pressed = c.p.toolbar_pressed;
-    let group = SharedString::new_static(id);
-    div()
-        .id(id)
-        .a11y_button("Dictate")
-        .group(group.clone())
-        .relative()
-        .flex_none()
-        .size(px(GO_HEIGHT))
-        .rounded(px(GO_HEIGHT / 2.0))
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(native_glass(
-            c,
-            group,
-            GO_HEIGHT / 2.0,
-            GlassStates::HOVER_ONLY,
-        ))
-        .active(move |style| style.bg(pressed))
-        .tooltip(tooltip("Dictate".into(), c.p))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+    IconButton::new(id, Icon::Mic, &c.look.p)
+        .bar(&c.look)
+        .selector(id)
+        .tooltip("Dictate", &c.look.p)
         .on_click(move |_, window, cx| emit.send(Msg::Panel(PanelMsg::Dictate), window, cx))
-        .child(div().relative().child(icon(Icon::Mic, MIC_GLYPH, glyph)))
         .into_any_element()
 }
 
-fn go_button(c: &Chrome, label: String, enabled: bool) -> AnyElement {
-    let glass = c.look.glass;
-    let quiet = hsla(c.look.theme.quiet_go_label());
-    let text = match (enabled, glass) {
-        (false, _) => quiet,
-        (true, true) => c.p.text,
-        (true, false) => c.p.on_go,
-    };
-    let glyph = if enabled {
-        text.opacity(GO_GLYPH_ALPHA)
-    } else {
-        text
-    };
+fn go_button(c: &Footer, compact: bool, icon_only: bool) -> AnyElement {
     let emit = c.emit.clone();
-    let pressed = c.p.toolbar_pressed;
-    let group = SharedString::new_static("command-go");
+    let go = PillButton::bar("command-go", c.label.clone(), &c.look)
+        .selector("command-go")
+        .primary(true)
+        .disabled(!c.enabled)
+        .min_width(if compact { 0. } else { GO_MIN_WIDTH })
+        .icon_only(icon_only)
+        .on_click(move |_, window, cx| emit.send(Msg::Panel(PanelMsg::Go), window, cx));
     div()
-        .id("command-go")
-        .a11y_button(label.clone())
-        .aria_disabled(!enabled)
-        .debug_selector(|| "command-go".into())
-        .group(group.clone())
-        .relative()
         .flex_none()
-        .ml(px(GO_BEFORE))
-        .min_w(px(GO_MIN_WIDTH))
-        .h(px(GO_HEIGHT))
-        .px(px(GO_PAD_X))
-        .rounded(px(GO_HEIGHT / 2.0))
-        .flex()
-        .items_center()
-        .justify_center()
-        .gap(px(GO_GAP))
-        .when(!glass, |this| {
-            this.bg(if enabled {
-                c.p.go
-            } else {
-                hsla(c.look.theme.idle_go_fill())
-            })
-            .when(enabled, |this| {
-                this.hover(|style| style.opacity(GO_HOVER_OPACITY))
-                    .active(|style| style.opacity(GO_PRESSED_OPACITY))
-            })
+        .ml(px(if compact { COMPACT_PAD } else { GO_BEFORE }))
+        .child(if !compact || icon_only {
+            go.trailing(Icon::Return)
+        } else {
+            go
         })
-        .when(glass, |this| {
-            let states = if enabled {
-                GO_GLASS
-            } else {
-                GlassStates::held(GlassState::Rest)
-            };
-            this.child(native_glass(c, group.clone(), GO_HEIGHT / 2.0, states))
-                .when(enabled, |this| this.active(move |style| style.bg(pressed)))
-        })
-        .when(enabled, |this| {
-            this.cursor_pointer()
-                .on_click(move |_, window, cx| emit.send(Msg::Panel(PanelMsg::Go), window, cx))
-        })
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .child(
-            div()
-                .relative()
-                .text_size(px(font_title()))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(text)
-                .child(SharedString::from(label)),
-        )
-        .child(
-            div()
-                .relative()
-                .flex_none()
-                .size(px(GO_GLYPH_BOX))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    icon(Icon::Return, GO_GLYPH, glyph)
-                        .weight(crate::icon_picker::symbols::SymbolWeight::Medium),
-                ),
-        )
         .into_any_element()
 }
 
-fn bottom_row(
-    c: &Chrome,
-    variant: Variant,
-    label: String,
-    enabled: bool,
-    live: bool,
-) -> AnyElement {
-    let hero = variant.hero();
+fn bottom_row(c: &Footer, [left, right]: [f32; 2], add: AnyElement, go: AnyElement) -> AnyElement {
+    let hero = c.hero;
+    let live = c.live;
     div()
         .flex_none()
         .flex()
-        .items_center()
-        .pl(px(if hero { BOTTOM_HERO_LEFT } else { BOTTOM_LEFT }))
-        .pr(px(if hero {
-            BOTTOM_HERO_RIGHT
-        } else {
-            BOTTOM_RIGHT
-        }))
-        .h(px(if hero {
-            BOTTOM_HERO_HEIGHT
-        } else {
-            BOTTOM_HEIGHT
-        }))
-        .when(hero, |this| this.mb(px(BOTTOM_HERO_BELOW)))
-        .child(add_chip(c))
-        .child(div().flex_1())
+        .items_end()
+        .pl(px(left))
+        .pr(px(right))
+        .pb(px(footer_edge(hero)))
+        .h(px(footer_height(hero)))
+        .child(add)
+        .child(div().flex_1().min_w(px(COMPACT_PAD)))
         .child(dictate_button(
             c,
             if live { "command-mic" } else { "ntp-mic" },
         ))
-        .child(go_button(c, label, enabled))
+        .child(go)
         .into_any_element()
 }
 
@@ -982,34 +610,41 @@ fn site_controls_button(c: &Chrome) -> AnyElement {
         .into_any_element()
 }
 
-fn body(c: &Chrome, variant: Variant, panel: Option<&CommandPanel>) -> gpui::Div {
-    let compact = c.state.settings.compact_toolbar;
+fn body(
+    c: &Chrome,
+    variant: Variant,
+    command: Option<(&CommandPanel, AnyElement)>,
+    width: f32,
+) -> gpui::Div {
+    let panel = command.as_ref().map(|(panel, _)| *panel);
     let hero = variant.hero();
     let dropdown = variant == Variant::Dropdown;
-    let field = match panel {
-        Some(panel) => div()
+    let show_footer =
+        !dropdown && !panel.is_some_and(|panel| panel.compact_at_start(&c.state.settings));
+    let field = match command {
+        Some((_, input)) => div()
             .debug_selector(|| "command-field".into())
             .flex_1()
             .min_w_0()
             .mt(px(field_lift(variant)))
-            .child(panel.input.clone())
+            .child(input)
             .into_any_element(),
         None => static_field(c, variant),
     };
     let scope = panel.and_then(|p| p.scope.as_ref());
-    let (left, right, gap) = match variant {
-        Variant::Dropdown => (DROPDOWN_LEFT, DROPDOWN_RIGHT, DROPDOWN_GAP),
-        Variant::Hero => (HERO_ICON_LEFT, FIELD_RIGHT, HERO_GAP),
-        _ => (PANEL_ICON_LEFT, FIELD_RIGHT, PANEL_GAP),
+    let (list_inset, right) = match variant {
+        Variant::Dropdown => (DROPDOWN_LIST_X, DROPDOWN_RIGHT),
+        _ => (LIST_X, FIELD_RIGHT),
     };
     let field_row = div()
         .flex_none()
         .flex()
         .items_center()
-        .h(px(field_row_height(variant, compact)))
-        .pl(px(left))
+        .h(px(layout::fitted_field_row(c, variant)))
+        .ml(px(list_inset))
+        .pl(px(ROW_PAD_X))
         .pr(px(right))
-        .gap(px(gap))
+        .gap(px(ROW_GAP))
         .child(leading_icon(c, variant, panel))
         .when_some(scope, |this, scope| this.child(scope_chip(c, scope, hero)))
         .child(field)
@@ -1019,8 +654,6 @@ fn body(c: &Chrome, variant: Variant, panel: Option<&CommandPanel>) -> gpui::Div
                 && c.active.is_some_and(|t| !t.url.is_empty()),
             |this| this.child(site_controls_button(c)),
         );
-    let label = destination_label(panel.and_then(|p| p.chosen()));
-    let enabled = panel.is_some_and(|p| p.go_enabled()) || (!hero && panel.is_none());
     let hovered = c.emit.clone();
     let rows = div()
         .id("command-rows")
@@ -1035,36 +668,37 @@ fn body(c: &Chrome, variant: Variant, panel: Option<&CommandPanel>) -> gpui::Div
             panel.and_then(|p| suggestion_list(c, p, variant)),
             |this, list| this.child(list),
         )
-        .when(!dropdown, |this| {
-            this.child(bottom_row(c, variant, label, enabled, panel.is_some()))
+        .when(show_footer, |this| {
+            this.child(layout::footer(c, hero, width, panel))
         });
     div().flex().flex_col().child(field_row).child(rows)
 }
 
-fn surface(c: &Chrome, variant: Variant) -> gpui::Div {
-    let p = c.p;
-    let black = gpui::black();
-    let radius = if variant == Variant::Dropdown {
-        DROPDOWN_RADIUS
+pub fn surface_shadows(p: &crate::look::Palette, variant: Variant) -> Vec<gpui::BoxShadow> {
+    if variant.hero() {
+        crate::primitives::tokens::layered_shadows(
+            &ardia_theme::tokens::shadow::RESTING_LIFT,
+            p.dark,
+        )
     } else {
-        HERO_RADIUS
-    };
+        vec![level_shadow(
+            p.panel_shadow,
+            &ardia_theme::tokens::shadow::DIALOG,
+        )]
+    }
+}
+
+fn surface(c: &Chrome, variant: Variant, radius: f32) -> gpui::Div {
+    let p = c.p;
     let base = div()
         .rounded(px(radius))
         .bg(p.ntp_bar)
         .border(px(HAIRLINE))
         .border_color(p.ntp_bar_border);
     if variant.hero() {
-        base.p(px(HERO_INSET)).shadow(vec![
-            shadow(black.opacity(0.08), 0.5, 2.),
-            shadow(black.opacity(0.04), 2., 1.),
-        ])
+        base.p(px(HERO_INSET)).shadow(surface_shadows(p, variant))
     } else {
-        base.shadow(vec![shadow(
-            black.opacity(c.look.theme.roles.panel_shadow_opacity),
-            DIALOG_SHADOW_Y,
-            DIALOG_SHADOW_BLUR,
-        )])
+        base.shadow(surface_shadows(p, variant))
     }
 }
 
@@ -1072,7 +706,7 @@ pub fn hero_bar(c: &Chrome, bar: Rect, covered: bool) -> AnyElement {
     let shell = if covered {
         div().h(px(bar.h))
     } else {
-        surface(c, Variant::Hero)
+        surface(c, Variant::Hero, panel_radius(Variant::Hero))
     };
     shell
         .id("ntp-bar")
@@ -1090,23 +724,50 @@ pub fn hero_bar(c: &Chrome, bar: Rect, covered: bool) -> AnyElement {
             c.window.id.clone(),
             crate::onboarding::tour::Anchor::CommandBar,
         ))
-        .when(!covered, |this| this.child(body(c, Variant::Hero, None)))
+        .when(!covered, |this| {
+            this.child(body(c, Variant::Hero, None, bar.w))
+        })
         .into_any_element()
+}
+
+fn dropped_files_land(
+    c: &Chrome,
+    panel: &CommandPanel,
+) -> Option<crate::window::file_drop::FileDrop> {
+    use crate::window::file_drop::FileDrop;
+    let installs = crate::sidebar::drag::installs_dropped_extensions(c);
+    if panel.is_hero() {
+        return panel
+            .hero_tab
+            .as_ref()
+            .map(|tab| FileDrop::new_tab_page(tab, installs));
+    }
+    match &panel.new_tab {
+        Some(ardia_state::windows::NewTabTarget::Into(tab)) => {
+            Some(FileDrop::command_bar(tab, installs))
+        }
+        _ => None,
+    }
 }
 
 pub fn command_panel(c: &Chrome, panel: &CommandPanel) -> AnyElement {
     let variant = panel.variant;
-    let frame = panel_frame(c, variant);
-    let radius = if variant == Variant::Dropdown {
-        DROPDOWN_RADIUS
+    let frame = if variant == Variant::Floating && panel.compact_mode(&c.state.settings) {
+        let frame = centred_frame(c.layout.card, 0.0);
+        Frame {
+            left: snap(c, frame.left),
+            ..frame
+        }
     } else {
-        HERO_RADIUS
+        panel_frame(c, variant, panel.list_shown())
     };
+    let radius = panel_radius(variant);
     let keys = c.emit.clone();
     let tab_emit = c.emit.clone();
     let leave_emit = c.emit.clone();
     let next_emit = c.emit.clone();
     let previous_emit = c.emit.clone();
+    let copy_emit = c.emit.clone();
     let leaves_scope = panel.scope.is_some() && panel.typed().is_empty();
     let look = super::motion::look();
     let live = look.as_ref().is_none_or(|look| look.live);
@@ -1120,7 +781,18 @@ pub fn command_panel(c: &Chrome, panel: &CommandPanel) -> AnyElement {
         None => (frame.left, frame.top, frame.width),
     };
     let clip = pose.as_ref().and_then(|pose| pose.clip);
-    crate::content::web_slot::page_hole_shell(surface(c, variant).id("command-panel"), radius)
+    let outline = pose.as_ref().map_or(radius, |pose| pose.radius);
+    let inset = layout::panel_inset(c, variant.hero());
+    let shell = if c.p.glass {
+        c.p.passive_command_panel("command-panel", outline)
+            .p(px(inset))
+    } else {
+        crate::content::web_slot::page_hole_shell(
+            surface(c, variant, outline).id("command-panel"),
+            outline,
+        )
+    };
+    shell
         .debug_selector(|| "command-panel".into())
         .opacity_group()
         .absolute()
@@ -1132,6 +804,9 @@ pub fn command_panel(c: &Chrome, panel: &CommandPanel) -> AnyElement {
                 .when(pose.scale < 1.0, |this| this.scale(pose.scale))
         })
         .when_some(clip, |this, clip| this.h(px(clip.h)).overflow_hidden())
+        .when_some(dropped_files_land(c, panel).filter(|_| live), |this, to| {
+            crate::window::page_overlays::takes_tab_drops(this, c, to)
+        })
         .when(live, |this| {
             this.occlude()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -1148,6 +823,9 @@ pub fn command_panel(c: &Chrome, panel: &CommandPanel) -> AnyElement {
                     cx.stop_propagation();
                     previous_emit.send(Msg::Panel(PanelMsg::Key(PanelKey::Previous)), window, cx);
                 })
+                .capture_action(move |_: &Copy, window, cx| {
+                    copy_emit.send(Msg::Panel(PanelMsg::Copying), window, cx);
+                })
                 .capture_action(move |_: &Backspace, window, cx| {
                     if leaves_scope {
                         cx.stop_propagation();
@@ -1159,7 +837,7 @@ pub fn command_panel(c: &Chrome, panel: &CommandPanel) -> AnyElement {
                     }
                 })
                 .on_key_down(move |event: &KeyDownEvent, window, cx| {
-                    if let Some(key) = panel_key(event) {
+                    if let Some(key) = panel_key(event, crate::platform::current(cx)) {
                         cx.stop_propagation();
                         keys.send(Msg::Panel(PanelMsg::Key(key)), window, cx);
                     }
@@ -1167,25 +845,26 @@ pub fn command_panel(c: &Chrome, panel: &CommandPanel) -> AnyElement {
         })
         .child(
             div()
+                .debug_selector(|| "command-body".into())
                 .relative()
                 .rounded(px(radius))
                 .overflow_hidden()
                 .when_some(clip, |this, clip| {
                     this.flex_none()
-                        .w(px(frame.width - 2.0 * HAIRLINE))
+                        .w(px(frame.width - 2.0 * inset))
                         .ml(px(frame.left - clip.x))
                         .mt(px(frame.top - clip.y))
                 })
                 .when_some(panel.scope.as_ref(), |this, scope| {
                     this.child(scope_pulse(c, scope, radius))
                 })
-                .child(body(c, variant, Some(panel))),
+                .child(slots::popup(c, variant, panel, frame.width, live)),
         )
         .children(menu)
         .into_any_element()
 }
 
-pub fn panel_key(event: &KeyDownEvent) -> Option<PanelKey> {
+pub fn panel_key(event: &KeyDownEvent, platform: crate::platform::Platform) -> Option<PanelKey> {
     let stroke = &event.keystroke;
     let m = stroke.modifiers;
     match stroke.key.as_str() {
@@ -1197,12 +876,9 @@ pub fn panel_key(event: &KeyDownEvent) -> Option<PanelKey> {
         "delete" if m.shift && !m.platform && !m.control && !m.alt => {
             Some(PanelKey::RemoveSelected)
         }
-        "enter" if m.alt || m.control || (m.platform && m.shift) => Some(PanelKey::Enter {
-            meta: m.platform,
-            alt: m.alt,
-            shift: m.shift,
-            ctrl: m.control,
-        }),
+        "enter" if m.alt || m.control || (m.platform && m.shift) => {
+            Some(PanelKey::enter_on(platform, m))
+        }
         _ => None,
     }
 }
@@ -1260,6 +936,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bar_shadows_come_from_the_dialog_and_resting_lift_tokens() {
+        use ardia_theme::tokens::shadow;
+        use ardia_theme::{ProfileColor, Theme, ThemeFamily};
+        for dark in [false, true] {
+            let theme = Theme::preset(ThemeFamily::Preset(ProfileColor::Neutral), dark);
+            let p = crate::look::Palette::new(&theme, &theme.treatment(), theme.roles.text_primary);
+            let dropdown = surface_shadows(&p, Variant::Dropdown);
+            assert_eq!(dropdown.len(), 1);
+            assert_eq!(dropdown[0].blur_radius, px(shadow::DIALOG.radius));
+            assert_eq!(dropdown[0].offset.y, px(shadow::DIALOG.offset[1]));
+            assert!((dropdown[0].color.a - theme.roles.panel_shadow_opacity).abs() < 1e-4);
+            let hero = surface_shadows(&p, Variant::Hero);
+            assert_eq!(
+                hero,
+                crate::primitives::tokens::layered_shadows(&shadow::RESTING_LIFT, dark)
+            );
+            assert_eq!(hero[0].blur_radius, px(2.0));
+            assert!((hero[1].color.a - 0.04).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn go_and_command_bar_share_the_bottom_corner_center() {
+        for variant in [Variant::Hero, Variant::Panel, Variant::Floating] {
+            let inset = if variant.hero() { HERO_INSET } else { 0.0 };
+            let edge = HAIRLINE + inset + footer_edge(variant.hero());
+            assert_eq!(panel_radius(variant), edge + pill_height::BAR / 2.0);
+        }
+    }
+
+    #[test]
     fn field_rows_and_fonts_follow_the_old_tokens() {
         assert_eq!(field_row_height(Variant::Panel, false), 55.0);
         assert_eq!(field_row_height(Variant::Panel, true), 55.0 - 2.0 * 7.0);
@@ -1268,18 +975,8 @@ mod tests {
         assert_eq!(field_font(Variant::Panel), 13.0);
         assert_eq!(field_font(Variant::Floating), 15.0);
         assert_eq!(field_font(Variant::Hero), 17.0);
-        assert!((PANEL_ICON_LEFT + ICON_SLOT + PANEL_GAP + 2.5 - 48.0).abs() < 1e-4);
-        assert!(
-            (HERO_INSET * 2.0 + HERO_ROW + BOTTOM_HERO_HEIGHT + BOTTOM_HERO_BELOW + 0.0 - 112.0)
-                .abs()
-                < 1e-4
-        );
-    }
-
-    #[test]
-    fn the_go_button_steps_its_glass_like_the_old_app() {
-        assert_eq!(GO_GLASS.rest, Some(GlassState::Lit));
-        assert_eq!(GO_GLASS.lit, GlassState::Pressed);
-        assert_eq!(GO_GLASS.pressed, Some(GlassState::Active));
+        assert_eq!(LIST_X + ROW_PAD_X + ROW_ICON_BOX / 2.0, 29.0);
+        assert_eq!(LIST_X + ROW_PAD_X + ROW_ICON_BOX + ROW_GAP, 48.0);
+        assert!((HERO_INSET * 2.0 + HERO_ROW + footer_height(true) - 112.0).abs() < 1e-4);
     }
 }

@@ -1,4 +1,6 @@
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasher, Hash};
 
 use ardia_state::WindowId;
 use gpui::App;
@@ -13,22 +15,171 @@ pub(crate) fn owns_after(key: &str, prefix: &str, window: &str) -> bool {
         .is_some_and(|rest| owns(rest, window))
 }
 
-pub(crate) fn drop_window_keys<V, S>(map: &mut HashMap<String, V, S>, window: &str) {
-    map.retain(|key, _| !owns(key, window));
+pub(crate) trait WindowKey {
+    fn owned_by(&self, window: &str) -> bool;
 }
 
-pub(crate) fn drop_window_pairs<K, V, S>(map: &mut HashMap<(String, K), V, S>, window: &str) {
-    map.retain(|(owner, _), _| owner != window);
+impl WindowKey for String {
+    fn owned_by(&self, window: &str) -> bool {
+        owns(self, window)
+    }
+}
+
+impl WindowKey for WindowId {
+    fn owned_by(&self, window: &str) -> bool {
+        self.as_str() == window
+    }
+}
+
+impl<A: WindowKey, B> WindowKey for (A, B) {
+    fn owned_by(&self, window: &str) -> bool {
+        self.0.owned_by(window)
+    }
+}
+
+impl<A: WindowKey, B, C> WindowKey for (A, B, C) {
+    fn owned_by(&self, window: &str) -> bool {
+        self.0.owned_by(window)
+    }
+}
+
+pub(crate) trait WindowOwned {
+    type Item;
+    fn drop_owned(&mut self, owned: impl Fn(&Self::Item) -> bool);
+    #[cfg(test)]
+    fn count_owned(&self, owned: impl Fn(&Self::Item) -> bool) -> usize;
+}
+
+impl<K: Eq + Hash, V, S: BuildHasher> WindowOwned for HashMap<K, V, S> {
+    type Item = K;
+    fn drop_owned(&mut self, owned: impl Fn(&K) -> bool) {
+        self.retain(|key, _| !owned(key));
+    }
+    #[cfg(test)]
+    fn count_owned(&self, owned: impl Fn(&K) -> bool) -> usize {
+        self.keys().filter(|key| owned(key)).count()
+    }
+}
+
+impl<K: Eq + Hash, S: BuildHasher> WindowOwned for HashSet<K, S> {
+    type Item = K;
+    fn drop_owned(&mut self, owned: impl Fn(&K) -> bool) {
+        self.retain(|key| !owned(key));
+    }
+    #[cfg(test)]
+    fn count_owned(&self, owned: impl Fn(&K) -> bool) -> usize {
+        self.iter().filter(|key| owned(key)).count()
+    }
+}
+
+impl<T> WindowOwned for Vec<T> {
+    type Item = T;
+    fn drop_owned(&mut self, owned: impl Fn(&T) -> bool) {
+        self.retain(|item| !owned(item));
+    }
+    #[cfg(test)]
+    fn count_owned(&self, owned: impl Fn(&T) -> bool) -> usize {
+        self.iter().filter(|item| owned(item)).count()
+    }
+}
+
+pub(crate) fn forget_in<T: WindowOwned<Item: WindowKey>>(state: &mut T, window: &str) {
+    state.drop_owned(|item| item.owned_by(window));
 }
 
 #[cfg(test)]
-pub(crate) fn count_window_keys<V, S>(map: &HashMap<String, V, S>, window: &str) -> usize {
-    map.keys().filter(|key| owns(key, window)).count()
+pub(crate) fn kept_in<T: WindowOwned<Item: WindowKey>>(state: &T, window: &str) -> usize {
+    state.count_owned(|item| item.owned_by(window))
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Registered {
+    pub(crate) forget: fn(&str),
+    #[cfg(test)]
+    pub(crate) name: &'static str,
+    #[cfg(test)]
+    pub(crate) kept: fn(&str) -> usize,
+}
+
+thread_local! {
+    static REGISTERED: RefCell<Vec<Registered>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(crate) fn register(state: Registered) {
+    let _ = REGISTERED.try_with(|all| all.borrow_mut().push(state));
+}
+
+fn registered() -> Vec<Registered> {
+    REGISTERED
+        .try_with(|all| all.borrow().clone())
+        .unwrap_or_default()
+}
+
+pub(crate) fn forget_registered(window: &str) {
+    for state in registered() {
+        (state.forget)(window);
+    }
 }
 
 #[cfg(test)]
-pub(crate) fn count_window_pairs<K, V, S>(map: &HashMap<(String, K), V, S>, window: &str) -> usize {
-    map.keys().filter(|(owner, _)| owner == window).count()
+pub(crate) fn kept_registered(window: &str) -> Vec<(&'static str, usize)> {
+    registered()
+        .into_iter()
+        .map(|state| (state.name, (state.kept)(window)))
+        .collect()
+}
+
+#[cfg(test)]
+pub(crate) fn kept_named(window: &str, name: &str) -> usize {
+    kept_registered(window)
+        .into_iter()
+        .filter(|(registered, _)| registered.ends_with(name))
+        .map(|(_, count)| count)
+        .sum()
+}
+
+macro_rules! window_state {
+    (@owned $item:ident, $window:ident) => {
+        $crate::window::forget::WindowKey::owned_by($item, $window)
+    };
+    (@owned $item:ident, $window:ident, $owned:expr) => {
+        ($owned)($item, $window)
+    };
+    ($($(#[$attr:meta])* $vis:vis static $name:ident: $ty:ty $(where $owned:expr)?;)+) => {
+        thread_local! {
+            $($(#[$attr])* $vis static $name: std::cell::RefCell<$ty> = {
+                $crate::window::forget::register($crate::window::forget::Registered {
+                    forget: |window| {
+                        $name.with_borrow_mut(|state| {
+                            $crate::window::forget::WindowOwned::drop_owned(state, |item| {
+                                $crate::window::forget::window_state!(@owned item, window $(, $owned)?)
+                            })
+                        })
+                    },
+                    #[cfg(test)]
+                    name: concat!(module_path!(), "::", stringify!($name)),
+                    #[cfg(test)]
+                    kept: |window| {
+                        $name.with_borrow(|state| {
+                            $crate::window::forget::WindowOwned::count_owned(state, |item| {
+                                $crate::window::forget::window_state!(@owned item, window $(, $owned)?)
+                            })
+                        })
+                    },
+                });
+                std::cell::RefCell::new(Default::default())
+            };)+
+        }
+    };
+}
+
+pub(crate) use window_state;
+
+pub(crate) fn forget_closed_tabs(window: &str, state: &ardia_state::BrowserState) {
+    crate::sidebar::tab_badge_motion::retain_tabs(window, |id| state.tab(id.as_str()).is_some());
+    crate::primitives::virtual_list::forget_closed_tab_lists(window, |tab| {
+        state.tab(tab).is_some()
+    });
 }
 
 pub fn forget_window(window: &WindowId, cx: &mut App) {
@@ -40,50 +191,16 @@ pub fn forget_window(window: &WindowId, cx: &mut App) {
         crate::content::pane_drag::forget_window(gpui_window, cx);
         crate::popovers::context_menu::forget_focus_back(gpui_window);
     }
+    forget_registered(key);
+    crate::media::share::forget_window(key);
     crate::sidebar::tab_strip::forget_window(window);
-    crate::sidebar::selected_pill::forget_window(key);
-    crate::sidebar::scroll_edge::forget_window(key);
-    crate::sidebar::tile_letters::forget_window(key);
-    crate::sidebar::drag::forget_window(key);
-    crate::sidebar::tab_row::forget_window(key);
-    crate::sidebar::strip_hover::forget_window(key);
-    crate::sidebar::list_motion::forget_window(key);
-    crate::sidebar::active_indicator::forget_window(key);
-    crate::sidebar::tab_badge_motion::forget_window(key);
-    crate::sidebar::group_list::forget_window(key);
-    crate::sidebar::forget_window(key);
     crate::sidebar::tab_switcher::forget_window(key);
     crate::sidebar::search_tabs::close(key);
-    crate::sidebar::hover_card::forget_window(key);
-    crate::sidebar::icon_picker::close(key);
-    crate::sidebar::completed_footer::forget_window(key);
-    crate::sidebar::footer::forget_window(key);
-    crate::sidebar::pager::forget_window(key);
-    crate::sidebar::resize::forget_window(key);
-    crate::sidebar::drag_motion::forget_window(key);
-    crate::sidebar::row_look::forget_window(key);
     crate::sidebar::dock_drag::forget_window(key);
     crate::sidebar::strip_drag::forget_window(window);
     crate::sidebar::folders::forget_window(window);
-    crate::omnibox::motion::forget_window(key);
-    crate::content::auto_hide::forget_window(window);
-    crate::content::split_view::clear_strip_drag(key);
-    crate::popovers::side_panel::forget_window(key);
-    crate::popovers::closing::forget_window(key);
-    crate::popovers::extensions::forget_window(window);
-    crate::popovers::context_menu::forget_cached_menu(window);
-    crate::primitives::haptics::forget_aim(&format!("sidebar:{key}"));
     crate::primitives::virtual_list::forget_window(key);
-    crate::window::hover_hold::forget_window(key);
-    crate::bookmarks_bar::menus::forget_window(key);
-    crate::live::views::forget_window(key);
-    crate::pages::downloads::forget_window(window);
-    crate::pages::history::forget_window(window);
     crate::onboarding::tour::window_closed(window, cx);
-    crate::media::marquee::forget_window(key);
-    crate::media::sidebar_player::forget_window(key);
-    crate::media::share::forget_window(key);
-    crate::media::mini_player::forget_window(key);
     crate::bookmarks_bar::forget_window(window, cx);
     crate::chrome_slots::forget_window_views(key);
     if cx.has_global::<crate::omnibox::key_loss::BarKeyLoss>() {
@@ -96,52 +213,13 @@ pub fn forget_window(window: &WindowId, cx: &mut App) {
 pub(crate) fn kept_for(window: &WindowId, cx: &App) -> Vec<(&'static str, usize)> {
     let key = window.as_str();
     [
-        crate::sidebar::selected_pill::kept_for(key),
-        crate::sidebar::scroll_edge::kept_for(key),
-        crate::sidebar::tile_letters::kept_for(key),
-        crate::sidebar::drag::kept_for(key),
-        crate::sidebar::tab_row::kept_for(key),
-        crate::sidebar::strip_hover::kept_for(key),
-        crate::sidebar::list_motion::kept_for(key),
-        crate::sidebar::active_indicator::kept_for(key),
-        crate::sidebar::tab_badge_motion::kept_for(key),
-        crate::sidebar::group_list::kept_for(key),
-        crate::sidebar::kept_for(key),
+        kept_registered(key),
+        crate::media::share::kept_for(key),
         crate::sidebar::tab_switcher::kept_for(key),
-        crate::sidebar::search_tabs::kept_for(key),
-        crate::sidebar::hover_card::kept_for(key),
-        crate::sidebar::icon_picker::kept_for(key),
-        crate::sidebar::completed_footer::kept_for(key),
-        crate::sidebar::footer::kept_for(key),
-        crate::sidebar::pager::kept_for(key),
-        crate::sidebar::resize::kept_for(key),
-        crate::sidebar::drag_motion::kept_for(key),
-        crate::sidebar::row_look::kept_for(key),
         crate::sidebar::dock_drag::kept_for(key),
         crate::sidebar::strip_drag::kept_for(window),
         crate::sidebar::folders::kept_for(window),
-        crate::omnibox::motion::kept_for(key),
-        crate::content::auto_hide::kept_for(window),
-        crate::content::split_view::kept_for(key),
-        crate::popovers::side_panel::kept_for(key),
-        crate::popovers::closing::kept_for(key),
-        crate::popovers::extensions::kept_for(window),
-        crate::popovers::context_menu::kept_for(window),
-        vec![(
-            "haptics::AIMS",
-            crate::primitives::haptics::kept_aim(&format!("sidebar:{key}")),
-        )],
         crate::primitives::virtual_list::kept_for(key),
-        crate::window::hover_hold::kept_for(key),
-        crate::bookmarks_bar::menus::kept_for(key),
-        crate::live::views::kept_for(key),
-        crate::pages::downloads::kept_for(window),
-        crate::pages::history::kept_for(window),
-        crate::onboarding::tour::kept_for(window),
-        crate::media::marquee::kept_for(key),
-        crate::media::sidebar_player::kept_for(key),
-        crate::media::share::kept_for(key),
-        crate::media::mini_player::kept_for(key),
         crate::bookmarks_bar::kept_for(window, cx),
         crate::chrome_slots::kept_window_views(key),
     ]
@@ -167,8 +245,48 @@ mod tests {
             .into_iter()
             .map(|(k, v)| (k.to_owned(), v))
             .collect();
-        drop_window_keys(&mut map, "w1");
-        assert_eq!(count_window_keys(&map, "w1"), 0);
+        map.drop_owned(|key| key.owned_by("w1"));
+        assert_eq!(map.count_owned(|key| key.owned_by("w1")), 0);
         assert_eq!(map.len(), 2);
+        let mut pairs: HashMap<(String, u8), u8> =
+            [(("w1:a".to_owned(), 1), 1), (("w10".to_owned(), 2), 2)]
+                .into_iter()
+                .collect();
+        pairs.drop_owned(|key| key.owned_by("w1"));
+        assert_eq!(pairs.len(), 1);
+    }
+
+    crate::window::forget::window_state! {
+        static KEYED: HashMap<String, u8>;
+        static PAIRS: HashSet<(String, u8)>;
+        static PREFIXED: Vec<String> where |key: &String, window: &str| owns_after(key, "side:", window);
+    }
+
+    #[test]
+    fn the_registry_forgets_only_the_closed_window_in_every_declared_map() {
+        KEYED.with_borrow_mut(|map| {
+            map.extend([
+                ("w1".to_owned(), 1),
+                ("w1:a".to_owned(), 2),
+                ("w10".to_owned(), 3),
+            ])
+        });
+        PAIRS.with_borrow_mut(|set| set.extend([("w1".to_owned(), 1), ("w2".to_owned(), 2)]));
+        PREFIXED.with_borrow_mut(|list| {
+            list.extend(["side:w1".to_owned(), "side:w2".to_owned(), "w1".to_owned()])
+        });
+        assert_eq!(kept_named("w1", "::KEYED"), 2);
+        assert_eq!(kept_named("w1", "::PAIRS"), 1);
+        assert_eq!(kept_named("w1", "::PREFIXED"), 1);
+        forget_registered("w1");
+        assert_eq!(kept_named("w1", "::KEYED"), 0);
+        assert_eq!(kept_named("w1", "::PAIRS"), 0);
+        assert_eq!(kept_named("w1", "::PREFIXED"), 0);
+        assert_eq!(KEYED.with_borrow(HashMap::len), 1);
+        assert_eq!(kept_named("w2", "::PAIRS"), 1);
+        assert_eq!(
+            PREFIXED.with_borrow(Clone::clone),
+            vec!["side:w2".to_owned(), "w1".to_owned()]
+        );
     }
 }

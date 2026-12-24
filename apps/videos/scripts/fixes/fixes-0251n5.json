@@ -1,0 +1,46 @@
+{
+  "id": "fixes-0251n5",
+  "segments": [
+    {
+      "scene": "n5player",
+      "stillAt": 2.2,
+      "showAction": true,
+      "title": "The sidebar player shows every session and sets the volume",
+      "body": "Three tabs playing. nightly.4 showed one session and only a mute button. Now the others sit beside it as artwork chips, unfold as rows when you hover, take the lead on a click, and the card has a volume slider.",
+      "cam": [0, 492, 440, 468],
+      "lead": 0.3,
+      "tail": 6.9
+    },
+    {
+      "scene": "n5size",
+      "stillAt": 7.6,
+      "showAction": true,
+      "title": "Any sidebar text size from 11 to 20 pt",
+      "body": "Settings › Appearance › Sidebar text size, stepped from 13 to 20 pt. nightly.4 had three sizes and stopped at 17 pt. Now every whole size takes, and rows, the folder and Top Apps scale with it.",
+      "cam": [0, 0, 412, 960],
+      "lead": 0.4,
+      "tail": 8.1,
+      "cursor": false
+    },
+    {
+      "scene": "n5switch",
+      "title": "Ctrl+Tab shows a Split View with every pane",
+      "body": "Ctrl+Tab over a window with a Split View of Roadmap and Changelog. nightly.4 drew only the focused pane. Now the entry draws each pane's preview, icon and title side by side.",
+      "stillAt": 2.8,
+      "cam": [220, 362, 1060, 248],
+      "lead": 0.3,
+      "tail": 4.6,
+      "cursor": false
+    },
+    {
+      "scene": "n5newtab",
+      "title": "+ New Tab stays put while a tab opens",
+      "body": "A new tab slides in above + New Tab. nightly.4 hid the row for the first frames and wiped it back in from its top edge. Now it slides down whole.",
+      "cam": [0, 60, 530, 500],
+      "lead": 0.05,
+      "tail": 0.5,
+      "rate": 0.125,
+      "cursor": false
+    }
+  ]
+}

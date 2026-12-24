@@ -1,5 +1,7 @@
 package com.ardia.sync.core
 
+import java.util.concurrent.CancellationException
+
 class SyncVault(val storage: SyncStorage, val keys: SyncKeys) {
     data class File(val id: String, val payload: ByteArray)
 
@@ -28,11 +30,25 @@ class SyncVault(val storage: SyncStorage, val keys: SyncKeys) {
 
     fun write(scope: String, payload: ByteArray): String = SyncKeys.newFileId().also { write(scope, payload, it, SyncKeys.newNonce()) }
 
-    internal fun write(scope: String, payload: ByteArray, id: String, nonce: ByteArray) {
+    fun write(scope: String, payload: ByteArray, notAfterMs: Long?, now: () -> Long): String? {
+        val id = SyncKeys.newFileId()
+        return try {
+            write(scope, payload, id, SyncKeys.newNonce()) {
+                if (notAfterMs != null && now() >= notAfterMs) throw WriteExpired()
+            }
+            id
+        } catch (_: WriteExpired) {
+            null
+        }
+    }
+
+    private class WriteExpired : RuntimeException()
+
+    internal fun write(scope: String, payload: ByteArray, id: String, nonce: ByteArray, beforePublish: () -> Unit = {}) {
         val sealed = keys.seal(payload, keys.scopeTag(scope), id, nonce)
         val directory = scopePath(scope)
         storage.makeDirectory(directory)
-        storage.write(directory + "$id.$EXTENSION", sealed)
+        storage.write(directory + "$id.$EXTENSION", sealed, beforePublish)
     }
 
     fun remove(scope: String, ids: List<String>) {
@@ -54,7 +70,7 @@ class SyncVault(val storage: SyncStorage, val keys: SyncKeys) {
         first?.let { throw RemoveFailed(failed, it) }
     }
 
-    fun read(scope: String, known: Set<String>): Listing {
+    fun read(scope: String, known: Set<String>, recovering: Boolean = false): Listing {
         val listing = Listing()
         val directory = scopePath(scope)
         val names = storage.names(directory).orEmpty()
@@ -84,6 +100,7 @@ class SyncVault(val storage: SyncStorage, val keys: SyncKeys) {
             } catch (error: SyncStorageUnavailable) {
                 throw error
             } catch (error: Exception) {
+                if (recovering && error is CancellationException) throw error
                 listing.damaged += Damaged(id, storage.ageMillis(path) ?: 0L)
             }
         }

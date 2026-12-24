@@ -140,23 +140,32 @@ class PageMediaFrames<R : Any>(private val isTop: (R) -> Boolean = { false }) {
     }
 
     fun best(): Frame<R>? = frames.values.maxWithOrNull(
-        compareBy<Frame<R>> { it.report.state == PageMediaState.Playing }
+        compareBy<Frame<R>> { it.report.isFullscreen && it.report.hasVideo }
+            .thenBy { it.report.state == PageMediaState.Playing }
             .thenBy { if (it.report.state == PageMediaState.Playing) it.startedAt else it.updatedAt }
             .thenBy { isTop(it.reply) },
     )
 
-    fun order(command: String, seconds: Double?, playback: Int? = null, token: String? = null): Order<R>? {
+    fun order(command: String, seconds: Double?, playback: Int? = null, token: String? = null, fullscreen: Boolean = false): Order<R>? {
         val frame = (if (token.isNullOrEmpty()) best() else frames.values.firstOrNull { it.report.token == token }) ?: return null
         val report = frame.report
         val accepted = when (command) {
             "play", "pause" -> true
             "skip" -> skipSeconds(seconds) != null
+            "seek" -> seekSecond(seconds) != null
+            "rate" -> rateHundredths(seconds) != null
             "previous" -> report.canPrevious
             "next" -> report.canNext
             else -> false
         }
         if (!accepted) return null
-        return order(frame.reply, frame.report.token, command, if (command == "skip") skipSeconds(seconds) else null, stamp = playback?.takeIf { it > 0 })
+        val sentSeconds = when (command) {
+            "skip" -> skipSeconds(seconds)
+            "seek" -> seekSecond(seconds)
+            "rate" -> rateHundredths(seconds)
+            else -> null
+        }
+        return order(frame.reply, frame.report.token, if (fullscreen) "fullscreen:$command" else command, sentSeconds, stamp = playback?.takeIf { it > 0 })
     }
 
     fun refreshOrder(): Order<R>? = best()?.let { build(it, REFRESH_COMMAND, null) }
@@ -205,6 +214,21 @@ class PageMediaFrames<R : Any>(private val isTop: (R) -> Boolean = { false }) {
         const val KNOWN_FRAMES = 16
         const val REFRESH_COMMAND = "report"
         val SKIP_CHOICES = listOf(10, 15, 30)
+
+        fun seekSecond(value: Double?): Int? {
+            value ?: return null
+            if (!value.isFinite() || value < 0 || value > PageMediaMessage.LONGEST_DURATION) return null
+            return kotlin.math.round(value).toInt()
+        }
+
+        fun rateHundredths(value: Double?): Int? {
+            value ?: return null
+            if (!value.isFinite() || value < SLOWEST_RATE || value > FASTEST_RATE) return null
+            return kotlin.math.round(value * 100).toInt()
+        }
+
+        const val SLOWEST_RATE = 0.25
+        const val FASTEST_RATE = 4.0
 
         fun skipSeconds(value: Double?): Int? {
             value ?: return null

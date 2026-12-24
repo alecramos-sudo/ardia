@@ -146,12 +146,16 @@ fn a_group_dropped_on_another_profiles_dot_moves_there_as_a_group(cx: &mut TestA
     glide(&mut visual, header.center(), cell.center());
     let window = browser.window.as_str().to_owned();
     assert_eq!(
-        with_drag(&window, |s| s.over_profile.clone()),
+        with_drag(&window, |s| s
+            .profiles
+            .dot
+            .as_ref()
+            .map(|dot| dot.profile.clone())),
         Some(work.clone()),
         "the group drag aims at the Work dot"
     );
     cx.executor().advance_clock(Duration::from_millis(
-        crate::sidebar::drag_profiles::PROFILE_HOLD_MS + 100,
+        crate::sidebar::drag_profiles::PROFILE_HOLD_DEBOUNCE_MS + 100,
     ));
     browser.redraw(cx);
     let shown = browser
@@ -201,7 +205,10 @@ fn a_split_row_dropped_on_another_profiles_dot_moves_and_stays_a_split(cx: &mut 
     glide(&mut visual, from, cell.center());
     let window = browser.window.as_str().to_owned();
     assert_eq!(
-        with_drag(&window, |s| (s.over_profile.clone(), s.moving.len())),
+        with_drag(&window, |s| (
+            s.profiles.dot.as_ref().map(|dot| dot.profile.clone()),
+            s.moving.len()
+        )),
         (Some(work.clone()), 2),
         "the whole split aims at the Work dot"
     );

@@ -105,7 +105,10 @@ fn only_the_main_or_the_routed_frame_holds_the_media_card_and_gets_play() {
 
     engine.set_media_session_frame(engine_tab, Some("ad-frame"));
     engine.take_calls();
-    app.media_action(tab.clone(), MediaAction::Toggle);
+    app.send(ardia_ui::HostCommand::Media(
+        tab.clone(),
+        MediaAction::Toggle,
+    ));
     pump(&app);
     let calls = engine.take_calls();
     let granted = calls
@@ -135,7 +138,7 @@ fn only_the_main_or_the_routed_frame_holds_the_media_card_and_gets_play() {
     engine.emit(now_playing(engine_tab, "ad-frame", false, "an ad"));
     pump(&app);
     engine.take_calls();
-    app.media_action(tab, MediaAction::Toggle);
+    app.send(ardia_ui::HostCommand::Media(tab, MediaAction::Toggle));
     pump(&app);
     let stale: Vec<MockCall> = engine
         .take_calls()

@@ -6,7 +6,7 @@ so the window maps with a fixed size, which niri, sway and i3 float by default, 
 the window has been presented. Both hooks are null outside the Linux host.
 --- a/chrome/browser/ui/views/frame/browser_native_widget_aura_linux.cc
 +++ b/chrome/browser/ui/views/frame/browser_native_widget_aura_linux.cc
-@@ -22,6 +22,20 @@
+@@ -25,6 +25,20 @@
  
  bool ArdiaLinuxFramelessApp(const BrowserWindowInterface* browser);
  
@@ -27,7 +27,7 @@ the window has been presented. Both hooks are null outside the Linux host.
  BrowserNativeWidgetAuraLinux::BrowserNativeWidgetAuraLinux(
      BrowserWidget* browser_widget,
      BrowserView* browser_view)
-@@ -106,6 +120,12 @@
+@@ -115,6 +129,12 @@
        }
      }
    }
@@ -40,7 +40,7 @@ the window has been presented. Both hooks are null outside the Linux host.
    return window_class;
  }
  
-@@ -187,3 +207,15 @@
+@@ -196,3 +216,15 @@
      BrowserView* browser_view) {
    return new BrowserNativeWidgetAuraLinux(browser_widget, browser_view);
  }
@@ -58,7 +58,7 @@ the window has been presented. Both hooks are null outside the Linux host.
 +}
 --- a/chrome/browser/ui/views/frame/browser_widget.h
 +++ b/chrome/browser/ui/views/frame/browser_widget.h
-@@ -74,6 +74,8 @@
+@@ -75,6 +75,8 @@
    void set_tiled_edges(const ui::WindowTiledEdges& edges) {
      tiled_edges_ = edges;
    }

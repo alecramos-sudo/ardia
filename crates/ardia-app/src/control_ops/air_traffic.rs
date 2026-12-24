@@ -6,9 +6,9 @@ use ardia_state::air_traffic::{
 use ardia_state::link_routing::{route_group_name, route_groups};
 use serde_json::{Map, Value, json};
 
-use super::kit::{bad, didnt, now, refused, shown};
-use super::old;
-use super::table::{Run, SocketMethod};
+use super::kit::{bad, didnt, failed, no_window, now, refused, shown};
+use super::schema;
+use super::table::{SocketMethod, method};
 use crate::coordinator::AppCoordinator;
 use crate::ipc::ControlError;
 
@@ -26,12 +26,7 @@ fn rule_of(s: &BrowserState, id: Option<&Value>) -> Result<Value, ControlError> 
     rules_of(&config_value(s))
         .into_iter()
         .find(|r| id.is_some_and(|id| r["id"] == *id))
-        .ok_or_else(|| {
-            ControlError::new(
-                "no_window",
-                format!("There's no Air Traffic rule {}.", shown(id)),
-            )
-        })
+        .ok_or_else(|| no_window(format!("There's no Air Traffic rule {}.", shown(id))))
 }
 
 fn condition_of(value: &Value) -> Result<Value, ControlError> {
@@ -89,10 +84,10 @@ fn profile_of(s: &BrowserState, value: &Value) -> Result<Value, ControlError> {
         s.profiles.contains_key(&id) && !id.is_incognito()
     });
     if !usable {
-        return Err(ControlError::new(
-            "no_window",
-            format!("There's no profile {}.", shown(Some(value))),
-        ));
+        return Err(no_window(format!(
+            "There's no profile {}.",
+            shown(Some(value))
+        )));
     }
     Ok(value.clone())
 }
@@ -152,10 +147,9 @@ fn target_of(
             return Err(bad("Only links opened as a tab go into a group."));
         }
         if p.get("group").is_some() && (profile.is_null() || !usable_now(s, &profile, key)) {
-            return Err(ControlError::new(
-                "no_window",
-                format!("There's no group {key} in that profile; airTraffic.rules lists them."),
-            ));
+            return Err(no_window(format!(
+                "There's no group {key} in that profile; airTraffic.rules lists them."
+            )));
         }
     }
     let mut out = Map::new();
@@ -239,7 +233,7 @@ fn save(c: &AppCoordinator, doc: Value) -> Result<(), ControlError> {
         config: AirTrafficConfig::from_value(&doc),
     })
     .map(|_| ())
-    .map_err(|_| ControlError::new("failed", UNSAVED))
+    .map_err(|_| failed(UNSAVED))
 }
 
 fn new_rule_id() -> String {
@@ -355,7 +349,7 @@ fn remove_rule(c: &AppCoordinator, _: u64, p: &Value) -> Result<Value, ControlEr
     let mut config = (*s.air_traffic).clone();
     config.remove(rule["id"].as_str().unwrap_or_default());
     c.dispatch_action(Action::SetAirTraffic { config })
-        .map_err(|_| ControlError::new("failed", UNSAVED))?;
+        .map_err(|_| failed(UNSAVED))?;
     if rules_of(&config_value(&now(c)))
         .iter()
         .any(|r| r["id"] == rule["id"])
@@ -374,7 +368,7 @@ fn move_rule(c: &AppCoordinator, _: u64, p: &Value) -> Result<Value, ControlErro
     let mut config = (*s.air_traffic).clone();
     if config.place(&id, to) {
         c.dispatch_action(Action::SetAirTraffic { config })
-            .map_err(|_| ControlError::new("failed", UNSAVED))?;
+            .map_err(|_| failed(UNSAVED))?;
     }
     let after = now(c);
     if after
@@ -496,68 +490,101 @@ fn test(c: &AppCoordinator, _: u64, p: &Value) -> Result<Value, ControlError> {
         "open": open,
     }))
 }
+
+fn source_app_schema(kind: Value) -> Value {
+    json!({
+        "type": kind,
+        "properties": {
+            "name": schema::text("The app's name, like Slack"),
+            "bundleId": schema::text("Its bundle id, like com.tinyspeck.slackmacgap")
+        },
+        "required": ["name"],
+        "additionalProperties": false,
+        "description": "The app the link comes from; any app when null"
+    })
+}
+
+fn rule_properties() -> Value {
+    json!({
+        "from": source_app_schema(json!(["object", "null"])),
+        "when": {
+            "type": "object",
+            "properties": {
+                "kind": schema::one_of(&["any", "site", "pattern", "contains", "equals"], "any link, a site, a match pattern, or text the link contains or equals"),
+                "host": schema::text("For site: example.com"),
+                "pattern": schema::text("For pattern: *github* or https://*.example.com/docs/*"),
+                "text": schema::text("For contains and equals")
+            },
+            "required": ["kind"],
+            "additionalProperties": false,
+            "description": "Which links"
+        },
+        "profile": {"type": ["string", "null"], "description": "A profile id from profiles.list; null for the profile used last"},
+        "open": schema::one_of(&["tab", "window", "littleArdia"], "Open as a tab, a new window or in Little Ardia"),
+        "group": {"type": ["string", "null"], "description": "A group key from airTraffic.rules; only when open is tab"},
+        "enabled": schema::bool("On or off")
+    })
+}
+
+fn update_rule_params() -> Value {
+    let mut properties = rule_properties();
+    if let Some(fields) = properties.as_object_mut() {
+        fields.shift_insert(
+            0,
+            "id".into(),
+            schema::id("A rule id from airTraffic.rules"),
+        );
+    }
+    schema::obj(properties, &["id"])
+}
+
 pub const METHODS: &[SocketMethod] = &[
-    SocketMethod {
-        name: "airTraffic.rules",
-        mutates: false,
-        description: "Air Traffic Control: the rules routing links from other apps, the Everything Else choice, and the profiles and groups a rule can send to",
-        params: || old::params("airTraffic.rules"),
-        result: "{rules, fallback, fallbackChosen, profiles: [{id, name, groups: [{key, name}]}]}",
-        run: Run::Now(rules),
-        wait: None,
+    method! {
+        "airTraffic.rules", false, Now(rules), "{rules, fallback, fallbackChosen, profiles: [{id, name, groups: [{key, name}]}]}",
+        "Air Traffic Control: the rules routing links from other apps, the Everything Else choice, and the profiles and groups a rule can send to",
+        schema::empty()
     },
-    SocketMethod {
-        name: "airTraffic.addRule",
-        mutates: true,
-        description: "Add a rule at the end; any app, any link, a tab in the last used profile unless given",
-        params: || old::params("airTraffic.addRule"),
-        result: "{id, enabled, from, when, profileId, open, groupKey?}",
-        run: Run::Now(add_rule),
-        wait: None,
+    method! {
+        "airTraffic.addRule", true, Now(add_rule), "{id, enabled, from, when, profileId, open, groupKey?}",
+        "Add a rule at the end; any app, any link, a tab in the last used profile unless given",
+        schema::obj(rule_properties(), &[])
     },
-    SocketMethod {
-        name: "airTraffic.updateRule",
-        mutates: true,
-        description: "Change a rule",
-        params: || old::params("airTraffic.updateRule"),
-        result: "{id, enabled, from, when, profileId, open, groupKey?}",
-        run: Run::Now(update_rule),
-        wait: None,
+    method! {
+        "airTraffic.updateRule", true, Now(update_rule), "{id, enabled, from, when, profileId, open, groupKey?}",
+        "Change a rule",
+        update_rule_params()
     },
-    SocketMethod {
-        name: "airTraffic.removeRule",
-        mutates: true,
-        description: "Delete a rule",
-        params: || old::params("airTraffic.removeRule"),
-        result: "{ok}",
-        run: Run::Now(remove_rule),
-        wait: None,
+    method! {
+        "airTraffic.removeRule", true, Now(remove_rule), "{ok}",
+        "Delete a rule",
+        schema::obj(
+            json!({ "id": schema::id("A rule id from airTraffic.rules") }),
+            &["id"],
+        )
     },
-    SocketMethod {
-        name: "airTraffic.moveRule",
-        mutates: true,
-        description: "Move a rule; the first rule that matches a link wins",
-        params: || old::params("airTraffic.moveRule"),
-        result: "[rule id]",
-        run: Run::Now(move_rule),
-        wait: None,
+    method! {
+        "airTraffic.moveRule", true, Now(move_rule), "[rule id]",
+        "Move a rule; the first rule that matches a link wins",
+        schema::obj(json!({
+            "id": schema::id("A rule id from airTraffic.rules"),
+            "index": { "type": "integer", "minimum": 0, "description": "Its new place, 0 first" }
+        }), &["id", "index"])
     },
-    SocketMethod {
-        name: "airTraffic.setFallback",
-        mutates: true,
-        description: "Where links no rule matches go (Everything Else); open: null puts them back to Ardia's usual choice",
-        params: || old::params("airTraffic.setFallback"),
-        result: "{fallback}",
-        run: Run::Now(set_fallback),
-        wait: None,
+    method! {
+        "airTraffic.setFallback", true, Now(set_fallback), "{fallback}",
+        "Where links no rule matches go (Everything Else); open: null puts them back to Ardia's usual choice",
+        schema::obj(json!({
+            "profile": {"type": ["string", "null"], "description": "A profile id from profiles.list; null for the profile used last"},
+            "open": {"type": ["string", "null"], "enum": ["tab", "window", "littleArdia", null], "description": "tab, window or littleArdia; null clears it"},
+            "group": {"type": ["string", "null"], "description": "A group key from airTraffic.rules; only when open is tab"}
+        }), &["open"])
     },
-    SocketMethod {
-        name: "airTraffic.test",
-        mutates: false,
-        description: "Where a link from an app would open now, as the Settings pane's tester shows it",
-        params: || old::params("airTraffic.test"),
-        result: "{ok, url, dropped, profileName, groupName, usedLast, open}",
-        run: Run::Now(test),
-        wait: None,
+    method! {
+        "airTraffic.test", false, Now(test), "{ok, url, dropped, profileName, groupName, usedLast, open}",
+        "Where a link from an app would open now, as the Settings pane's tester shows it",
+        schema::obj(json!({
+            "url": schema::text("A link"),
+            "from": source_app_schema(json!("object"))
+        }), &["url"])
     },
 ];

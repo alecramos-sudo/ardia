@@ -17,7 +17,7 @@ pub struct EnginePage {
 }
 
 fn is_blank(url: &str) -> bool {
-    url == "about:blank" || ardia_state::tabs::is_new_tab_url(url)
+    url.is_empty() || url == "about:blank" || crate::tab_offers::is_chromium_new_tab_page(url)
 }
 
 impl AppCoordinator {
@@ -47,12 +47,24 @@ impl AppCoordinator {
     }
 
     pub(crate) fn show_internal_page(&self, tab: &TabId, page: &InternalPage) {
-        let underneath = self.engine_page(tab).is_some() && *page != InternalPage::NewTab;
+        let home_opening = self.store.read(|state| {
+            state.tab(tab.as_str()).is_some_and(|listed| {
+                matches!(
+                    listed.live.new_tab_home,
+                    Some(
+                        ardia_state::new_tab_home::NewTabHome::Opening
+                            | ardia_state::new_tab_home::NewTabHome::Committed
+                    )
+                )
+            })
+        });
+        let underneath =
+            !home_opening && self.engine_page(tab).is_some() && *page != InternalPage::NewTab;
         {
             let mut bridge = self.bridge.lock();
-            bridge.engine_new_tabs.remove(tab);
-            bridge.icon_urls.remove(tab);
-            bridge.favicon_pages.remove(tab);
+            bridge.leave_engine_new_tab(tab);
+            bridge.clear_tab_icon(tab);
+            bridge.take_theme_stale(tab);
         }
         self.dispatch_quietly(Action::UpdatePage {
             tab: tab.clone(),
@@ -68,7 +80,6 @@ impl AppCoordinator {
                 ..PageUpdate::default()
             },
         });
-        self.bridge.lock().icon_themes.remove(tab);
     }
 
     pub(crate) fn return_to_engine_page(&self, tab: &TabId, page: EnginePage) {
@@ -109,7 +120,7 @@ impl AppCoordinator {
     }
 
     pub(crate) fn shows_engine_new_tab(&self, tab: &TabId) -> bool {
-        self.bridge.lock().engine_new_tabs.contains(tab)
+        self.bridge.lock().runtime(tab).engine.new_tab
     }
 
     pub(crate) fn back_from_internal_page(&self, tab: &TabId) -> bool {
@@ -148,7 +159,7 @@ impl AppCoordinator {
             return false;
         };
         let lands_on_new_tab = matches!(event,
-            EngineEvent::UrlChanged { url, .. } if ardia_state::tabs::is_new_tab_address(url));
+            EngineEvent::UrlChanged { url, .. } if crate::tab_offers::is_chromium_new_tab_page(url));
         if lands_on_new_tab || self.shows_engine_new_tab(&tab) {
             return false;
         }

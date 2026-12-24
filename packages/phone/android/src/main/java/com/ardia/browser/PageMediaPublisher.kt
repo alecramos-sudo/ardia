@@ -148,11 +148,27 @@ class PageMediaPublisher<R : Any>(
 
     private fun controlPayload(frame: PageMediaFrames.Frame<R>?): Map<String, Any?> = payload(pageId, isPrivate, control.view(frame)) + mapOf("controlSuppressed" to (control.soundSuppressed || control.suppressed(frame)), "resumeUntil" to control.resumeUntil, "controlUntil" to control.holdUntil, "controlPending" to control.playingPending)
 
-    fun command(name: String, seconds: Double?, playback: Int? = null, frame: String? = null): Boolean {
+    fun command(name: String, seconds: Double?, playback: Int? = null, frame: String? = null, fullscreen: Boolean = false): Boolean {
         invalidateControls()
-        val order = intake.frames.order(name, seconds, playback, frame) ?: return false
+        val order = intake.frames.order(name, seconds, playback, frame, fullscreen) ?: return false
         intake.answerExpected(clock() + ANSWER_WINDOW_MS)
         return post(order.reply, order.message)
+    }
+
+    fun fullscreenCommand(name: String, seconds: Double?): Boolean {
+        val frame = intake.frames.best()?.takeIf { it.report.isFullscreen && it.report.hasVideo } ?: return false
+        return command(name, seconds, frame.report.playback, frame.report.token, fullscreen = true)
+    }
+
+    fun videoClock(): VideoClock? {
+        val frame = intake.frames.best()?.takeIf { it.report.isFullscreen && it.report.hasVideo } ?: return null
+        val report = frame.report
+        if (report.state == PageMediaState.None) return null
+        val playing = report.state == PageMediaState.Playing
+        val moved = if (playing) (clock() - frame.updatedAt).coerceAtLeast(0) / 1000.0 * report.rate else 0.0
+        val duration = report.duration
+        val position = (report.position + moved).let { if (duration != null) it.coerceAtMost(duration) else it }
+        return VideoClock(position, duration, playing, report.rate, report.inPlayer, report.popOut, report.title, report.aspect)
     }
 
     fun refresh(): Boolean {

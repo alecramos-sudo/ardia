@@ -6,6 +6,7 @@
 //! work stream of the plan (docs/superpowers/plans/2026-09-30-scroll-layers.md).
 
 pub(crate) mod background;
+pub(crate) mod direct;
 pub(crate) mod hover_freeze;
 pub(crate) mod input;
 pub(crate) mod invalidate;
@@ -15,8 +16,10 @@ pub(crate) mod paint;
 pub(crate) mod policy;
 pub(crate) mod record;
 pub(crate) mod reuse;
+pub(crate) mod row_paint;
 pub mod scene;
 pub(crate) mod scroll_to_bottom;
+pub mod tile_cache;
 pub(crate) mod tiles;
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) mod verify;
@@ -52,6 +55,7 @@ pub(crate) struct WindowLayers {
     pub(crate) scrolls: invalidate::ScrollLog,
     /// The layer being painted, if any.
     pub(crate) painting: Option<paint::Painting>,
+    pub(crate) replay_scrolls: bool,
     /// What every scroll container decides, in tests of one stream that
     /// cannot wait for the policy to decide it.
     #[cfg(any(test, feature = "test-support"))]
@@ -62,8 +66,31 @@ pub(crate) struct WindowLayers {
     pub(crate) window_size: Option<(crate::Size<crate::Pixels>, f32)>,
     /// The wheel event being dispatched, if any.
     pub(crate) wheel: wheel::WheelDispatch,
+    pub(crate) direct: direct::DirectScroll,
+    pub(crate) row_paint: row_paint::RowPaintCache,
     /// When the last wheel event came, for hover to be held still a while.
     pub(crate) hover_freeze: hover_freeze::HoverFreeze,
+}
+
+impl WindowLayers {
+    pub(crate) fn collect_live_atlas_tiles(
+        &self,
+        live: &mut collections::FxHashSet<(crate::AtlasTextureId, u32)>,
+        visited: &mut collections::FxHashSet<*const crate::Scene>,
+    ) {
+        for layer in self.layers.values() {
+            if let Some(record) = &layer.record {
+                for op in record.content.operations() {
+                    crate::scene::collect_operation_atlas_tiles(op, live, visited);
+                }
+                for primitive in &*record.overlay {
+                    crate::scene::collect_primitive_atlas_tiles(primitive, live, visited);
+                }
+            }
+            layer.rows.collect_live_atlas_tiles(live, visited);
+        }
+        self.row_paint.collect_live_atlas_tiles(live);
+    }
 }
 
 impl Default for WindowLayers {
@@ -76,11 +103,14 @@ impl Default for WindowLayers {
                 && std::env::var("GPUI_SCROLL_LAYERS").map_or(true, |value| value != "0"),
             scrolls: invalidate::ScrollLog::default(),
             painting: None,
+            replay_scrolls: false,
             #[cfg(any(test, feature = "test-support"))]
             forced_decision: None,
             frame: 0,
             window_size: None,
             wheel: wheel::WheelDispatch::default(),
+            direct: Default::default(),
+            row_paint: Default::default(),
             hover_freeze: hover_freeze::HoverFreeze::default(),
         }
     }
@@ -143,6 +173,7 @@ pub(crate) fn finish_frame(window: &mut Window) {
     policy::drop_layers_on_resize(window);
     let layers = &mut window.fast_layers;
     let frame = layers.frame;
+    layers.row_paint.sweep(frame);
     policy::finish_frame(layers);
     layers.layers.retain(|_, layer| policy::keep(layer, frame));
     let live = &layers.layers;

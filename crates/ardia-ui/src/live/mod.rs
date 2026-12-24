@@ -1,7 +1,10 @@
 pub mod card;
 pub mod feed;
 pub mod menus;
+mod urls;
 pub mod views;
+
+use urls::{host, split_url};
 
 use crate::msg::Msg;
 use ardia_state::live::{GithubSessionStatus, LiveErrorKind, LiveSourceId};
@@ -51,28 +54,18 @@ pub fn github_fix_error_msg(
 use std::collections::{BTreeSet, HashMap};
 
 pub mod tokens {
-    pub const PENDING_DARK: u32 = 0xD299_22FF;
-    pub const MERGED_DARK: u32 = 0xA371_F7FF;
-    pub const DRAFT_DARK: u32 = 0x8B94_9EFF;
-    pub const CONFLICT_DARK: u32 = 0xDB6D_28FF;
-    pub const CI_TRACK_DARK: u32 = 0xFFFF_FF1A;
-    pub const CHIP_DARK: u32 = 0xFFFF_FF1A;
-    pub const BADGE_RING_DARK: u32 = 0x0000_0059;
-    pub const AVATAR_FILL_DARK: u32 = 0x4A4A_4FFF;
-    pub const PENDING_LIGHT: u32 = 0x9A67_00FF;
-    pub const MERGED_LIGHT: u32 = 0x8250_DFFF;
-    pub const DRAFT_LIGHT: u32 = 0x6E77_81FF;
-    pub const CONFLICT_LIGHT: u32 = 0xBC4C_00FF;
-    pub const CI_TRACK_LIGHT: u32 = 0x0000_0014;
-    pub const CHIP_LIGHT: u32 = 0x0000_000F;
-    pub const BADGE_RING_LIGHT: u32 = 0xFFFF_FFCC;
-    pub const AVATAR_FILL_LIGHT: u32 = 0xD5D5_DAFF;
-    pub const AVATAR_SCALE: f32 = 0.42;
-    pub const WIGGLE_STEP_MS: u64 = 100;
-    pub const WIGGLE: [f32; 6] = [1.0, -1.0, 0.8, -0.6, 0.3, 0.0];
-    pub const WIGGLE_DEGREES: f32 = 4.0;
     pub const ALERT_WIDTH: f32 = 300.0;
-    pub const ALERT_EDGE: f32 = 8.0;
+    pub const ALERT_EDGE: f32 = ardia_theme::tokens::space::M;
+    pub const ALERT_RADIUS: f32 = ardia_theme::tokens::radius::PANEL;
+    pub const ALERT_PADDING: f32 = ardia_theme::tokens::space::L;
+    pub const ALERT_ACTION_HEIGHT: f32 = 30.0;
+    pub const ALERT_ACTION_RADIUS: f32 =
+        ardia_theme::tokens::concentric(ALERT_RADIUS, ALERT_PADDING);
+    pub const ALERT_CLOSE_SIZE: f32 = crate::primitives::controls::PANEL_CLOSE_BOX;
+    pub const ALERT_CLOSE_INSET: f32 = ardia_theme::tokens::space::M;
+    pub const ALERT_CLOSE_GAP: f32 = ardia_theme::tokens::space::XS;
+    pub const ALERT_HEADER_RESERVE: f32 =
+        ALERT_CLOSE_INSET + ALERT_CLOSE_SIZE + ALERT_CLOSE_GAP - ALERT_PADDING;
     pub const CALENDAR_DOT: f32 = 8.0;
 }
 
@@ -226,40 +219,6 @@ pub struct CalendarEvent {
     pub attendees: Vec<Participant>,
 }
 
-fn split_url(url: &str) -> Option<(String, String)> {
-    let (scheme, rest) = url.split_once("://")?;
-    if scheme.is_empty()
-        || !scheme
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
-    {
-        return None;
-    }
-    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let authority = &rest[..end];
-    let host = authority.rsplit('@').next().unwrap_or_default();
-    let host = host
-        .split(':')
-        .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    if host.is_empty() {
-        return None;
-    }
-    let tail = &rest[end..];
-    let path_end = tail.find(['?', '#']).unwrap_or(tail.len());
-    let path = if tail[..path_end].is_empty() {
-        "/".to_owned()
-    } else {
-        tail[..path_end].to_owned()
-    };
-    Some((host, path))
-}
-
-fn host(url: &str) -> String {
-    split_url(url).map(|(h, _)| h).unwrap_or_default()
-}
-
 fn is_teams(h: &str) -> bool {
     matches!(
         h,
@@ -268,7 +227,7 @@ fn is_teams(h: &str) -> bool {
 }
 
 pub fn is_calendar_url(url: &str) -> bool {
-    let Some((h, p)) = split_url(url) else {
+    let Some((_, h, _, p)) = split_url(url) else {
         return false;
     };
     match h.as_str() {
@@ -303,7 +262,10 @@ fn word_id(segment: &str) -> Option<&str> {
 }
 
 pub fn meeting_of(url: &str) -> Option<(MeetingProvider, String)> {
-    let (h, p) = split_url(url)?;
+    let (scheme, h, port, p) = split_url(url)?;
+    if scheme != "https" || port.is_some_and(|port| port != "443") || !h.is_ascii() {
+        return None;
+    }
     if h == "meet.google.com" {
         let first = p.trim_start_matches('/').split('/').next()?;
         let code = first
@@ -818,6 +780,21 @@ mod tests {
             meeting_of("https://acme.webex.com/meet/pat").map(|m| m.0),
             Some(MeetingProvider::Webex)
         );
+        for spoof in [
+            "https://evil.example\\@meet.google.com/abc-defg-hij",
+            "https://meet.google.com\\@evil.example/abc-defg-hij",
+            "https://evil.example@meet.google.com/abc-defg-hij",
+            "https://meet.google.com@evil.example/abc-defg-hij",
+            "http://meet.google.com/abc-defg-hij",
+            "https://meet.google.com:8443/abc-defg-hij",
+            "javascript://meet.google.com/abc-defg-hij",
+            "https://evil.example\\.webex.com/meet/pat",
+        ] {
+            assert_eq!(meeting_of(spoof), None, "{spoof}");
+            let mut fake = event(0, 1);
+            fake.notes = Some(format!("Join {spoof}"));
+            assert_eq!(join_link(&fake), None, "{spoof}");
+        }
     }
 
     #[test]
@@ -872,6 +849,12 @@ mod tests {
         assert_eq!(
             related_links(&e),
             vec!["https://docs.example.com/x".to_owned()]
+        );
+        let mut unicode = event(0, 1);
+        unicode.notes = Some("Agenda https://bücher.example/notes".into());
+        assert_eq!(
+            related_links(&unicode),
+            vec!["https://bücher.example/notes".to_owned()]
         );
     }
 

@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use ardia_state::GroupId;
 use ardia_state::bookmarks::{BookmarkNode, BookmarkTree};
+use ardia_state::duplicate_tabs::{PageKey, same_page_key as page_key};
 use ardia_state::groups::FolderLook;
 use ardia_state::tabs::TabSnapshot;
 use ardia_state::windows::WindowKind;
@@ -19,10 +20,6 @@ pub const MAX_DRAFT_LINKS: usize = 5000;
 fn opens(url: &str) -> bool {
     let lower = url.get(..8).unwrap_or(url).to_ascii_lowercase();
     lower.starts_with("https://") || lower.starts_with("http://")
-}
-
-fn page_key(url: &str) -> String {
-    url.split('#').next().unwrap_or(url).to_owned()
 }
 
 pub fn makes_group(tree: &BookmarkTree, folder: &BookmarkId) -> bool {
@@ -49,7 +46,7 @@ pub fn restorable_arc_holder(tree: &BookmarkTree, folder: &BookmarkId) -> bool {
         })
 }
 
-fn pinned_pages(state: &BrowserState, profile: &ProfileId) -> HashSet<String> {
+fn pinned_pages<'a>(state: &'a BrowserState, profile: &ProfileId) -> HashSet<PageKey<'a>> {
     let grouped: HashSet<&TabId> = state
         .groups
         .values()
@@ -156,7 +153,7 @@ struct Planner<'a> {
     tree: &'a BookmarkTree,
     window: &'a WindowId,
     profile: &'a ProfileId,
-    seen: HashSet<String>,
+    seen: HashSet<PageKey<'a>>,
     taken: usize,
     made: &'a mut Made,
 }
@@ -186,7 +183,8 @@ impl Planner<'_> {
                     }
                 }
                 Some(BookmarkNode::Url { url, title, .. }) => {
-                    if !opens(url) || self.seen.contains(&page_key(url)) {
+                    let key = page_key(url);
+                    if !opens(url) || self.seen.contains(&key) {
                         continue;
                     }
                     if self.taken >= MAX_DRAFT_LINKS {
@@ -194,7 +192,7 @@ impl Planner<'_> {
                         continue;
                     }
                     self.taken += 1;
-                    self.seen.insert(page_key(url));
+                    self.seen.insert(key);
                     if let Some(tab) = new_tab_in(self.host, self.window, url, title, self.profile)
                     {
                         planned.tabs.push(tab);
@@ -320,7 +318,7 @@ pub fn note_left_out(host: &Arc<dyn UiHost>, made: &Made) {
             left_out_message(made.skipped),
             ardia_state::windows::ToastKind::Info,
             None,
-            ardia_state::store::now_ms(),
+            crate::sidebar::motion_clock::now_ms(),
         ),
     });
 }
@@ -407,6 +405,51 @@ pub fn restore_arc_folders(
 mod tests {
     use super::*;
     use ardia_state::ids::IdGen;
+
+    #[test]
+    fn page_keys_keep_web_app_screens_apart_and_match_true_duplicates() {
+        assert_ne!(
+            page_key("https://mail.example/mail/u/0/#inbox"),
+            page_key("https://mail.example/mail/u/0/#sent")
+        );
+        assert_ne!(
+            page_key("https://app.example/#/a"),
+            page_key("https://app.example/#/b")
+        );
+        assert_ne!(
+            page_key("https://a.example/x"),
+            page_key("https://a.example/x#top")
+        );
+        assert_ne!(
+            page_key("https://a.example/x?q=/"),
+            page_key("https://a.example/x?q=")
+        );
+        assert_ne!(
+            page_key("https://a.example/x?q=/#top"),
+            page_key("https://a.example/x?q=#top")
+        );
+        assert_ne!(
+            page_key("https://a.example/#/search?q=/"),
+            page_key("https://a.example/#/search?q=")
+        );
+        for (a, b) in [
+            (
+                "https://a.example/#/search?q=/",
+                "https://a.example/#/search/?q=/",
+            ),
+            ("https://a.example/x", "https://a.example/x/"),
+            ("https://a.example/x?q=1", "https://a.example/x/?q=1"),
+            ("https://a.example/x?q=/", "https://a.example/x/?q=/#"),
+            ("https://a.example/x", "https://a.example/x#"),
+            ("https://a.example/#/inbox/", "https://a.example#/inbox"),
+            (
+                "https://mail.example/mail/u/0/#inbox",
+                "https://mail.example/mail/u/0#inbox",
+            ),
+        ] {
+            assert_eq!(page_key(a), page_key(b), "{a} and {b}");
+        }
+    }
 
     #[test]
     fn arc_holders_and_carried_folders() {

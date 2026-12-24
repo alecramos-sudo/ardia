@@ -1,16 +1,16 @@
 --- a/chrome/browser/lifetime/BUILD.gn
 +++ b/chrome/browser/lifetime/BUILD.gn
-@@ -198,6 +198,10 @@
-       "//components/policy/core/common",
-       "//components/prefs",
+@@ -201,6 +201,10 @@ source_set("impl") {
      ]
-+  }
-+
-+  if (is_linux || is_win) {
-+    deps += [ "//ardia/linux:close_hooks" ]
    }
  
++  if (is_linux || is_win) {
++    deps += [ "//ardia/linux:close_hooks" ]
++  }
++
    if (is_linux && use_dbus) {
+     sources += [ "session_end_listener_linux.cc" ]
+     deps += [
 --- a/chrome/browser/lifetime/browser_close_manager.cc
 +++ b/chrome/browser/lifetime/browser_close_manager.cc
 @@ -4,6 +4,8 @@
@@ -31,7 +31,7 @@
  #include "build/build_config.h"
  #include "chrome/browser/background/extensions/background_mode_manager.h"
  #include "chrome/browser/background/glic/glic_background_mode_manager.h"
-@@ -53,10 +57,16 @@
+@@ -57,10 +61,16 @@ void ShowInProgressDownloads(Profile* profile) {
  
  }  // namespace
  
@@ -49,7 +49,7 @@
    close_timer_.emplace();
  
    // If the session is ending or a silent exit was requested, skip straight to
-@@ -70,7 +80,27 @@
+@@ -74,7 +84,27 @@ void BrowserCloseManager::StartClosingBrowsers() {
    TryToCloseBrowsers();
  }
  
@@ -77,7 +77,7 @@
    // This is the abort endpoint. Record the metric if we haven't already.
    if (close_timer_) {
      base::UmaHistogramMediumTimes("Shutdown.Time.BrowserCloseManager.Canceled",
-@@ -88,6 +118,9 @@
+@@ -98,6 +128,9 @@ void BrowserCloseManager::CancelBrowserClose() {
  }
  
  void BrowserCloseManager::TryToCloseBrowsers() {
@@ -87,7 +87,7 @@
    // If all browser windows can immediately be closed, fall out of this loop and
    // close the browsers. If any browser window cannot be closed, temporarily
    // stop closing. CallBeforeUnloadHandlers prompts the user and calls
-@@ -96,13 +129,71 @@
+@@ -106,12 +139,70 @@ void BrowserCloseManager::TryToCloseBrowsers() {
    bool should_stop = false;
    GlobalBrowserCollection::GetInstance()->ForEach(
        [this, &should_stop](BrowserWindowInterface* browser) {
@@ -151,17 +151,16 @@
            should_stop = true;
 +        } else {
 +          current_browser_ = nullptr;
-         }
++        }
 +        if (linux_cancelled_) {
 +          should_stop = true;
 +        }
 +        if (!should_stop) {
 +          linux_confirmed_browsers_.push_back(browser->GetWeakPtr());
-+        }
+         }
          return !should_stop;
        },
-       BrowserCollection::Order::kCreation);
-@@ -121,8 +212,80 @@
+@@ -131,8 +222,80 @@ void BrowserCloseManager::TryToCloseBrowsers() {
    CheckForDownloadsInProgress();
  }
  
@@ -243,7 +242,7 @@
      return;
    }
  
-@@ -141,14 +304,28 @@
+@@ -151,14 +314,28 @@ void BrowserCloseManager::CheckForDownloadsInProgress() {
    CloseBrowsers();
  #else
    int download_count = DownloadCoreService::BlockingShutdownCountAllProfiles();
@@ -274,7 +273,7 @@
  #endif
  }
  
-@@ -169,6 +346,9 @@
+@@ -179,6 +356,9 @@ void BrowserCloseManager::ConfirmCloseWithPendingDownloads(
  }
  
  void BrowserCloseManager::OnReportDownloadsCancellable(bool proceed) {
@@ -284,7 +283,7 @@
    if (proceed) {
      CloseBrowsers();
      return;
-@@ -189,6 +369,43 @@
+@@ -199,6 +379,43 @@ void BrowserCloseManager::OnReportDownloadsCancellable(bool proceed) {
  }
  
  void BrowserCloseManager::CloseBrowsers() {
@@ -328,7 +327,7 @@
  #if BUILDFLAG(ENABLE_SESSION_SERVICE)
    // Before we close the browsers shutdown all session services. That way an
    // exit can restore all browsers open before exiting.
-@@ -216,13 +433,75 @@
+@@ -226,13 +443,75 @@ void BrowserCloseManager::CloseBrowsers() {
    }
  
    ForEachCurrentAndNewBrowserWindowInterfaceOrderedByActivation(
@@ -405,7 +404,7 @@
  
          if (ignore_unload_handlers) {
            // This path is hit during logoff/power-down. It could be the case
-@@ -232,8 +511,26 @@
+@@ -242,8 +521,26 @@ void BrowserCloseManager::CloseBrowsers() {
            // session, we will force skip these warnings and manually close all
            // the tabs to make sure the browser is destroyed and cleanup can
            // happen.
@@ -450,7 +449,7 @@
  
  class BrowserWindowInterface;
  
-@@ -68,7 +70,19 @@
+@@ -68,7 +70,19 @@ class BrowserCloseManager : public base::RefCounted<BrowserCloseManager> {
  
    // The browser for which we are waiting for a callback to
    // OnBrowserReportCloseable.
@@ -473,7 +472,7 @@
  #endif  // CHROME_BROWSER_LIFETIME_BROWSER_CLOSE_MANAGER_H_
 --- a/chrome/browser/ui/BUILD.gn
 +++ b/chrome/browser/ui/BUILD.gn
-@@ -654,6 +654,10 @@
+@@ -640,6 +640,10 @@ if (!is_android) {
        "//content/public/browser",
        "//extensions/buildflags",
      ]
@@ -486,18 +485,17 @@
          "//extensions/browser",
 --- a/chrome/browser/ui/unload_controller.cc
 +++ b/chrome/browser/ui/unload_controller.cc
-@@ -6,7 +6,10 @@
+@@ -6,6 +6,9 @@
  #include "ardia/core/ac_hooks.h"  // nogncheck
  
  #include <algorithm>
 +#include <optional>
- 
-+#include "ardia/linux/ac_linux_close_hooks.h"
 +
++#include "ardia/linux/ac_linux_close_hooks.h"
+ 
  #include "base/command_line.h"
  #include "base/functional/bind.h"
- #include "base/location.h"
-@@ -48,6 +51,8 @@
+@@ -50,6 +53,8 @@
  #include "components/tabs/public/tab_group.h"
  #include "components/tabs/public/tab_interface.h"
  #include "components/webapps/common/web_app_id.h"
@@ -506,7 +504,7 @@
  #include "content/public/browser/render_view_host.h"
  #include "content/public/browser/web_contents.h"
  #include "extensions/buildflags/buildflags.h"
-@@ -111,6 +116,16 @@
+@@ -113,6 +118,16 @@ const UnloadController* UnloadController::From(
  }
  
  bool UnloadController::HandleBeforeClose() {
@@ -523,7 +521,7 @@
    // If `force_skip_warning_user_on_close_` is true, then we should immediately
    // return true.
    if (force_skip_warning_user_on_close()) {
-@@ -153,8 +168,12 @@
+@@ -155,8 +170,12 @@ bool UnloadController::HandleBeforeClose() {
          // is committing the window close, so advance to kRunningUnload to fire
          // their unload handlers (ClosePage).
          CHECK(!on_close_confirmed_.is_null());
@@ -538,7 +536,7 @@
          ProcessPendingTabs(false);
          break;
        case State::kRunningBeforeUnloadForShutdown:
-@@ -180,6 +199,17 @@
+@@ -182,6 +201,17 @@ void UnloadController::OnWindowClosing() {
    if (is_delete_scheduled_) {
      return;
    }
@@ -556,7 +554,7 @@
  
    if (!HandleBeforeClose()) {
      return;
-@@ -211,6 +241,17 @@
+@@ -213,6 +243,17 @@ void UnloadController::OnWindowClosing() {
      tab_restore_service->BrowserClosing(BrowserLiveTabContext::From(browser_));
    }
  
@@ -574,7 +572,7 @@
    if (!browser_->GetTabStripModel()->empty()) {
      // Closing all the tabs results in eventually calling back to
      // OnWindowClosing() again.
-@@ -227,6 +268,17 @@
+@@ -229,6 +270,17 @@ UnloadController::UnloadController(BrowserWindowInterface* browser)
        scoped_unowned_user_data_(browser->GetUnownedUserDataHost(), *this),
        web_contents_collection_(this) {
    browser_->tab_strip_model()->AddObserver(this);
@@ -592,7 +590,7 @@
  }
  
  void UnloadController::AddTabUnloadHandler(
-@@ -235,6 +287,20 @@
+@@ -237,6 +289,20 @@ void UnloadController::AddTabUnloadHandler(
  }
  
  UnloadController::~UnloadController() {
@@ -613,7 +611,7 @@
    browser_->tab_strip_model()->RemoveObserver(this);
  }
  
-@@ -461,6 +527,12 @@
+@@ -477,6 +543,12 @@ bool UnloadController::BeforeUnloadFired(content::WebContents* contents,
            state_ == State::kRunningBeforeUnloadForWindowClose);
      // Now that beforeunload has fired, put the tab on the queue to fire
      // unload.
@@ -626,7 +624,7 @@
      tabs_needing_unload_fired_.insert(contents);
      ProcessPendingTabs(false);
      // We want to handle firing the unload event ourselves since we want to
-@@ -518,6 +590,9 @@
+@@ -534,6 +606,9 @@ UnloadController::GetBrowserClosingStatus() const {
  bool UnloadController::RunBeforeUnloadForShutdown(
      bool skip_beforeunload,
      const base::RepeatingCallback<void(bool)>& on_close_confirmed) {
@@ -636,7 +634,7 @@
    cancel_download_confirmation_state_ =
        CancelDownloadConfirmationState::kResponseReceived;
    // The devtools browser gets its beforeunload events as the results of
-@@ -533,6 +608,9 @@
+@@ -549,6 +624,9 @@ bool UnloadController::RunBeforeUnloadForShutdown(
      return false;
    }
  
@@ -646,7 +644,7 @@
    on_close_confirmed_ = on_close_confirmed;
    TransitionTo(State::kRunningBeforeUnloadForShutdown);
  
-@@ -541,12 +619,19 @@
+@@ -557,12 +635,19 @@ bool UnloadController::RunBeforeUnloadForShutdown(
  }
  
  void UnloadController::ResetBeforeUnloadForShutdown() {
@@ -666,7 +664,7 @@
      return;
    }
    CancelWindowClose();
-@@ -572,7 +657,19 @@
+@@ -606,7 +691,19 @@ UnloadController::GetTabsNeedingBeforeUnloadFired() const {
      // Note that we filter out tabs in `tabs_needing_unload_fired_` as they have
      // already had their BeforeUnload fired (and don't need it fired again
      // unless browser closing gets cancelled).
@@ -687,7 +685,7 @@
          should_fire_beforeunload) {
        tabs_needing_beforeunload.insert(contents);
      }
-@@ -580,7 +677,82 @@
+@@ -614,7 +711,82 @@ UnloadController::GetTabsNeedingBeforeUnloadFired() const {
    return tabs_needing_beforeunload;
  }
  
@@ -770,7 +768,7 @@
    // Note that this method may be called if closing was canceled in a number of
    // different ways, so is_attempting_to_close_browser() may be false. In that
    // case some of this code might not have an effect, but it's still useful to,
-@@ -603,13 +775,67 @@
+@@ -645,13 +817,67 @@ void UnloadController::CancelWindowClose() {
    }
  
    chrome::OnClosingAllBrowsers(false);
@@ -838,7 +836,7 @@
    if (is_attempting_to_close_browser()) {
      ClearUnloadState(web_contents,
                       false);  // See comment for ClearUnloadState().
-@@ -721,7 +947,7 @@
+@@ -763,7 +989,7 @@ void UnloadController::TransitionTo(State new_state) {
        //   ClearUnloadState(..., /*process_now=*/false) runs after state_
        //   already reached kUnloadCompleted and discovers a newly registered
        //   beforeunload handler.
@@ -847,7 +845,7 @@
              state_ == State::kRunningBeforeUnloadForWindowClose ||
              state_ == State::kRunningUnload ||
              state_ == State::kUnloadCompleted);
-@@ -754,9 +980,16 @@
+@@ -796,9 +1022,16 @@ void UnloadController::TabAttachedImpl(content::WebContents* contents) {
    // If the tab crashes in the beforeunload or unload handler, it won't be
    // able to ack. But we know we can close it.
    web_contents_collection_.StartObserving(contents);
@@ -864,7 +862,7 @@
    if (is_attempting_to_close_browser()) {
      ClearUnloadState(contents, false);
    }
-@@ -772,6 +1005,9 @@
+@@ -814,6 +1047,9 @@ void UnloadController::TabDetachedImpl(content::WebContents* contents) {
  void UnloadController::ProcessPendingTabs(bool skip_beforeunload) {
    // Cancel posted/queued ProcessPendingTabs task if there is any.
    weak_factory_.InvalidateWeakPtrs();
@@ -874,7 +872,7 @@
  
    if (!is_attempting_to_close_browser()) {
      // Because we might invoke this after a delay it's possible for the value of
-@@ -780,6 +1016,34 @@
+@@ -822,6 +1058,34 @@ void UnloadController::ProcessPendingTabs(bool skip_beforeunload) {
      return;
    }
  
@@ -909,7 +907,7 @@
    // If the window close is committed and all previously queued beforeunload and
    // unload tabs have finished, re-scan the tab strip in case a tab registered a
    // new beforeunload handler while other tabs were closing. If none did, finish
-@@ -817,9 +1081,48 @@
+@@ -859,9 +1123,48 @@ void UnloadController::ProcessPendingTabs(bool skip_beforeunload) {
            state_ == State::kRunningBeforeUnloadForWindowClose);
      content::WebContents* const web_contents =
          *(tabs_needing_before_unload_fired_.begin());
@@ -955,10 +953,10 @@
 +                },
 +                browser_->GetWeakPtr()));
 +      }
-       // If there's a devtools window attached to |web_contents|,
-       // we would like devtools to call its own beforeunload handlers first,
-       // and then call beforeunload handlers for |web_contents|.
-@@ -857,7 +1160,8 @@
+       bool needs_custom_handling = false;
+       for (const auto& handler : tab_unload_handlers_) {
+         if (handler->ShouldSkipBeforeUnload(web_contents) ||
+@@ -926,7 +1229,8 @@ void UnloadController::ProcessPendingTabs(bool skip_beforeunload) {
      return;
    }
  
@@ -968,7 +966,7 @@
      CHECK(tabs_needing_before_unload_fired_.empty());
      return;
    }
-@@ -870,12 +1174,34 @@
+@@ -939,12 +1243,34 @@ void UnloadController::ProcessPendingTabs(bool skip_beforeunload) {
    // TODO(ojan): We can probably fire all the unload events in parallel and
    // get a perf benefit from that in the cases where the tab hangs in it's
    // unload handler or takes a long time to page in.
@@ -1006,7 +1004,7 @@
      web_contents->ClosePage();
    } else {
      ClearUnloadState(web_contents, true);
-@@ -1212,9 +1538,26 @@
+@@ -1289,9 +1615,26 @@ void UnloadController::NotifyWindowCloseCancelled(
  }
  
  void UnloadController::OnWindowCloseComplete() {
@@ -1033,7 +1031,7 @@
  
    // At this point the browser has successfully closed and is scheduled for
    // deletion.
-@@ -1248,6 +1591,22 @@
+@@ -1325,6 +1668,22 @@ void UnloadController::OnWindowCloseComplete() {
        base::BindOnce(
            [](base::WeakPtr<BrowserWindowInterface> browser) {
              if (browser) {
@@ -1066,21 +1064,22 @@
  #include <memory>
  #include <set>
  #include <vector>
-@@ -18,7 +19,13 @@
+@@ -18,8 +19,14 @@
  #include "chrome/browser/ui/download_close_type.h"
  #include "chrome/browser/ui/simple_message_box.h"
  #include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
 +#include "content/public/browser/weak_document_ptr.h"
  #include "ui/base/unowned_user_data/scoped_unowned_user_data.h"
-+
+ 
 +namespace ardia {
 +enum class LinuxCloseStage;
 +struct LinuxCloseDispatch;
 +}
- 
++
  class TabStripModel;
  
-@@ -238,6 +245,10 @@
+ namespace content {
+@@ -243,6 +250,10 @@ class UnloadController : public WebContentsCollection::Observer,
    // Clears all the state associated with processing tabs' beforeunload/unload
    // events since the user cancelled closing the window.
    void CancelWindowClose();
@@ -1091,7 +1090,7 @@
  
    bool ShouldRunUnloadListenerBeforeClosing(content::WebContents* web_contents);
  
-@@ -293,6 +304,10 @@
+@@ -301,6 +312,10 @@ class UnloadController : public WebContentsCollection::Observer,
    void MultitabResponse(chrome::MessageBoxResult result);
  
   private:
@@ -1102,7 +1101,7 @@
    void RenderProcessGone(content::WebContents* web_contents,
                           base::TerminationStatus status) override;
  
-@@ -464,6 +479,16 @@
+@@ -472,6 +487,16 @@ class UnloadController : public WebContentsCollection::Observer,
    // shortly (after a PostTask).
    bool is_delete_scheduled_ = false;
  
@@ -1117,22 +1116,21 @@
 +  bool linux_rescan_posted_ = false;
 +  bool linux_waiting_for_dispatch_ = false;
    base::WeakPtrFactory<UnloadController> weak_factory_{this};
- };
  
+   // For custom confirmation callbacks, which must stay valid when
 --- a/content/browser/BUILD.gn
 +++ b/content/browser/BUILD.gn
-@@ -399,7 +399,11 @@
+@@ -399,6 +399,10 @@ source_set("browser") {
      "//v8",
      "//v8:v8_version",
    ]
 +  if (is_linux || is_win) {
 +    deps += [ "//ardia/linux:close_hooks" ]
 +  }
- 
 +
+ 
    public_deps = [
      "//base",
-     "//components/memory_pressure",
 --- a/content/browser/renderer_host/render_frame_host_impl.cc
 +++ b/content/browser/renderer_host/render_frame_host_impl.cc
 @@ -3,6 +3,7 @@
@@ -1143,7 +1141,7 @@
  
  #include <algorithm>
  #include <cstdint>
-@@ -3102,7 +3103,8 @@
+@@ -3098,7 +3099,8 @@ RenderFrameHostImpl::~RenderFrameHostImpl() {
      beforeunload_initiator->ProcessBeforeUnloadCompletedFromFrame(
          /*proceed=*/true, /*treat_as_final_completion_callback=*/false, this,
          /*is_frame_being_destroyed=*/true, approx_renderer_start_time,
@@ -1153,7 +1151,7 @@
    }
  
    // If `NavigationRequest` is waiting for asynchronous beforeunload completion
-@@ -7205,7 +7207,8 @@
+@@ -7338,7 +7340,8 @@ void RenderFrameHostImpl::ProcessBeforeUnloadCompleted(
      bool treat_as_final_completion_callback,
      const base::TimeTicks& renderer_before_unload_start_time,
      const base::TimeTicks& renderer_before_unload_end_time,
@@ -1163,7 +1161,7 @@
    TRACE_EVENT("navigation", "RenderFrameHostImpl::ProcessBeforeUnloadCompleted",
                perfetto::Flow::FromPointer(this));
    // If this renderer navigated while the beforeunload request was in flight, we
-@@ -7217,7 +7220,9 @@
+@@ -7350,7 +7353,9 @@ void RenderFrameHostImpl::ProcessBeforeUnloadCompleted(
    // before DidCommitProvisionalLoad while current RVH is waiting for commit
    // but second navigation is started from the beginning.
    RenderFrameHostImpl* initiator = GetBeforeUnloadInitiator();
@@ -1174,7 +1172,7 @@
      return;
    }
  
-@@ -7230,7 +7235,8 @@
+@@ -7363,7 +7368,8 @@ void RenderFrameHostImpl::ProcessBeforeUnloadCompleted(
    initiator->ProcessBeforeUnloadCompletedFromFrame(
        proceed, treat_as_final_completion_callback, this,
        /*is_frame_being_destroyed=*/false, renderer_before_unload_start_time,
@@ -1184,7 +1182,7 @@
    // DO NOT add code after this. `this` can be deleted at this point.
  }
  
-@@ -7241,7 +7247,12 @@
+@@ -7374,7 +7380,12 @@ void RenderFrameHostImpl::ProcessBeforeUnloadCompletedFromFrame(
      bool is_frame_being_destroyed,
      const base::TimeTicks& renderer_before_unload_start_time,
      const base::TimeTicks& renderer_before_unload_end_time,
@@ -1198,7 +1196,7 @@
    // Check if we need to wait for more beforeunload completion callbacks. If
    // |proceed| is false, we know the navigation or window close will be aborted,
    // so we don't need to wait for beforeunload completion callbacks from any
-@@ -7373,10 +7384,12 @@
+@@ -7506,10 +7517,12 @@ void RenderFrameHostImpl::ProcessBeforeUnloadCompletedFromFrame(
    // frame. See https://crbug.com/866382 and https://crbug.com/1147567.
    base::OnceClosure task = base::BindOnce(
        [](base::WeakPtr<RenderFrameHostImpl> self,
@@ -1211,7 +1209,7 @@
            return;
          }
          FrameTreeNode* frame = self->frame_tree_node();
-@@ -7388,14 +7401,15 @@
+@@ -7521,14 +7534,15 @@ void RenderFrameHostImpl::ProcessBeforeUnloadCompletedFromFrame(
                                                     before_unload_end_time,
                                                     for_legacy, showed_dialog);
          } else {
@@ -1229,7 +1227,7 @@
        before_unload_end_time - browser_to_renderer_ipc_time_delta, proceed,
        unload_ack_is_for_navigation_,
        execution_mode == BeforeUnloadExecutionMode::kForLegacy, showed_dialog);
-@@ -9915,6 +9929,9 @@
+@@ -10088,6 +10102,9 @@ void RenderFrameHostImpl::SuddenTerminationDisablerChanged(
              bad_message::RFH_BEFOREUNLOAD_HANDLER_NOT_ALLOWED_IN_FENCED_FRAME);
          return;
        }
@@ -1239,7 +1237,7 @@
        has_before_unload_handler_ = present;
        break;
      case blink::mojom::SuddenTerminationDisablerType::kPageHideHandler:
-@@ -12435,6 +12452,77 @@
+@@ -12650,6 +12667,77 @@ void RenderFrameHostImpl::Stop() {
    GetAssociatedLocalFrame()->StopLoading();
  }
  
@@ -1317,7 +1315,7 @@
  void RenderFrameHostImpl::DispatchBeforeUnload(BeforeUnloadType type,
                                                 bool is_reload) {
    TRACE_EVENT("navigation", "RenderFrameHostImpl::DispatchBeforeUnload",
-@@ -12454,6 +12542,9 @@
+@@ -12669,6 +12757,9 @@ void RenderFrameHostImpl::DispatchBeforeUnload(BeforeUnloadType type,
          IsOutermostMainFrame());
  
    CHECK(owner_);  // Only active documents are subject to BeforeUnload.
@@ -1327,7 +1325,7 @@
  
    if (!for_navigation) {
      // Cancel any pending navigations, to avoid their navigation commit/fail
-@@ -12475,11 +12566,18 @@
+@@ -12690,11 +12781,18 @@ void RenderFrameHostImpl::DispatchBeforeUnload(BeforeUnloadType type,
      CHECK(!for_navigation);
  
      // Dispatch the ACK to prevent re-entrancy.
@@ -1349,7 +1347,7 @@
      return;
    }
  
-@@ -12765,8 +12863,9 @@
+@@ -12980,8 +13078,9 @@ void RenderFrameHostImpl::SimulateBeforeUnloadCompleted(bool proceed) {
    // Dispatch the ACK to prevent re-entrancy.
    base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
        FROM_HERE,
@@ -1361,7 +1359,7 @@
                       /*treat_as_final_completion_callback=*/true,
                       approx_renderer_start_time, base::TimeTicks::Now(),
                       BeforeUnloadExecutionMode::kSync));
-@@ -18062,7 +18161,7 @@
+@@ -18480,7 +18579,7 @@ void RenderFrameHostImpl::DidCommitNavigation(
      ProcessBeforeUnloadCompleted(
          /*proceed=*/true, /*treat_as_final_completion_callback=*/true,
          approx_renderer_start_time, base::TimeTicks::Now(),
@@ -1370,7 +1368,7 @@
    }
  
    // When a frame enters pending deletion, it waits for itself and its children
-@@ -18223,12 +18322,18 @@
+@@ -18641,12 +18740,18 @@ void RenderFrameHostImpl::SendBeforeUnload(
    rfh->GetAssociatedLocalFrame()->BeforeUnload(
        is_reload, /*force_to_proceed=*/false,
        base::BindOnce(
@@ -1391,7 +1389,7 @@
                return;
              }
  
-@@ -18252,9 +18357,9 @@
+@@ -18670,9 +18775,9 @@ void RenderFrameHostImpl::SendBeforeUnload(
                  proceed, /*treat_as_final_completion_callback=*/false,
                  renderer_before_unload_start_time,
                  renderer_before_unload_end_time,
@@ -1403,7 +1401,7 @@
  }
  
  void RenderFrameHostImpl::ContinueNavigationAfterBeforeUnloadCheck(
-@@ -18272,8 +18377,8 @@
+@@ -18690,8 +18795,8 @@ void RenderFrameHostImpl::ContinueNavigationAfterBeforeUnloadCheck(
    //    unblock the navigation and proceed—is the closest logical equivalent to
    //    the end of the navigation blocking phase.
    auto continue_navigation_closure = base::BindOnce(
@@ -1416,18 +1414,18 @@
        execution_mode);
 --- a/content/browser/renderer_host/render_frame_host_impl.h
 +++ b/content/browser/renderer_host/render_frame_host_impl.h
-@@ -284,6 +284,10 @@
- 
- namespace webauthn {
+@@ -290,6 +290,10 @@ namespace webauthn {
  class RemoteValidation;
-+}
-+
-+namespace ardia {
-+struct LinuxCloseDispatch;
  }
  
++namespace ardia {
++struct LinuxCloseDispatch;
++}
++
  namespace content {
-@@ -3768,12 +3772,25 @@
+ 
+ class AgentSchedulingGroupHost;
+@@ -3783,12 +3787,25 @@ class CONTENT_EXPORT RenderFrameHostImpl
    // for any further completion callbacks from subframes. Completion callbacks
    // invoked from the renderer set |treat_as_final_completion_callback| to
    // false, whereas a beforeunload timeout sets it to true.
@@ -1454,7 +1452,7 @@
  
    // Called when a particular frame finishes running a beforeunload handler,
    // possibly as part of processing beforeunload for an ancestor frame. In
-@@ -3790,7 +3807,8 @@
+@@ -3805,7 +3822,8 @@ class CONTENT_EXPORT RenderFrameHostImpl
        bool is_frame_being_destroyed,
        const base::TimeTicks& renderer_before_unload_start_time,
        const base::TimeTicks& renderer_before_unload_end_time,
@@ -1464,7 +1462,7 @@
  
    // Helper function to check whether the current frame and its subframes need
    // to run beforeunload and, if |send_ipc| is true, send all the necessary
-@@ -4647,6 +4665,8 @@
+@@ -4694,6 +4712,8 @@ class CONTENT_EXPORT RenderFrameHostImpl
    // cross-site transition or a tab close attempt.
    // TODO(clamy): Remove this boolean and add one more state to the state
    // machine.
@@ -1489,7 +1487,7 @@
  #include <ranges>
  #include <string>
  #include <tuple>
-@@ -944,7 +946,16 @@
+@@ -944,7 +946,16 @@ void RenderFrameHostManager::SetIsLoading(bool is_loading) {
    render_frame_host_->render_view_host()->GetWidget()->SetIsLoading(is_loading);
  }
  
@@ -1507,7 +1505,7 @@
    // If beforeunload was dispatched as part of preparing this frame for
    // attaching an inner delegate, continue attaching now.
    if (is_attaching_inner_delegate()) {
-@@ -960,7 +971,8 @@
+@@ -960,7 +971,8 @@ void RenderFrameHostManager::BeforeUnloadCompleted(bool proceed) {
    bool proceed_to_fire_unload = false;
    delegate_->BeforeUnloadFiredFromRenderManager(proceed,
                                                  &proceed_to_fire_unload);
@@ -1519,18 +1517,18 @@
      // close in the current RFH, we'll lose the tab close.
 --- a/content/browser/renderer_host/render_frame_host_manager.h
 +++ b/content/browser/renderer_host/render_frame_host_manager.h
-@@ -43,6 +43,10 @@
- namespace blink {
+@@ -44,6 +44,10 @@ namespace blink {
  struct FramePolicy;
  }  // namespace blink
-+
+ 
 +namespace ardia {
 +struct LinuxCloseDispatch;
 +}
- 
++
  namespace content {
  class BatchedProxyIPCSender;
-@@ -411,7 +415,9 @@
+ class FrameTree;
+@@ -411,7 +415,9 @@ class CONTENT_EXPORT RenderFrameHostManager {
    //   2- The FrameTreeNode is being prepared for attaching an inner Delegate,
    //      in which case beforeunload is triggered in the current frame. This
    //      only happens for child frames.

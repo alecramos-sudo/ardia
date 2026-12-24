@@ -1,6 +1,6 @@
 #!/bin/bash
-# Prints the least loaded build Mac (mbp1 or mini) on AC power with enough free disk,
-# and reserves it for 5 minutes so the next caller sees the load it is about to add.
+# Prints the least loaded build Mac (mbp1, mini2 or mini) on AC power with enough free disk and a working
+# IPv4 route, and reserves it for 5 minutes so the next caller sees the load it is about to add.
 #   pick-host [min_free_gb]   default 30; prints the host name, falls back to this Mac
 #   PICK_HOSTS="mini"         limits the candidates
 # Callers on this Mac take turns: each one probes, picks and reserves under one lock, so two started together
@@ -32,8 +32,8 @@ is_self() {
 }
 best=""
 best_score=""
-for h in ${PICK_HOSTS:-mbp1 mini}; do
-  probe='uptime; df -g /System/Volumes/Data | tail -1; sysctl -n hw.ncpu; pmset -g batt | head -1'
+for h in ${PICK_HOSTS:-mbp1 mini2 mini}; do
+  probe='uptime; df -g /System/Volumes/Data | tail -1; sysctl -n hw.ncpu; pmset -g batt | head -1; scutil --nwi 2>/dev/null | grep -m1 "No IPv4 states found" || true'
   if is_self "$h"; then
     info=$(bash -c "$probe")
   else
@@ -45,6 +45,7 @@ for h in ${PICK_HOSTS:-mbp1 mini}; do
   ac=$(grep -c "AC Power" <<<"$info")
   [[ -z $load || -z $free || -z $cpus ]] && continue
   (( ac == 0 )) && continue
+  grep -q 'No IPv4 states found' <<<"$info" && continue
   (( free < min_free )) && continue
   recent=$(awk -v h="$h" -v n="$now" '$1==h && n-$2<300' "$resv" | wc -l | tr -d ' ')
   score=$(awk -v l="$load" -v c="$cpus" -v r="$recent" 'BEGIN{printf "%.3f", (l + 8*r)/c}')
@@ -54,7 +55,7 @@ for h in ${PICK_HOSTS:-mbp1 mini}; do
   fi
 done
 if [[ -z $best ]]; then
-  for h in ${PICK_HOSTS:-mbp1 mini}; do is_self "$h" && best=$h; done
+  for h in ${PICK_HOSTS:-mbp1 mini2 mini}; do is_self "$h" && best=$h; done
   best=${best:-localhost}
 fi
 echo "$best $now" >> "$resv"

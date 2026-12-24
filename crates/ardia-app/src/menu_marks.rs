@@ -30,6 +30,9 @@ const PRIVATE_WINDOW_OFF: &[&str] = &[
     "previousProfile",
     "setBookmarksBar",
     "toggleBookmarksBar",
+    "toggleAdaptiveDarkModeForSite",
+    "togglePin",
+    "togglePinnedRow",
 ];
 
 const SPLIT_PANE_MOVES: &[(&str, PaneDirection)] = &[
@@ -171,10 +174,8 @@ fn has_collapsible_pinned(
             }
             tab.pin.is_none()
                 && tab.live_item.is_none()
-                && state
-                    .group_of(tab.id.as_str())
-                    .is_some_and(|g| g.pinned && g.parent_id.is_none())
-                && !state.is_empty_card_tab(tab)
+                && ardia_state::groups::in_pinned_group(&state.groups, tab.id.as_str())
+                && !state.hidden_empty_card(tab)
         })
 }
 
@@ -208,6 +209,12 @@ pub fn menu_marks(
     live_folders_in: &dyn Fn(&ProfileId) -> bool,
 ) -> MenuMarks {
     let mut marks = MenuMarks::default();
+    marks.disable(
+        COMMANDS
+            .iter()
+            .filter(|spec| spec.command.refusal().is_some())
+            .map(|spec| spec.command.id()),
+    );
     let w = window.and_then(|id| state.window(id.as_str()));
     let window = w.map(|w| w.id.clone());
     let tab = window
@@ -325,6 +332,14 @@ pub fn menu_marks(
         if tab.pin.as_ref().is_some_and(|pin| pin.is_row()) {
             marks.retitle("togglePin:tile", "Move to Top Apps");
         }
+    }
+    if page(Command::ToggleAdaptiveDarkModeForSite).is_some_and(|p| {
+        ardia_state::adaptive_dark::site_of(&p.url).is_some()
+            && ardia_state::adaptive_dark::chosen_for(state, &p.url)
+    }) {
+        marks
+            .checked
+            .insert(Command::ToggleAdaptiveDarkModeForSite.id().into());
     }
     if let Some(page) = page(Command::BookmarkPage)
         && !page.url.is_empty()

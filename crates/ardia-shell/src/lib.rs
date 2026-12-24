@@ -1,3 +1,4 @@
+pub mod canvas_input;
 pub mod diagnostics;
 pub mod dts;
 pub mod engine;
@@ -6,6 +7,7 @@ pub mod loader;
 pub mod materialize;
 pub mod quickjs;
 pub mod runtime;
+pub mod scroll_view;
 pub mod snapshot;
 pub mod style;
 pub mod transpile;
@@ -20,7 +22,7 @@ pub use engine::{
 };
 pub use host_module::{HostEmitter, HostModule, Responder, Signature};
 pub use loader::{DirectorySource, MemorySource, ModuleSource};
-pub use materialize::Materializer;
+pub use materialize::{ImageKind, ImageLoader, Materializer};
 pub use quickjs::QuickJsFactory;
 pub use runtime::{
     Coalesce, DispatchStamp, Emitted, MAX_QUEUED_EMIT_BYTES, Mailbox, MountSpec, RuntimeConfig,

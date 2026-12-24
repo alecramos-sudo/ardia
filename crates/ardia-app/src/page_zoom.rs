@@ -60,8 +60,9 @@ impl AppCoordinator {
                 let bridge = &mut *bridge;
                 follow_baselines(
                     bridge
-                        .applied
+                        .tab_runtime
                         .values_mut()
+                        .filter_map(|runtime| runtime.engine.applied.as_mut())
                         .map(|applied| &mut applied.zoom)
                         .chain(bridge.webkit.applied_zoom.values_mut()),
                     was,

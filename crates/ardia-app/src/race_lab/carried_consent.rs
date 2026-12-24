@@ -100,7 +100,7 @@ fn carried_consent_a_thread_and_a_reply_block_keep_the_consent_they_began_under(
     let (go, wait) = std::sync::mpsc::channel::<()>();
     let carried = crate::counted::carried();
     let threaded = seen.clone();
-    let worker = std::thread::spawn(move || {
+    let worker = lab.thread(move || {
         let _counting = carried.enter();
         let _ = wait.recv();
         threaded.lock().push(crate::counted::token());
@@ -150,13 +150,7 @@ fn carried_consent_a_timer_whose_coordinator_is_gone_runs_its_fallback() {
     let lab = sharing_off_lab();
     let ran: Arc<Mutex<Vec<&'static str>>> = Arc::default();
     let (job, gone) = (ran.clone(), ran.clone());
-    let store = Arc::new(ardia_state::BrowserStore::in_memory(
-        ardia_state::BrowserState::from_session(
-            ardia_state::persistence::session::SessionData::fresh(
-                ardia_state::persistence::session::LoadOptions::default(),
-            ),
-            1_795_000_000_000,
-        ),
+    let store = Arc::new(crate::test_fixtures::fresh_store(
         ardia_state::ids::IdGen::with_launch("carried"),
     ));
     let engine: Arc<dyn ardia_engine::BrowserEngine> =
@@ -210,7 +204,7 @@ fn carried_consent_a_cli_call_counts_under_the_consent_it_arrived_under() {
     let lab = sharing_off_lab();
     let weak = lab.app.weak();
     let line = serde_json::json!({ "id": 1, "method": "tabs.list" }).to_string();
-    let call = std::thread::spawn(move || crate::ipc::socket::answer_line(line.as_bytes(), &weak));
+    let call = lab.thread(move || crate::ipc::socket::answer_line(line.as_bytes(), &weak));
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while lab.app.queued_jobs() == 0 && std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(2));
@@ -268,7 +262,7 @@ fn carried_consent_a_store_update_drained_by_another_thread_keeps_its_dispatch_c
     };
     let store = lab.app.store().clone();
     let off_action = set(true);
-    let first = std::thread::spawn(move || {
+    let first = lab.thread(move || {
         let _counting = ardia_telemetry::counts::counting_scope(None);
         let _ = store.dispatch(off_action);
     });

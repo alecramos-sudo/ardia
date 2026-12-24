@@ -5,8 +5,11 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 
+use futures::FutureExt;
 use futures::channel::oneshot;
 use parking_lot::Mutex;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
 
 use crate::error::{EngineError, EngineResult};
 
@@ -19,6 +22,7 @@ pub struct Reply<T> {
 enum State<T> {
     Ready(Option<EngineResult<T>>),
     Waiting(oneshot::Receiver<EngineResult<T>>),
+    Decoding(Pin<Box<dyn Future<Output = EngineResult<T>> + Send + Sync>>),
 }
 
 impl<T> Reply<T> {
@@ -77,6 +81,22 @@ impl<T> Reply<T> {
                     Some(Err(EngineError::Cancelled))
                 }
             },
+            State::Decoding(decoding) => {
+                let result = decoding.as_mut().now_or_never()?;
+                self.settled();
+                Some(result)
+            }
+        }
+    }
+}
+
+impl Reply<Value> {
+    pub(crate) fn field<T: DeserializeOwned + 'static>(self, name: &'static str) -> Reply<T> {
+        Reply {
+            state: State::Decoding(Box::pin(async move {
+                crate::wire_engine::field(&self.await?, name, name, true)
+            })),
+            registration: None,
         }
     }
 }
@@ -106,6 +126,11 @@ impl<T> Future for Reply<T> {
                 }
                 Poll::Pending => Poll::Pending,
             },
+            State::Decoding(decoding) => {
+                let outcome = std::task::ready!(decoding.as_mut().poll(cx));
+                self.settled();
+                Poll::Ready(outcome)
+            }
         }
     }
 }
@@ -115,7 +140,7 @@ impl<T> std::fmt::Debug for Reply<T> {
         f.write_str(match self.state {
             State::Ready(Some(_)) => "Reply(ready)",
             State::Ready(None) => "Reply(taken)",
-            State::Waiting(_) => "Reply(waiting)",
+            State::Waiting(_) | State::Decoding(_) => "Reply(waiting)",
         })
     }
 }
@@ -127,10 +152,6 @@ pub struct Responder<T> {
 impl<T> Responder<T> {
     pub fn send(self, result: EngineResult<T>) {
         let _ = self.sender.send(result);
-    }
-
-    pub fn is_wanted(&self) -> bool {
-        !self.sender.is_canceled()
     }
 }
 
@@ -196,6 +217,7 @@ struct Entry {
     waiter: Waiter,
     fallback: Option<Waiter>,
     abandoned: bool,
+    track_latency: bool,
     started: std::time::Instant,
 }
 
@@ -240,7 +262,22 @@ impl PendingRequests {
     }
 
     pub fn register_owned(&self, owner: u64, waiter: Waiter, fallback: Option<Waiter>) -> u64 {
+        self.insert(owner, waiter, fallback, true)
+    }
+
+    fn insert(
+        &self,
+        owner: u64,
+        waiter: Waiter,
+        fallback: Option<Waiter>,
+        track_latency: bool,
+    ) -> u64 {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
+        ardia_profile::trace::flight::note(
+            ardia_profile::trace::flight::EventKind::EngineIpcSend,
+            id as u16,
+            0,
+        );
         self.waiting.lock().insert(
             id,
             Entry {
@@ -248,6 +285,7 @@ impl PendingRequests {
                 waiter,
                 fallback,
                 abandoned: false,
+                track_latency,
                 started: std::time::Instant::now(),
             },
         );
@@ -266,11 +304,21 @@ impl PendingRequests {
         owner: u64,
         decode: impl FnOnce(Completion) -> EngineResult<T> + Send + 'static,
     ) -> (u64, Reply<T>) {
+        self.register_reply_with_latency(owner, decode, true)
+    }
+
+    pub(crate) fn register_reply_with_latency<T: Send + 'static>(
+        &'static self,
+        owner: u64,
+        decode: impl FnOnce(Completion) -> EngineResult<T> + Send + 'static,
+        track_latency: bool,
+    ) -> (u64, Reply<T>) {
         let (responder, mut reply) = Reply::channel();
-        let id = self.register_owned(
+        let id = self.insert(
             owner,
             Box::new(move |completion| responder.send(decode(completion))),
             None,
+            track_latency,
         );
         reply.registration = Some((self, id));
         (id, reply)
@@ -284,8 +332,16 @@ impl PendingRequests {
         let entry = self.waiting.lock().remove(&id);
         match entry {
             Some(entry) => {
-                ardia_profile::record_since(ardia_profile::Span::EngineReply, entry.started);
-                (entry.waiter)(completion());
+                let completion = completion();
+                ardia_profile::trace::flight::note(
+                    ardia_profile::trace::flight::EventKind::EngineIpcRecv,
+                    id as u16,
+                    completion.status as u16,
+                );
+                if entry.track_latency && completion.status != CompletionStatus::Cancelled {
+                    ardia_profile::record_since(ardia_profile::Span::EngineReply, entry.started);
+                }
+                (entry.waiter)(completion);
                 true
             }
             None => false,
@@ -323,6 +379,7 @@ impl PendingRequests {
                                 waiter: fallback,
                                 fallback: None,
                                 abandoned: true,
+                                track_latency: false,
                                 started: entry.started,
                             },
                         );
@@ -434,6 +491,32 @@ mod tests {
 
     fn registry() -> &'static PendingRequests {
         Box::leak(Box::new(PendingRequests::new()))
+    }
+
+    #[test]
+    fn a_field_is_read_from_the_answer_once_it_arrives() {
+        let (responder, reply) = Reply::<Value>::channel();
+        let mut path = reply.field::<Option<String>>("path");
+        assert_eq!(path.try_take(), None);
+        responder.send(Ok(json!({ "path": "/trace.json" })));
+        assert_eq!(path.try_take(), Some(Ok(Some("/trace.json".to_owned()))));
+        assert_eq!(path.try_take(), None);
+        let none = Reply::ok(json!({ "path": null })).field::<Option<String>>("path");
+        assert_eq!(block_on(none), Ok(None));
+        let missing = Reply::ok(json!({ "ok": true })).field::<bool>("started");
+        assert!(matches!(block_on(missing), Err(EngineError::BadReply(_))));
+        let failed = Reply::<Value>::err(EngineError::NotStarted).field::<bool>("started");
+        assert_eq!(block_on(failed), Err(EngineError::NotStarted));
+    }
+
+    #[test]
+    fn dropping_a_waiting_field_withdraws_its_request() {
+        let pending = registry();
+        let (_, reply) = pending.register_reply(Completion::into_json);
+        let field = reply.field::<bool>("started");
+        assert_eq!(pending.len(), 1);
+        drop(field);
+        assert!(pending.is_empty());
     }
 
     #[test]

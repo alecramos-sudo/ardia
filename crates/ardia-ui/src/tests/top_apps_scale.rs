@@ -1,13 +1,13 @@
+use ardia_state::TabId;
 use ardia_state::model::TabPin;
 use ardia_state::settings::SettingsPatch;
-use ardia_state::{Action, TabId};
 use ardia_theme::layout::{SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, sidebar};
 use gpui::{
     Bounds, Modifiers, MouseButton, Pixels, Point, TestAppContext, VisualTestContext, point, px,
     size,
 };
 
-use super::support::Browser;
+use super::support::{Browser, SteppedClock, tab_selector as selector};
 use crate::msg::Msg;
 use crate::sidebar::drag::{TilePart, tile_part, tile_slot, with_drag};
 use crate::sidebar::pinned_grid::{DeviceScale, fitted_grid, pin_grid};
@@ -20,10 +20,6 @@ impl Drop for ScaleReset {
     }
 }
 
-fn selector(prefix: &str, tab: &TabId) -> &'static str {
-    Box::leak(format!("{prefix}:{}", tab.as_str()).into_boxed_str())
-}
-
 fn top_apps_at(
     cx: &mut TestAppContext,
     scale: f64,
@@ -33,41 +29,29 @@ fn top_apps_at(
     let browser = Browser::open(cx);
     cx.simulate_window_resize(browser.handle.into(), size(px(1600.0), px(1000.0)));
     cx.run_until_parked();
-    VisualTestContext::from_window(browser.handle.into(), cx).simulate_scale_factor_change(backing);
+    browser.visual(cx).simulate_scale_factor_change(backing);
     cx.run_until_parked();
-    browser.act(
+    browser.patch(
         cx,
-        Action::UpdateSettings {
-            patch: SettingsPatch::new()
-                .set("interfaceScale", serde_json::json!(scale))
-                .set("addressBar", "sidebar"),
-            from_sync: false,
-        },
+        SettingsPatch::new()
+            .set("interfaceScale", serde_json::json!(scale))
+            .set("addressBar", "sidebar"),
     );
     let tiles: Vec<TabId> = (0..count)
         .map(|i| browser.new_tab(cx, &format!("https://top-app-{i}.test/")))
         .collect();
     for tab in &tiles {
-        browser.act(
-            cx,
-            Action::SetPin {
-                tab: tab.clone(),
-                pin: Some(TabPin::Tile { folder: None }),
-            },
-        );
+        browser.set_pin(cx, tab, Some(TabPin::Tile { folder: None }));
     }
     browser.settle_rows(cx);
     (browser, tiles)
 }
 
 fn resize_sidebar(browser: &Browser, cx: &mut TestAppContext, width: f32) {
-    browser
-        .handle
-        .update(cx, |view, window, cx| {
-            view.handle(Msg::SidebarWidth(width), window, cx);
-            view.handle(Msg::SidebarResized, window, cx)
-        })
-        .expect("open");
+    browser.update(cx, |view, window, cx| {
+        view.handle(Msg::SidebarWidth(width), window, cx);
+        view.handle(Msg::SidebarResized, window, cx)
+    });
     cx.run_until_parked();
 }
 
@@ -78,6 +62,7 @@ fn misplaced_widths(
     widths: impl Iterator<Item = f32>,
 ) -> Vec<String> {
     let mut misplaced = Vec::new();
+    let selectors: Vec<_> = tiles.iter().map(|tab| selector("tile", tab)).collect();
     for width in widths {
         resize_sidebar(browser, cx, width);
         let settings = &browser.state().settings;
@@ -87,13 +72,14 @@ fn misplaced_widths(
         );
         let inner = width - 2.0 * sidebar::INSET;
         let (columns, _) = pin_grid(tiles.len(), inner, settings.balanced_top_apps);
-        let grid = browser
-            .bounds(cx, "pinned-grid")
-            .expect("the Top Apps grid");
-        let bounds: Vec<Bounds<Pixels>> = tiles
-            .iter()
-            .map(|tab| browser.bounds(cx, selector("tile", tab)).expect("a tile"))
-            .collect();
+        let (grid, bounds) = browser.update(cx, |_, window, _| {
+            let grid = window.debug_bounds("pinned-grid").expect("grid is drawn");
+            let bounds: Vec<_> = selectors
+                .iter()
+                .map(|key| window.debug_bounds(key).expect("tile is drawn"))
+                .collect();
+            (grid, bounds)
+        });
         let rows_match = bounds.iter().enumerate().all(|(i, a)| {
             bounds
                 .iter()
@@ -140,6 +126,7 @@ fn three_top_apps_keep_their_columns_at_105_percent_for_every_sidebar_width(
 #[gpui::test]
 fn top_apps_keep_their_columns_at_every_fractional_scale(cx: &mut TestAppContext) {
     let _reset = ScaleReset;
+    let _clock = SteppedClock::start();
     let mut misplaced = Vec::new();
     for percent in (80..=150).step_by(5).filter(|p| *p != 100 && *p != 105) {
         for count in [3, 5] {
@@ -147,6 +134,7 @@ fn top_apps_keep_their_columns_at_every_fractional_scale(cx: &mut TestAppContext
             for row in misplaced_widths(&browser, cx, &tiles, every_sidebar_width(3)) {
                 misplaced.push(format!("{percent}% with {count}: {row}"));
             }
+            browser.remove_window(cx);
         }
     }
     assert!(
@@ -160,6 +148,7 @@ fn top_apps_keep_their_columns_at_every_fractional_scale(cx: &mut TestAppContext
 #[gpui::test]
 fn top_apps_keep_their_columns_on_1x_and_3x_displays(cx: &mut TestAppContext) {
     let _reset = ScaleReset;
+    let _clock = SteppedClock::start();
     let mut misplaced = Vec::new();
     for backing in [1.0_f32, 3.0] {
         for percent in (80..=150).step_by(5).filter(|p| *p != 100) {
@@ -167,6 +156,7 @@ fn top_apps_keep_their_columns_on_1x_and_3x_displays(cx: &mut TestAppContext) {
             for row in misplaced_widths(&browser, cx, &tiles, every_sidebar_width(3)) {
                 misplaced.push(format!("{backing}x {percent}%: {row}"));
             }
+            browser.remove_window(cx);
         }
     }
     assert!(
@@ -195,7 +185,7 @@ fn drawn_scale(backing: f32) -> DeviceScale {
 fn tile_bounds(browser: &Browser, cx: &mut TestAppContext, tiles: &[TabId]) -> Vec<Bounds<Pixels>> {
     tiles
         .iter()
-        .map(|tab| browser.bounds(cx, selector("tile", tab)).expect("a tile"))
+        .map(|tab| browser.drawn(cx, selector("tile", tab)))
         .collect()
 }
 
@@ -211,9 +201,7 @@ fn tile_hit_testing_splits_each_drawn_tile_at_its_drawn_middle(cx: &mut TestAppC
         balanced,
         drawn_scale(1.0),
     );
-    let grid = browser
-        .bounds(cx, "pinned-grid")
-        .expect("the Top Apps grid");
+    let grid = browser.drawn(cx, "pinned-grid");
     let mut wrong = Vec::new();
     for (i, tile) in tile_bounds(&browser, cx, &tiles).iter().enumerate() {
         let centre = tile.center();
@@ -247,16 +235,13 @@ fn a_tab_dragged_over_top_apps_previews_at_the_drawn_tile_width(cx: &mut TestApp
     resize_sidebar(&browser, cx, 348.0);
     let row = browser.new_tab(cx, "https://dragged-row.test/");
     browser.settle_rows(cx);
-    let from = browser
-        .bounds(cx, selector("tab-row", &row))
-        .expect("the row")
-        .center();
+    let from = browser.drawn(cx, selector("tab-row", &row)).center();
     let over = tile_bounds(&browser, cx, &tiles)[2].center();
     let window = browser.window.as_str().to_owned();
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+    let mut visual = browser.visual(cx);
     visual.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
     drag_through(&mut visual, from, over);
-    let (over_tiles, target) = with_drag(&window, |s| (s.over_tiles, s.tile_target));
+    let (over_tiles, target) = with_drag(&window, |s| (s.aim.over_tiles, s.tile_target));
     let drawn: Vec<f32> = tile_bounds(&browser, cx, &tiles)
         .iter()
         .map(|b| f32::from(b.size.width) / crate::scale::current())

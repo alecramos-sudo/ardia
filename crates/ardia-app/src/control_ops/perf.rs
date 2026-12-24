@@ -4,7 +4,8 @@ use serde_json::{Map, Value, json};
 
 use super::devtools::TRANSPORT_LOSS;
 use super::devtools_inspect::{Inspection, SESSION_ENDED};
-use super::table::{Done, Run, SocketMethod};
+use super::kit::{bad, failed, or_done, refused};
+use super::table::{Done, SocketMethod, method};
 use super::targets::{Serving, tab_of, timer};
 use super::trace::{MAX_TRACE_EVENTS, analyze_trace, overall_rating, trace_events_of};
 use crate::coordinator::AppCoordinator;
@@ -88,8 +89,7 @@ fn finish(result: Value, truncated: bool, insight: Option<&Value>) -> Map<String
 fn perf_insight(_: &AppCoordinator, _: u64, params: &Value) -> Result<Value, ControlError> {
     let (events, truncated) = trace_events_of(params.get("trace").unwrap_or(&Value::Null));
     if events.is_empty() {
-        return Err(ControlError::new(
-            "bad_request",
+        return Err(bad(
             "trace must be a list of trace events or an object with traceEvents.",
         ));
     }
@@ -102,19 +102,13 @@ fn perf_insight(_: &AppCoordinator, _: u64, params: &Value) -> Result<Value, Con
 }
 
 pub fn field_data_origin(page: &str) -> Result<String, ControlError> {
-    let not_web = || {
-        ControlError::new(
-            "bad_request",
-            "Field data needs the tab to show a web page.",
-        )
-    };
+    let not_web = || bad("Field data needs the tab to show a web page.");
     let url = url::Url::parse(page).map_err(|_| not_web())?;
     if url.scheme() != "https" && url.scheme() != "http" {
         return Err(not_web());
     }
     if !url.username().is_empty() || url.password().is_some_and(|p| !p.is_empty()) {
-        return Err(ControlError::new(
-            "refused",
+        return Err(refused(
             "Field data isn't asked for addresses with a user name or password in them.",
         ));
     }
@@ -169,12 +163,11 @@ async fn fetch_field_data(
 ) -> Result<Value, ControlError> {
     let origin = field_data_origin(page)?;
     if !api_key_ok(key) {
-        return Err(ControlError::new(
-            "bad_request",
+        return Err(bad(
             "fieldDataKey must be an API key made of letters, digits, - and _.",
         ));
     }
-    let couldnt = || ControlError::new("failed", "Field data couldn't be fetched.");
+    let couldnt = || failed("Field data couldn't be fetched.");
     let transport = crate::net::shared().ok_or_else(couldnt)?;
     let mut body = json!({ "origin": origin, "metrics": FIELD_METRICS });
     if let Some(form) = &form_factor {
@@ -203,10 +196,10 @@ async fn fetch_field_data(
         return Ok(json!({ "origin": origin, "found": false }));
     }
     if !reply.ok() {
-        return Err(ControlError::new(
-            "failed",
-            format!("Field data answered HTTP {}.", reply.status),
-        ));
+        return Err(failed(format!(
+            "Field data answered HTTP {}.",
+            reply.status
+        )));
     }
     let parsed = reply.json().ok_or_else(couldnt)?;
     let record = parsed
@@ -245,7 +238,7 @@ fn absorb(
     batch: Vec<(String, Value)>,
 ) -> Option<Value> {
     let mut done = None;
-    for (method, params) in batch {
+    for (method, mut params) in batch {
         if method == TRANSPORT_LOSS {
             *truncated = true;
             continue;
@@ -254,10 +247,10 @@ fn absorb(
             done = Some(params);
             continue;
         }
-        let Some(chunk) = (method == "Tracing.dataCollected")
-            .then(|| params.get("value").and_then(Value::as_array).cloned())
-            .flatten()
-        else {
+        if method != "Tracing.dataCollected" {
+            continue;
+        }
+        let Some(Value::Array(chunk)) = params.get_mut("value").map(Value::take) else {
             continue;
         };
         let room = MAX_TRACE_EVENTS.saturating_sub(events.len());
@@ -295,14 +288,14 @@ async fn record(
     }
     let _ = timer(duration).await;
     if inspection.is_closed() {
-        return Err(ControlError::new("failed", SESSION_ENDED));
+        return Err(failed(SESSION_ENDED));
     }
-    absorb(&mut events, &mut truncated, inspection.events()?);
+    absorb(&mut events, &mut truncated, inspection.events().await?);
     inspection.send("Tracing.end", json!({})).await?;
     let started = Instant::now();
     let mut finished = None;
     while finished.is_none() && started.elapsed() < COMPLETE_TIMEOUT {
-        let Ok(batch) = inspection.events() else {
+        let Ok(batch) = inspection.events().await else {
             break;
         };
         finished = absorb(&mut events, &mut truncated, batch);
@@ -315,8 +308,7 @@ async fn record(
         truncated = true;
     }
     if !complete && events.is_empty() {
-        return Err(ControlError::new(
-            "failed",
+        return Err(failed(
             "The trace didn't finish in time, so there's nothing to analyse.",
         ));
     }
@@ -329,10 +321,7 @@ async fn record(
 
 fn perf_trace(c: &AppCoordinator, connection: u64, params: Value, done: Done) {
     let state = c.store().snapshot();
-    let tab = match tab_of(&state, params.get("tab")) {
-        Ok(tab) => tab,
-        Err(problem) => return done(Err(problem)),
-    };
+    let tab = or_done!(tab_of(&state, params.get("tab")), done);
     let reload = params.get("reload") == Some(&Value::Bool(true));
     let duration_ms = params
         .get("durationMs")
@@ -348,10 +337,7 @@ fn perf_trace(c: &AppCoordinator, connection: u64, params: Value, done: Done) {
                     .map(str::to_owned),
             )),
             None => {
-                return done(Err(ControlError::new(
-                    "bad_request",
-                    "includeFieldData needs fieldDataKey.",
-                )));
+                return done(Err(bad("includeFieldData needs fieldDataKey.")));
             }
         }
     } else {
@@ -376,10 +362,7 @@ fn perf_trace(c: &AppCoordinator, connection: u64, params: Value, done: Done) {
                     None => false,
                 };
                 if !owned {
-                    return Err(ControlError::new(
-                        "refused",
-                        "Only a tab the ardia command opened can be reloaded for a trace.",
-                    ));
+                    return Err(refused("Only a tab the ardia command opened can be reloaded for a trace."));
                 }
             }
             let coordinator = serving.still()?;
@@ -425,7 +408,9 @@ fn perf_trace(c: &AppCoordinator, connection: u64, params: Value, done: Done) {
             fields.insert("complete".into(), json!(recording.complete));
             fields.extend(finish(result, recording.truncated, params.get("insight")));
             fields.insert("fieldData".into(), field_data);
-            Ok(Value::Object(fields))
+            let mut answer = Value::Object(fields);
+            inspection.mark_truncated(&mut answer);
+            Ok(answer)
         }
         .await;
         if outcome.is_err() {
@@ -440,38 +425,26 @@ fn insight_param() -> Value {
 }
 
 pub const METHODS: &[SocketMethod] = &[
-    SocketMethod {
-        name: "devtools.perfTrace",
-        mutates: false,
-        description: "Record a performance trace of a tab in its own DevTools session (no emulation or network override of yours is touched) and answer Core Web Vitals with insights: LCP phases, layout-shift culprits, INP phases, long tasks, render-blocking and slow requests. reload needs a tab the command opened",
-        params: || {
-            json!({ "type": "object", "properties": {
-                "tab": { "type": "string", "description": "A tab id from windows or tabs.list" },
-                "durationMs": { "type": "integer", "description": "How long to record, in milliseconds (default 5000)", "minimum": 250, "maximum": 30000 },
-                "reload": { "type": "boolean", "description": "Reload the tab at the start so loading metrics are measured; only for a tab the command opened" },
-                "insight": insight_param(),
-                "includeFieldData": { "type": "boolean", "description": "Also ask the public field-data service for real-user metrics of the traced page's origin. Off unless you set it; sends only that origin, never a path or query" },
-                "fieldDataKey": { "type": "string", "description": "Your API key for the field-data service; needed with includeFieldData" },
-                "formFactor": { "type": "string", "enum": ["PHONE", "DESKTOP", "TABLET"], "description": "Field data for one device class; all when left out" }
-            }, "required": ["tab"], "additionalProperties": false })
-        },
-        result: "{tab, durationMs, reloaded, complete, navigation, metrics:{fcp, lcp, ttfb, tbt, inp, cls}, insights:[{id, title, rating, summary, savingsMs, details}], counts, truncated, rating, fieldData}",
-        run: Run::Later(perf_trace),
-        wait: Some(Duration::from_secs(100)),
+    method! {
+        "devtools.perfTrace", false, Later(perf_trace) wait Some(Duration::from_secs(100)), "{tab, durationMs, reloaded, complete, navigation, metrics:{fcp, lcp, ttfb, tbt, inp, cls}, insights:[{id, title, rating, summary, savingsMs, details}], counts, truncated, eventsDropped?, rating, fieldData}",
+        "Record a performance trace of a tab in its own DevTools session (no emulation or network override of yours is touched) and answer Core Web Vitals with insights: LCP phases, layout-shift culprits, INP phases, long tasks, render-blocking and slow requests. reload needs a tab the command opened",
+        json!({ "type": "object", "properties": {
+            "tab": { "type": "string", "description": "A tab id from windows or tabs.list" },
+            "durationMs": { "type": "integer", "description": "How long to record, in milliseconds (default 5000)", "minimum": 250, "maximum": 30000 },
+            "reload": { "type": "boolean", "description": "Reload the tab at the start so loading metrics are measured; only for a tab the command opened" },
+            "insight": insight_param(),
+            "includeFieldData": { "type": "boolean", "description": "Also ask the public field-data service for real-user metrics of the traced page's origin. Off unless you set it; sends only that origin, never a path or query" },
+            "fieldDataKey": { "type": "string", "description": "Your API key for the field-data service; needed with includeFieldData" },
+            "formFactor": { "type": "string", "enum": ["PHONE", "DESKTOP", "TABLET"], "description": "Field data for one device class; all when left out" }
+        }, "required": ["tab"], "additionalProperties": false })
     },
-    SocketMethod {
-        name: "devtools.perfInsight",
-        mutates: false,
-        description: "Analyse a trace you already have (a list of trace events, or {traceEvents}) into the same metrics and insights devtools.perfTrace answers",
-        params: || {
-            json!({ "type": "object", "properties": {
-                "trace": { "type": ["array", "object"], "description": "Trace events, or an object with traceEvents" },
-                "insight": insight_param()
-            }, "required": ["trace"], "additionalProperties": false })
-        },
-        result: "{navigation, metrics, insights, counts, truncated, rating}",
-        run: Run::Now(perf_insight),
-        wait: None,
+    method! {
+        "devtools.perfInsight", false, Now(perf_insight), "{navigation, metrics, insights, counts, truncated, rating}",
+        "Analyse a trace you already have (a list of trace events, or {traceEvents}) into the same metrics and insights devtools.perfTrace answers",
+        json!({ "type": "object", "properties": {
+            "trace": { "type": ["array", "object"], "description": "Trace events, or an object with traceEvents" },
+            "insight": insight_param()
+        }, "required": ["trace"], "additionalProperties": false })
     },
 ];
 
@@ -492,6 +465,24 @@ mod tests {
             };
             assert_eq!(got, want, "{}", case["name"]);
         }
+    }
+
+    #[test]
+    fn a_trace_that_outgrows_what_is_held_comes_back_truncated_and_complete() {
+        use crate::control_ops::devtools::{inspection_events, route, watch_inspection};
+        let _scope = crate::control_scope::ControlScope::isolated();
+        watch_inspection(1, "", "o");
+        let chunk = json!({ "session": 1, "method": "Tracing.dataCollected", "params": { "value": [{ "name": "x".repeat(15 << 20) }] } });
+        for _ in 0..6 {
+            route(&chunk);
+        }
+        route(&json!({ "session": 1, "method": "Tracing.tracingComplete", "params": {} }));
+        let (mut events, mut truncated) = (Vec::new(), false);
+        let batch = futures::executor::block_on(inspection_events(1)).expect("still open");
+        assert_eq!(batch.last().expect("the loss").1["dropped"], 2);
+        assert!(absorb(&mut events, &mut truncated, batch).is_some());
+        assert_eq!(events.len(), 4);
+        assert!(truncated);
     }
 
     fn perf_insight_value(params: &Value) -> Result<Value, String> {

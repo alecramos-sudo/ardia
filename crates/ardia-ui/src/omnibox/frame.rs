@@ -4,7 +4,7 @@ pub const PANEL_TEXT_LEFT: f32 = 48.0;
 pub const RIGHT_OF_URL: f32 = 40.0;
 pub const ABOVE_PANE: f32 = 5.5;
 pub const MIN_WIDTH: f32 = 420.0;
-pub const WINDOW_MARGIN: f32 = 12.0;
+pub const WINDOW_MARGIN: f32 = ardia_theme::tokens::space::L;
 pub const DROPDOWN_MIN_WIDTH: f32 = 350.0;
 pub const DROPDOWN_PAST_FIELD: f32 = 137.0;
 pub const CENTRED_TOP_SHARE: f32 = 0.22;
@@ -36,10 +36,6 @@ pub struct Frame {
     pub left: f32,
     pub top: f32,
     pub width: f32,
-}
-
-pub fn url_text_left(insecure: bool) -> f32 {
-    url_text_left_for(insecure, false)
 }
 
 pub fn url_text_left_for(insecure: bool, incognito_badge: bool) -> f32 {

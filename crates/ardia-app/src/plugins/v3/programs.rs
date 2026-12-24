@@ -275,11 +275,21 @@ impl Linker {
     }
 
     pub fn link(&self, request: Request) -> Option<LinkState> {
+        let pinned = (!request.manifest.contributions.programs.is_empty())
+            .then(|| self.verify(&request))
+            .flatten();
+        self.link_verified(request, pinned)
+    }
+
+    pub fn link_verified(
+        &self,
+        request: Request,
+        pinned: Option<Arc<Pinned>>,
+    ) -> Option<LinkState> {
         if request.manifest.contributions.programs.is_empty() {
             self.forget(&request.id);
             return None;
         }
-        let pinned = self.verify(&request);
         let _serial = self.serial.lock();
         self.book
             .lock()

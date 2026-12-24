@@ -127,7 +127,7 @@
  ////////////////////////////////////////////////////////////////////////////////
 --- a/content/browser/renderer_host/render_widget_host_view_mac.mm
 +++ b/content/browser/renderer_host/render_widget_host_view_mac.mm
-@@ -218,6 +218,7 @@ void RenderWidgetHostViewMac::AcceleratedWidgetCALayer
+@@ -221,6 +221,7 @@ void RenderWidgetHostViewMac::AcceleratedWidgetCALayer
  
    // Update the contents that the NSView is displaying.
    ns_view_->SetCALayerParams(std::move(ca_layer_params));

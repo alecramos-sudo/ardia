@@ -298,10 +298,6 @@ pub fn short_titles_of(inputs: &[(TabId, String, String)]) -> HashMap<TabId, Str
     same_site_titles(&rows)
 }
 
-pub fn strip_short_titles(state: &BrowserState, window: &str) -> HashMap<TabId, String> {
-    short_titles_of(&site_title_inputs(state, window))
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ListSection {
     Playing,

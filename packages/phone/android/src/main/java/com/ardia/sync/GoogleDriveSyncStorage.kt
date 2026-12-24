@@ -3,9 +3,11 @@ package com.ardia.sync
 import com.ardia.sync.core.Base32
 import com.ardia.sync.core.SyncKeys
 import com.ardia.sync.core.SyncReadDeferred
+import com.ardia.sync.core.SyncReadTimedOut
 import com.ardia.sync.core.SyncStorage
 import com.ardia.sync.core.SyncStorageUnavailable
 import java.io.IOException
+import java.util.concurrent.CancellationException
 
 internal class GoogleDriveSyncStorage(
     private val drive: GoogleDriveClient,
@@ -20,11 +22,29 @@ internal class GoogleDriveSyncStorage(
 
     private var root: ChainMarkers? = null
     private val lastRead = mutableMapOf<List<String>, String>()
+    private val lastRecoveryRead = mutableMapOf<List<String>, String>()
     private val waitingScopes = linkedSetOf<List<String>>()
     private val rejectedCopies = linkedMapOf<GoogleDriveClient.Entry, Long>()
     private var preferredScope: List<String>? = null
     private var reads = 0
     private var bytes = 0L
+
+    private var recovering = false
+    private var recoveryReads = 0
+    private var recoveryBytes = 0L
+
+    override fun <T> recoveryRead(read: () -> T): T {
+        recovering = true
+        try {
+            if (drive.isCancelled) throw CancellationException()
+            return drive.recoveryRead(read).also { if (drive.isCancelled) throw CancellationException() }
+        } catch (problem: SyncStorageUnavailable) {
+            if (drive.isCancelled) throw CancellationException().also { it.initCause(problem) }
+            throw problem
+        } finally {
+            recovering = false
+        }
+    }
 
     override fun resume() {
         drive.resume()
@@ -35,6 +55,8 @@ internal class GoogleDriveSyncStorage(
         rejectedCopies.entries.removeAll { it.value <= time }
         reads = 0
         bytes = 0
+        recoveryReads = 0
+        recoveryBytes = 0
         timedOut = false
     }
 
@@ -101,7 +123,7 @@ internal class GoogleDriveSyncStorage(
 
     override fun readOrder(path: List<String>, names: List<String>): List<String> {
         val ordered = names.sorted()
-        val last = lastRead[path] ?: return ordered
+        val last = (if (recovering) lastRecoveryRead else lastRead)[path] ?: return ordered
         val start = ordered.indexOfFirst { it > last }
         return if (start <= 0) ordered else ordered.drop(start) + ordered.take(start)
     }
@@ -109,7 +131,7 @@ internal class GoogleDriveSyncStorage(
     override fun read(path: List<String>): ByteArray = readOpened(path) { it }
 
     override fun finishRead(path: List<String>) {
-        if (preferredScope == path) preferredScope = null
+        if (!recovering && preferredScope == path) preferredScope = null
     }
 
     override fun <T> readOpened(path: List<String>, open: (ByteArray) -> T): T = usingDrive {
@@ -119,10 +141,10 @@ internal class GoogleDriveSyncStorage(
         if (candidates.isNotEmpty() && candidates.all(::rejected)) throw damagedFile()
         for (entries in sequenceOf(candidates, null)) {
             if (entries == null && !drive.hasReadTime()) deferRead(parent)
-            for (entry in entries ?: drive.list(name, prefix = false)) {
+            for (entry in entries ?: recoveryDownload(parent) { drive.list(name, prefix = false) }) {
                 if (rejected(entry)) continue
                 admitRead(parent, path.last(), entry.size)
-                val sealed = drive.download(entry)
+                val sealed = recoveryDownload(parent) { drive.download(entry) }
                 if (sealed != null) {
                     try {
                         return@usingDrive open(sealed)
@@ -136,17 +158,33 @@ internal class GoogleDriveSyncStorage(
         throw damagedFile()
     }
 
+    private inline fun <T> recoveryDownload(scope: List<String>, read: () -> T): T = try {
+        read()
+    } catch (timeout: SyncReadTimedOut) {
+        if (!recovering || drive.isCancelled) throw timeout
+        deferRead(scope)
+    }
+
     private fun admitRead(scope: List<String>, name: String, size: Long) {
-        if (preferredScope?.let { it != scope } == true || reads >= readsPerCycle ||
-            bytes >= GoogleDriveClient.MAX_MEDIA_BYTES || !drive.hasReadTime()
-        ) deferRead(scope)
-        reads++
-        bytes += size.coerceIn(0, GoogleDriveClient.MAX_MEDIA_BYTES.toLong())
-        lastRead[scope] = name
+        val downloadBytes = size.coerceIn(0, GoogleDriveClient.MAX_MEDIA_BYTES.toLong())
+        if (!drive.hasReadTime()) deferRead(scope)
+        if (recovering) {
+            if (recoveryReads >= RECOVERY_READS_PER_CYCLE || recoveryBytes >= GoogleDriveClient.MAX_MEDIA_BYTES) deferRead(scope)
+            recoveryReads++
+            recoveryBytes += downloadBytes
+            lastRecoveryRead[scope] = name
+        } else {
+            if (preferredScope?.let { it != scope } == true || reads >= readsPerCycle ||
+                bytes >= GoogleDriveClient.MAX_MEDIA_BYTES
+            ) deferRead(scope)
+            reads++
+            bytes += downloadBytes
+            lastRead[scope] = name
+        }
     }
 
     private fun deferRead(scope: List<String>): Nothing {
-        waitingScopes.add(scope)
+        if (!recovering) waitingScopes.add(scope)
         throw SyncReadDeferred()
     }
 
@@ -154,10 +192,12 @@ internal class GoogleDriveSyncStorage(
 
     private fun damagedFile() = IOException("The sealed Google Drive file couldn't be opened.")
 
-    override fun write(path: List<String>, bytes: ByteArray) = usingDrive {
+    override fun write(path: List<String>, bytes: ByteArray) = write(path, bytes) {}
+
+    override fun write(path: List<String>, bytes: ByteArray, beforePublish: () -> Unit) = usingDrive {
         val name = fileKey(path)
         if (!isDirectory(path.take(1))) throw unavailableChain()
-        drive.create(name, bytes)
+        drive.create(name, bytes, beforePublish)
         scopes.remove(path.dropLast(1))
         Unit
     }
@@ -225,13 +265,14 @@ internal class GoogleDriveSyncStorage(
     private inline fun <T> usingDrive(block: () -> T): T = try {
         block()
     } catch (problem: SyncStorageUnavailable) {
-        timedOut = true
+        if (!recovering) timedOut = true
         throw problem
     }
 
     private fun unavailableChain() = SyncStorageUnavailable("The Google Drive sync chain is unavailable.")
 
     private companion object {
+        const val RECOVERY_READS_PER_CYCLE = 8
         const val SCOPE_MARKER = "scope"
     }
 }

@@ -7,7 +7,7 @@ feature says.
 
 --- a/chrome/browser/browser_process_impl.cc
 +++ b/chrome/browser/browser_process_impl.cc
-@@ -1723,9 +1723,7 @@
+@@ -1724,9 +1724,7 @@
  
  #if BUILDFLAG(IS_MAC)
    if (base::FeatureList::IsEnabled(features::kUseKeychainKeyProvider)) {

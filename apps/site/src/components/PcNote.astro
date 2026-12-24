@@ -1,28 +1,29 @@
 ---
-import { DMG, LINUX_NIGHTLY, LINUX_VERSION, VERSION, WINDOWS_SETUP } from "../data/release";
+import "../styles/platform-notes.css";
+import { DMG, LINUX_NIGHTLY, LINUX_VERSION, VERSION, WINDOWS_NIGHTLY, WINDOWS_SETUP, WINDOWS_VERSION, type WindowsArch } from "../data/release";
 
 interface Props {
   location: "hero" | "closing";
 }
 const { location } = Astro.props;
 const track = { "data-track": "download_clicked", "data-track-location": location };
-const windowsLink = (arch: "x64" | "arm64") => ({
+const windowsLink = (arch: WindowsArch) => ({
   ...track,
   href: WINDOWS_SETUP[arch],
-  "data-track-version": "nightly",
-  "data-track-channel": "nightly",
+  "data-track-version": WINDOWS_VERSION,
+  "data-track-channel": WINDOWS_NIGHTLY ? "nightly" : undefined,
   "data-track-platform": "windows",
   "data-track-arch": arch,
   "data-track-pick": "other_arch",
 });
 ---
 
-<div class="pc-note pc-only" data-meadow-keep-out="copy">
+<div class="platform-note pc-only" data-meadow-keep-out="copy">
   <p class="windows-only">
-    A nightly, and not signed yet, so Windows asks first: <span class="path">More info › Run anyway</span>.
+    {WINDOWS_NIGHTLY ? "This nightly build" : `Ardia ${WINDOWS_VERSION}`} is unsigned. Windows may ask you to confirm with <span class="path">More info › Run anyway</span>. If Smart App Control is on, it can block Ardia with no way to run it anyway.
   </p>
   <p class="linux-only">
-    {LINUX_NIGHTLY ? "A nightly" : `Ardia ${LINUX_VERSION}`} for x86-64, Wayland or X11. Unpack it, then{" "}
+    {LINUX_NIGHTLY ? "Nightly build" : `Ardia ${LINUX_VERSION}`} for x86-64, Wayland or X11. Unpack the archive and run{" "}
     <code>sudo ardia/install.sh</code>.
   </p>
   <p class="how label bits">
@@ -30,15 +31,12 @@ const windowsLink = (arch: "x64" | "arm64") => ({
     <span class="linux-only">{LINUX_VERSION}</span>
     <a class="link windows-only x64-only" {...windowsLink("arm64")}>Download for Windows (Arm)</a>
     <a class="link windows-only arm-only" {...windowsLink("x64")}>Download for Windows (x64)</a>
-    <a class="link" {...track} href={DMG} data-track-version={VERSION} data-track-pick="mac">Download for Mac</a>
+    <a class="link" {...track} href={DMG} data-track-version={VERSION} data-track-pick="mac">macOS (DMG)</a>
   </p>
 </div>
 
 <style>
-  .pc-note {
-    margin-top: 12px;
-    font-size: var(--t-small);
-    color: var(--ink-2);
+  .platform-note {
     max-width: 34em;
   }
   .path {
@@ -51,12 +49,5 @@ const windowsLink = (arch: "x64" | "arm64") => ({
     white-space: nowrap;
     user-select: all;
     color: var(--ink);
-  }
-  .how {
-    margin-top: 4px;
-    color: var(--ink-3);
-  }
-  .how .link {
-    color: inherit;
   }
 </style>

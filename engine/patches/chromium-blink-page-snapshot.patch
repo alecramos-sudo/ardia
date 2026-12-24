@@ -1,11 +1,9 @@
 --- a/content/browser/renderer_host/render_widget_host_impl.cc
 +++ b/content/browser/renderer_host/render_widget_host_impl.cc
-@@ -4794,6 +4794,59 @@
-     return true;
+@@ -4797,6 +4797,59 @@ void RenderWidgetHostImpl::CompositorMetricRecorder::TryToRecordMetrics() {
    }
-   return false;
-+}
-+
+ }
+ 
 +void RenderWidgetHost::CaptureArdiaPageSnapshot(
 +    int32_t excluded_script_id,
 +    uint32_t max_frames,
@@ -23,8 +21,8 @@
 +                                        int32_t excluded_script_id,
 +                                        ArdiaHitProbeCallback callback) {
 +  std::move(callback).Run(blink::mojom::ArdiaHitProbeResultPtr());
- }
- 
++}
++
 +void RenderWidgetHostImpl::CaptureArdiaPageSnapshot(
 +    int32_t excluded_script_id,
 +    uint32_t max_frames,
@@ -59,10 +57,12 @@
 +          std::move(callback), blink::mojom::ArdiaHitProbeResultPtr()));
 +}
 +
- }  // namespace content
+ void RenderWidgetHostImpl::AddExpectedUserActivationNotification(
+     const blink::WebInputEvent& event) {
+   if (base::FeatureList::IsEnabled(
 --- a/content/browser/renderer_host/render_widget_host_impl.h
 +++ b/content/browser/renderer_host/render_widget_host_impl.h
-@@ -363,6 +363,19 @@
+@@ -363,6 +363,19 @@ class CONTENT_EXPORT RenderWidgetHostImpl
    // RenderProcessHostObserver implementation.
    void RenderProcessExited(RenderProcessHost* host,
                             const ChildProcessTerminationInfo& info) override;
@@ -92,7 +92,7 @@
  #include "third_party/perfetto/include/perfetto/tracing/traced_value_forward.h"
  #include "ui/base/dragdrop/mojom/drag_drop_types.mojom-forward.h"
  #include "ui/base/mojom/menu_source_type.mojom-forward.h"
-@@ -425,6 +426,25 @@
+@@ -425,6 +426,25 @@ class CONTENT_EXPORT RenderWidgetHost {
    // Otherwise, returns std::nullopt.
    virtual std::optional<GlobalRenderFrameHostId> GetPopupCreatorFrameId()
        const = 0;
@@ -120,7 +120,7 @@
  }  // namespace content
 --- a/content/test/mock_widget.cc
 +++ b/content/test/mock_widget.cc
-@@ -101,4 +101,24 @@
+@@ -101,4 +101,24 @@ void MockWidget::SetupBrowserRenderInputRouterConnections(
    input_receiver_.Bind(std::move(browser_request));
  }
  
@@ -147,7 +147,7 @@
  }  // namespace content
 --- a/content/test/mock_widget.h
 +++ b/content/test/mock_widget.h
-@@ -76,6 +76,19 @@
+@@ -76,6 +76,19 @@ class MockWidget : public blink::mojom::Widget,
    void SetupBrowserRenderInputRouterConnections(
        mojo::PendingReceiver<blink::mojom::RenderInputRouterClient>
            browser_request) override;
@@ -169,7 +169,7 @@
    std::optional<bool> is_hidden_;
 --- a/third_party/blink/public/mojom/widget/platform_widget.mojom
 +++ b/third_party/blink/public/mojom/widget/platform_widget.mojom
-@@ -18,6 +18,75 @@
+@@ -18,6 +18,75 @@ import "ui/base/ime/mojom/text_input_state.mojom";
  import "services/viz/public/mojom/hit_test/input_target_client.mojom";
  import "ui/base/mojom/menu_source_type.mojom";
  
@@ -245,7 +245,7 @@
  struct InitialFrameSinkParams {
    pending_remote<viz.mojom.CompositorFrameSink> initial_frame_sink;
    pending_receiver<viz.mojom.CompositorFrameSinkClient>
-@@ -135,6 +204,20 @@
+@@ -135,6 +204,20 @@ interface Widget {
    // none this will do nothing.
    CancelSuccessfulPresentationTimeRequest();
  
@@ -277,7 +277,7 @@
  #include <algorithm>
  #include <memory>
  #include <optional>
-@@ -6570,4 +6572,29 @@
+@@ -6570,4 +6572,29 @@ void WebFrameWidgetImpl::RejectAWCPromise(uint64_t id) {
  
  #endif  // !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS)
  
@@ -309,7 +309,7 @@
  }  // namespace blink
 --- a/third_party/blink/renderer/core/frame/web_frame_widget_impl.h
 +++ b/third_party/blink/renderer/core/frame/web_frame_widget_impl.h
-@@ -524,6 +524,20 @@
+@@ -524,6 +524,20 @@ class CORE_EXPORT WebFrameWidgetImpl
        const cc::CompositorCommitData& commit_data) override;
    void ShowContextMenu(ui::mojom::blink::MenuSourceType source_type,
                         const gfx::Point& location) override;
@@ -332,12 +332,10 @@
        override;
 --- a/third_party/blink/renderer/platform/widget/widget_base.cc
 +++ b/third_party/blink/renderer/platform/widget/widget_base.cc
-@@ -2187,6 +2187,30 @@
-   cc::LayerTreeHost* host = LayerTreeHost();
-   CHECK(host);
+@@ -2189,4 +2189,28 @@ bool WidgetBase::AreMainFramesPausedOrDeferred() const {
    return host->MainFrameUpdatesAreDeferred() || host->IsRenderingPaused();
-+}
-+
+ }
+ 
 +
 +void WidgetBase::CaptureArdiaPageSnapshot(
 +    int32_t excluded_script_id,
@@ -349,8 +347,8 @@
 +  client_->CaptureArdiaPageSnapshot(excluded_script_id, max_frames,
 +                                    max_dom_nodes, max_ax_nodes,
 +                                    allowed_frame_tokens, std::move(callback));
- }
- 
++}
++
 +void WidgetBase::RunArdiaHitProbe(
 +    double x,
 +    double y,
@@ -365,7 +363,7 @@
  }  // namespace blink
 --- a/third_party/blink/renderer/platform/widget/widget_base.h
 +++ b/third_party/blink/renderer/platform/widget/widget_base.h
-@@ -180,6 +180,20 @@
+@@ -180,6 +180,20 @@ class PLATFORM_EXPORT WidgetBase : public mojom::blink::Widget,
    void SetupBrowserRenderInputRouterConnections(
        mojo::PendingReceiver<mojom::blink::RenderInputRouterClient>
            browser_request) override;
@@ -396,7 +394,7 @@
  #include "third_party/blink/public/platform/web_input_event_result.h"
  #include "third_party/blink/public/platform/web_text_input_type.h"
  #include "third_party/blink/public/web/web_lifecycle_update.h"
-@@ -254,6 +255,24 @@
+@@ -254,6 +255,24 @@ class WidgetBaseClient {
                                 const gfx::Point& location) {}
    virtual void BindInputTargetClient(
        mojo::PendingReceiver<viz::mojom::blink::InputTargetClient> receiver) {}

@@ -17,10 +17,9 @@ interface BrowserRows {
 }
 
 class ExpoSqliteBrowserRows(private val file: File) : BrowserRows {
-    override fun <T> open(block: (BrowserQuery) -> T): T? {
-        if (!file.isFile) return null
-        return ExpoSqliteConnection(file.path).use { connection ->
-            connection.query("PRAGMA query_only = ON", emptyList())
+    override fun <T> open(block: (BrowserQuery) -> T): T? = synchronized(BrowserDatabaseFiles) {
+        if (!file.isFile) return@synchronized null
+        ExpoSqliteConnection(file.path, true).use { connection ->
             block(BrowserQuery { sql, args -> connection.query(sql, args) })
         }
     }
@@ -34,7 +33,7 @@ class PhoneBrowsingSource(
 ) : LocalBrowsingSource {
     override fun syncedTabs(): List<LocalTabRecord> {
         ready()
-        val found = query("SELECT url, title, lastActive, profileSyncId FROM tabs WHERE archivedAt IS NULL", emptyList()) ?: return emptyList()
+        val found = query("SELECT url, title, lastActive, profileSyncId FROM tabs WHERE archivedAt IS NULL", emptyList())
         val counts = HashMap<String?, Int>()
         return found
             .map { LocalTabRecord(it[0] as String, it[1] as String, (it[2] as Number).toLong(), it[3] as String?) }
@@ -68,7 +67,7 @@ class PhoneBrowsingSource(
 
     fun profileOf(tabId: String): com.ardia.sync.TabProfile? = runCatching {
         ready()
-        query("SELECT profileSyncId FROM tabs WHERE id = ?", listOf(tabId))?.firstOrNull()?.let { row -> com.ardia.sync.TabProfile(row.firstOrNull() as? String) }
+        query("SELECT profileSyncId FROM tabs WHERE id = ?", listOf(tabId)).firstOrNull()?.let { row -> com.ardia.sync.TabProfile(row.firstOrNull() as? String) }
     }.getOrNull()
 
     override fun receive(tabs: List<ReceivedTab>): Boolean = ready().let { _ -> inbox.receive(tabs.filter { isSyncable(it.url) }) }
@@ -92,30 +91,31 @@ class PhoneBrowsingSource(
                 } finally {
                     session.remove()
                 }
-            } ?: return block()
+            } ?: throw LocalBrowsingNotReady()
             if (read.second) return read.first
         }
         throw java.io.IOException("the phone's data kept changing while sync read it")
     }
 
-    private fun query(sql: String, args: List<String>): List<List<Any?>>? {
+    private fun query(sql: String, args: List<String>): List<List<Any?>> {
         session.get()?.let { return it.query(sql, args) }
         return rows.open { query ->
             checkSchema(query)
             query.query(sql, args)
-        }
+        } ?: throw LocalBrowsingNotReady()
     }
 
     private fun checkSchema(query: BrowserQuery) {
         query.query("PRAGMA busy_timeout = $BUSY_TIMEOUT_MILLIS", emptyList())
         val version = (query.query("PRAGMA user_version", emptyList()).firstOrNull()?.firstOrNull() as? Number)?.toInt() ?: 0
+        if (version == 0) throw LocalBrowsingNotReady()
         check(version <= SCHEMA_VERSION) { "the phone's database is schema $version, newer than the $SCHEMA_VERSION sync reads" }
     }
 
     private fun dataVersion(query: BrowserQuery): Long = (query.query("PRAGMA data_version", emptyList()).first().first() as Number).toLong()
 
     private fun visits(sql: String, args: List<String>): List<LocalVisitRecord> {
-        val found = query(sql, args) ?: return emptyList()
+        val found = query(sql, args)
         val removed = HashMap<String?, Set<String>>()
         val records = LinkedHashMap<Pair<String, String?>, LocalVisitRecord>()
         for (row in found) {
@@ -139,7 +139,7 @@ class PhoneBrowsingSource(
         const val SYNCED_TAB_LIMIT = 30
         const val HISTORY_RETENTION_MILLIS = 90L * 24 * 3_600_000
         private const val CHUNK = 500
-        const val SCHEMA_VERSION = 2
+        const val SCHEMA_VERSION = 4
         private const val READ_ATTEMPTS = 3
         private const val BUSY_TIMEOUT_MILLIS = 5_000
 

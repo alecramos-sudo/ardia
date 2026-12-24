@@ -2,31 +2,199 @@ use std::f64::consts::TAU;
 use std::time::Duration;
 
 pub const PEEK_IN_MS: u64 = 150;
-pub const ARC_PEEK_OUT_MS: u64 = 150;
-pub const ARC_HIDE_MS: u64 = 100;
-pub const TAB_SLIDE_MS: u64 = 140;
-pub const TAB_FADE_MS: u64 = 100;
-pub const TAB_APPEAR_MS: u64 = 140;
 pub const HOVER_CARD_FADE_MS: u64 = 100;
 pub const HOVER_CARD_DELAY_MS: u64 = 800;
 pub const HOVER_CARD_LEAVE_TOWARD_MS: u64 = 160;
-pub const HOVER_CARD_PEEK_GRACE_MS: u64 = 400;
 pub const HOVER_IN_MS: u64 = 50;
 pub const HOVER_OUT_MS: u64 = 200;
-pub const CLOSE_GLYPH_FADE_MS: u64 = 100;
 pub const SCROLL_EDGE_FADE_MS: u64 = 100;
 pub const PROFILE_SETTLE_MS: u64 = 250;
-pub const SPINNER_PERIOD_MS: u64 = 1880;
-pub const SPLIT_TARGET_SLIDE_MS: u64 = 110;
-pub const DRAG_CARD_GROW_MS: u64 = 200;
-pub const PIP_SCRIM_FADE_MS: u64 = 200;
-pub const PIP_CLOSE_FADE_MS: u64 = 100;
-pub const PIP_BACK_TO_TAB_FADE_MS: u64 = 70;
-pub const HALO_DELAY_MS: u64 = 180;
-pub const POWER_UP_FINISH_MS: u64 = 3750;
+pub const COMMAND_BAR_OPEN_MS: u64 = 140;
+pub const SPINNER_PERIOD_MS: u64 = 940;
+pub const CALENDAR_REFRESH_PERIOD_MS: u64 = 1880;
+pub const FAST_MS: u64 = 100;
+pub const BASE_MS: u64 = 150;
+pub const SLOW_MS: u64 = 250;
+pub const LONG_MS: u64 = 400;
+
+pub mod live {
+    use std::time::Duration;
+
+    use super::Spring;
+    use crate::dev_tokens::{TokenSlot, duration_ms_or, spring_or};
+
+    fn ms(slot: TokenSlot, default_ms: u64) -> Duration {
+        Duration::from_millis(duration_ms_or(slot, default_ms))
+    }
+
+    pub fn fast() -> Duration {
+        ms(TokenSlot::DurationFastMs, super::FAST_MS)
+    }
+
+    pub fn base() -> Duration {
+        ms(TokenSlot::DurationBaseMs, super::BASE_MS)
+    }
+
+    pub fn slow() -> Duration {
+        ms(TokenSlot::DurationSlowMs, super::SLOW_MS)
+    }
+
+    pub fn long() -> Duration {
+        ms(TokenSlot::DurationLongMs, super::LONG_MS)
+    }
+
+    pub fn hover_in() -> Duration {
+        ms(TokenSlot::HoverInMs, super::HOVER_IN_MS)
+    }
+
+    pub fn hover_out() -> Duration {
+        ms(TokenSlot::HoverOutMs, super::HOVER_OUT_MS)
+    }
+
+    pub fn peek_in() -> Duration {
+        ms(TokenSlot::PeekInMs, super::PEEK_IN_MS)
+    }
+
+    pub fn sidebar_show() -> Spring {
+        spring_or(
+            TokenSlot::SpringSidebarResponse,
+            TokenSlot::SpringSidebarDamping,
+            Spring::SIDEBAR_SHOW,
+        )
+    }
+
+    pub fn snappy() -> Spring {
+        spring_or(
+            TokenSlot::SpringSnappyResponse,
+            TokenSlot::SpringSnappyDamping,
+            Spring::SNAPPY,
+        )
+    }
+
+    pub fn smooth() -> Spring {
+        spring_or(
+            TokenSlot::SpringSmoothResponse,
+            TokenSlot::SpringSmoothDamping,
+            Spring::SMOOTH,
+        )
+    }
+
+    pub fn pill() -> Spring {
+        spring_or(
+            TokenSlot::SpringPillResponse,
+            TokenSlot::SpringPillDamping,
+            Spring::PILL,
+        )
+    }
+}
 
 pub const fn millis(ms: u64) -> Duration {
     Duration::from_millis(ms)
+}
+
+pub mod duration {
+    use std::time::Duration;
+
+    pub const INSTANT: Duration = Duration::from_millis(50);
+    pub const MICRO: Duration = Duration::from_millis(75);
+    pub const FAST: Duration = Duration::from_millis(100);
+    pub const BASE: Duration = Duration::from_millis(150);
+    pub const MEDIUM: Duration = Duration::from_millis(200);
+    pub const SLOW: Duration = Duration::from_millis(250);
+    pub const SLOWER: Duration = Duration::from_millis(300);
+    pub const LONG: Duration = Duration::from_millis(400);
+    pub const LONGER: Duration = Duration::from_millis(500);
+    pub const SCENE: Duration = Duration::from_millis(700);
+
+    pub const SCALE: [Duration; 10] = [
+        INSTANT, MICRO, FAST, BASE, MEDIUM, SLOW, SLOWER, LONG, LONGER, SCENE,
+    ];
+
+    pub const fn ms(duration: Duration) -> f32 {
+        duration.as_millis() as f32
+    }
+}
+
+pub const DRAG_PILL_SETTLE: Duration = millis(30);
+pub const DRAG_CARD_MORPH: Duration = millis(60);
+pub const MARQUEE_PAUSE: Duration = millis(1500);
+pub const COPY_FEEDBACK: Duration = Duration::from_secs(2);
+pub const SETTINGS_PREVIEW_DELAY_MS: u64 = 140;
+pub const TAB_SWITCHER_DELAY: Duration = millis(140);
+
+pub mod tile_transition {
+    use super::duration;
+    pub const SHORTEST_MS: f32 = duration::ms(duration::MEDIUM);
+    pub const PER_CELL_MS: f32 = 10.0;
+    pub const LONGEST_EXTRA_MS: f32 = 20.0;
+    pub const FADE_OUT_MS: f32 = 110.0;
+    pub const FADE_IN_MS: f32 = 120.0;
+    pub const MEMBER_SWAP_MS: f32 = duration::ms(duration::BASE);
+    pub const SHORTEST_RETARGET_DRAIN_MS: f32 = 35.0;
+    pub const SHORTEST_REVERSE_FILL_MS: f32 = 40.0;
+}
+
+pub mod ease {
+    pub fn linear(t: f32) -> f32 {
+        t.clamp(0.0, 1.0)
+    }
+
+    pub fn in_quad(t: f32) -> f32 {
+        let t = t.clamp(0.0, 1.0);
+        t * t
+    }
+
+    pub fn in_cubic(t: f32) -> f32 {
+        t.clamp(0.0, 1.0).powi(3)
+    }
+
+    pub fn out_quad(t: f32) -> f32 {
+        1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(2)
+    }
+
+    pub fn out_cubic(t: f32) -> f32 {
+        1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
+    }
+
+    pub fn out_quart(t: f32) -> f32 {
+        1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(4)
+    }
+
+    pub fn in_out_quad(t: f32) -> f32 {
+        let t = t.clamp(0.0, 1.0);
+        if t < 0.5 {
+            2.0 * t * t
+        } else {
+            1.0 - (-2.0 * t + 2.0).powi(2) / 2.0
+        }
+    }
+
+    pub fn smoothstep(t: f32) -> f32 {
+        let t = t.clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    }
+
+    pub fn smoothstep_between(edge0: f32, edge1: f32, x: f32) -> f32 {
+        if (edge1 - edge0).abs() <= f32::EPSILON {
+            return if x >= edge1 { 1.0 } else { 0.0 };
+        }
+        smoothstep((x - edge0) / (edge1 - edge0))
+    }
+
+    pub fn lerp(from: f32, to: f32, t: f32) -> f32 {
+        from + (to - from) * t
+    }
+
+    pub fn progress(elapsed_ms: f32, span_ms: f32) -> f32 {
+        if span_ms <= 0.0 {
+            return 1.0;
+        }
+        (elapsed_ms / span_ms).clamp(0.0, 1.0)
+    }
+
+    pub fn bezier(curve: super::CubicBezier, t: f32) -> f32 {
+        curve.ease(f64::from(t.clamp(0.0, 1.0))) as f32
+    }
 }
 
 pub fn ease_out_cubic(progress: f64) -> f64 {
@@ -40,15 +208,6 @@ pub fn ease_in_out_cubic(progress: f64) -> f64 {
         4.0 * t * t * t
     } else {
         1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
-    }
-}
-
-pub fn ease_out_expo(progress: f64) -> f64 {
-    let t = progress.clamp(0.0, 1.0);
-    if t >= 1.0 {
-        1.0
-    } else {
-        1.0 - 2f64.powf(-10.0 * t)
     }
 }
 
@@ -69,11 +228,12 @@ impl CubicBezier {
     pub const LINEAR: Self = Self::new(0.0, 0.0, 1.0, 1.0);
     pub const CORE_ANIMATION_DEFAULT: Self = Self::new(0.25, 0.1, 0.25, 1.0);
     pub const EASE_OUT: Self = Self::new(0.0, 0.0, 0.58, 1.0);
-    pub const EASE_IN: Self = Self::new(0.42, 0.0, 1.0, 1.0);
     pub const EASE_IN_OUT: Self = Self::new(0.42, 0.0, 0.58, 1.0);
     pub const EASE_OUT_CUBIC: Self = Self::new(0.215, 0.61, 0.355, 1.0);
     pub const EMIL_EASE_OUT: Self = Self::new(0.23, 1.0, 0.32, 1.0);
     pub const HOVER_CARD: Self = Self::new(0.25, 0.46, 0.45, 0.94);
+    pub const EASE_IN_OUT_SINE: Self = Self::new(0.37, 0.0, 0.63, 1.0);
+    pub const EASE_OUT_STRONG: Self = Self::new(0.33, 1.0, 0.68, 1.0);
 
     pub const fn new(x1: f64, y1: f64, x2: f64, y2: f64) -> Self {
         Self { x1, y1, x2, y2 }
@@ -155,18 +315,21 @@ pub struct Spring {
     pub damping_ratio: f64,
 }
 
+pub(crate) fn scaled_damping_ratio(ratio: f64, scale: f64) -> f64 {
+    (ratio * scale).max(ratio.min(1.0))
+}
+
 impl Spring {
     pub const SIDEBAR_SHOW: Self = Self::new(0.215, 0.79);
-    pub const GROUP_EXPAND: Self = Self::new(0.30, 1.0);
-    pub const REORDER: Self = Self::new(TAU / 90.0, 1.0);
-    pub const PROFILE_SETTLE: Self = Self::new(0.25, 1.0);
+    pub const SIDEBAR_DOCK: Self = Self::new(0.215, 1.0);
+    pub const STRIP_DOCK: Self = Self::new(0.13, 1.0);
+    pub const COLOR_ENTER: Self = Self::new(0.20, 1.0);
+    pub const COLOR_EXIT: Self = Self::new(0.15, 1.0);
+    pub const COLOR_PRESET: Self = Self::new(0.28, 0.63);
     pub const SPLIT_SIZE: Self = Self::new(0.2, 0.9);
-    pub const PIP_THROW: Self = Self::new(0.9, 0.9);
-    pub const HOVER_CARD_SHOW: Self = Self::new(0.25, 0.75);
-    pub const HOVER_CARD_DISMISS: Self = Self::new(0.2, 0.6);
-    pub const ARC_PEEK: Self = Self::new(0.18, 0.8);
-    pub const NEW_TAB_ENTRANCE: Self = Self::new(0.7, 1.0);
     pub const SNAPPY: Self = Self::new(0.18, 1.0);
+    pub const SMOOTH: Self = Self::new(0.4, 0.85);
+    pub const PILL: Self = Self::new(0.27, 0.9);
 
     pub const fn new(response: f64, damping_ratio: f64) -> Self {
         Self {
@@ -176,7 +339,7 @@ impl Spring {
     }
 
     pub fn angular_frequency(&self) -> f64 {
-        TAU / self.response.max(1e-6)
+        TAU / crate::plugin_style::response(self.response).max(1e-6)
     }
 
     pub fn stiffness(&self) -> f64 {
@@ -184,15 +347,39 @@ impl Spring {
     }
 
     pub fn damping(&self) -> f64 {
-        4.0 * std::f64::consts::PI * self.damping_ratio / self.response.max(1e-6)
+        4.0 * std::f64::consts::PI * crate::plugin_style::damping(self.damping_ratio)
+            / crate::plugin_style::response(self.response).max(1e-6)
     }
 
+    pub fn snapshot(&self) -> SpringCurve {
+        SpringCurve {
+            frequency: self.angular_frequency(),
+            damping: crate::plugin_style::damping(self.damping_ratio).max(0.0),
+        }
+    }
+
+    pub fn value(&self, seconds: f64, initial_velocity: f64) -> f64 {
+        self.snapshot().value(seconds, initial_velocity)
+    }
+
+    pub fn settling_time(&self, epsilon: f64) -> f64 {
+        self.snapshot().settling_time(epsilon)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpringCurve {
+    frequency: f64,
+    damping: f64,
+}
+
+impl SpringCurve {
     pub fn value(&self, seconds: f64, initial_velocity: f64) -> f64 {
         if seconds <= 0.0 {
             return 0.0;
         }
-        let w = self.angular_frequency();
-        let z = self.damping_ratio.max(0.0);
+        let w = self.frequency;
+        let z = self.damping;
         let v0 = initial_velocity;
         if (z - 1.0).abs() < 1e-9 {
             return 1.0 + (-1.0 + (v0 - w) * seconds) * (-w * seconds).exp();
@@ -232,8 +419,8 @@ impl Spring {
             return SAMPLE_TIMES[MAX_STEPS - 1] + STEP;
         }
         const FAST_EPSILON_FLOOR: f64 = 1e-12;
-        let z = self.damping_ratio.max(0.0);
-        let w = self.angular_frequency();
+        let z = self.damping;
+        let w = self.frequency;
         let upper_step = if epsilon >= FAST_EPSILON_FLOOR && z > 0.0 && z < 1.0 {
             let amp = 1.0 / (1.0 - z * z).sqrt();
             let bound = (amp / epsilon).ln().max(0.0) / (z * w);
@@ -270,6 +457,22 @@ impl Spring {
         }
         STEP
     }
+}
+
+pub const SPLIT_MOVE_MS: u64 = 300;
+pub const SPLIT_MOVE: CubicBezier = CubicBezier::EASE_OUT_CUBIC;
+
+pub fn split_move() -> Duration {
+    crate::plugin_style::transition(millis(SPLIT_MOVE_MS))
+}
+
+pub const STRIP_REFLOW: Duration = millis(BASE_MS);
+pub const STRIP_SCROLL: Duration = millis(BASE_MS);
+pub const STRIP_SNAP_QUIET: Duration = millis(260);
+pub const STRIP_TOGGLE: Duration = millis(180);
+
+pub fn strip_ease(progress: f64) -> f64 {
+    ease_out_cubic(progress)
 }
 
 #[cfg(test)]
@@ -312,7 +515,57 @@ mod tests {
         }
         assert_eq!(at(150.0), 1.0);
         assert!((ease_in_out_cubic(0.5) - 0.5).abs() < 1e-12);
-        assert_eq!(ease_out_expo(1.0), 1.0);
+    }
+
+    #[test]
+    fn duration_scale_is_strictly_increasing_and_matches_the_measured_steps() {
+        let ms: Vec<u128> = duration::SCALE.iter().map(|d| d.as_millis()).collect();
+        assert_eq!(ms, [50, 75, 100, 150, 200, 250, 300, 400, 500, 700]);
+        assert!(ms.windows(2).all(|pair| pair[0] < pair[1]));
+        assert_eq!(duration::INSTANT.as_millis(), u128::from(HOVER_IN_MS));
+        assert_eq!(duration::MEDIUM.as_millis(), u128::from(HOVER_OUT_MS));
+        assert_eq!(duration::BASE.as_millis(), u128::from(PEEK_IN_MS));
+        assert_eq!(duration::ms(duration::SLOW), 250.0);
+    }
+
+    #[test]
+    fn f32_easings_match_the_copies_they_replace() {
+        for i in 0..=40 {
+            let t = i as f32 / 40.0;
+            assert!((ease::out_cubic(t) - (1.0 - (1.0 - t).powi(3))).abs() < 1e-6);
+            assert!((ease::out_quad(t) - (1.0 - (1.0 - t).powi(2))).abs() < 1e-6);
+            assert!((ease::out_quart(t) - (1.0 - (1.0 - t).powi(4))).abs() < 1e-6);
+            assert!((ease::in_quad(t) - t * t).abs() < 1e-6);
+            assert!((ease::in_cubic(t) - t.powi(3)).abs() < 1e-6);
+            assert!((ease::smoothstep(t) - t * t * (3.0 - 2.0 * t)).abs() < 1e-6);
+            assert!((ease::out_cubic(t) - ease_out_cubic(f64::from(t)) as f32).abs() < 1e-6);
+        }
+        assert_eq!(ease::in_out_quad(0.25), 0.125);
+        assert_eq!(ease::in_out_quad(0.75), 0.875);
+        assert_eq!(ease::out_cubic(1.5), 1.0);
+        assert_eq!(ease::in_quad(-1.0), 0.0);
+        assert_eq!(ease::linear(2.0), 1.0);
+        assert_eq!(ease::smoothstep_between(10.0, 20.0, 15.0), 0.5);
+        assert_eq!(ease::smoothstep_between(5.0, 5.0, 5.0), 1.0);
+        assert_eq!(ease::smoothstep_between(5.0, 5.0, 4.0), 0.0);
+        assert_eq!(ease::lerp(2.0, 6.0, 0.25), 3.0);
+        assert_eq!(ease::progress(75.0, 150.0), 0.5);
+        assert_eq!(ease::progress(10.0, 0.0), 1.0);
+    }
+
+    #[test]
+    fn named_beziers_keep_their_control_points() {
+        assert_eq!(
+            CubicBezier::EASE_IN_OUT_SINE,
+            CubicBezier::new(0.37, 0.0, 0.63, 1.0)
+        );
+        assert_eq!(
+            CubicBezier::EASE_OUT_STRONG,
+            CubicBezier::new(0.33, 1.0, 0.68, 1.0)
+        );
+        assert!((ease::bezier(CubicBezier::EASE_IN_OUT_SINE, 0.5) - 0.5).abs() < 1e-4);
+        assert!(ease::bezier(CubicBezier::new(0.42, 0.0, 1.0, 1.0), 0.3) < 0.3);
+        assert!(ease::bezier(CubicBezier::EASE_OUT_STRONG, 0.3) > 0.5);
     }
 
     #[test]
@@ -334,18 +587,51 @@ mod tests {
     }
 
     #[test]
+    fn theme_damping_preserves_spring_floors() {
+        for spring in [
+            Spring::SIDEBAR_SHOW,
+            Spring::SIDEBAR_DOCK,
+            Spring::STRIP_DOCK,
+            Spring::COLOR_ENTER,
+            Spring::SPLIT_SIZE,
+            Spring::SNAPPY,
+            Spring::SMOOTH,
+            Spring::PILL,
+        ] {
+            let ratio = spring.damping_ratio;
+            assert!(
+                super::scaled_damping_ratio(ratio, 0.75) >= ratio.min(1.0),
+                "{spring:?}"
+            );
+            if ratio < 1.0 {
+                assert!(super::scaled_damping_ratio(ratio, 1.5) > ratio);
+            }
+        }
+        assert_eq!(super::scaled_damping_ratio(1.2, 0.75), 1.0);
+    }
+
+    #[test]
+    fn theme_damping_keeps_snappy_from_overshooting() {
+        let mut curve = Spring::SNAPPY.snapshot();
+        curve.damping = super::scaled_damping_ratio(Spring::SNAPPY.damping_ratio, 0.75);
+        for frame in 1..=240 {
+            let value = curve.value(f64::from(frame) / 240.0, 0.0);
+            assert!(value <= 1.0, "frame {frame}: {value}");
+        }
+    }
+
+    #[test]
     fn critical_and_overdamped_springs_never_overshoot() {
         for spring in [
-            Spring::PROFILE_SETTLE,
+            Spring::COLOR_ENTER,
             Spring::new(0.3, 1.4),
-            Spring::REORDER,
+            Spring::STRIP_DOCK,
         ] {
             for i in 0..2400 {
                 let v = spring.value(i as f64 / 240.0, 0.0);
                 assert!(v <= 1.0 + 1e-9, "{spring:?} {v}");
             }
         }
-        assert!(Spring::REORDER.settling_time(0.01) < 0.12);
     }
 
     #[test]
@@ -353,7 +639,6 @@ mod tests {
         let s = Spring::new(0.25, 0.75);
         assert!((s.stiffness() - (TAU / 0.25).powi(2)).abs() < 1e-9);
         assert!((s.damping() - 4.0 * std::f64::consts::PI * 0.75 / 0.25).abs() < 1e-9);
-        assert_eq!(millis(TAB_SLIDE_MS), Duration::from_millis(140));
     }
 
     #[test]
@@ -361,15 +646,9 @@ mod tests {
         let step = 1.0 / 240.0;
         for spring in [
             Spring::SIDEBAR_SHOW,
-            Spring::GROUP_EXPAND,
-            Spring::REORDER,
-            Spring::PROFILE_SETTLE,
+            Spring::STRIP_DOCK,
+            Spring::COLOR_ENTER,
             Spring::SPLIT_SIZE,
-            Spring::PIP_THROW,
-            Spring::HOVER_CARD_SHOW,
-            Spring::HOVER_CARD_DISMISS,
-            Spring::ARC_PEEK,
-            Spring::NEW_TAB_ENTRANCE,
             Spring::SNAPPY,
             Spring::new(0.3, 1.4),
             Spring::new(0.3, 0.0),

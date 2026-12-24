@@ -3,9 +3,10 @@ use std::path::{Path, PathBuf};
 
 use serde_json::json;
 
-use super::{call_json, ffi, status_error};
+use super::{call_json, ensure_bridge_host, ffi, status_error, submit_async};
 use crate::abi::c_string;
 use crate::error::{EngineError, EngineResult};
+use crate::reply::{Completion, Reply};
 use crate::types::NativeWindow;
 
 fn checked(status: ffi::Status) -> EngineResult<()> {
@@ -16,6 +17,16 @@ fn checked(status: ffi::Status) -> EngineResult<()> {
             EngineError::bad_argument("that object is gone")
         }))
     }
+}
+
+pub fn prepare_little_link_window(window: &NativeWindow) {
+    if let Some(object) = window.live_object() {
+        unsafe { ffi::ardia_bridge_prepare_little_link_window(object) };
+    }
+}
+
+pub fn bring_little_window_here(window: crate::types::NativeWindowHandle) {
+    unsafe { ffi::ardia_bridge_bring_little_window_here(window.0) };
 }
 
 pub fn close_foreign_window(window: crate::types::NativeWindowHandle) -> bool {
@@ -72,20 +83,38 @@ fn workspace(request: serde_json::Value) -> EngineResult<bool> {
     Ok(value.as_bool().unwrap_or(false))
 }
 
-pub fn open_external_url(url: &str) -> EngineResult<bool> {
+fn workspace_open(request: serde_json::Value) -> Reply<bool> {
+    if let Err(problem) = ensure_bridge_host() {
+        return Reply::err(problem);
+    }
+    submit_async(
+        |json, request| unsafe { ffi::ardia_bridge_workspace_open(json, request) },
+        &request,
+        |completion: Completion| {
+            Ok(completion
+                .into_json()?
+                .get("opened")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false))
+        },
+        || EngineError::NotStarted,
+    )
+}
+
+pub fn open_external_url(url: &str) -> Reply<bool> {
     if !external_url_allowed(url) {
-        return Err(EngineError::bad_argument(
+        return Reply::err(EngineError::bad_argument(
             "that link can't be handed to another app",
         ));
     }
-    workspace(json!({ "op": "openUrl", "url": url }))
+    workspace_open(json!({ "op": "openUrl", "url": url }))
 }
 
-pub fn open_path(path: &Path) -> EngineResult<bool> {
+pub fn open_path(path: &Path) -> Reply<bool> {
     if !path.is_absolute() {
-        return Err(EngineError::bad_argument("open needs an absolute path"));
+        return Reply::err(EngineError::bad_argument("open needs an absolute path"));
     }
-    workspace(json!({ "op": "openPath", "path": path }))
+    workspace_open(json!({ "op": "openPath", "path": path }))
 }
 
 pub fn reveal_in_finder(paths: &[PathBuf]) -> EngineResult<bool> {
@@ -176,8 +205,14 @@ mod tests {
         ] {
             assert!(!external_url_allowed(refused), "{refused}");
         }
-        assert!(open_external_url("javascript:alert(1)").is_err());
-        assert!(open_path(Path::new("relative")).is_err());
+        assert!(matches!(
+            open_external_url("javascript:alert(1)").try_take(),
+            Some(Err(EngineError::BadArgument(_)))
+        ));
+        assert!(matches!(
+            open_path(Path::new("relative")).try_take(),
+            Some(Err(EngineError::BadArgument(_)))
+        ));
         assert!(reveal_in_finder(&[]).is_err());
         assert!(
             set_handoff(
@@ -195,8 +230,12 @@ mod tests {
             return;
         }
         assert_eq!(
-            open_external_url("mailto:me@ardia.dev"),
-            Err(EngineError::WrongThread)
+            open_external_url("mailto:me@ardia.dev").try_take(),
+            Some(Err(EngineError::WrongThread))
+        );
+        assert_eq!(
+            open_path(Path::new("/tmp")).try_take(),
+            Some(Err(EngineError::WrongThread))
         );
         assert_eq!(
             install_app_events(true, false),

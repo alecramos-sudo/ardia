@@ -5,8 +5,26 @@
 #include <vector>
 
 #include "chrome/browser/ardia/ac_engine.h"
+#include "chrome/browser/ardia/ac_container_partitions.h"
 #include "chrome/browser/ardia/ac_storage_clears.h"
 #include "site_storage_tasks.h"
+
+namespace {
+std::vector<std::string> swept_container_sites;
+bool container_clears_succeed = true;
+}
+
+namespace ardia {
+void ClearContainerPartitions(Profile*, uint64_t, base::Time,
+                              const std::string& domain, base::OnceClosure done) {
+  swept_container_sites.push_back(domain);
+  std::move(done).Run();
+}
+void ClearContainerPartitionsWithOutcome(Profile*, uint64_t, base::Time, const std::string&,
+                                         base::OnceCallback<void(bool)> done) {
+  std::move(done).Run(container_clears_succeed);
+}
+}
 
 void ac_local_storage_write(ardia::Call& call);
 void ac_browsing_data_clear(ardia::Call& call);
@@ -218,6 +236,23 @@ void AWriteStartedWhileEverySiteClearsIsStopped() {
   Expect(Stopped(outcome) && outcome.result.FindInt("written") == 0, scenario, "it writes nothing");
 }
 
+void ClearBrowsingDataIsOkOnlyWhenEveryContainerClears() {
+  const std::string scenario = "Clear Browsing Data and its container clears";
+  Profile profile;
+  ardia::Outcome cleared;
+  ClearBrowsingData(profile, "cache", &cleared);
+  test::RunAll();
+  Expect(cleared.ok && cleared.result.FindBool("ok") == true, scenario,
+         "it reports success when every container clears");
+  container_clears_succeed = false;
+  ardia::Outcome failed;
+  ClearBrowsingData(profile, "cache", &failed);
+  test::RunAll();
+  container_clears_succeed = true;
+  Expect(failed.replies == 1 && failed.result.FindBool("ok") == false, scenario,
+         "it answers once and reports failure when a container clear fails");
+}
+
 void AWriteAfterAClearIsNotStopped() {
   const std::string scenario = "a carry that starts after a clear finished";
   Profile profile;
@@ -305,8 +340,29 @@ void RegistrableDomainsCanonicalizeHosts() {
 
 }
 
+void ASiteClearSweepsContainersOnlyWhenAsked() {
+  const std::string scenario = "a site clear and container partitions";
+  swept_container_sites.clear();
+  Profile profile;
+  ardia::Outcome plain;
+  ClearSiteData(profile, "https://www.example.com/page", &plain);
+  test::RunAll();
+  Expect(plain.ok, scenario, "a plain site clear answers");
+  Expect(swept_container_sites.empty(), scenario, "a tab's site clear leaves containers alone");
+  ardia::Outcome everywhere;
+  ardia::Call call(&profile,
+                   base::DictValue().Set("origin", std::string("https://www.example.com/page")).Set("containers", true),
+                   &everywhere);
+  ac_site_data_clear(call);
+  test::RunAll();
+  Expect(everywhere.ok, scenario, "a profile-wide site clear answers");
+  Expect(swept_container_sites == std::vector<std::string>{"example.com"}, scenario,
+         "a profile-wide site clear sweeps the site's registrable domain in every container");
+}
+
 int main() {
   AWriteWithNoClearLandsWhole();
+  ASiteClearSweepsContainersOnlyWhenAsked();
   ClearBrowsingDataStopsARunningWrite();
   APutAlreadySentWhenTheClearRunsIsTheLast();
   APutAlreadySentWhenClearSiteDataRunsIsRemovedByTheClear();
@@ -315,6 +371,7 @@ int main() {
   ClearSiteDataStopsEveryOriginOfThatSiteOnly();
   AWriteStartedWhileASiteClearsIsStopped();
   AWriteStartedWhileEverySiteClearsIsStopped();
+  ClearBrowsingDataIsOkOnlyWhenEveryContainerClears();
   AWriteAfterAClearIsNotStopped();
   AClosedProfileEndsTheWriteAsClosed();
   ClearSiteDataDeletesFirstPartyAndPartitionedCookiesOnly();

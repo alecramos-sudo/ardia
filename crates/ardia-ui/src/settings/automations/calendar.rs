@@ -1,17 +1,18 @@
-use ardia_state::Action;
+use crate::primitives::tokens::typography::TextRole;
 use ardia_state::live::{AlertCondition, CalendarPatch};
 use ardia_state::settings::SettingsPatch;
 use gpui::{AnyElement, IntoElement, ParentElement, SharedString, Styled, div, prelude::*};
 
 use crate::live::{CalendarAccess, CalendarCommand, CalendarView, SystemCalendar};
 use crate::msg::Msg;
-use crate::primitives::controls::{ButtonKind, Checkbox, PushButton, Toggle};
+use crate::primitives::controls::{Checkbox, PushButton, Toggle};
 use crate::primitives::icons::{Icon, symbol_icon};
 use crate::scale::px;
 use crate::settings::SettingsWindowView;
 use crate::settings::panes::Block;
 
 use super::parts::{Choice, RowSpec, block, command, group, popup, section_header};
+use crate::primitives::tokens::space;
 
 pub const ALERT_LEADS: &[(&str, &str)] = &[
     ("never", "Never"),
@@ -23,28 +24,33 @@ pub const ALERT_LEADS: &[(&str, &str)] = &[
     ("10", "Ten Minutes Before"),
 ];
 pub const COUNTDOWN_OFF: &str = "off";
+pub const CONNECT_REASON: &str =
+    "Connect for meeting alerts, a countdown and a preview of your day.";
+pub const GROUPS_WITHOUT_CALENDAR: &str =
+    "Joining a call puts its tabs in a group, even without calendar access.";
 pub const DEFAULT_DENIED: &str = "Ardia isn't allowed to read your calendars. Allow it in System Settings \u{203a} Privacy & Security \u{203a} Calendars.";
 
 pub fn access_line(calendar: &CalendarView) -> String {
     let count = calendar.calendars.len();
     match calendar.access {
-        CalendarAccess::Fixture => "Development build: using calendar-fixture.json".into(),
-        access if access.connected() => format!(
-            "Connected \u{b7} {}",
-            if count == 1 {
-                "1 calendar".to_owned()
-            } else {
-                format!("{count} calendars")
-            }
+        CalendarAccess::Fixture => {
+            crate::i18n::t("Development build: using calendar-fixture.json").into()
+        }
+        access if access.connected() && count == 1 => {
+            crate::i18n::t("Connected \u{b7} 1 calendar").into()
+        }
+        access if access.connected() => crate::i18n::tf(
+            "Connected \u{b7} {count} calendars",
+            &[("count", &count.to_string())],
         ),
         access if access.blocked() => calendar
             .request_error
             .clone()
-            .unwrap_or_else(|| DEFAULT_DENIED.into()),
+            .unwrap_or_else(|| crate::i18n::t(DEFAULT_DENIED).into()),
         _ => calendar
             .request_error
             .clone()
-            .unwrap_or_else(|| "Not connected".into()),
+            .unwrap_or_else(|| CONNECT_REASON.into()),
     }
 }
 
@@ -131,7 +137,7 @@ fn access_row(view: &SettingsWindowView, calendar: &CalendarView) -> AnyElement 
     let p = view.look.p;
     let mut row = RowSpec::new("setting:automations.calendarAccess")
         .anchor("automations.calendarAccess")
-        .title("Calendar access")
+        .title(crate::i18n::t("Calendar access"))
         .description(Some(access_line(calendar)));
     if calendar.access.blocked() {
         row = row.control(privacy_button(view));
@@ -141,18 +147,9 @@ fn access_row(view: &SettingsWindowView, calendar: &CalendarView) -> AnyElement 
         }
         row = row.control(
             div().debug_selector(|| "calendar-connect".into()).child(
-                PushButton::new(
-                    "calendar-connect",
-                    if calendar.requesting {
-                        "Connecting\u{2026}"
-                    } else {
-                        "Connect Calendar\u{2026}"
-                    },
-                    &p,
-                )
-                .kind(ButtonKind::Primary)
-                .disabled(calendar.requesting)
-                .on_click(view.emit.click(command("calendarConnect", ""))),
+                PushButton::new("calendar-connect", "Connect Calendar\u{2026}", &p)
+                    .loading(calendar.requesting)
+                    .on_click(view.emit.click(command("calendarConnect", ""))),
             ),
         );
     }
@@ -175,7 +172,6 @@ fn toggle(
                     "groupMeetingTabs" => "Group tabs for meetings",
                     _ => "",
                 })
-                .native(true)
                 .on_toggle(move |value, window, cx| emit.send(msg(value), window, cx)),
         )
         .into_any_element()
@@ -184,6 +180,7 @@ fn toggle(
 fn calendar_rows(view: &SettingsWindowView, calendar: &CalendarView) -> Vec<AnyElement> {
     let mut rows = vec![access_row(view, calendar)];
     if !calendar.access.connected() {
+        rows.push(group_meeting_tabs_row(view, Some(GROUPS_WITHOUT_CALENDAR)));
         return rows;
     }
     let live = view
@@ -205,7 +202,7 @@ fn calendar_rows(view: &SettingsWindowView, calendar: &CalendarView) -> Vec<AnyE
     rows.push(
         RowSpec::new("setting:automations.meetingAlert")
             .anchor("automations.meetingAlert")
-            .title("Meeting alert")
+            .title(crate::i18n::t("Meeting alert"))
             .control(popup(view, "auto:meetingAlert", 170., false, alert_items))
             .render(view),
     );
@@ -214,9 +211,6 @@ fn calendar_rows(view: &SettingsWindowView, calendar: &CalendarView) -> Vec<AnyE
         RowSpec::new("setting:automations.meetingAlertCondition")
             .anchor("automations.meetingAlertCondition")
             .title("Show alerts")
-            .description(Some(
-                "With Always, alerts also show while you're in another app.",
-            ))
             .control(popup(
                 view,
                 "auto:meetingAlertCondition",
@@ -236,7 +230,7 @@ fn calendar_rows(view: &SettingsWindowView, calendar: &CalendarView) -> Vec<AnyE
     rows.push(
         RowSpec::new("setting:automations.calendarPreview")
             .anchor("automations.calendarPreview")
-            .title("Show calendar preview")
+            .title(crate::i18n::t("Show calendar preview"))
             .control(toggle(view, "calendarPreview", live.show_preview, |on| {
                 patch_msg("showPreview", if on { "true" } else { "false" })
             }))
@@ -261,24 +255,27 @@ fn calendar_rows(view: &SettingsWindowView, calendar: &CalendarView) -> Vec<AnyE
     rows.push(
         RowSpec::new("setting:automations.countdown")
             .anchor("automations.countdown")
-            .title("Countdown to next meeting")
+            .title(crate::i18n::t("Countdown to next meeting"))
             .control(popup(view, "auto:countdown", 170., false, countdown_items))
             .render(view),
     );
-    rows.push(group_meeting_tabs_row(view));
+    rows.push(group_meeting_tabs_row(view, None));
     rows
 }
 
-fn group_meeting_tabs_row(view: &SettingsWindowView) -> AnyElement {
+fn group_meeting_tabs_row(
+    view: &SettingsWindowView,
+    description: Option<&'static str>,
+) -> AnyElement {
     let grouped = view.state.settings.auto_group_meeting_tabs;
     RowSpec::new("setting:automations.groupMeetingTabs")
         .anchor("automations.groupMeetingTabs")
         .title("Group tabs for meetings")
+        .description(description)
         .control(toggle(view, "groupMeetingTabs", grouped, |on| {
-            Msg::Store(Action::UpdateSettings {
-                patch: SettingsPatch::new().set("autoGroupMeetingTabs", on),
-                from_sync: false,
-            })
+            Msg::Store(crate::settings::panes::update_settings(
+                SettingsPatch::new().set("autoGroupMeetingTabs", on),
+            ))
         }))
         .render(view)
 }
@@ -291,16 +288,14 @@ fn calendar_list(
 ) -> AnyElement {
     let p = view.look.p;
     div()
-        .py(px(6.))
+        .py(px(space::S))
         .child(
-            div()
-                .ml(px(12.))
-                .mb(px(2.))
-                .text_size(px(crate::primitives::tokens::type_size::caption()))
-                .line_height(px(crate::primitives::tokens::line_height::caption()))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
+            TextRole::CaptionStrong
+                .apply(div())
+                .ml(px(space::L))
+                .mb(px(space::XXS))
                 .text_color(p.text_secondary)
-                .child(title),
+                .child(crate::i18n::t(title)),
         )
         .children(calendars.iter().map(|calendar| {
             let shown = !hidden.contains(&calendar.id);
@@ -310,7 +305,7 @@ fn calendar_list(
                 .icon(
                     div()
                         .size(px(10.))
-                        .rounded(px(2.))
+                        .rounded(px(crate::primitives::tokens::radius::badge()))
                         .bg(color_of(&calendar.color, p.text_tertiary)),
                 )
                 .title_element(
@@ -346,7 +341,7 @@ pub fn blocks(view: &SettingsWindowView) -> Vec<Block> {
             block(vec![], section_header(view, None, "Calendar", None)),
             block(
                 vec!["automations.groupMeetingTabs"],
-                group(&view.look.p, vec![group_meeting_tabs_row(view)]),
+                group(&view.look.p, vec![group_meeting_tabs_row(view, None)]),
             ),
             block(vec![], div().into_any_element()),
         ];
@@ -358,17 +353,7 @@ pub fn blocks(view: &SettingsWindowView) -> Vec<Block> {
         .map(|c| (*c).clone())
         .unwrap_or_default();
     let mut blocks = vec![
-        block(
-            vec![],
-            section_header(
-                view,
-                None,
-                "Calendar",
-                Some(
-                    "Pin a calendar to see your day, a countdown and meeting alerts. Uses the Calendar app's accounts.",
-                ),
-            ),
-        ),
+        block(vec![], section_header(view, None, "Calendar", None)),
         block(
             vec![
                 "automations.calendarAccess",
@@ -409,24 +394,19 @@ pub fn blocks(view: &SettingsWindowView) -> Vec<Block> {
     } else if connected {
         div()
             .debug_selector(|| "calendar-none".into())
-            .mt(px(16.))
+            .mt(px(space::XL))
             .flex()
-            .flex_col()
-            .items_center()
-            .gap(px(6.))
-            .child(symbol_icon("calendar", Icon::Clock, 24., p.text_tertiary))
-            .child(
-                div()
-                    .text_size(px(crate::primitives::tokens::type_size::body()))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(crate::i18n::t("No calendars found")),
-            )
-            .child(
-                div()
-                    .text_size(px(crate::primitives::tokens::type_size::caption()))
-                    .text_color(p.text_secondary)
-                    .child(crate::i18n::t("Add accounts in the Calendar app.")),
-            )
+            .child(crate::primitives::list::empty_state_with(
+                symbol_icon(
+                    "calendar",
+                    Icon::Clock,
+                    crate::primitives::tokens::empty_state::ICON,
+                    p.text_tertiary,
+                ),
+                crate::i18n::t("No calendars found"),
+                Some(crate::i18n::t("Add accounts in the Calendar app.").into()),
+                &p,
+            ))
             .into_any_element()
     } else {
         div().into_any_element()

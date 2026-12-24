@@ -1,4 +1,4 @@
-use crate::ids::{DEFAULT_PROFILE_ID, ProfileId};
+use crate::ids::{ContainerId, DEFAULT_PROFILE_ID, ProfileId};
 use crate::json::{self, Fields};
 use crate::model::Millis;
 use ardia_theme::{ProfileColor, ProfileLook, ProfileTheme};
@@ -128,6 +128,101 @@ fn serialize_seen_theme<S: Serializer>(
     serialize_theme(theme.as_ref().unwrap_or(&None), serializer)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileDataToDelete {
+    pub profile: ProfileId,
+    pub data: String,
+    #[serde(deserialize_with = "json::lenient", default)]
+    pub name: String,
+    #[serde(default)]
+    pub containers: Vec<ContainerId>,
+    #[serde(
+        default,
+        skip_serializing_if = "json::is_false",
+        serialize_with = "json::serialize_true",
+        deserialize_with = "json::true_flag"
+    )]
+    pub whole_folder: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "json::is_false",
+        serialize_with = "json::serialize_true",
+        deserialize_with = "json::true_flag"
+    )]
+    pub chromium_done: bool,
+    #[serde(flatten)]
+    pub extra: Fields,
+}
+
+impl ProfileDataToDelete {
+    pub(crate) fn is_same_deletion(&self, other: &Self) -> bool {
+        self.profile == other.profile && self.data == other.data
+    }
+
+    pub(crate) fn rows(saved: Option<Value>) -> Vec<Self> {
+        let Some(Value::Array(rows)) = saved else {
+            return Vec::new();
+        };
+        let usable = |left: &Self| {
+            crate::ids::is_own_id(left.profile.as_str())
+                && !left.profile.is_incognito()
+                && !ProfileId::new(&left.data).is_incognito()
+        };
+        rows.into_iter()
+            .filter_map(|row| serde_json::from_value(row).ok())
+            .filter(usable)
+            .collect()
+    }
+
+    pub(crate) fn entry(left: &[Self]) -> Option<(String, Value)> {
+        let rows = serde_json::to_value(left).ok()?;
+        (!left.is_empty()).then(|| ("profileDataToDelete".to_owned(), rows))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Container {
+    pub id: ContainerId,
+    #[serde(deserialize_with = "json::lenient", default)]
+    pub name: String,
+    #[serde(deserialize_with = "lenient_color", default)]
+    pub color: ColorChoice,
+    #[serde(deserialize_with = "json::lenient", default)]
+    pub icon: Option<String>,
+}
+
+pub fn default_containers(profile: &ProfileId) -> Vec<Container> {
+    [
+        ("personal", "Personal", ProfileColor::Blue, "house.fill"),
+        ("work", "Work", ProfileColor::Purple, "briefcase.fill"),
+        ("banking", "Banking", ProfileColor::Green, "creditcard.fill"),
+        ("shopping", "Shopping", ProfileColor::Pink, "cart.fill"),
+    ]
+    .into_iter()
+    .map(|(slug, name, color, icon)| Container {
+        id: ContainerId::new(format!("{profile}-{slug}")),
+        name: name.to_owned(),
+        color: ColorChoice::Preset(color),
+        icon: Some(format!("symbol:{icon}")),
+    })
+    .collect()
+}
+
+fn lenient_containers<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<Container>, D::Error> {
+    let value = Value::deserialize(deserializer)?;
+    Ok(value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|row| Container::deserialize(row).ok())
+        .filter(|container| container.id.is_usable())
+        .collect())
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Profile {
@@ -212,6 +307,8 @@ pub struct Profile {
         deserialize_with = "json::lenient"
     )]
     pub password_manager: Option<String>,
+    #[serde(default, deserialize_with = "lenient_containers")]
+    pub containers: Vec<Container>,
     #[serde(flatten)]
     pub extra: Fields,
 }
@@ -223,6 +320,7 @@ impl Profile {
         color: ProfileColor,
         created_at: Millis,
     ) -> Self {
+        let containers = default_containers(&id);
         Profile {
             id,
             name: name.into(),
@@ -240,8 +338,13 @@ impl Profile {
             share_top_apps: false,
             sync_tabs: false,
             password_manager: None,
+            containers,
             extra: Fields::new(),
         }
+    }
+
+    pub fn container(&self, id: &ContainerId) -> Option<&Container> {
+        self.containers.iter().find(|c| c.id == *id)
     }
 
     pub fn default_profile() -> Self {
@@ -433,5 +536,48 @@ mod tests {
             None
         );
         assert_eq!(p.with_legacy_dots(Some(true)).switcher_icon(), Some("💼"));
+    }
+
+    #[test]
+    fn new_profiles_start_with_personal_work_banking_and_shopping_containers() {
+        let profile = Profile::new(ProfileId::new("p-1"), "Work", ProfileColor::Green, 1);
+        let names: Vec<&str> = profile.containers.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["Personal", "Work", "Banking", "Shopping"]);
+        let work = &profile.containers[1];
+        assert_eq!(work.id.as_str(), "p-1-work");
+        assert_eq!(work.icon.as_deref(), Some("symbol:briefcase.fill"));
+        assert_eq!(
+            profile.container(&work.id).map(|c| c.name.as_str()),
+            Some("Work")
+        );
+        assert!(profile.container(&ContainerId::new("p-2-work")).is_none());
+    }
+
+    #[test]
+    fn containers_load_leniently_and_survive_a_round_trip() {
+        let bare: Profile =
+            serde_json::from_value(json!({"id": "p", "name": "x", "color": "blue"})).unwrap();
+        assert!(bare.containers.is_empty());
+        let messy: Profile = serde_json::from_value(json!({
+            "id": "p", "name": "x", "color": "blue",
+            "containers": [
+                {"id": "c1", "name": "Bank", "color": "red", "icon": "creditcard.fill"},
+                {"name": "no id"},
+                {"id": "", "name": "empty id"},
+                {"id": "x".repeat(129), "name": "too long"},
+                {"id": "line\nbreak", "name": "control"},
+                {"id": "c2", "name": 7, "color": 9}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(messy.containers.len(), 2);
+        assert_eq!(
+            messy.containers[0].color,
+            ColorChoice::Preset(ProfileColor::Red)
+        );
+        assert_eq!(messy.containers[1].name, "");
+        assert_eq!(messy.containers[1].color, ColorChoice::default());
+        let back: Profile = serde_json::from_value(serde_json::to_value(&messy).unwrap()).unwrap();
+        assert_eq!(back, messy);
     }
 }

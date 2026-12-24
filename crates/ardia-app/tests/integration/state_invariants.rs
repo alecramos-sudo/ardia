@@ -9,10 +9,11 @@ use ardia_engine::{BrowserEngine, MockBrowserEngine};
 use ardia_state::actions::{Action, GroupPatch, NewTab, ProfilePatch};
 use ardia_state::ids::IdGen;
 use ardia_state::model::{Orientation, TabPin};
-use ardia_state::persistence::session::{LoadOptions, SessionData};
 use ardia_state::settings::SettingsPatch;
 use ardia_state::windows::WindowKind;
-use ardia_state::{BrowserState, BrowserStore, GroupId, ProfileId, TabId, WindowId};
+use ardia_state::{BrowserState, GroupId, ProfileId, TabId, WindowId};
+
+use crate::common::fresh_store;
 
 struct Lcg(u64);
 
@@ -280,10 +281,7 @@ fn assert_state_invariants(state: &BrowserState, context: &str) {
 }
 
 fn fresh_state() -> (BrowserState, IdGen) {
-    let mut state = BrowserState::from_session(
-        SessionData::fresh(LoadOptions::default()),
-        1_795_000_000_000,
-    );
+    let mut state = crate::common::fresh_state();
     let ids = IdGen::with_launch("invariants");
     let _ = state
         .apply(
@@ -711,13 +709,7 @@ struct CoordinatorHarness {
 
 impl CoordinatorHarness {
     fn new() -> Self {
-        let store = Arc::new(BrowserStore::in_memory(
-            BrowserState::from_session(
-                SessionData::fresh(LoadOptions::default()),
-                1_795_000_000_000,
-            ),
-            IdGen::with_launch("multi-space"),
-        ));
+        let store = Arc::new(fresh_store("multi-space"));
         let engine = Arc::new(MockBrowserEngine::started());
         let shared: Arc<dyn BrowserEngine> = engine.clone();
         let app = AppCoordinator::new(store, shared, CoordinatorConfig::default());

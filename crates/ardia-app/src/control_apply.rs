@@ -1,12 +1,16 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use ardia_state::actions::{Action, GroupPatch, NewTab, Outcome};
+use ardia_state::actions::{Action, GroupPatch, Outcome};
 use ardia_state::groups::{self, GroupColor, TabGroup};
 use ardia_state::model::TabPin;
 use ardia_state::{BrowserState, GroupId, ProfileId, TabId, WindowId};
 use serde_json::{Map, Value, json};
 
+use crate::control_apply_closes as closes;
+
+mod open_tabs;
+mod top_level;
 use crate::control_methods::{eligible_kind, eligible_tab, last_focused_eligible};
 use crate::control_ops::{NO_GROUP_ICON, NO_ROW_ICON, Op, result_ref};
 use crate::control_workspace::{
@@ -321,13 +325,15 @@ impl<'a> Runner<'a> {
     }
 
     fn act(&self, action: Action) -> Option<Outcome> {
-        match crate::close_warnings::without_warnings(|| self.c.dispatch_action(action)) {
-            Ok(outcome) => Some(outcome),
-            Err(problem) => {
-                log::debug!("an apply op changed nothing: {problem}");
-                None
-            }
+        if self.folders.is_none()
+            && crate::sync_engine::ui_bridge::can_build(self.c)
+            && crate::shared_folders::removed_group(&action, &self.s()).is_some()
+        {
+            return None;
         }
+        crate::close_warnings::without_warnings(|| self.c.dispatch_action(action))
+            .inspect_err(|problem| log::debug!("an apply op changed nothing: {problem}"))
+            .ok()
     }
 
     fn kept_open(&self, state: &BrowserState, group: &GroupId) -> bool {
@@ -587,14 +593,6 @@ impl<'a> Runner<'a> {
         Ok(WindowId::new(id))
     }
 
-    fn profile_of(&self, id: &str) -> Done<ProfileId> {
-        let profile = ProfileId::new(id);
-        if self.s().profile(id).is_none() || profile.is_incognito() {
-            return Err(err("no_window", format!("There's no profile {id}.")));
-        }
-        Ok(profile)
-    }
-
     fn default_window(&self, profile: Option<&ProfileId>) -> Done<WindowId> {
         let state = self.s();
         let normal = |id: &WindowId| eligible_kind(&state, id.as_str()) == Some("normal");
@@ -633,7 +631,7 @@ impl<'a> Runner<'a> {
     }
 
     fn space(&self, op: &Op, fallback: Option<Space>) -> Done<Space> {
-        let profile = op.text("profile").map(|p| self.profile_of(p)).transpose()?;
+        let profile = op.text("profile").map(ProfileId::new);
         let window_profile = |w: &WindowId| {
             self.s()
                 .window(w.as_str())
@@ -1167,18 +1165,29 @@ impl<'a> Runner<'a> {
             {
                 id = moved;
             }
-            if self
-                .s()
-                .tab(id.as_str())
-                .is_some_and(|t| t.window_id != to.window)
-            {
-                self.act(Action::MoveTab {
-                    tab: id.clone(),
-                    window: to.window.clone(),
-                    index: usize::MAX,
-                });
-            }
             out.push(id);
+        }
+        let state = self.s();
+        let mut runs: Vec<(WindowId, Vec<TabId>)> = Vec::new();
+        for id in &out {
+            let Some(from) = state
+                .tab(id.as_str())
+                .map(|t| t.window_id.clone())
+                .filter(|w| *w != to.window)
+            else {
+                continue;
+            };
+            match runs.last_mut() {
+                Some((window, tabs)) if *window == from => tabs.push(id.clone()),
+                _ => runs.push((from, vec![id.clone()])),
+            }
+        }
+        for (_, tabs) in runs {
+            self.act(Action::MoveTabs {
+                tabs,
+                window: to.window.clone(),
+                before: None,
+            });
         }
         out
     }
@@ -1244,40 +1253,6 @@ impl<'a> Runner<'a> {
         for id in ids {
             self.place_tab(id, p);
         }
-    }
-
-    fn open_tabs(&self, urls: &[String], to: &Space, created: &mut Vec<TabId>) -> Done<Vec<TabId>> {
-        let mut ids = Vec::new();
-        for url in urls {
-            let made = self
-                .act(Action::NewTab {
-                    window: to.window.clone(),
-                    tab: NewTab {
-                        url: Some(url.clone()).filter(|u| !u.is_empty()),
-                        profile: Some(to.profile.clone()),
-                        background: true,
-                        after: ids.last().cloned(),
-                        ..NewTab::default()
-                    },
-                })
-                .and_then(|o| o.tab);
-            let Some(id) = made else {
-                let shown = if url.is_empty() {
-                    "A New Tab"
-                } else {
-                    url.as_str()
-                };
-                return Err(err(
-                    "refused",
-                    format!(
-                        "{shown} didn't open: a tab.opening rule cancelled it, or Ardia refused it."
-                    ),
-                ));
-            };
-            ids.push(id.clone());
-            created.push(id);
-        }
-        Ok(ids)
     }
 
     fn undo_open(&self, ids: &[TabId], problem: OpError, touched: Changed) -> OpError {
@@ -1458,9 +1433,12 @@ impl<'a> Runner<'a> {
             None => self.space(op, None)?,
         };
         let placement = asked.or_else(|| dest.as_ref().map(|d| d.placement.clone()));
+        let container =
+            crate::control_ops::targets::container_arg(&self.s(), &to.profile, op.get("container"))
+                .map_err(|problem| err(problem.code, problem.message))?;
         let mut created = Vec::new();
         let opened = (|| {
-            let ids = self.open_tabs(&op.list("urls"), &to, &mut created)?;
+            let ids = self.open_tabs(&op.list("urls"), &to, container.as_ref(), &mut created)?;
             if let Some(placement) = &placement {
                 self.place_each(&ids, placement);
             }
@@ -1527,23 +1505,18 @@ impl<'a> Runner<'a> {
         let anchor_id = dest
             .as_ref()
             .and_then(|d| d.anchor.as_ref())
-            .map(|a| a.id.clone())
-            .unwrap_or_default();
-        self.no_split_tiles(
-            &panes,
-            dest.as_ref().map(|d| &d.placement),
-            &format!("next to Top Apps tile {anchor_id}"),
-        )?;
+            .map(|a| a.id.as_str())
+            .unwrap_or(ids[0].as_str());
         let placement = match (&dest, &group) {
             (Some(dest), _) => Some(dest.placement.clone()),
-            (None, Target::Top) => Some(Placement {
-                pinned: false,
-                row: None,
-                group: Some(None),
-                before: self.besides_own_group(&panes, &to),
-            }),
+            (None, Target::Top) => Some(self.top_placement(&panes, &to)),
             _ => None,
         };
+        self.no_split_tiles(
+            &panes,
+            placement.as_ref(),
+            &format!("next to Top Apps tile {anchor_id}"),
+        )?;
         let mut leaving = self.leaving_tabs(&ids, &to, placement.is_some());
         if placement.is_some() {
             leaving.extend(panes.iter().cloned());
@@ -1555,7 +1528,11 @@ impl<'a> Runner<'a> {
         self.guard_emptied(&leaving, &staying)?;
         let ids = self.moved_into(&ids, &to);
         if let Some(placement) = &placement {
-            self.place_each(&ids, placement);
+            if placement.pinned || placement.group == Some(None) {
+                self.move_top_level(&ids, &to, placement);
+            } else {
+                self.place_each(&ids, placement);
+            }
         }
         let changed = Changed {
             tabs: panes.iter().map(|t| t.to_string()).collect(),
@@ -1761,10 +1738,10 @@ impl<'a> Runner<'a> {
         let mut made: Option<GroupId> = None;
         let built = (|| {
             if op.has("urls") {
-                self.open_tabs(&op.list("urls"), &to, &mut created)?;
+                self.open_tabs(&op.list("urls"), &to, None, &mut created)?;
             }
             if given.is_empty() && created.is_empty() {
-                self.open_tabs(&[String::new()], &to, &mut created)?;
+                self.open_tabs(&[String::new()], &to, None, &mut created)?;
             }
             let moved = self.moved_into(&given, &to);
             let ids: Vec<TabId> = moved.iter().chain(created.iter()).cloned().collect();
@@ -1855,7 +1832,7 @@ impl<'a> Runner<'a> {
     fn move_group(&self, op: &Op) -> Done<OpResult> {
         let asked = self.group_ref(op.get("group").unwrap_or(&Value::Null), &Self::any_scope)?;
         let profile = match op.text("profile") {
-            Some(p) => self.profile_of(p)?,
+            Some(p) => ProfileId::new(p),
             None => asked.profile_id.clone(),
         };
         let window = match op.text("window") {
@@ -2060,18 +2037,17 @@ impl<'a> Runner<'a> {
     fn remove_group(&self, op: &Op) -> Done<OpResult> {
         let g = self.group_ref(op.get("group").unwrap_or(&Value::Null), &Self::any_scope)?;
         self.refuse_kept_open(&g, "remove")?;
-        let state = self.s();
         let target = if op.name == "group.ungroup" {
             Arc::clone(&g)
         } else {
-            closed_group_for(&state, &g)
+            closed_group_for(&self.s(), &g)
         };
         let mut named = self.labelled(&target.id);
         self.refuse_kept_open(&target, "remove")?;
         if op.name != "group.ungroup" {
             self.guard_emptied(&target.tab_ids.iter().cloned().collect(), &[])?;
         }
-        let tabs: Vec<String> = target.tab_ids.iter().map(|t| t.to_string()).collect();
+        let pending = closes::GroupClose::before(self.c, op.name, &target);
         self.act(match op.name {
             "group.ungroup" => Action::Ungroup {
                 group: g.id.clone(),
@@ -2084,9 +2060,9 @@ impl<'a> Runner<'a> {
             },
         });
         if self.s().group(target.id.as_str()).is_some() {
-            return Err(fail(format!("group {} is still there.", target.id)));
+            named.outcomes = Some(pending.waits().map_err(fail)?);
         }
-        named.tabs = Some(tabs);
+        named.tabs = Some(target.tab_ids.iter().map(ToString::to_string).collect());
         Ok(named)
     }
 
@@ -2104,7 +2080,7 @@ impl<'a> Runner<'a> {
                     muted: false,
                 });
             }
-            if self.s().tab(id.as_str()).is_some_and(|t| t.muted != muted) {
+            if self.s().tab(id.as_str()).is_some() {
                 self.act(Action::SetMuted {
                     tab: id.clone(),
                     muted,
@@ -2133,7 +2109,7 @@ impl<'a> Runner<'a> {
                         tabs: vec![id.clone()],
                         last_closes_window: false,
                     });
-                    "asleep"
+                    closes::unloaded(self.c, id)
                 }
                 Some(t) if !t.page.has_page() => "already",
                 Some(_) => {
@@ -2188,14 +2164,12 @@ impl<'a> Runner<'a> {
             tabs: ids.clone(),
             last_closes_window: false,
         });
-        let state = self.s();
-        if let Some(left) = ids
-            .iter()
-            .find(|id| state.tab(id.as_str()).is_some() && !state.in_pinned_container(id.as_str()))
-        {
-            return Err(fail(format!("tab {left} is still open.")));
-        }
-        Ok(OpResult::tabs(&ids))
+        let outcomes = closes::tab_close_outcomes(self.c, &self.s(), &ids)
+            .map_err(|left| fail(format!("tab {left} is still open.")))?;
+        Ok(OpResult {
+            outcomes,
+            ..OpResult::tabs(&ids)
+        })
     }
 
     fn rename(&self, op: &Op) -> Done<OpResult> {
@@ -2362,7 +2336,14 @@ impl<'a> Runner<'a> {
         }
     }
 
-    pub fn run_op(&self, op: &Op) -> Done<OpResult> {
+    pub fn run_op(&self, op: &mut Op) -> Done<OpResult> {
+        if let Some(given) = op.text("profile") {
+            let profile = crate::control_profiles::control_profile(&self.s(), given)
+                .map_err(|error| err(error.code, error.message))?;
+            if profile.as_str() != given {
+                op.fields.insert("profile".into(), json!(profile.as_str()));
+            }
+        }
         if self.folders.is_some()
             && let Some(hit) = self.shared_touched(op)
         {
@@ -2477,7 +2458,7 @@ impl AppCoordinator {
                 ));
             }
         }
-        let ops = match crate::control_ops::parse_ops(params.get("ops")) {
+        let mut ops = match crate::control_ops::parse_ops(params.get("ops")) {
             Ok(ops) => ops,
             Err(problem) => {
                 ardia_telemetry::counts::count("cli_edit_failures");
@@ -2486,7 +2467,7 @@ impl AppCoordinator {
         };
         let mut runner = Runner::new(self);
         let mut error: Option<Value> = None;
-        for (index, op) in ops.iter().enumerate() {
+        for (index, op) in ops.iter_mut().enumerate() {
             if !self.program_control_on() {
                 error = Some(
                     json!({ "index": index, "code": "failed", "message": crate::ipc::CONTROL_OFF }),

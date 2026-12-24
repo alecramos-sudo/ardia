@@ -1,33 +1,14 @@
 use std::time::Duration;
 
 use ardia_state::{Action, GroupId, TabId};
-use gpui::{AppContext as _, Modifiers, MouseButton, TestAppContext, VisualTestContext, point, px};
+use gpui::{Modifiers, MouseButton, TestAppContext, point, px};
 
-use super::support::Browser;
-use crate::window::browser_window::PAGE_FOCUS_RESTORE_WINDOW;
-
-const FRAME: Duration = Duration::from_micros(16_667);
-
-fn rebuilds_per_frame(browser: &Browser, cx: &mut TestAppContext, frames: usize) -> Vec<u64> {
-    (0..frames)
-        .map(|_| {
-            let before = crate::sidebar::tab_row::rows_built();
-            std::thread::sleep(FRAME);
-            cx.executor().advance_clock(FRAME);
-            cx.update_window(browser.handle.into(), |_, window, cx| {
-                window.simulate_next_frame(cx);
-            })
-            .expect("the window is open");
-            cx.run_until_parked();
-            crate::sidebar::tab_row::rows_built() - before
-        })
-        .collect()
-}
+use super::support::{Browser, FRAME, SteppedClock, outlast_page_focus_wait, rebuilds_per_frame};
 
 fn pointer_on_the_page(browser: &Browser, cx: &mut TestAppContext) {
-    let page = browser.bounds(cx, "sidebar").expect("the sidebar");
+    let page = browser.drawn(cx, "sidebar");
     let away = point(page.right() + px(300.), page.center().y);
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+    let mut visual = browser.visual(cx);
     visual.simulate_mouse_move(away, None, Modifiers::none());
     visual.run_until_parked();
 }
@@ -37,19 +18,8 @@ fn bottom_group(cx: &mut TestAppContext) -> (Browser, Vec<TabId>, GroupId) {
     let tabs: Vec<TabId> = (0..8)
         .map(|i| browser.new_tab(cx, &format!("https://anim{i}.test/page")))
         .collect();
-    browser.act(
-        cx,
-        Action::CreateGroup {
-            tabs: tabs[5..8].to_vec(),
-            name: "Below".into(),
-        },
-    );
-    browser.act(
-        cx,
-        Action::ActivateTab {
-            tab: tabs[1].clone(),
-        },
-    );
+    browser.create_group(cx, tabs[5..8].to_vec(), "Below");
+    browser.activate_tab(cx, &tabs[1]);
     browser.redraw(cx);
     browser.settle_rows(cx);
     let group = browser
@@ -57,7 +27,7 @@ fn bottom_group(cx: &mut TestAppContext) -> (Browser, Vec<TabId>, GroupId) {
         .group_of(tabs[5].as_str())
         .map(|g| g.id.clone())
         .expect("the group");
-    std::thread::sleep(PAGE_FOCUS_RESTORE_WINDOW + Duration::from_millis(50));
+    outlast_page_focus_wait(cx);
     rebuilds_per_frame(&browser, cx, 30);
     (browser, tabs, group)
 }
@@ -96,12 +66,12 @@ fn a_fold_away_from_the_pointer_rebuilds_only_the_rows_it_moves(cx: &mut TestApp
 #[gpui::test]
 fn a_clicked_fold_rebuilds_only_the_rows_it_moves(cx: &mut TestAppContext) {
     let (browser, _, _) = bottom_group(cx);
-    let header = browser.bounds(cx, "group-header").expect("the header");
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+    let header = browser.drawn(cx, "group-header");
+    let mut visual = browser.visual(cx);
     visual.simulate_mouse_move(header.center(), None, Modifiers::none());
     visual.run_until_parked();
     rebuilds_per_frame(&browser, cx, 4);
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+    let mut visual = browser.visual(cx);
     visual.simulate_mouse_down(header.center(), MouseButton::Left, Modifiers::none());
     visual.simulate_mouse_up(header.center(), MouseButton::Left, Modifiers::none());
     visual.run_until_parked();
@@ -118,16 +88,11 @@ fn long_list_with_the_active_row_out_of_view(cx: &mut TestAppContext) -> (Browse
     let tabs: Vec<TabId> = (0..40)
         .map(|i| browser.new_tab(cx, &format!("https://long{i}.test/page")))
         .collect();
-    browser.act(
-        cx,
-        Action::ActivateTab {
-            tab: tabs[39].clone(),
-        },
-    );
+    browser.activate_tab(cx, &tabs[39]);
     browser.redraw(cx);
     browser.settle_rows(cx);
-    let list = browser.bounds(cx, "sidebar-list").expect("the list");
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+    let list = browser.drawn(cx, "sidebar-list");
+    let mut visual = browser.visual(cx);
     for _ in 0..4 {
         visual.simulate_event(gpui::ScrollEvent {
             position: list.center(),
@@ -136,31 +101,34 @@ fn long_list_with_the_active_row_out_of_view(cx: &mut TestAppContext) -> (Browse
         });
         visual.run_until_parked();
     }
-    std::thread::sleep(Duration::from_millis(
-        crate::sidebar::selected_pill::SETTLE_MS + 50,
-    ));
+    let settle = Duration::from_millis(crate::sidebar::selected_pill::SETTLE_MS + 50);
+    crate::sidebar::motion_clock::advance(settle);
+    cx.executor().advance_clock(settle);
     rebuilds_per_frame(&browser, cx, 20);
     pointer_on_the_page(&browser, cx);
-    std::thread::sleep(PAGE_FOCUS_RESTORE_WINDOW);
+    outlast_page_focus_wait(cx);
     rebuilds_per_frame(&browser, cx, 20);
     (browser, tabs)
 }
 
 #[gpui::test]
 fn the_selected_pill_leaving_rebuilds_no_rows(cx: &mut TestAppContext) {
+    let _clock = SteppedClock::start();
     let (browser, tabs) = long_list_with_the_active_row_out_of_view(cx);
     assert!(
         browser.bounds(cx, "selected-row-pill").is_some(),
         "the pill points at the selected row below"
     );
-    browser.act(
-        cx,
-        Action::ActivateTab {
-            tab: tabs[1].clone(),
-        },
+    browser.activate_tab(cx, &tabs[1]);
+    let exit = Duration::from_millis(crate::sidebar::selected_pill::EXIT_MS);
+    let exit_frames = exit.as_micros().div_ceil(FRAME.as_micros()) as usize + 2;
+    rebuilds_per_frame(&browser, cx, 1);
+    assert!(
+        browser.bounds(cx, "selected-row-pill").is_some(),
+        "the pill animates away instead of vanishing"
     );
-    let frames = rebuilds_per_frame(&browser, cx, 12);
-    let busiest = report("pill leaving", &frames[1..]);
+    let frames = rebuilds_per_frame(&browser, cx, exit_frames - 1);
+    let busiest = report("pill leaving", &frames);
     assert!(
         browser.bounds(cx, "selected-row-pill").is_none(),
         "the pill has gone"
@@ -168,5 +136,61 @@ fn the_selected_pill_leaving_rebuilds_no_rows(cx: &mut TestAppContext) {
     assert_eq!(
         busiest, 0,
         "the pill's exit redraws only itself, never the rows"
+    );
+}
+
+#[gpui::test]
+fn the_selected_pill_leaves_where_it_rested_when_the_list_returns_to_the_top(
+    cx: &mut TestAppContext,
+) {
+    let _clock = SteppedClock::start();
+    let browser = Browser::open(cx);
+    let tabs: Vec<TabId> = (0..40)
+        .map(|i| browser.new_tab(cx, &format!("https://long{i}.test/page")))
+        .collect();
+    browser.activate_tab(cx, &tabs[0]);
+    browser.redraw(cx);
+    browser.settle_rows(cx);
+    let list = browser.drawn(cx, "sidebar-list");
+    let mut visual = browser.visual(cx);
+    let scroll = |visual: &mut gpui::VisualTestContext, dy: f32| {
+        visual.simulate_event(gpui::ScrollEvent {
+            position: list.center(),
+            delta: gpui::ScrollDelta::Pixels(point(px(0.), px(dy))),
+            ..Default::default()
+        });
+        visual.run_until_parked();
+    };
+    for _ in 0..4 {
+        scroll(&mut visual, -1500.);
+    }
+    let settle = Duration::from_millis(crate::sidebar::selected_pill::SETTLE_MS + 50);
+    crate::sidebar::motion_clock::advance(settle);
+    cx.executor().advance_clock(settle);
+    rebuilds_per_frame(&browser, cx, 20);
+    let rested = browser
+        .bounds(cx, "selected-row-pill")
+        .expect("the pill points up at the selected row")
+        .origin
+        .y;
+    let mut visual = browser.visual(cx);
+    for _ in 0..4 {
+        scroll(&mut visual, 1500.);
+    }
+    let mut seen = Vec::new();
+    for _ in 0..12 {
+        rebuilds_per_frame(&browser, cx, 1);
+        if let Some(pill) = browser.bounds(cx, "selected-row-pill") {
+            seen.push(pill.origin.y);
+        }
+    }
+    let drift = px(crate::sidebar::selected_pill::EXIT_DROP + 1.);
+    assert!(
+        !seen.is_empty(),
+        "the pill stays on screen while it shrinks away"
+    );
+    assert!(
+        seen.iter().all(|y| (*y - rested).abs() <= drift),
+        "the pill shrinks where it rested at {rested:?}, never jumping: {seen:?}"
     );
 }

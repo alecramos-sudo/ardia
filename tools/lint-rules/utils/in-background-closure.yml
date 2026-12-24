@@ -1,0 +1,21 @@
+id: in-background-closure
+language: rust
+rule:
+  not:
+    not:
+      any:
+        - inside:
+            matches: background-arguments
+        - inside:
+            kind: block
+            inside:
+              matches: background-arguments
+        - inside:
+            kind: arguments
+            inside:
+              kind: call_expression
+              has:
+                field: function
+                regex: (^Box::new|scheduling::background)$
+              inside:
+                matches: background-arguments

@@ -129,7 +129,7 @@ diff --git a/chrome/browser/performance_manager/policies/memory_saver_mode_polic
 diff --git a/chrome/browser/performance_manager/policies/memory_saver_mode_policy_unittest.cc b/chrome/browser/performance_manager/policies/memory_saver_mode_policy_unittest.cc
 --- a/chrome/browser/performance_manager/policies/memory_saver_mode_policy_unittest.cc
 +++ b/chrome/browser/performance_manager/policies/memory_saver_mode_policy_unittest.cc
-@@ -19,6 +19,8 @@
+@@ -20,6 +20,8 @@
  #include "content/public/browser/browser_memory_coordinator.h"
  
  namespace performance_manager::policies {
@@ -138,7 +138,7 @@ diff --git a/chrome/browser/performance_manager/policies/memory_saver_mode_polic
  
  namespace {
  // These discard timeouts are based on the values in
-@@ -359,10 +361,40 @@
+@@ -360,10 +362,40 @@
  
    EXPECT_CALL(*discarder(), DiscardPageNodeImpl(page_node()))
        .WillOnce(::testing::Return(true));

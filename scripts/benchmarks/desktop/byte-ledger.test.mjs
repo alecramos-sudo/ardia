@@ -238,7 +238,7 @@ function rawCapture(index, url) {
 }
 
 const fakeDriver = `
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { parseArgs } from "node:util";
 const { values } = parseArgs({ options: { app: { type: "string" }, out: { type: "string" }, interface: { type: "string" },
@@ -250,7 +250,8 @@ appendFileSync(calls, (values.url ?? "about:blank") + "\\n");
 const step = plan[index];
 if (step.stderr) process.stderr.write(step.stderr);
 if (step.hang) {
-  writeFileSync(step.hang, String(process.pid));
+  writeFileSync(step.hang + ".partial", String(process.pid));
+  renameSync(step.hang + ".partial", step.hang);
   setInterval(() => {}, 1000);
 } else if (step.exit !== undefined) {
   process.stdout.write(step.stdout ?? "");
@@ -366,6 +367,7 @@ test("series cancellation stops the running capture and publishes nothing", asyn
   const deadline = Date.now() + 10000;
   while (!existsSync(marker) && Date.now() < deadline) await delay(20);
   const pid = Number(readFileSync(marker, "utf8"));
+  assert.ok(Number.isSafeInteger(pid) && pid > 0, `the hung capture's marker holds no pid: ${pid}`);
   controller.abort();
   await assert.rejects(running, { message: "Byte ledger series interrupted" });
   assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });

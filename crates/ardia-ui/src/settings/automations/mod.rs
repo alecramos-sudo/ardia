@@ -1,8 +1,10 @@
 pub mod calendar;
 mod connect;
+mod landing;
 mod links;
 pub(crate) mod live_folders;
 mod parts;
+mod rule_order;
 mod rules;
 #[cfg(test)]
 mod tests;
@@ -17,6 +19,8 @@ use crate::settings::SettingsWindowView;
 use crate::settings::panes::Block;
 
 pub use connect::ConnectSheet;
+pub use links::fallback_group_shown;
+pub use rule_order::cancel_drag as cancel_rule_drag;
 pub use rules::RuleSheet;
 
 pub const COMMAND: &str = "automations:";
@@ -279,7 +283,8 @@ pub fn run(
         "ruleOpen" => rules::pick_open(view, argument, cx),
         "ruleGroup" => rules::pick_group(view, argument, cx),
         "ruleEnabled" => rules::set_enabled(view, argument),
-        "ruleMove" => rules::move_rule(view, argument),
+        "ruleMove" => rule_order::move_rule(view, argument),
+        "rulePlace" => rule_order::place_rule(view, argument),
         "ruleDelete" => rules::delete(view, argument),
         "testApp" => links::pick_test_app(view, argument, cx),
         "fallback" => links::set_fallback(view, argument),
@@ -289,7 +294,7 @@ pub fn run(
         "removeAppLink" => links::remove_app_link(view, argument),
         "revokeRule" => view.host.revoke_automation_rule(argument.to_owned()),
         "approveRule" => view.host.approve_automation_rule(argument.to_owned()),
-        "automationPane" => view.go_to(crate::settings::rows::Pane::Advanced, cx),
+        "automationPane" => view.reveal("advanced.automationRules", cx),
         _ => {}
     }
     cx.notify();
@@ -318,9 +323,9 @@ pub const BLOCK_OF: &[(&str, usize)] = &[
     ("automations.gdrive", 6),
     ("automations.linkRules", 8),
     ("automations.learnLinkRoutes", 8),
-    ("automations.testLink", 9),
-    ("automations.linkFallback", 10),
-    ("automations.linkFallbackGroup", 10),
+    ("automations.linkFallback", 9),
+    ("automations.linkFallbackGroup", 9),
+    ("automations.testLink", 10),
     ("automations.appLinks", 11),
 ];
 

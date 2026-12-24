@@ -1,184 +1,8 @@
-use std::cmp::Ordering;
-use std::collections::BinaryHeap;
-use std::future::Future;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
-
-use ardia_telemetry::Consent;
-use ardia_telemetry::counts::{
-    CountingScope, consent_in_scope, counting_in, counting_scope, counting_under,
-};
-use futures::channel::oneshot;
-use parking_lot::{Condvar, Mutex};
-
 use crate::coordinator::AppCoordinator;
-
-struct Scheduled {
-    due: Instant,
-    seq: u64,
-    job: Box<dyn FnOnce() + Send>,
-}
-
-impl PartialEq for Scheduled {
-    fn eq(&self, other: &Self) -> bool {
-        self.due == other.due && self.seq == other.seq
-    }
-}
-
-impl Eq for Scheduled {}
-
-impl PartialOrd for Scheduled {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for Scheduled {
-    fn cmp(&self, other: &Self) -> Ordering {
-        (other.due, other.seq).cmp(&(self.due, self.seq))
-    }
-}
-
-struct TimerState {
-    queue: BinaryHeap<Scheduled>,
-    next_seq: u64,
-    #[cfg(test)]
-    on_wait_for: Option<(Instant, std::sync::mpsc::Sender<()>)>,
-    #[cfg(test)]
-    stop: bool,
-}
-
-struct TimerWheel {
-    state: Mutex<TimerState>,
-    wake: Condvar,
-}
-
-static TIMER_WHEEL: Mutex<Option<Arc<TimerWheel>>> = Mutex::new(None);
-
-fn get_or_start<T>(
-    slot: &Mutex<Option<Arc<T>>>,
-    start: impl FnOnce() -> Option<Arc<T>>,
-) -> Option<Arc<T>> {
-    let mut guard = slot.lock();
-    if let Some(existing) = guard.as_ref() {
-        return Some(Arc::clone(existing));
-    }
-    let started = start()?;
-    *guard = Some(Arc::clone(&started));
-    Some(started)
-}
-
-impl TimerWheel {
-    fn start() -> Option<Arc<TimerWheel>> {
-        let wheel = Arc::new(TimerWheel {
-            state: Mutex::new(TimerState {
-                queue: BinaryHeap::new(),
-                next_seq: 0,
-                #[cfg(test)]
-                on_wait_for: None,
-                #[cfg(test)]
-                stop: false,
-            }),
-            wake: Condvar::new(),
-        });
-        let worker = Arc::clone(&wheel);
-        let spawned = std::thread::Builder::new()
-            .name("ardia-timers".into())
-            .spawn(move || {
-                loop {
-                    let due_jobs = {
-                        let mut state = worker.state.lock();
-                        loop {
-                            #[cfg(test)]
-                            if state.stop {
-                                return;
-                            }
-                            let Some(due) = state.queue.peek().map(|item| item.due) else {
-                                worker.wake.wait(&mut state);
-                                continue;
-                            };
-                            let now = Instant::now();
-                            if due > now {
-                                #[cfg(test)]
-                                if let Some((target, tx)) = state.on_wait_for.take() {
-                                    if due >= target {
-                                        let _ = tx.send(());
-                                    } else {
-                                        state.on_wait_for = Some((target, tx));
-                                    }
-                                }
-                                worker.wake.wait_for(&mut state, due - now);
-                                continue;
-                            }
-                            let mut ready = Vec::new();
-                            while state.queue.peek().is_some_and(|item| item.due <= now) {
-                                if let Some(item) = state.queue.pop() {
-                                    ready.push(item.job);
-                                }
-                            }
-                            break ready;
-                        }
-                    };
-                    for job in due_jobs {
-                        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).is_err() {
-                            log::error!("a scheduled timer panicked");
-                        }
-                    }
-                }
-            });
-        match spawned {
-            Ok(_) => Some(wheel),
-            Err(problem) => {
-                log::warn!("timer wheel didn't start: {problem}");
-                None
-            }
-        }
-    }
-
-    fn push_at(&self, due: Instant, job: impl FnOnce() + Send + 'static) {
-        let mut state = self.state.lock();
-        let seq = state.next_seq;
-        state.next_seq = state.next_seq.wrapping_add(1);
-        state.queue.push(Scheduled {
-            due,
-            seq,
-            job: Box::new(job),
-        });
-        if state.queue.peek().is_some_and(|top| top.seq == seq) {
-            self.wake.notify_one();
-        }
-    }
-}
-
-fn schedule(delay: Duration, job: impl FnOnce() + Send + 'static) -> bool {
-    let Some(wheel) = get_or_start(&TIMER_WHEEL, TimerWheel::start) else {
-        return false;
-    };
-    wheel.push_at(Instant::now() + delay, job);
-    true
-}
-
-pub(crate) type Token = Option<Consent>;
-
-pub(crate) fn token() -> Token {
-    consent_in_scope()
-}
-
-pub(crate) fn current_period() -> Token {
-    ardia_telemetry::consent_now()
-}
-
-pub(crate) fn stamp() -> Option<std::sync::Arc<str>> {
-    token().map(|consent| std::sync::Arc::from(consent.epoch()))
-}
-
-pub(crate) fn token_of(stamp: Option<&str>) -> Token {
-    stamp.and_then(ardia_telemetry::Consent::from_epoch)
-}
-
-pub(crate) fn deliver_stamped(stamp: &Option<std::sync::Arc<str>>, run: &mut dyn FnMut()) {
-    counting_under(token_of(stamp.as_deref()), run)
-}
+pub(crate) use ardia_telemetry::counted::*;
+use ardia_telemetry::counts::{counting_in, counting_under};
+use std::future::Future;
+use std::time::Duration;
 
 pub(crate) fn carry_consent_with_updates(store: &ardia_state::BrowserStore) {
     store.carry_with_each_update(stamp, |stamp, run| {
@@ -186,104 +10,68 @@ pub(crate) fn carry_consent_with_updates(store: &ardia_state::BrowserStore) {
     });
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct Carried(Token);
-
-pub(crate) fn carried() -> Carried {
-    Carried(token())
+pub(crate) fn spawn_in_app(
+    cx: &gpui::App,
+    task: impl AsyncFnOnce(&mut gpui::AsyncApp) + 'static,
+) -> gpui::Task<()> {
+    let consent = token();
+    cx.spawn(async move |cx| counting_in(consent, task(cx)).await)
 }
 
-impl Carried {
-    pub(crate) fn enter(&self) -> CountingScope {
-        counting_scope(self.0.clone())
-    }
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct Counted<T> {
-    item: T,
-    carried: Carried,
-}
-
-impl<T> Counted<T> {
-    pub(crate) fn new(item: T) -> Self {
-        Self {
-            item,
-            carried: carried(),
-        }
-    }
-
-    pub(crate) fn under(token: Token, item: T) -> Self {
-        Self {
-            item,
-            carried: Carried(token),
-        }
-    }
-
-    pub(crate) fn get(&self) -> &T {
-        &self.item
-    }
-
-    pub(crate) fn get_mut(&mut self) -> &mut T {
-        &mut self.item
-    }
-
-    pub(crate) fn enter(&self) -> CountingScope {
-        self.carried.enter()
-    }
-
-    pub(crate) fn into_inner(self) -> T {
-        self.item
-    }
-
-    pub(crate) fn run<R>(self, job: impl FnOnce(T) -> R) -> R {
-        let _counting = self.carried.enter();
-        job(self.item)
-    }
-}
-
-pub(crate) fn thread_under(
+pub(crate) fn prepare_in_background<T: Send + 'static>(
+    executor: Option<&gpui::BackgroundExecutor>,
     name: &str,
-    token: Token,
-    job: impl FnOnce() + Send + 'static,
-) -> std::io::Result<()> {
-    let scope = ardia_telemetry::scope::Carried::here();
-    std::thread::Builder::new()
-        .name(name.to_owned())
-        .spawn(move || scope.run(|| counting_under(token, job)))
-        .map(|_| ())
-}
-
-pub(crate) fn schedule_under(
-    name: &str,
-    delay: Duration,
-    job: impl FnOnce() + Send + 'static,
-) -> bool {
-    let scope = ardia_telemetry::scope::Carried::here();
-    let carried = carried();
-    let started = schedule(delay, move || {
-        scope.run(|| {
-            let _counting = carried.enter();
-            job();
-        });
-    });
-    if !started {
-        log::debug!("a {name} timer didn't start");
+    work: impl FnOnce() -> T + Send + 'static,
+) -> futures::channel::oneshot::Receiver<T> {
+    let (send, receive) = futures::channel::oneshot::channel();
+    let job = move || {
+        if !send.is_canceled() {
+            let _ = send.send(work());
+        }
+    };
+    if let Some(executor) = executor {
+        let scope = ardia_telemetry::scope::Carried::here();
+        let carried = carried();
+        executor
+            .spawn_with_priority(gpui::Priority::Low, async move {
+                scope.run(|| {
+                    let _counting = carried.enter();
+                    job();
+                });
+            })
+            .detach();
+    } else if let Err(error) = utility_under(name, token(), job) {
+        log::debug!("{name} worker unavailable: {error}");
     }
-    started
-}
-
-pub(crate) fn sleep_under(name: &str, delay: Duration) -> oneshot::Receiver<()> {
-    let (done, wait) = oneshot::channel();
-    if !schedule(delay, move || {
-        let _ = done.send(());
-    }) {
-        log::debug!("a {name} timer didn't start");
-    }
-    wait
+    receive
 }
 
 impl AppCoordinator {
+    pub(crate) fn report_in_background<T: Send + 'static>(
+        &self,
+        reply: ardia_engine::Reply<T>,
+        report: impl FnOnce(T) + Send + 'static,
+    ) {
+        let scope = ardia_telemetry::scope::Carried::here();
+        let token = token();
+        let publish = move |value| scope.run(|| counting_under(token, || report(value)));
+        if let Some(executor) = self.background_executor.get() {
+            executor
+                .spawn_with_priority(gpui::Priority::Low, async move {
+                    if let Ok(value) = reply.await {
+                        publish(value);
+                    }
+                })
+                .detach();
+        } else {
+            self.spawn(async move {
+                if let Ok(value) = reply.await {
+                    schedule_under("engine-diagnostic", Duration::ZERO, move || publish(value));
+                }
+            });
+        }
+    }
+
     pub(crate) fn spawn_under(&self, token: Token, task: impl Future<Output = ()> + 'static) {
         let ticket = crate::request_ticket::current();
         self.spawn_uncounted(counting_in(
@@ -293,6 +81,17 @@ impl AppCoordinator {
     }
 
     pub(crate) fn post_under(
+        &self,
+        token: Token,
+        job: impl FnOnce(&AppCoordinator) + Send + 'static,
+    ) {
+        self.post_effect_under(token, move |c| {
+            c.require_reconcile();
+            job(c);
+        });
+    }
+
+    pub(crate) fn post_effect_under(
         &self,
         token: Token,
         job: impl FnOnce(&AppCoordinator) + Send + 'static,
@@ -336,200 +135,5 @@ impl AppCoordinator {
     }
 }
 
-#[cfg(target_os = "macos")]
-pub(crate) mod main_queue {
-    use std::time::Duration;
-
-    use ardia_telemetry::counts::counting_under;
-
-    use super::Token;
-
-    type Later = Box<dyn FnOnce() + Send>;
-
-    #[repr(C)]
-    struct DispatchQueue {
-        _opaque: [u8; 0],
-    }
-
-    unsafe extern "C" {
-        static _dispatch_main_q: DispatchQueue;
-        fn dispatch_after_f(
-            when: u64,
-            queue: *const DispatchQueue,
-            context: *mut std::ffi::c_void,
-            work: extern "C" fn(*mut std::ffi::c_void),
-        );
-        fn dispatch_time(when: u64, delta: i64) -> u64;
-    }
-
-    extern "C" fn run_later(context: *mut std::ffi::c_void) {
-        let job = unsafe { Box::from_raw(context.cast::<Later>()) };
-        job();
-    }
-
-    type OnMain = Box<dyn FnOnce()>;
-
-    unsafe extern "C" {
-        fn dispatch_async_f(
-            queue: *const DispatchQueue,
-            context: *mut std::ffi::c_void,
-            work: extern "C" fn(*mut std::ffi::c_void),
-        );
-    }
-
-    extern "C" fn run_on_main(context: *mut std::ffi::c_void) {
-        let job = unsafe { Box::from_raw(context.cast::<OnMain>()) };
-        job();
-    }
-
-    pub(crate) fn soon_on_main(token: Token, job: impl FnOnce() + 'static) -> bool {
-        on_main(token, None, job)
-    }
-
-    pub(crate) fn later_on_main(
-        token: Token,
-        delay: Duration,
-        job: impl FnOnce() + 'static,
-    ) -> bool {
-        on_main(token, Some(delay), job)
-    }
-
-    fn on_main(token: Token, delay: Option<Duration>, job: impl FnOnce() + 'static) -> bool {
-        if objc2::MainThreadMarker::new().is_none() {
-            log::warn!("a main-thread job was scheduled from another thread and is dropped");
-            return false;
-        }
-        let boxed: Box<OnMain> = Box::new(Box::new(move || counting_under(token, job)));
-        let context = Box::into_raw(boxed).cast();
-        unsafe {
-            match delay {
-                Some(delay) => dispatch_after_f(
-                    dispatch_time(0, i64::try_from(delay.as_nanos()).unwrap_or(i64::MAX)),
-                    &raw const _dispatch_main_q,
-                    context,
-                    run_on_main,
-                ),
-                None => dispatch_async_f(&raw const _dispatch_main_q, context, run_on_main),
-            }
-        }
-        true
-    }
-
-    pub(crate) fn later_under(token: Token, delay: Duration, job: impl FnOnce() + Send + 'static) {
-        let boxed: Box<Later> = Box::new(Box::new(move || counting_under(token, job)));
-        unsafe {
-            dispatch_after_f(
-                dispatch_time(0, delay.as_nanos() as i64),
-                &raw const _dispatch_main_q,
-                Box::into_raw(boxed).cast(),
-                run_later,
-            );
-        }
-    }
-}
-
 #[cfg(test)]
 mod guard;
-
-#[cfg(test)]
-mod timer_tests {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::mpsc;
-    use std::time::{Duration, Instant};
-
-    use parking_lot::Mutex;
-
-    use super::{TimerWheel, get_or_start, schedule};
-
-    #[test]
-    fn failed_timer_start_retries_and_caches_once_started() {
-        let slot: Mutex<Option<Arc<usize>>> = Mutex::new(None);
-        let attempts = AtomicUsize::new(0);
-        assert!(
-            get_or_start(&slot, || {
-                attempts.fetch_add(1, Ordering::SeqCst);
-                None
-            })
-            .is_none()
-        );
-        let first = get_or_start(&slot, || {
-            let n = attempts.fetch_add(1, Ordering::SeqCst);
-            Some(Arc::new(n))
-        })
-        .expect("second startup attempt should succeed");
-        let second = get_or_start(&slot, || {
-            attempts.fetch_add(1, Ordering::SeqCst);
-            Some(Arc::new(99))
-        })
-        .expect("cached instance should be returned");
-        assert!(Arc::ptr_eq(&first, &second));
-        assert_eq!(attempts.load(Ordering::SeqCst), 2);
-    }
-
-    #[test]
-    fn earlier_deadline_wakes_and_runs_before_later_deadline() {
-        let wheel = TimerWheel::start().expect("timer wheel starts");
-        let (entered_tx, entered_rx) = mpsc::channel();
-        let (release_tx, release_rx) = mpsc::channel();
-        wheel.push_at(Instant::now(), move || {
-            let _ = entered_tx.send(());
-            let _ = release_rx.recv_timeout(Duration::from_secs(5));
-        });
-        entered_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("worker should enter test gate");
-        let (tx, rx) = mpsc::channel();
-        let base = Instant::now();
-        let tx_late = tx.clone();
-        wheel.push_at(base + Duration::from_millis(40), move || {
-            let _ = tx_late.send("late");
-        });
-        wheel.push_at(base + Duration::from_millis(10), move || {
-            let _ = tx.send("early");
-        });
-        release_tx.send(()).expect("worker gate should release");
-        let first = rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("earlier timer should run first");
-        let second = rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("later timer should still run");
-        assert_eq!([first, second], ["early", "late"]);
-
-        let (waiting_tx, waiting_rx) = mpsc::channel();
-        wheel.state.lock().on_wait_for =
-            Some((Instant::now() + Duration::from_secs(30), waiting_tx));
-        wheel.push_at(Instant::now() + Duration::from_secs(60), || {});
-        waiting_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("worker should enter timed wait for the 60s deadline");
-        let (wake_tx, wake_rx) = mpsc::channel();
-        wheel.push_at(Instant::now() + Duration::from_millis(10), move || {
-            let _ = wake_tx.send("woke");
-        });
-        assert_eq!(
-            wake_rx
-                .recv_timeout(Duration::from_secs(5))
-                .expect("earlier timer should wake a sleeping worker"),
-            "woke"
-        );
-        wheel.state.lock().stop = true;
-        wheel.wake.notify_one();
-    }
-
-    #[test]
-    fn worker_keeps_running_after_a_timer_callback_panics() {
-        let (tx, rx) = mpsc::channel();
-        assert!(schedule(Duration::from_millis(5), || {
-            panic!("timer callback failure");
-        }));
-        assert!(schedule(Duration::from_millis(30), move || {
-            let _ = tx.send("recovered");
-        }));
-        let got = rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("timer scheduled after a panic should still fire");
-        assert_eq!(got, "recovered");
-    }
-}

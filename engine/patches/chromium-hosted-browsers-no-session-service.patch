@@ -13,7 +13,7 @@ diff --git a/chrome/browser/sessions/session_service_base.cc b/chrome/browser/se
  
  using base::Time;
  using content::NavigationEntry;
-@@ -866,6 +871,11 @@
+@@ -877,6 +882,11 @@
      return false;
    }
  

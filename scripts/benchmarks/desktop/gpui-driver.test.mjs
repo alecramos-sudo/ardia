@@ -66,9 +66,10 @@ test("the control socket path limit is the platform's sun_path size less its ter
 });
 
 test("GpuiControl.open names a socket path past the limit at once instead of waiting for it", { skip: process.platform === "win32" && "Windows uses a named pipe" }, async () => {
-  const started = Date.now();
-  await assert.rejects(GpuiControl.open(dataDirWithSocketBytes(socketPathLimit() + 1), { timeoutMs: 30_000 }), /-byte Unix socket path limit/);
-  assert.ok(Date.now() - started < 1000);
+  let polled = 0;
+  const alive = () => (polled += 1) > 0;
+  await assert.rejects(GpuiControl.open(dataDirWithSocketBytes(socketPathLimit() + 1), { timeoutMs: 30_000, alive }), /-byte Unix socket path limit/);
+  assert.equal(polled, 0, "open waited for the socket before naming its path too long");
 });
 
 test("native-bench refuses a GPUI run whose template's control socket path is too long before it prepares or launches anything", () => {

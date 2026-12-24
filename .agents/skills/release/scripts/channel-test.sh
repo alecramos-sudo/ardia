@@ -6,14 +6,16 @@ new="${2:-$old}"
 here="$(cd "$(dirname "$0")" && pwd)"
 . "$here/lib/harness.sh"
 test_id="com.ardia.browser.channeltest"
-work="$(cd "$(mktemp -d "${TMPDIR:-/tmp}/ac-channel-test.XXXXXX")" && pwd -P)"
+made="$(mktemp -d "${TMPDIR:-/tmp}/ac-channel-test.XXXXXX")" || exit 1
+work="$(cd "${made:?}" && pwd -P)" || exit 1
 server=""
 status=0
 cleanup() {
   [ -n "$server" ] && { kill "$server"; wait "$server"; } 2>/dev/null || true
   defaults delete "$test_id" >/dev/null 2>&1 || true
   rm -f "$HOME/Library/Preferences/$test_id.plist"
-  rm -rf "$work"
+  ardia_ls_forget "$work"
+  if [[ "${work##*/}" == ac-channel-test.* ]]; then rm -rf "${work:?}"; else echo "error: not deleting $work: it isn't this script's own folder" >&2; fi
 }
 trap cleanup EXIT
 check() {
@@ -61,6 +63,7 @@ candidate() {
   [ "$channel" = stable ] || plist -c "Add :ACUpdateChannel string $channel" "$info_plist"
   codesign --force --deep --timestamp=none --sign "$identity" "$dir/$zip_name" 2>/dev/null
   (cd "$dir" && ditto -c -k --keepParent "$zip_name" "$work/candidates/Ardia-$short.zip")
+  ardia_ls_forget "$dir"
   rm -rf "$dir"
 }
 candidate "$nightly1" $((build + 1)) nightly
@@ -92,6 +95,7 @@ check "generate_appcast --channel nightly tags the nightly items and leaves the 
 
 scenario() {
   local what="$1" feed="$2" expected="$3" channels="${4:-}" copy="$work/run/$2-${4:-stable}"
+  ardia_ls_forget "$copy"
   rm -rf "$copy" && mkdir -p "$copy"
   cp -cR "$work/installed/$installed_name" "$copy/"
   defaults delete "$test_id" >/dev/null 2>&1 || true
@@ -103,6 +107,7 @@ scenario() {
   fi
   [ "$ok" = 1 ] || sed 's/^/      /' "$copy.log"
   check "$what" $ok
+  ardia_ls_forget "$copy"
   rm -rf "$copy"
 }
 scenario "$from on stable (every shipped build) isn't offered $nightly1" nightly-only none

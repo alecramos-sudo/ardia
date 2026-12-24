@@ -1,0 +1,13 @@
+id: no-raw-libc-dup
+language: rust
+severity: error
+message: "libc::dup gives a copy that leaks across fork/exec and shares the directory's read offset with the original"
+note: "List a directory through crate::posix::listing_copy (openat of \".\" with O_CLOEXEC, its own offset); for any other copy use crate::posix::close_on_exec_copy (F_DUPFD_CLOEXEC)."
+files:
+  - crates/**/*.rs
+ignores:
+  - third_party/**
+rule:
+  any:
+    - pattern: libc::dup($$$)
+    - pattern: ::libc::dup($$$)

@@ -20,6 +20,89 @@ use std::{
 pub struct NativeViewId(u64);
 
 #[allow(missing_docs)]
+pub const MAX_NATIVE_VIEW_WARP_GRID: usize = 64;
+
+#[allow(missing_docs)]
+#[derive(Clone, Debug)]
+pub struct NativeViewUnderlay {
+    pub image: std::sync::Arc<image::RgbaImage>,
+    pub bounds: Bounds<Pixels>,
+    pub to: Vec<Point<Pixels>>,
+}
+
+impl PartialEq for NativeViewUnderlay {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.image, &other.image)
+            && self.bounds == other.bounds
+            && self.to == other.to
+    }
+}
+
+#[allow(missing_docs)]
+#[derive(Clone, Debug, PartialEq)]
+pub struct NativeViewWarp {
+    pub stage: Bounds<Pixels>,
+    pub backdrop: Hsla,
+    pub opacity: f32,
+    pub rows: usize,
+    pub columns: usize,
+    pub to: Vec<Point<Pixels>>,
+    pub underlay: Option<NativeViewUnderlay>,
+}
+
+impl NativeViewWarp {
+    #[allow(missing_docs)]
+    pub fn is_valid(&self) -> bool {
+        let finite = |value: Pixels| value.0.is_finite();
+        (1..=MAX_NATIVE_VIEW_WARP_GRID).contains(&self.rows)
+            && (1..=MAX_NATIVE_VIEW_WARP_GRID).contains(&self.columns)
+            && self.to.len() == (self.rows + 1) * (self.columns + 1)
+            && self.opacity.is_finite()
+            && finite(self.stage.origin.x)
+            && finite(self.stage.origin.y)
+            && finite(self.stage.size.width)
+            && finite(self.stage.size.height)
+            && self.stage.size.width.0 > 0.
+            && self.stage.size.height.0 > 0.
+            && self
+                .to
+                .iter()
+                .all(|point| finite(point.x) && finite(point.y))
+            && self.underlay.as_ref().is_none_or(|underlay| {
+                underlay.to.len() == self.to.len()
+                    && underlay.image.width() > 0
+                    && underlay.image.height() > 0
+                    && finite(underlay.bounds.origin.x)
+                    && finite(underlay.bounds.origin.y)
+                    && underlay.bounds.size.width.0 > 0.
+                    && underlay.bounds.size.height.0 > 0.
+                    && underlay
+                        .to
+                        .iter()
+                        .all(|point| finite(point.x) && finite(point.y))
+            })
+    }
+}
+
+pub(crate) fn padded_crop(
+    full: &image::RgbaImage,
+    crop: Bounds<crate::ScaledPixels>,
+) -> anyhow::Result<image::RgbaImage> {
+    let left = crop.origin.x.0.floor() as i64;
+    let top = crop.origin.y.0.floor() as i64;
+    let right = crop.right().0.ceil() as i64;
+    let bottom = crop.bottom().0.ceil() as i64;
+    let limit = i64::from(u16::MAX);
+    anyhow::ensure!(
+        right > left && bottom > top && right - left <= limit && bottom - top <= limit,
+        "the crop {crop:?} can't be drawn"
+    );
+    let mut canvas = image::RgbaImage::new((right - left) as u32, (bottom - top) as u32);
+    image::imageops::replace(&mut canvas, full, -left, -top);
+    Ok(canvas)
+}
+
+#[allow(missing_docs)]
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct ForeignWindowShade {
     pub id: u64,
@@ -33,6 +116,49 @@ pub enum NativeViewInputStep {
     ToView(Bounds<Pixels>),
     ToWindow(Bounds<Pixels>),
     ScrollThrough(Bounds<Pixels>),
+}
+
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NativeViewDevicePlacement {
+    pub container: [i32; 4],
+    pub view: [i32; 4],
+}
+
+impl NativeViewDevicePlacement {
+    pub fn new(native_view: &PaintNativeView, subtract: fn(i32, i32) -> i32) -> Option<Self> {
+        let bounds = native_view.bounds;
+        let visible = bounds.intersect(&native_view.content_mask.bounds);
+        if visible.is_empty() {
+            return None;
+        }
+        let rect = |bounds: Bounds<ScaledPixels>| {
+            let left = bounds.origin.x.0.round() as i32;
+            let top = bounds.origin.y.0.round() as i32;
+            let right = (bounds.origin.x + bounds.size.width).0.round() as i32;
+            let bottom = (bounds.origin.y + bounds.size.height).0.round() as i32;
+            [left, top, subtract(right, left), subtract(bottom, top)]
+        };
+        let container = rect(visible);
+        if container[2] <= 0 || container[3] <= 0 {
+            return None;
+        }
+        let [x, y, width, height] = rect(bounds);
+        Some(Self {
+            container,
+            view: [
+                subtract(x, container[0]),
+                subtract(y, container[1]),
+                width.max(1),
+                height.max(1),
+            ],
+        })
+    }
+
+    pub fn contains(&self, x: i32, y: i32) -> bool {
+        let [left, top, width, height] = self.container;
+        x >= left && y >= top && x < left + width && y < top + height
+    }
 }
 
 impl NativeViewId {
@@ -111,9 +237,11 @@ pub(crate) struct NativeViewState {
     background: Cell<Hsla>,
     scales_by_layer: Cell<bool>,
     round_visible_clip: Cell<bool>,
+    resting_offset: Cell<Point<ScaledPixels>>,
+    warp: RefCell<Option<NativeViewWarp>>,
     /// The hitbox of the occurrence that shows the view, which is the one
     /// painted first in a frame that paints the view more than once.
-    shown_hitbox: Cell<Option<HitboxId>>,
+    shown_hitbox: Cell<Option<(HitboxId, usize)>>,
     corner_radii: Cell<Corners<Pixels>>,
     hole_radii: Cell<Corners<Pixels>>,
     /// The hitbox of the element that holds the shown occurrence, which a
@@ -147,6 +275,28 @@ impl NativeView {
         // SAFETY: The caller upholds the platform's requirements for `view`.
         let attachment = unsafe { window.platform_window.attach_native_view(id, view) }
             .context("this platform cannot show native views")?;
+        Ok(Self::from_attachment(id, attachment, window, cx))
+    }
+
+    #[allow(missing_docs)]
+    pub fn try_adopt_staged(
+        view: NonNull<c_void>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Result<Option<Self>> {
+        let id = NativeViewId(window.next_native_view_id);
+        let attachment = window
+            .platform_window
+            .try_adopt_staged_native_view(id, view)?;
+        Ok(attachment.map(|attachment| Self::from_attachment(id, attachment, window, cx)))
+    }
+
+    fn from_attachment(
+        id: NativeViewId,
+        attachment: Box<dyn Any>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self {
         window.next_native_view_id += 1;
         let state = Rc::new(NativeViewState {
             id,
@@ -155,6 +305,8 @@ impl NativeView {
             background: Cell::new(Hsla::transparent_black()),
             scales_by_layer: Cell::new(false),
             round_visible_clip: Cell::new(false),
+            resting_offset: Cell::new(Point::default()),
+            warp: RefCell::new(None),
             shown_hitbox: Cell::new(None),
             corner_radii: Cell::new(Corners::default()),
             hole_radii: Cell::new(Corners::default()),
@@ -163,7 +315,7 @@ impl NativeView {
             _attachment: attachment,
         });
         window.native_views.push(Rc::downgrade(&state));
-        Ok(Self(state))
+        Self(state)
     }
 }
 
@@ -171,6 +323,10 @@ impl NativeView {
     #[allow(missing_docs)]
     pub fn id(&self) -> NativeViewId {
         self.0.id
+    }
+
+    pub(crate) fn window_handle(&self) -> AnyWindowHandle {
+        self.0.window
     }
 
     /// Sets the color shown where the view has not caught up with its element.
@@ -200,6 +356,28 @@ impl NativeView {
     #[allow(missing_docs)]
     pub fn set_round_visible_clip(&self, on: bool) {
         self.0.round_visible_clip.set(on);
+    }
+
+    #[allow(missing_docs)]
+    pub fn set_resting_offset(&self, offset: Point<ScaledPixels>) {
+        self.0.resting_offset.set(offset);
+    }
+
+    #[allow(missing_docs)]
+    pub fn set_warp(&self, warp: Option<NativeViewWarp>, window: &Window) {
+        let warp = warp.filter(NativeViewWarp::is_valid);
+        if *self.0.warp.borrow() == warp {
+            return;
+        }
+        window
+            .platform_window
+            .set_native_view_warp(self.0.id, warp.clone());
+        self.0.warp.replace(warp);
+    }
+
+    #[allow(missing_docs)]
+    pub fn is_warped(&self) -> bool {
+        self.0.warp.borrow().is_some()
     }
 
     /// Makes key bindings for `A` apply before the view sees the key.
@@ -279,14 +457,14 @@ impl Element for NativeViewElement {
         // hitbox, which becomes the view's if a frame reuses this occurrence
         // after the first one has gone. An occurrence that is clipped away
         // paints nothing, and doesn't count as the first.
-        let is_visible = !bounds.intersect(&window.content_mask().bounds).is_empty();
-        let is_shown_elsewhere = state.shown_hitbox.get().is_some_and(|shown| {
-            window
-                .next_frame
-                .hitboxes
-                .iter()
-                .any(|hitbox| hitbox.id == shown)
-        });
+        let is_visible = !window.visible_native_view_bounds(bounds).is_empty();
+        let hitboxes = &window.next_frame.hitboxes;
+        let is_shown_elsewhere = is_visible
+            && state.shown_hitbox.get().is_some_and(|(shown, index)| {
+                hitboxes.get(index).is_some_and(|hitbox| hitbox.id == shown)
+                    || (!window.next_frame.fast_composition_input.all_fresh(hitboxes)
+                        && hitboxes.iter().any(|hitbox| hitbox.id == shown))
+            });
         let shows_view = is_visible && !is_shown_elsewhere;
         let behavior = if shows_view {
             HitboxBehavior::BlockMouse
@@ -299,17 +477,40 @@ impl Element for NativeViewElement {
         let holder = holder
             .filter(|holder| holder.bounds == hitbox.bounds)
             .map(|holder| holder.id);
-        if let Some(transform) = window.next_frame.scene.paint_transform() {
+        let transform = window.next_frame.scene.paint_transform();
+        let area = window.native_view_area();
+        if let Some(transform) = transform {
             let scale_factor = window.scale_factor();
-            let upright = upright_bounds(&transform, bounds.scale(scale_factor));
+            let layout = if area.is_some() {
+                window.snap_bounds(bounds)
+            } else {
+                bounds.scale(scale_factor)
+            };
+            let upright = upright_bounds(&transform, layout);
             hitbox.bounds = to_logical(upright, scale_factor);
-            if let Some(inserted) = window.next_frame.hitboxes.last_mut() {
-                inserted.bounds = hitbox.bounds;
+        }
+        if let Some(area) = area {
+            let visible = hitbox.bounds.intersect(&hitbox.content_mask.bounds);
+            let fitted = visible.intersect(&area);
+            if transform.is_none() && !fitted.is_empty() && visible != fitted {
+                hitbox.bounds = Bounds::from_corners(
+                    bounds.origin + (fitted.origin - visible.origin),
+                    bounds.bottom_right() - (visible.bottom_right() - fitted.bottom_right()),
+                );
             }
+            hitbox.content_mask.bounds = hitbox.content_mask.bounds.intersect(&area);
+        }
+        if (transform.is_some() || area.is_some())
+            && let Some(inserted) = window.next_frame.hitboxes.last_mut()
+        {
+            inserted.bounds = hitbox.bounds;
+            inserted.content_mask = hitbox.content_mask;
         }
         if shows_view {
             crate::fast::composition::note_native_view_placement(window);
-            state.shown_hitbox.set(Some(hitbox.id));
+            state
+                .shown_hitbox
+                .set(Some((hitbox.id, window.next_frame.hitboxes.len() - 1)));
             state.holder_hitbox.set(holder);
         }
         Some(hitbox)
@@ -356,6 +557,11 @@ impl Element for NativeViewElement {
             };
         let round_visible_clip =
             self.0.0.round_visible_clip.get() && scale == 1. && axis_scale == unscaled;
+        let resting_offset = if window.next_frame.scene.paint_transform().is_none() {
+            self.0.0.resting_offset.get()
+        } else {
+            Point::default()
+        };
         let content_mask = ContentMask {
             bounds: if round_visible_clip {
                 window.snap_bounds(hitbox.content_mask.bounds)
@@ -389,13 +595,48 @@ impl Element for NativeViewElement {
             },
             hole_corner_radii,
             round_visible_clip,
+            resting_offset,
         });
     }
 }
 
 impl Window {
+    pub(crate) fn has_native_view_handles(&self) -> bool {
+        !self.native_views.is_empty()
+    }
+
+    #[allow(missing_docs)]
+    pub fn native_view_area(&self) -> Option<Bounds<Pixels>> {
+        if self.client_corner_radii == Corners::default()
+            || self.platform_window.shapes_native_window()
+        {
+            return None;
+        }
+        Some(crate::native_view_area(
+            Bounds::new(Default::default(), self.viewport_size()),
+            self.client_corner_radii,
+        ))
+    }
+
+    #[allow(missing_docs)]
+    pub fn visible_native_view_bounds(&self, bounds: Bounds<Pixels>) -> Bounds<Pixels> {
+        let Some(area) = self.native_view_area() else {
+            return bounds.intersect(&self.content_mask().bounds);
+        };
+        let (bounds, mask) = self.hitbox_geometry(bounds, self.content_mask());
+        bounds.intersect(&mask.bounds).intersect(&area)
+    }
+
     /// Tells the platform which native view, if any, the focused handle belongs to.
-    pub(super) fn sync_native_view_focus(&mut self) {
+    pub(super) fn sync_native_view_focus(&mut self, cx: &App) {
+        let leaves = self.focus.is_none_or(|focus| {
+            let handles = cx.focus_handles.read();
+            handles
+                .handles
+                .get(focus)
+                .is_none_or(|focus| focus.leaves_keys_to_pointer)
+        });
+        self.platform_window.leave_keys_to_pointer(leaves);
         self.native_views.retain(|view| view.strong_count() > 0);
         if self.native_views.is_empty() {
             return;
@@ -443,7 +684,7 @@ impl Window {
     /// and the element that holds it.
     pub(super) fn hit_test_native_view(&self, position: Point<Pixels>) -> Option<NativeViewId> {
         let mut see_through: Option<HitboxId> = None;
-        let drag_previews = self.rendered_frame.drag_preview_hitboxes.clone();
+        let drag_previews = &self.rendered_frame.drag_preview_hitboxes;
         for (index, hitbox) in self.rendered_frame.hitboxes.iter().enumerate().rev() {
             if drag_previews.contains(&index) {
                 continue;
@@ -662,6 +903,14 @@ impl Window {
             self.flush_pending_input(cx);
         }
         if !continues_pending && !is_reserved {
+            let mut taken = false;
+            cx.native_view_key_takers.clone().retain(|taker| {
+                taken = taken || taker(&event, self, cx);
+                true
+            });
+            if taken {
+                return true;
+            }
             // The key is left for the view like any other. Dispatching it here
             // as well would dispatch it twice when the view then leaves it.
             return false;
@@ -903,25 +1152,29 @@ fn corners_outside(
             (bottom - reach).max(top)..bottom
         };
         for y in rows {
-            let columns: Vec<i32> = if from_left {
-                (left..(left + reach).min(right)).collect()
+            let count = (0..reach.min(right - left))
+                .take_while(|offset| {
+                    let x = if from_left {
+                        left + offset
+                    } else {
+                        right - 1 - offset
+                    };
+                    !view.contains(center(x, y))
+                })
+                .count() as i32;
+            let columns = if from_left {
+                left..left + count
             } else {
-                ((right - reach).max(left)..right).rev().collect()
+                right - count..right
             };
-            let mut outside: Vec<i32> = columns
-                .into_iter()
-                .take_while(|&x| !view.contains(center(x, y)))
+            let mut outside = columns
                 .filter(|&x| window_takes_input(below, center(x, y)))
-                .collect();
-            outside.sort_unstable();
-            let mut runs: Vec<(i32, i32)> = Vec::new();
-            for x in outside {
-                match runs.last_mut() {
-                    Some((_, end)) if *end == x => *end = x + 1,
-                    _ => runs.push((x, x + 1)),
+                .peekable();
+            while let Some(start) = outside.next() {
+                let mut end = start + 1;
+                while outside.next_if_eq(&end).is_some() {
+                    end += 1;
                 }
-            }
-            for (start, end) in runs {
                 let row = Bounds {
                     origin: crate::point(px(start as f32), px(y as f32)),
                     size: crate::size(px((end - start) as f32), px(1.)),
@@ -1053,6 +1306,30 @@ mod tests {
             shape: Some((bounds, Corners::all(px(radius)))),
             clips: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_crop_past_the_window_keeps_its_size_and_leaves_the_outside_clear() {
+        let mut full = image::RgbaImage::new(4, 3);
+        for pixel in full.pixels_mut() {
+            *pixel = image::Rgba([9, 9, 9, 255]);
+        }
+        let crop = Bounds::new(
+            point(crate::ScaledPixels(2.), crate::ScaledPixels(-1.)),
+            crate::size(crate::ScaledPixels(5.), crate::ScaledPixels(3.)),
+        );
+        let image = padded_crop(&full, crop).unwrap();
+        assert_eq!(image.dimensions(), (5, 3));
+        assert_eq!(image.get_pixel(0, 1).0, [9, 9, 9, 255]);
+        assert_eq!(image.get_pixel(1, 2).0, [9, 9, 9, 255]);
+        assert_eq!(image.get_pixel(0, 0).0[3], 0);
+        assert_eq!(image.get_pixel(2, 1).0[3], 0);
+        assert_eq!(image.get_pixel(4, 2).0[3], 0);
+        let gone = Bounds::new(
+            point(crate::ScaledPixels(1.), crate::ScaledPixels(1.)),
+            crate::size(crate::ScaledPixels(0.), crate::ScaledPixels(2.)),
+        );
+        assert!(padded_crop(&full, gone).is_err());
     }
 
     #[test]
@@ -1218,6 +1495,29 @@ mod tests {
     }
 
     #[gpui::test]
+    fn only_a_marked_handle_or_no_focus_leaves_the_keys_to_the_pointer(cx: &mut TestAppContext) {
+        let window = open_window(cx);
+        let platform_window = cx.test_window(window.into());
+        let resting = cx.update(|cx| cx.focus_handle().leaves_keys_to_pointer());
+        for leaves in [true, false, true] {
+            window
+                .update(cx, |view, window, cx| {
+                    let handle = if leaves { &resting } else { &view.other_focus };
+                    window.focus(handle, cx);
+                })
+                .unwrap();
+            assert_eq!(platform_window.leaves_keys_to_pointer(), leaves);
+        }
+        window
+            .update(cx, |view, window, cx| {
+                window.focus(&view.other_focus, cx);
+                window.blur(cx);
+            })
+            .unwrap();
+        assert!(platform_window.leaves_keys_to_pointer());
+    }
+
+    #[gpui::test]
     fn focusing_a_native_view_gives_it_keyboard_input(cx: &mut TestAppContext) {
         let window = open_window(cx);
         let platform_window = cx.test_window(window.into());
@@ -1341,6 +1641,59 @@ mod tests {
             .update(cx, |view, window, cx| window.focus(&view.other_focus, cx))
             .unwrap();
         assert!(!platform_window.simulate_key_down_before_native_view(press("cmd-r")));
+    }
+
+    #[gpui::test]
+    fn a_key_taker_claims_only_the_keys_it_wants_before_a_native_view(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.bind_keys([
+                KeyBinding::new("cmd-r", Reserved, None),
+                KeyBinding::new("cmd-o", Ordinary, None),
+            ]);
+        });
+        let window = open_window(cx);
+        let platform_window = cx.test_window(window.into());
+        window
+            .update(cx, |view, window, cx| {
+                view.native_view.reserve_action::<Reserved>();
+                window.focus(&view.native_view.focus_handle(cx), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let offered: std::rc::Rc<std::cell::RefCell<Vec<String>>> = Default::default();
+        let seen = std::rc::Rc::clone(&offered);
+        let subscription = cx.update(|cx| {
+            cx.take_keys_before_native_views(move |event, _, _| {
+                seen.borrow_mut().push(event.keystroke.key.clone());
+                event.keystroke.modifiers.alt
+            })
+        });
+        let press = |keystroke: &'static str| KeyDownEvent {
+            keystroke: Keystroke::parse(keystroke).unwrap(),
+            is_held: false,
+            prefer_character_input: false,
+        };
+        let actions = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |view, _, _| std::mem::take(&mut view.actions))
+                .unwrap()
+        };
+
+        assert!(platform_window.simulate_key_down_before_native_view(press("cmd-alt-y")));
+        assert!(platform_window.simulate_key_down_before_native_view(press("ctrl-alt-s")));
+        assert!(!platform_window.simulate_key_down_before_native_view(press("cmd-o")));
+        assert_eq!(actions(cx), [] as [&str; 0]);
+        assert!(platform_window.simulate_key_down_before_native_view(press("cmd-r")));
+        assert_eq!(actions(cx), ["reserved"]);
+        assert_eq!(
+            *offered.borrow(),
+            ["y", "s", "o"],
+            "a reserved key never reaches the taker"
+        );
+
+        drop(subscription);
+        assert!(!platform_window.simulate_key_down_before_native_view(press("cmd-alt-y")));
+        assert_eq!(offered.borrow().len(), 3);
     }
 
     #[gpui::test]
@@ -2749,7 +3102,7 @@ mod tests {
                                 }),
                             text => source.external_drag_payload(move |_: &(), _, _| {
                                 resolved.set(resolved.get() + 1);
-                                Some(text.clone())
+                                ready.get().then(|| text.clone())
                             }),
                         }),
                 )
@@ -2965,5 +3318,341 @@ mod tests {
             vec!["hello".to_owned()]
         );
         assert_eq!(resolved.get(), 1);
+    }
+
+    fn still_dragging_inside(
+        cx: &mut TestAppContext,
+        window: WindowHandle<DragOverNativeView>,
+    ) -> bool {
+        window.update(cx, |_, _, cx| cx.has_active_drag()).unwrap()
+    }
+
+    #[gpui::test]
+    fn a_drag_held_as_the_app_is_left_hands_off_to_the_platform_where_it_is(
+        cx: &mut TestAppContext,
+    ) {
+        let path = std::path::PathBuf::from("/tmp/report.pdf");
+        let (window, platform_window, _) = drag_toward_native_view(
+            cx,
+            crate::ExternalDragPayload::Files(crate::FileDragPaths::new([(path.clone(), false)])),
+        );
+        platform_window.simulate_active_status_change(false);
+        assert_eq!(
+            platform_window.external_drag_files(),
+            vec![(path, false)],
+            "the platform keeps the files following the pointer into the app switched to"
+        );
+        assert!(
+            !still_dragging_inside(cx, window),
+            "the platform owns the drag"
+        );
+        let (text_window, text_platform_window, _) =
+            drag_toward_native_view(cx, crate::ExternalDragPayload::Text("hello".into()));
+        text_platform_window.simulate_active_status_change(false);
+        assert_eq!(
+            text_platform_window.external_drag_texts(),
+            vec!["hello".to_owned()]
+        );
+        assert!(!still_dragging_inside(cx, text_window));
+    }
+
+    #[gpui::test]
+    fn files_ready_after_the_app_is_left_still_hand_off_until_it_comes_back(
+        cx: &mut TestAppContext,
+    ) {
+        let path = std::path::PathBuf::from("/tmp/report.pdf");
+        for comes_back in [false, true] {
+            let (window, platform_window, _) = drag_toward_native_view(
+                cx,
+                crate::ExternalDragPayload::Files(crate::FileDragPaths::new([(
+                    path.clone(),
+                    false,
+                )])),
+            );
+            let ready = window.update(cx, |view, _, _| view.ready.clone()).unwrap();
+            ready.set(false);
+            platform_window.simulate_active_status_change(false);
+            assert!(platform_window.external_drag_files().is_empty());
+            assert!(still_dragging_inside(cx, window));
+            if comes_back {
+                platform_window.simulate_active_status_change(true);
+            }
+            ready.set(true);
+            window
+                .update(cx, |_, window, cx| window.offer_active_drag_to_platform(cx))
+                .unwrap();
+            if comes_back {
+                assert!(
+                    platform_window.external_drag_files().is_empty(),
+                    "back in the active window the drag waits for the edge again"
+                );
+                assert!(still_dragging_inside(cx, window));
+            } else {
+                assert_eq!(
+                    platform_window.external_drag_files(),
+                    vec![(path.clone(), false)],
+                    "files checked after the switch still follow the pointer out"
+                );
+                assert!(!still_dragging_inside(cx, window));
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn a_file_ready_after_the_button_was_released_in_another_app_ends_the_drag(
+        cx: &mut TestAppContext,
+    ) {
+        let path = std::path::PathBuf::from("/tmp/report.pdf");
+        let (window, platform_window, _) = drag_toward_native_view(
+            cx,
+            crate::ExternalDragPayload::Files(crate::FileDragPaths::new([(path, false)])),
+        );
+        let ready = window.update(cx, |view, _, _| view.ready.clone()).unwrap();
+        ready.set(false);
+        platform_window.simulate_active_status_change(false);
+        assert!(still_dragging_inside(cx, window));
+        platform_window.set_primary_mouse_button_held(false);
+        ready.set(true);
+        window
+            .update(cx, |_, window, cx| window.offer_active_drag_to_platform(cx))
+            .unwrap();
+        assert!(
+            platform_window.external_drag_files().is_empty(),
+            "a released button starts no platform drag"
+        );
+        assert!(
+            !still_dragging_inside(cx, window),
+            "the drop happened in another app, so nothing is left dragging"
+        );
+    }
+
+    #[gpui::test]
+    fn a_handoff_the_platform_declines_after_the_app_is_left_ends_the_drag(
+        cx: &mut TestAppContext,
+    ) {
+        let path = std::path::PathBuf::from("/tmp/report.pdf");
+        let (window, platform_window, _) = drag_toward_native_view(
+            cx,
+            crate::ExternalDragPayload::Files(crate::FileDragPaths::new([(path, false)])),
+        );
+        platform_window.set_start_external_drag_result(false);
+        platform_window.simulate_active_status_change(false);
+        assert!(
+            !still_dragging_inside(cx, window),
+            "the window no longer sees the release, so a declined drag cannot wait for it"
+        );
+    }
+
+    #[gpui::test]
+    fn leaving_another_window_leaves_this_windows_drag_alone(cx: &mut TestAppContext) {
+        let path = std::path::PathBuf::from("/tmp/report.pdf");
+        for ready_when_left in [true, false] {
+            let (window, platform_window, resolved) = drag_toward_native_view(
+                cx,
+                crate::ExternalDragPayload::Files(crate::FileDragPaths::new([(
+                    path.clone(),
+                    false,
+                )])),
+            );
+            let ready = window.update(cx, |view, _, _| view.ready.clone()).unwrap();
+            ready.set(ready_when_left);
+            let other = cx.add_window(|window, cx| DragOverNativeView {
+                native_view: new_native_view(window, cx),
+                payload: crate::ExternalDragPayload::Text("other".into()),
+                resolved: Rc::new(Cell::new(0)),
+                ready: Rc::new(Cell::new(true)),
+                ghost_occludes: Rc::new(Cell::new(false)),
+            });
+            let other_platform_window = cx.test_window(other.into());
+            other_platform_window.set_start_external_drag_result(true);
+            cx.run_until_parked();
+            let resolved_before = resolved.get();
+            other_platform_window.simulate_active_status_change(false);
+            assert!(other_platform_window.external_drag_files().is_empty());
+            assert_eq!(
+                resolved.get(),
+                resolved_before,
+                "only the window the drag started in asks for its files"
+            );
+            assert!(still_dragging_inside(cx, window));
+            ready.set(true);
+            platform_window.simulate_active_status_change(false);
+            assert_eq!(
+                platform_window.external_drag_files(),
+                vec![(path.clone(), false)],
+                "the drag's own window still hands it off"
+            );
+            assert!(!still_dragging_inside(cx, window));
+        }
+    }
+
+    #[gpui::test]
+    fn text_declined_as_the_app_is_left_is_not_asked_for_again(cx: &mut TestAppContext) {
+        let (window, platform_window, resolved) =
+            drag_toward_native_view(cx, crate::ExternalDragPayload::Text("hello".into()));
+        let ready = window.update(cx, |view, _, _| view.ready.clone()).unwrap();
+        ready.set(false);
+        platform_window.simulate_active_status_change(false);
+        let resolved_once = resolved.get();
+        assert_eq!(resolved_once, 1);
+        for position in [point(px(-10.), px(-10.)), point(px(-40.), px(-20.))] {
+            drag_to(cx, window, position);
+        }
+        assert_eq!(
+            resolved.get(),
+            resolved_once,
+            "a declined text drag is asked once per gesture"
+        );
+        assert!(platform_window.external_drag_texts().is_empty());
+    }
+
+    #[gpui::test]
+    fn coming_back_after_releasing_in_another_app_ends_the_drag_before_its_files_are_ready(
+        cx: &mut TestAppContext,
+    ) {
+        let path = std::path::PathBuf::from("/tmp/report.pdf");
+        let (window, platform_window, _) = drag_toward_native_view(
+            cx,
+            crate::ExternalDragPayload::Files(crate::FileDragPaths::new([(path, false)])),
+        );
+        let ready = window.update(cx, |view, _, _| view.ready.clone()).unwrap();
+        ready.set(false);
+        platform_window.simulate_active_status_change(false);
+        assert!(still_dragging_inside(cx, window));
+        platform_window.set_primary_mouse_button_held(false);
+        platform_window.simulate_active_status_change(true);
+        assert!(
+            !still_dragging_inside(cx, window),
+            "the release happened elsewhere, so returning ends the drag at once"
+        );
+        ready.set(true);
+        window
+            .update(cx, |_, window, cx| window.offer_active_drag_to_platform(cx))
+            .unwrap();
+        assert!(
+            platform_window.external_drag_files().is_empty(),
+            "files checked after the return start no platform drag"
+        );
+        assert!(!still_dragging_inside(cx, window));
+    }
+
+    #[gpui::test]
+    fn releasing_after_coming_back_before_the_files_are_ready_ends_the_drag(
+        cx: &mut TestAppContext,
+    ) {
+        let path = std::path::PathBuf::from("/tmp/report.pdf");
+        let (window, platform_window, _) = drag_toward_native_view(
+            cx,
+            crate::ExternalDragPayload::Files(crate::FileDragPaths::new([(path, false)])),
+        );
+        let ready = window.update(cx, |view, _, _| view.ready.clone()).unwrap();
+        ready.set(false);
+        platform_window.simulate_active_status_change(false);
+        assert!(still_dragging_inside(cx, window));
+        platform_window.simulate_active_status_change(true);
+        assert!(
+            still_dragging_inside(cx, window),
+            "the button is still held, so the drag carries on in the window"
+        );
+        platform_window.set_primary_mouse_button_held(false);
+        ready.set(true);
+        window
+            .update(cx, |_, window, cx| window.offer_active_drag_to_platform(cx))
+            .unwrap();
+        assert!(
+            platform_window.external_drag_files().is_empty(),
+            "a release the window never saw starts no platform drag"
+        );
+        assert!(
+            !still_dragging_inside(cx, window),
+            "the button is up, so nothing is left dragging"
+        );
+    }
+
+    #[gpui::test]
+    fn text_declined_as_the_app_is_left_ends_the_drag_for_the_next_gesture(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::{InputEvent as _, MouseDownEvent, MouseMoveEvent, MouseUpEvent};
+        let (window, platform_window, resolved) =
+            drag_toward_native_view(cx, crate::ExternalDragPayload::Text("hello".into()));
+        let ready = window.update(cx, |view, _, _| view.ready.clone()).unwrap();
+        ready.set(false);
+        platform_window.simulate_active_status_change(false);
+        assert_eq!(resolved.get(), 1);
+        assert!(
+            !still_dragging_inside(cx, window),
+            "with nothing to hand the platform, the drag cannot outlive the window"
+        );
+        platform_window.simulate_active_status_change(true);
+        ready.set(true);
+        window
+            .update(cx, |_, window, cx| {
+                window.dispatch_event(
+                    MouseUpEvent {
+                        position: point(px(10.), px(10.)),
+                        button: MouseButton::Left,
+                        modifiers: Modifiers::none(),
+                        click_count: 1,
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                window.dispatch_event(
+                    MouseDownEvent {
+                        position: point(px(10.), px(10.)),
+                        button: MouseButton::Left,
+                        modifiers: Modifiers::none(),
+                        click_count: 1,
+                        first_mouse: false,
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                window.dispatch_event(
+                    MouseMoveEvent {
+                        position: point(px(70.), px(30.)),
+                        pressed_button: Some(MouseButton::Left),
+                        modifiers: Modifiers::none(),
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                assert!(cx.has_active_drag(), "the next gesture starts its own drag");
+            })
+            .unwrap();
+        platform_window.simulate_active_status_change(false);
+        assert_eq!(
+            resolved.get(),
+            2,
+            "the next gesture asks for its text afresh"
+        );
+        assert_eq!(
+            platform_window.external_drag_texts(),
+            vec!["hello".to_owned()]
+        );
+        assert!(!still_dragging_inside(cx, window));
+    }
+
+    #[gpui::test]
+    fn a_window_reveals_only_its_own_native_views(cx: &mut TestAppContext) {
+        let first = open_window(cx);
+        let second = open_window(cx);
+        let platform_window = cx.test_window(second.into());
+        platform_window.set_reveals_native_views(true);
+        let foreign = first
+            .update(cx, |view, _, _| view.native_view.clone())
+            .unwrap();
+        let own = second
+            .update(cx, |view, _, _| view.native_view.clone())
+            .unwrap();
+        assert_eq!(foreign.id(), own.id());
+        second
+            .update(cx, |_, window, _| {
+                assert!(!window.reveal_native_view_immediately(&foreign));
+                assert!(window.reveal_native_view_immediately(&own));
+            })
+            .unwrap();
+        assert_eq!(platform_window.revealed_native_views(), vec![own.id()]);
     }
 }

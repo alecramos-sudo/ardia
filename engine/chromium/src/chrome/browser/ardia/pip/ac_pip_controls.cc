@@ -21,6 +21,12 @@
 #include "ui/gfx/geometry/rect_f.h"
 #include "ui/views/animation/ink_drop.h"
 
+#if BUILDFLAG(IS_MAC)
+#include "ui/accessibility/ax_action_data.h"
+#include "ui/accessibility/ax_enums.mojom.h"
+#include "ui/views/controls/button/button_controller.h"
+#endif
+
 namespace {
 
 void PaintCornerButtonBackground(const views::Button& button,
@@ -151,6 +157,24 @@ void ArdiaPlaybackButton::PaintButtonContents(gfx::Canvas* canvas) {
 BEGIN_METADATA(ArdiaPlaybackButton)
 END_METADATA
 
+#if BUILDFLAG(IS_MAC)
+bool ArdiaSeekButton::HandleAccessibleAction(
+    const ui::AXActionData& action_data) {
+  if (action_data.action != ax::mojom::Action::kDoDefault) {
+    return SimpleOverlayWindowImageButton::HandleAccessibleAction(action_data);
+  }
+  if (!IsDrawn() || !GetEnabledInViewsSubtree() ||
+      !GetCanProcessEventsWithinSubtree()) {
+    return false;
+  }
+  button_controller()->NotifyClick();
+  return true;
+}
+
+BEGIN_METADATA(ArdiaSeekButton)
+END_METADATA
+#endif
+
 ArdiaProgressBar::ArdiaProgressBar(
     base::RepeatingCallback<void(double)> seek)
     : seek_(std::move(seek)) {}
@@ -171,6 +195,14 @@ void ArdiaProgressBar::SetMediaPosition(
                  base::BindRepeating(&ArdiaProgressBar::RepaintIfDrawn,
                                      base::Unretained(this)));
   }
+}
+
+void ArdiaProgressBar::SetChangedCallback(base::RepeatingClosure changed) {
+  changed_ = std::move(changed);
+}
+
+void ArdiaProgressBar::SetTrack(float left, float right) {
+  track_ = std::make_pair(left, right);
 }
 
 void ArdiaProgressBar::Place(const gfx::Size& window_size) {
@@ -216,18 +248,24 @@ bool ArdiaProgressBar::OnMousePressed(const ui::MouseEvent& event) {
   }
   dragging_ = true;
   drag_fraction_ = FractionAt(event.x());
-  SchedulePaint();
+  Changed();
   return true;
 }
 
 bool ArdiaProgressBar::OnMouseDragged(const ui::MouseEvent& event) {
+  if (!dragging_) {
+    return false;
+  }
   drag_fraction_ = FractionAt(event.x());
-  SchedulePaint();
+  Changed();
   return true;
 }
 
 void ArdiaProgressBar::OnMouseReleased(const ui::MouseEvent& event) {
-  dragging_ = false;
+  if (!std::exchange(dragging_, false)) {
+    return;
+  }
+  Changed();
   if (drag_fraction_) {
     seek_.Run(*drag_fraction_);
   }
@@ -236,16 +274,35 @@ void ArdiaProgressBar::OnMouseReleased(const ui::MouseEvent& event) {
 void ArdiaProgressBar::OnMouseCaptureLost() {
   dragging_ = false;
   drag_fraction_.reset();
-  SchedulePaint();
+  Changed();
 }
 
 ui::Cursor ArdiaProgressBar::GetCursor(const ui::MouseEvent& event) {
+#if BUILDFLAG(IS_MAC)
+  const bool starting_drag = event.type() == ui::EventType::kMousePressed &&
+                             event.IsOnlyLeftMouseButton();
+  if (starting_drag ||
+      (dragging_ && event.type() != ui::EventType::kMouseReleased)) {
+    return ui::mojom::CursorType::kGrabbing;
+  }
+  return ui::mojom::CursorType::kGrab;
+#else
   return ui::mojom::CursorType::kHand;
+#endif
 }
 
 double ArdiaProgressBar::FractionAt(int x) const {
-  return std::clamp((x - kSlopX) / std::max(1.0, width() - 2.0 * kSlopX), 0.0,
+  const auto [left, right] = track_.value_or(
+      std::pair<float, float>(kSlopX, width() - kSlopX));
+  return std::clamp((x - left) / std::max(1.0, double{right} - left), 0.0,
                     1.0);
+}
+
+void ArdiaProgressBar::Changed() {
+  SchedulePaint();
+  if (changed_) {
+    changed_.Run();
+  }
 }
 
 BEGIN_METADATA(ArdiaProgressBar)

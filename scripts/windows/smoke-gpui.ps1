@@ -4,7 +4,8 @@ param(
   [string]$ExpectedVersion = "",
   [int]$TimeoutSeconds = 90,
   [switch]$NoFeatures,
-  [string[]]$FeaturesKnown = @()
+  [string[]]$FeaturesKnown = @(),
+  [string]$ReadyFile = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -135,7 +136,7 @@ function Invoke-PipeRequest([System.IO.StreamWriter]$writer, [System.IO.StreamRe
   while (-not $readTask.IsCompleted) {
     Pump-Http
     if ((Get-Date) -gt $deadline) { throw "control pipe timed out waiting for reply to $method" }
-    Start-Sleep -Milliseconds 50
+    $null = $readTask.Wait(50)
   }
   $line = $readTask.GetAwaiter().GetResult()
   if (-not $line) { throw "control pipe closed while waiting for reply to $method" }
@@ -191,7 +192,10 @@ try {
   $writer.NewLine = "`n"
   $reader = New-Object System.IO.StreamReader($pipe, $utf8, $false, 4096, $true)
 
-  $hello = Invoke-PipeRequest $writer $reader 1 "hello" @{ protocol = 4 }
+  $hello = $null
+  while (-not $hello) {
+    try { $hello = Invoke-PipeRequest $writer $reader 1 "hello" @{ protocol = 4 } } catch { if ("$_" -notmatch "Ardia didn't answer in time" -or (Get-Date) -ge $deadline) { throw } }
+  }
   if ($hello.app -ne "Ardia") { throw "hello returned app='$($hello.app)', expected Ardia" }
   if ($hello.protocol -ne 4) { throw "hello returned protocol=$($hello.protocol), expected 4" }
   if ($ExpectedVersion -and $hello.version -ne $ExpectedVersion) { throw "hello returned version='$($hello.version)', expected '$ExpectedVersion'" }
@@ -201,7 +205,7 @@ try {
   $statusDeadline = (Get-Date).AddSeconds(30)
   while ((Get-Date) -lt $statusDeadline) {
     Pump-Http
-    $status = Invoke-PipeRequest $writer $reader 2 "status" @{}
+    try { $status = Invoke-PipeRequest $writer $reader 2 "status" @{} } catch { if ("$_" -notmatch "Ardia didn't answer in time") { throw } }
     if ($status.started -and $status.windows -ge 1) { break }
     Start-Sleep -Milliseconds 250
   }
@@ -234,6 +238,7 @@ try {
   }
   $results.Add("PASS  new_tab + list_tabs -> loaded $($loadedTab.id) ($($loadedTab.url), title='$($loadedTab.title)', hits=$($script:smokeHits), total tabs=$($tabs.Count))")
 
+  if ($ReadyFile) { [System.IO.File]::WriteAllText($ReadyFile, "") }
   if (-not $NoFeatures) {
     $verifier = Join-Path (Split-Path -Parent $PSScriptRoot) "verify-packaged-features.mjs"
     $featuresOut = Join-Path $outRoot "features"

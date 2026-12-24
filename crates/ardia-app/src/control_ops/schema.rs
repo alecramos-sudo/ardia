@@ -16,12 +16,17 @@ fn type_of(value: &Value) -> &'static str {
     }
 }
 
-fn fits(value: &Value, ty: &str) -> bool {
+fn fits(value: &Value, ty: &str, unconverted: &mut bool) -> bool {
     let actual = type_of(value);
     match ty {
         "number" => matches!(actual, "number" | "integer"),
         "integer" => {
-            actual == "integer" && value.as_f64().is_some_and(|f| f.abs() <= MAX_SAFE_INTEGER)
+            let whole =
+                actual == "integer" && value.as_f64().is_some_and(|f| f.abs() <= MAX_SAFE_INTEGER);
+            if whole && value.as_number().is_some_and(serde_json::Number::is_f64) {
+                *unconverted = true;
+            }
+            whole
         }
         other => actual == other,
     }
@@ -70,20 +75,38 @@ fn number(schema: &Map<String, Value>, key: &str) -> Option<f64> {
 }
 
 pub fn schema_problem(schema: &Value, value: &Value, path: &str) -> Option<String> {
+    let mut unconverted = false;
+    let problem = problem_in(schema, value, path, &mut unconverted);
+    if problem.is_none() && unconverted {
+        ardia_telemetry::counts::count("cli_whole_decimals_unconverted");
+    }
+    problem
+}
+
+fn problem_in(schema: &Value, value: &Value, path: &str, unconverted: &mut bool) -> Option<String> {
     let empty = Map::new();
     let schema = schema.as_object().unwrap_or(&empty);
     if let Some(options) = schema.get("anyOf").and_then(Value::as_array) {
-        return (!options
-            .iter()
-            .any(|o| schema_problem(o, value, path).is_none()))
-        .then(|| format!("{path} doesn't match any of its forms."));
+        let matched = options.iter().find_map(|o| {
+            let mut seen = false;
+            problem_in(o, value, path, &mut seen)
+                .is_none()
+                .then_some(seen)
+        });
+        return match matched {
+            Some(seen) => {
+                *unconverted |= seen;
+                None
+            }
+            None => Some(format!("{path} doesn't match any of its forms.")),
+        };
     }
     let types: Vec<&str> = match schema.get("type") {
         Some(Value::String(t)) => vec![t.as_str()],
         Some(Value::Array(list)) => list.iter().filter_map(Value::as_str).collect(),
         _ => Vec::new(),
     };
-    if !types.is_empty() && !types.iter().any(|t| fits(value, t)) {
+    if !types.is_empty() && !types.iter().any(|t| fits(value, t, unconverted)) {
         let words: Vec<String> = types.iter().map(|t| word(t)).collect();
         return Some(format!("{path} must be {}.", words.join(" or ")));
     }
@@ -158,14 +181,15 @@ pub fn schema_problem(schema: &Value, value: &Value, path: &str) -> Option<Strin
                     }
                     continue;
                 }
-                if let Some(problem) = schema_problem(item, at, &format!("{path}[{i}]")) {
+                if let Some(problem) = problem_in(item, at, &format!("{path}[{i}]"), unconverted) {
                     return Some(problem);
                 }
             }
         }
         if let Some(each) = schema.get("items").filter(|s| s.is_object()) {
             for (i, item) in items.iter().enumerate() {
-                if let Some(problem) = schema_problem(each, item, &format!("{path}[{i}]")) {
+                if let Some(problem) = problem_in(each, item, &format!("{path}[{i}]"), unconverted)
+                {
                     return Some(problem);
                 }
             }
@@ -200,7 +224,7 @@ pub fn schema_problem(schema: &Value, value: &Value, path: &str) -> Option<Strin
                 format!("{path}.{key}")
             };
             if let Some(known) = properties.get(key) {
-                if let Some(problem) = schema_problem(known, item, &at) {
+                if let Some(problem) = problem_in(known, item, &at, unconverted) {
                     return Some(problem);
                 }
                 continue;
@@ -217,7 +241,7 @@ pub fn schema_problem(schema: &Value, value: &Value, path: &str) -> Option<Strin
                     return Some(format!("{who} takes no {key}{listed}."));
                 }
                 Some(nested @ Value::Object(_)) => {
-                    if let Some(problem) = schema_problem(nested, item, &at) {
+                    if let Some(problem) = problem_in(nested, item, &at, unconverted) {
                         return Some(problem);
                     }
                 }
@@ -246,6 +270,14 @@ fn missing_item_problem(schema: &Value, path: &str) -> Option<String> {
 
 pub fn obj(properties: Value, required: &[&str]) -> Value {
     json!({ "type": "object", "properties": properties, "required": required, "additionalProperties": false })
+}
+
+pub fn empty() -> Value {
+    obj(json!({}), &[])
+}
+
+pub fn optional_profile() -> Value {
+    obj(json!({ "profile": profile() }), &[])
 }
 
 pub fn id(description: &str) -> Value {
@@ -308,7 +340,7 @@ mod tests {
     }
 
     #[test]
-    fn problems_read_like_the_old_socket() {
+    fn validation_errors_name_the_invalid_field_and_constraint() {
         let split = obj(
             json!({ "split": id("A split id"), "sizes": { "type": "array", "items": { "type": "number", "exclusiveMinimum": 0, "maximum": 1_000_000 }, "minItems": 2, "maxItems": 4 } }),
             &["split", "sizes"],
@@ -383,6 +415,57 @@ mod tests {
         assert_eq!(
             problem(nullable, json!({ "a": 1 })),
             Some("a must be a string or null.".into())
+        );
+    }
+
+    fn unconverted(schema: Value, value: Value) -> (bool, bool) {
+        let mut seen = false;
+        let passed = problem_in(&schema, &value, "params", &mut seen).is_none();
+        (passed, seen)
+    }
+
+    #[test]
+    fn only_an_accepted_integer_still_stored_as_a_decimal_is_unconverted() {
+        let session = obj(json!({ "session": int("", Some(1), None) }), &[]);
+        assert_eq!(
+            unconverted(session.clone(), json!({ "session": 3.0 })),
+            (true, true)
+        );
+        assert_eq!(
+            unconverted(session.clone(), json!({ "session": 3 })),
+            (true, false)
+        );
+        assert_eq!(
+            unconverted(session.clone(), json!({ "session": 3.5 })),
+            (false, false)
+        );
+        assert_eq!(
+            unconverted(session, json!({ "session": 1e300 })),
+            (false, false)
+        );
+        let ratio = obj(json!({ "ratio": { "type": "number" } }), &[]);
+        assert_eq!(unconverted(ratio, json!({ "ratio": 2.0 })), (true, false));
+        let nullable = obj(json!({ "n": { "type": ["integer", "null"] } }), &[]);
+        assert_eq!(unconverted(nullable, json!({ "n": 2.0 })), (true, true));
+        let listed = obj(
+            json!({ "at": { "type": "array", "items": { "type": "integer" } } }),
+            &[],
+        );
+        assert_eq!(unconverted(listed, json!({ "at": [1, 2.0] })), (true, true));
+        let either = |options: Value| obj(json!({ "a": { "anyOf": options } }), &[]);
+        assert_eq!(
+            unconverted(
+                either(json!([{ "type": "integer", "maximum": 5 }, { "type": "number" }])),
+                json!({ "a": 7.0 })
+            ),
+            (true, false)
+        );
+        assert_eq!(
+            unconverted(
+                either(json!([{ "type": "string" }, { "type": "integer" }])),
+                json!({ "a": 7.0 })
+            ),
+            (true, true)
         );
     }
 

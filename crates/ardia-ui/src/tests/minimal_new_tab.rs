@@ -4,9 +4,9 @@ use ardia_state::model::TabLayout;
 use ardia_state::omnibox::Suggestion;
 use ardia_state::settings::SettingsPatch;
 use ardia_state::{Action, NewTab, PageUpdate, TabId};
-use gpui::{AppContext as _, TestAppContext};
+use gpui::{ClipboardItem, TestAppContext};
 
-use super::support::Browser;
+use super::support::{Browser, InWindow};
 use crate::host::UiHost as _;
 
 #[derive(Clone, Copy, Debug)]
@@ -18,21 +18,9 @@ enum Layout {
 fn browser(cx: &mut TestAppContext, layout: Layout, minimal: bool) -> Browser {
     let browser = Browser::open(cx);
     if matches!(layout, Layout::Horizontal) {
-        browser.act(
-            cx,
-            Action::SetTabLayout {
-                window: Some(browser.window.clone()),
-                layout: TabLayout::Top,
-            },
-        );
+        browser.set_tab_layout(cx, TabLayout::Top);
     }
-    browser.act(
-        cx,
-        Action::UpdateSettings {
-            patch: SettingsPatch::new().set("minimalismMode", minimal),
-            from_sync: false,
-        },
-    );
+    browser.patch(cx, SettingsPatch::new().set("minimalismMode", minimal));
     browser.redraw(cx);
     browser
 }
@@ -48,7 +36,7 @@ fn blank_tab(browser: &Browser, cx: &mut TestAppContext) -> TabId {
         .expect("a blank tab");
     cx.run_until_parked();
     let tab = outcome.tab.expect("a tab id");
-    browser.act(cx, Action::ActivateTab { tab: tab.clone() });
+    browser.activate_tab(cx, &tab);
     browser.redraw(cx);
     tab
 }
@@ -166,13 +154,7 @@ fn an_extensions_new_tab_page_leaves_the_page_free_until_the_bar_is_clicked(
 #[gpui::test]
 fn the_sidebar_address_hides_an_extensions_new_tab_page(cx: &mut TestAppContext) {
     let browser = browser(cx, Layout::Vertical, false);
-    browser.act(
-        cx,
-        Action::UpdateSettings {
-            patch: SettingsPatch::new().set("addressBar", "sidebar"),
-            from_sync: false,
-        },
-    );
+    browser.patch(cx, SettingsPatch::new().set("addressBar", "sidebar"));
     browser
         .host
         .set_extension_new_tab_page(Some(EXTENSION_NEW_TAB.to_owned()));
@@ -194,6 +176,17 @@ fn the_sidebar_address_hides_an_extensions_new_tab_page(cx: &mut TestAppContext)
         browser.view(cx, |view| view.panel.typed().to_owned()),
         "",
         "the sidebar field does not pre-fill the extension address"
+    );
+    browser.keys(cx, "escape");
+    cx.write_to_clipboard(ClipboardItem::new_string(
+        "https://example.com/from-clipboard".to_owned(),
+    ));
+    browser.keys(cx, "cmd-v");
+    browser.redraw(cx);
+    assert_eq!(
+        browser.view(cx, |view| view.panel.typed().to_owned()),
+        "https://example.com/from-clipboard",
+        "pasting opens the sidebar omnibar"
     );
 }
 
@@ -232,6 +225,15 @@ fn a_direct_visit_to_the_override_address_shows_it_and_keeps_typing_on_the_page(
     assert!(
         !browser.view(cx, |view| view.panel.is_open()),
         "typing on a directly visited override address stays on the page"
+    );
+    cx.write_to_clipboard(ClipboardItem::new_string(
+        "https://example.com/from-clipboard".to_owned(),
+    ));
+    browser.keys(cx, "cmd-v");
+    browser.redraw(cx);
+    assert!(
+        !browser.view(cx, |view| view.panel.is_open()),
+        "pasting on a directly visited override address stays on the page"
     );
     browser.click(cx, "url-field");
     assert_eq!(
@@ -272,18 +274,15 @@ fn retyping_the_override_address_hands_the_keyboard_to_the_page(cx: &mut TestApp
         None,
         "retyping the override address makes it an ordinary page"
     );
-    let (panel_open, root_focused, page_focused) = browser
-        .handle
-        .update(cx, |view, window, cx| {
-            (
-                view.panel.is_open(),
-                view.focus.is_focused(window),
-                view.natives
-                    .focus_handle(&opened, cx)
-                    .is_some_and(|handle| handle.is_focused(window)),
-            )
-        })
-        .expect("the window is open");
+    let (panel_open, root_focused, page_focused) = browser.update(cx, |view, window, cx| {
+        (
+            view.panel.is_open(),
+            view.focus.is_focused(window),
+            view.natives
+                .focus_handle(&opened, cx)
+                .is_some_and(|handle| handle.is_focused(window)),
+        )
+    });
     assert!(
         !panel_open && !root_focused && page_focused,
         "retyping the override address hands the keyboard to the page (root={root_focused} page={page_focused})"
@@ -296,10 +295,9 @@ fn settle_page_focus(browser: &Browser, cx: &mut TestAppContext) {
         + 3;
     for _ in 0..frames {
         cx.executor().advance_clock(Duration::from_micros(16_667));
-        cx.update_window(browser.handle.into(), |_, window, cx| {
+        cx.in_window(browser.handle.into(), |_, window, cx| {
             window.simulate_next_frame(cx);
-        })
-        .expect("the window is open");
+        });
         cx.run_until_parked();
     }
 }
@@ -400,19 +398,12 @@ fn clicking_into_an_extensions_new_tab_split_pane_keeps_the_keyboard_there(
         .set_extension_new_tab_page(Some(EXTENSION_NEW_TAB.to_owned()));
     let home = extension_new_tab(&browser, cx);
     let article = browser.new_tab(cx, "https://example.com/article");
-    browser.act(
+    browser.split_tabs(
         cx,
-        Action::SplitTabs {
-            tabs: vec![article.clone(), home.clone()],
-            orientation: ardia_state::model::Orientation::Horizontal,
-        },
+        vec![article.clone(), home.clone()],
+        ardia_state::model::Orientation::Horizontal,
     );
-    browser.act(
-        cx,
-        Action::ActivateTab {
-            tab: article.clone(),
-        },
-    );
+    browser.activate_tab(cx, &article);
     browser
         .host
         .set_native_views(article.clone(), Some(view_at(0x4100_7600)), None);
@@ -421,26 +412,20 @@ fn clicking_into_an_extensions_new_tab_split_pane_keeps_the_keyboard_there(
         .set_native_views(home.clone(), Some(view_at(0x4100_7700)), None);
     browser.redraw(cx);
     assert_eq!(browser.active(), article);
-    let clicked = browser
-        .handle
-        .update(cx, |view, window, cx| view.natives.focus(&home, window, cx))
-        .expect("the window is open");
+    let clicked = browser.update(cx, |view, window, cx| view.natives.focus(&home, window, cx));
     assert!(clicked, "the click focuses the extension page's view");
     cx.run_until_parked();
     browser.redraw(cx);
     settle_page_focus(&browser, cx);
-    let (page_focused, root_focused, waiting) = browser
-        .handle
-        .update(cx, |view, window, cx| {
-            (
-                view.natives
-                    .focus_handle(&home, cx)
-                    .is_some_and(|handle| handle.is_focused(window)),
-                view.focus.is_focused(window),
-                view.waits_for_page_focus(),
-            )
-        })
-        .expect("the window is open");
+    let (page_focused, root_focused, waiting) = browser.update(cx, |view, window, cx| {
+        (
+            view.natives
+                .focus_handle(&home, cx)
+                .is_some_and(|handle| handle.is_focused(window)),
+            view.focus.is_focused(window),
+            view.waits_for_page_focus(),
+        )
+    });
     assert_eq!(browser.active(), home, "the clicked pane becomes active");
     assert!(
         page_focused && !root_focused && !waiting,
@@ -448,22 +433,17 @@ fn clicking_into_an_extensions_new_tab_split_pane_keeps_the_keyboard_there(
     );
 
     for url in ["https://example.com/next", EXTENSION_NEW_TAB] {
-        browser.act(
+        browser.update_page(
             cx,
-            Action::UpdatePage {
-                tab: home.clone(),
-                update: PageUpdate {
-                    url: Some(url.to_owned()),
-                    ..PageUpdate::default()
-                },
+            &home,
+            PageUpdate {
+                url: Some(url.to_owned()),
+                ..PageUpdate::default()
             },
         );
         browser.redraw(cx);
     }
-    let parked = browser
-        .handle
-        .update(cx, |view, window, _cx| view.focus.is_focused(window))
-        .expect("the window is open");
+    let parked = browser.update(cx, |view, window, _cx| view.focus.is_focused(window));
     assert!(
         parked,
         "Back to the extension page after leaving it parks the keyboard again"
@@ -491,25 +471,19 @@ fn closing_an_article_restores_typing_on_an_extensions_new_tab_page(cx: &mut Tes
         .host
         .set_native_views(article.clone(), Some(view_at(0x4100_7200)), None);
     browser.redraw(cx);
-    let article_focused = browser
-        .handle
-        .update(cx, |view, window, cx| {
-            view.natives.focus(&article, window, cx)
-        })
-        .expect("the window is open");
+    let article_focused = browser.update(cx, |view, window, cx| {
+        view.natives.focus(&article, window, cx)
+    });
     assert!(article_focused, "the article holds the keyboard before ⌘W");
     browser.keys(cx, "cmd-w");
     assert_eq!(browser.active(), new_tab);
-    let (root_focused, native_focused, waiting) = browser
-        .handle
-        .update(cx, |view, window, cx| {
-            (
-                view.focus.is_focused(window),
-                view.natives.holds_focus(window, cx),
-                view.waits_for_page_focus(),
-            )
-        })
-        .expect("the window is open");
+    let (root_focused, native_focused, waiting) = browser.update(cx, |view, window, cx| {
+        (
+            view.focus.is_focused(window),
+            view.natives.holds_focus(window, cx),
+            view.waits_for_page_focus(),
+        )
+    });
     assert!(
         root_focused && !waiting,
         "closing the article returns the keyboard to Ardia (native={native_focused})"
@@ -536,32 +510,24 @@ fn back_and_forward_between_an_article_and_an_extensions_new_tab_page_keep_the_k
         .host
         .set_native_views(tab.clone(), Some(view_at(0x4100_7300)), None);
     browser.redraw(cx);
-    let article_focused = browser
-        .handle
-        .update(cx, |view, window, cx| {
-            let focused = view.natives.focus(&tab, window, cx);
-            view.pane_focused(tab.clone(), window, cx);
-            focused
-        })
-        .expect("the window is open");
+    let article_focused = browser.update(cx, |view, window, cx| {
+        let focused = view.natives.focus(&tab, window, cx);
+        view.pane_focused(tab.clone(), window, cx);
+        focused
+    });
     assert!(article_focused, "the article starts with the keyboard");
-    browser.act(
+    browser.update_page(
         cx,
-        Action::UpdatePage {
-            tab: tab.clone(),
-            update: PageUpdate {
-                url: Some(EXTENSION_NEW_TAB.to_owned()),
-                ..PageUpdate::default()
-            },
+        &tab,
+        PageUpdate {
+            url: Some(EXTENSION_NEW_TAB.to_owned()),
+            ..PageUpdate::default()
         },
     );
     browser.redraw(cx);
-    let parked = browser
-        .handle
-        .update(cx, |view, window, _cx| {
-            view.focus.is_focused(window) && !view.waits_for_page_focus()
-        })
-        .expect("the window is open");
+    let parked = browser.update(cx, |view, window, _cx| {
+        view.focus.is_focused(window) && !view.waits_for_page_focus()
+    });
     assert!(parked, "Back parks the keyboard on Ardia");
     browser.typed(cx, "h");
     assert_eq!(
@@ -570,25 +536,20 @@ fn back_and_forward_between_an_article_and_an_extensions_new_tab_page_keep_the_k
         "the first key after Back opens the omnibar"
     );
     browser.keys(cx, "escape");
-    browser.act(
+    browser.update_page(
         cx,
-        Action::UpdatePage {
-            tab: tab.clone(),
-            update: PageUpdate {
-                url: Some("https://example.com/article".to_owned()),
-                ..PageUpdate::default()
-            },
+        &tab,
+        PageUpdate {
+            url: Some("https://example.com/article".to_owned()),
+            ..PageUpdate::default()
         },
     );
     browser.redraw(cx);
-    let page_focused = browser
-        .handle
-        .update(cx, |view, window, cx| {
-            view.natives
-                .focus_handle(&tab, cx)
-                .is_some_and(|handle| handle.is_focused(window))
-        })
-        .expect("the window is open");
+    let page_focused = browser.update(cx, |view, window, cx| {
+        view.natives
+            .focus_handle(&tab, cx)
+            .is_some_and(|handle| handle.is_focused(window))
+    });
     assert!(
         page_focused,
         "leaving the extension page returns the keyboard to the article"
@@ -615,14 +576,12 @@ fn a_pending_page_focus_cannot_steal_the_keyboard_back_from_an_extensions_new_ta
         browser.view(cx, |view| view.waits_for_page_focus()),
         "the article waits for its view before taking the keyboard"
     );
-    browser.act(
+    browser.update_page(
         cx,
-        Action::UpdatePage {
-            tab: tab.clone(),
-            update: PageUpdate {
-                url: Some(EXTENSION_NEW_TAB.to_owned()),
-                ..PageUpdate::default()
-            },
+        &tab,
+        PageUpdate {
+            url: Some(EXTENSION_NEW_TAB.to_owned()),
+            ..PageUpdate::default()
         },
     );
     browser.redraw(cx);
@@ -635,24 +594,20 @@ fn a_pending_page_focus_cannot_steal_the_keyboard_back_from_an_extensions_new_ta
         + 3;
     for _ in 0..retry {
         cx.executor().advance_clock(Duration::from_micros(16_667));
-        cx.update_window(browser.handle.into(), |_, window, cx| {
+        cx.in_window(browser.handle.into(), |_, window, cx| {
             window.simulate_next_frame(cx);
-        })
-        .expect("the window is open");
+        });
         cx.run_until_parked();
     }
-    let (parked, waiting, page_focused) = browser
-        .handle
-        .update(cx, |view, window, cx| {
-            (
-                view.focus.is_focused(window),
-                view.waits_for_page_focus(),
-                view.natives
-                    .focus_handle(&tab, cx)
-                    .is_some_and(|handle| handle.is_focused(window)),
-            )
-        })
-        .expect("the window is open");
+    let (parked, waiting, page_focused) = browser.update(cx, |view, window, cx| {
+        (
+            view.focus.is_focused(window),
+            view.waits_for_page_focus(),
+            view.natives
+                .focus_handle(&tab, cx)
+                .is_some_and(|handle| handle.is_focused(window)),
+        )
+    });
     assert!(
         parked && !waiting && !page_focused,
         "the extension page keeps the keyboard after its view arrives (waiting={waiting} page={page_focused})"
@@ -679,19 +634,9 @@ fn function_keys_and_an_open_peek_do_not_type_into_the_omnibar(cx: &mut TestAppC
         !browser.view(cx, |view| view.panel.is_open()),
         "a function key does not open the omnibar"
     );
-    browser.act(
-        cx,
-        Action::OpenPeek {
-            window: browser.window.clone(),
-            url: "https://peek.example".into(),
-            source: Some(browser.active()),
-        },
-    );
+    browser.open_peek(cx, "https://peek.example", Some(browser.active()));
     browser.redraw(cx);
-    browser
-        .handle
-        .update(cx, |view, window, cx| window.focus(&view.focus, cx))
-        .expect("the window is open");
+    browser.update(cx, |view, window, cx| window.focus(&view.focus, cx));
     browser.typed(cx, "h");
     assert!(
         !browser.view(cx, |view| view.panel.is_open()),
@@ -709,6 +654,276 @@ fn function_keys_and_an_open_peek_do_not_type_into_the_omnibar(cx: &mut TestAppC
         browser.view(cx, |view| view.panel.typed().to_owned()),
         "h",
         "closing the peek restores typing on the extension page"
+    );
+}
+
+#[gpui::test]
+fn pasting_opens_the_bar_on_an_extensions_new_tab_page(cx: &mut TestAppContext) {
+    for layout in [Layout::Vertical, Layout::Horizontal] {
+        let browser = extension_page(cx, layout);
+        cx.write_to_clipboard(ClipboardItem::new_string(
+            "  https://exa\nmple.com/a\n".to_owned(),
+        ));
+        browser.keys(cx, "cmd-v");
+        browser.redraw(cx);
+        let (open, hero, placement, typed) = browser.view(cx, |v| {
+            (
+                v.panel.is_open(),
+                v.panel.is_hero(),
+                v.panel.placement.clone(),
+                v.panel.typed().to_owned(),
+            )
+        });
+        assert!(open && !hero, "{layout:?}: pasting opens the top bar");
+        assert_eq!(
+            placement,
+            ardia_state::windows::CommandBarPlacementState::Field
+        );
+        assert_eq!(
+            typed, "https://example.com/a",
+            "{layout:?}: the pasted link is folded like a paste inside the bar"
+        );
+        browser.keys(cx, "escape");
+        cx.write_to_clipboard(ClipboardItem::new_string("ardia.dev".to_owned()));
+        browser.keys(cx, "cmd-shift-v");
+        browser.redraw(cx);
+        assert_eq!(
+            browser.view(cx, |view| view.panel.typed().to_owned()),
+            "ardia.dev",
+            "{layout:?}: paste and match style opens the bar too"
+        );
+        browser.keys(cx, "escape");
+    }
+}
+
+#[gpui::test]
+fn an_empty_clipboard_and_the_wrong_platform_chord_do_not_open_the_bar(cx: &mut TestAppContext) {
+    let browser = extension_page(cx, Layout::Vertical);
+    cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
+    browser.keys(cx, "cmd-v");
+    browser.redraw(cx);
+    assert!(
+        !browser.view(cx, |view| view.panel.is_open()),
+        "an empty clipboard does not open the omnibar"
+    );
+    cx.write_to_clipboard(ClipboardItem::new_string(" \n\t ".to_owned()));
+    browser.keys(cx, "cmd-v");
+    browser.redraw(cx);
+    assert!(
+        !browser.view(cx, |view| view.panel.is_open()),
+        "a clipboard of only whitespace does not open the omnibar"
+    );
+    cx.write_to_clipboard(ClipboardItem::new_string(
+        "https://example.com/from-clipboard".to_owned(),
+    ));
+    let modifiers = if cx.read(crate::platform::current).is_mac() {
+        gpui::Modifiers {
+            control: true,
+            ..gpui::Modifiers::default()
+        }
+    } else {
+        gpui::Modifiers {
+            platform: true,
+            ..gpui::Modifiers::default()
+        }
+    };
+    cx.dispatch_keystroke(
+        browser.handle.into(),
+        gpui::Keystroke {
+            key: "v".into(),
+            modifiers,
+            ..gpui::Keystroke::default()
+        },
+    );
+    cx.run_until_parked();
+    browser.redraw(cx);
+    assert!(
+        !browser.view(cx, |view| view.panel.is_open()),
+        "the other platform's paste chord does not open the omnibar"
+    );
+}
+
+fn slow_clipboard(cx: &mut TestAppContext) -> impl Fn(&str) + use<> {
+    type Answers =
+        std::rc::Rc<std::cell::RefCell<Vec<futures::channel::oneshot::Sender<Option<String>>>>>;
+    let answers: Answers = Default::default();
+    let pending = answers.clone();
+    cx.update(|cx| {
+        cx.set_global(crate::primitives::text_input::EngineClipboard(
+            std::rc::Rc::new(move || {
+                let (send, receive) = futures::channel::oneshot::channel();
+                pending.borrow_mut().push(send);
+                futures::FutureExt::boxed_local(async move { receive.await.ok().flatten() })
+            }),
+        ))
+    });
+    move |text: &str| {
+        let send = answers.borrow_mut().remove(0);
+        send.send(Some(text.to_owned())).ok();
+    }
+}
+
+#[gpui::test]
+fn enter_pressed_before_a_slow_paste_answers_goes_to_the_pasted_address(cx: &mut TestAppContext) {
+    let answer = slow_clipboard(cx);
+    let browser = extension_page(cx, Layout::Vertical);
+    let tab = browser.active();
+    browser.keys(cx, "cmd-v");
+    browser.keys(cx, "enter");
+    assert!(
+        !browser.view(cx, |view| view.panel.is_open()),
+        "the bar waits for the clipboard"
+    );
+    answer("https://example.com/quick");
+    cx.run_until_parked();
+    browser.redraw(cx);
+    let url = browser
+        .state()
+        .tab(tab.as_str())
+        .map(|tab| tab.url.clone())
+        .unwrap_or_default();
+    assert!(
+        url.contains("example.com/quick"),
+        "Enter pressed while the paste was on its way goes to the pasted address, got {url}"
+    );
+}
+
+#[gpui::test]
+fn a_slow_paste_the_person_moved_on_from_never_opens_the_bar(cx: &mut TestAppContext) {
+    let answer = slow_clipboard(cx);
+    let browser = extension_page(cx, Layout::Vertical);
+    browser.keys(cx, "cmd-v");
+    browser.typed(cx, "h");
+    assert_eq!(
+        browser.view(cx, |view| view.panel.typed().to_owned()),
+        "h",
+        "typing opens the bar while the paste waits"
+    );
+    browser.keys(cx, "escape");
+    browser.redraw(cx);
+    answer("https://example.com/superseded");
+    cx.run_until_parked();
+    browser.redraw(cx);
+    assert!(
+        !browser.view(cx, |view| view.panel.is_open()),
+        "a paste superseded by typing and Escape does not reopen the bar"
+    );
+    browser.keys(cx, "cmd-v");
+    browser.keys(cx, "escape");
+    answer("https://example.com/cancelled");
+    cx.run_until_parked();
+    browser.redraw(cx);
+    assert!(
+        !browser.view(cx, |view| view.panel.is_open()),
+        "Escape before the clipboard answers cancels the paste"
+    );
+}
+
+#[gpui::test]
+fn a_shortcut_pressed_while_a_slow_paste_waits_cancels_it(cx: &mut TestAppContext) {
+    let answer = slow_clipboard(cx);
+    let browser = extension_page(cx, Layout::Vertical);
+    let tab = browser.active();
+    browser.keys(cx, "cmd-v");
+    browser.keys(cx, "enter");
+    browser.keys(cx, "cmd-s");
+    answer("https://example.com/after-a-shortcut");
+    cx.run_until_parked();
+    browser.redraw(cx);
+    let url = browser
+        .state()
+        .tab(tab.as_str())
+        .map(|tab| tab.url.clone())
+        .unwrap_or_default();
+    assert!(
+        !browser.view(cx, |view| view.panel.is_open()) && !url.contains("after-a-shortcut"),
+        "a bound shortcut between the paste and its answer cancels the paste and its held Enter, got {url}"
+    );
+}
+
+#[gpui::test]
+fn a_late_clipboard_answer_pastes_only_into_the_tab_it_was_pressed_on(cx: &mut TestAppContext) {
+    let answer = slow_clipboard(cx);
+    let browser = extension_page(cx, Layout::Vertical);
+    browser.keys(cx, "cmd-v");
+    extension_new_tab(&browser, cx);
+    browser.redraw(cx);
+    answer("https://example.com/meant-for-the-first-tab");
+    cx.run_until_parked();
+    browser.redraw(cx);
+    assert!(
+        !browser.view(cx, |view| view.panel.is_open()),
+        "a paste answered after the tab changed opens nothing on the new tab"
+    );
+    browser.keys(cx, "cmd-v");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    answer("https://example.com/second");
+    cx.run_until_parked();
+    browser.redraw(cx);
+    assert_eq!(
+        browser.view(cx, |view| view.panel.typed().to_owned()),
+        "https://example.com/second",
+        "a slow paste answered on the tab it was pressed on still opens the omnibar"
+    );
+}
+
+#[test]
+fn only_each_platforms_paste_chords_open_the_bar() {
+    use crate::window::extension_new_tab_keys::paste_extension_key_on;
+    use ardia_state::shortcuts::Platform;
+    let opens = |platform: Platform, keys: &'static str| {
+        let keystroke = gpui::Keystroke::parse(keys).expect("keystroke");
+        paste_extension_key_on(platform, &keystroke)
+    };
+    for keys in ["cmd-v", "cmd-shift-v", "cmd-alt-shift-v"] {
+        assert!(opens(Platform::Mac, keys), "{keys} pastes on macOS");
+    }
+    for keys in [
+        "ctrl-v",
+        "ctrl-shift-v",
+        "cmd-alt-v",
+        "ctrl-cmd-v",
+        "alt-v",
+        "v",
+        "fn-cmd-v",
+        "cmd-c",
+    ] {
+        assert!(!opens(Platform::Mac, keys), "{keys} stays put on macOS");
+    }
+    for platform in [Platform::Windows, Platform::Linux] {
+        for keys in ["ctrl-v", "ctrl-shift-v"] {
+            assert!(opens(platform, keys), "{keys} pastes on {platform:?}");
+        }
+        for keys in [
+            "cmd-v",
+            "cmd-shift-v",
+            "ctrl-alt-v",
+            "ctrl-cmd-v",
+            "alt-v",
+            "v",
+            "fn-ctrl-v",
+            "ctrl-c",
+        ] {
+            assert!(!opens(platform, keys), "{keys} stays put on {platform:?}");
+        }
+    }
+}
+
+#[gpui::test]
+fn pasting_on_a_normal_page_does_not_open_the_bar(cx: &mut TestAppContext) {
+    let browser = browser(cx, Layout::Vertical, false);
+    browser.new_tab(cx, "https://example.com/article");
+    browser.redraw(cx);
+    cx.write_to_clipboard(ClipboardItem::new_string(
+        "https://example.com/from-clipboard".to_owned(),
+    ));
+    browser.keys(cx, "cmd-v");
+    browser.redraw(cx);
+    assert!(
+        !browser.view(cx, |view| view.panel.is_open()),
+        "pasting on a normal page stays on the page"
     );
 }
 
@@ -809,14 +1024,12 @@ fn minimalism_keeps_a_new_tab_blank_after_the_engine_reports_its_page(cx: &mut T
     for layout in [Layout::Vertical, Layout::Horizontal] {
         let browser = browser(cx, layout, true);
         let blank = blank_tab(&browser, cx);
-        browser.act(
+        browser.update_page(
             cx,
-            Action::UpdatePage {
-                tab: blank.clone(),
-                update: ardia_state::PageUpdate {
-                    url: Some(String::new()),
-                    ..ardia_state::PageUpdate::default()
-                },
+            &blank,
+            ardia_state::PageUpdate {
+                url: Some(String::new()),
+                ..ardia_state::PageUpdate::default()
             },
         );
         assert!(
@@ -843,14 +1056,12 @@ fn minimalism_command_l_on_a_new_tab_page_opens_the_full_centred_bar(cx: &mut Te
     for layout in [Layout::Vertical, Layout::Horizontal] {
         let browser = browser(cx, layout, true);
         let blank = blank_tab(&browser, cx);
-        browser.act(
+        browser.update_page(
             cx,
-            Action::UpdatePage {
-                tab: blank,
-                update: ardia_state::PageUpdate {
-                    url: Some(String::new()),
-                    ..ardia_state::PageUpdate::default()
-                },
+            &blank,
+            ardia_state::PageUpdate {
+                url: Some(String::new()),
+                ..ardia_state::PageUpdate::default()
             },
         );
         browser.keys(cx, "escape");
@@ -886,4 +1097,69 @@ fn minimalism_command_l_on_a_new_tab_page_opens_the_full_centred_bar(cx: &mut Te
             browser.keys(cx, "escape");
         }
     }
+}
+
+#[gpui::test]
+fn a_file_dropped_on_the_new_tab_command_bar_opens_in_its_empty_card(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("ardia-ui-bar-drop-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let pdf = std::fs::canonicalize(&dir).unwrap().join("Bar notes.pdf");
+    std::fs::write(&pdf, b"dropped").unwrap();
+    let url =
+        ardia_state::omnibox::local_file::local_file_url_of_path(pdf.to_str().unwrap()).unwrap();
+    for layout in [Layout::Vertical, Layout::Horizontal] {
+        let browser = browser(cx, layout, true);
+        blank_tab(&browser, cx);
+        browser.keys(cx, "escape");
+        browser.keys(cx, "cmd-t");
+        let (hero, bar) = boxes(&browser, cx);
+        assert!(bar && !hero, "{layout:?}: one command bar, no hero box");
+        let card = browser.active();
+        assert_eq!(
+            browser.view(cx, |view| view.panel.new_tab.clone()),
+            Some(ardia_state::windows::NewTabTarget::Into(card.clone())),
+            "{layout:?}: the bar opens into the empty card"
+        );
+        let panel = browser.drawn(cx, "command-panel");
+        browser.host.take_calls();
+        let mut visual = browser.visual(cx);
+        visual.simulate_event(gpui::FileDropEvent::Entered {
+            position: panel.center(),
+            paths: gpui::ExternalPaths(smallvec::smallvec![pdf.clone()]),
+        });
+        visual.simulate_event(gpui::FileDropEvent::Pending {
+            position: panel.center(),
+        });
+        visual.simulate_event(gpui::FileDropEvent::Submit {
+            position: panel.center(),
+        });
+        visual.run_until_parked();
+        let navigations: Vec<(TabId, String)> = browser
+            .host
+            .calls()
+            .into_iter()
+            .filter_map(|call| match call {
+                crate::mock::HostCall::Navigate { tab, input, .. } => Some((tab, input)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            navigations,
+            vec![(card, url.clone())],
+            "{layout:?}: the dropped file opens in the empty card"
+        );
+        assert!(
+            !browser.view(cx, |view| view.panel.is_open()),
+            "{layout:?}: the bar closes once the file opens"
+        );
+        assert!(
+            !browser
+                .state()
+                .window(browser.window.as_str())
+                .is_some_and(|w| w.chrome.command_bar.open),
+            "{layout:?}: the window's command bar state closes too"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

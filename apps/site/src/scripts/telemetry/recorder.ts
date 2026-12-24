@@ -10,6 +10,7 @@ import {
 } from "../../data/telemetry";
 import { KEYS, readJSON, write } from "../storage";
 import { capture, distinctId, onHide, onSessionChange, sessionId, sessionStart } from "./core";
+import { isDeniedNodeAccess } from "./dom";
 import { sampled } from "./replay";
 
 interface eventWithTime {
@@ -133,6 +134,7 @@ export function record() {
   let stop: (() => void) | undefined;
   const start = () => {
     stop = rrweb({
+      errorHandler: isDeniedNodeAccess,
       emit: (e) => void buffer.push(e as eventWithTime),
       maskAllInputs: true,
       maskTextSelector: PRIVATE_SELECTOR,

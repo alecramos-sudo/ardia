@@ -21,38 +21,6 @@ pub fn pinch_outcome(magnification: f32) -> PinchOutcome {
     }
 }
 
-fn unit(value: f32) -> f32 {
-    if value.is_nan() {
-        0.0
-    } else {
-        value.clamp(0.0, 1.0)
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct PinchFollow {
-    pub progress: f32,
-    pub expand: f32,
-}
-
-pub fn pinch_follow(magnification: f32, start_scale: f32) -> PinchFollow {
-    if magnification >= 0.0 {
-        return PinchFollow {
-            progress: 1.0,
-            expand: unit(magnification / SPREAD_TO_TAB),
-        };
-    }
-    let span = 1.0 - start_scale;
-    PinchFollow {
-        progress: if span.abs() < f32::EPSILON {
-            0.0
-        } else {
-            unit((1.0 + magnification - start_scale) / span)
-        },
-        expand: 0.0,
-    }
-}
-
 pub fn pinch_shrink(magnification: f32, smallest: f32) -> f32 {
     smallest.max((1.0 + magnification).min(1.0))
 }
@@ -224,16 +192,7 @@ mod tests {
     }
 
     #[test]
-    fn follow_matches_the_old_curve_and_the_window_only_shrinks() {
-        assert_eq!(
-            pinch_follow(0.2, 0.6),
-            PinchFollow {
-                progress: 1.0,
-                expand: 0.5
-            }
-        );
-        let shrink = pinch_follow(-0.2, 0.6);
-        assert!((shrink.progress - 0.5).abs() < 1e-5 && shrink.expand == 0.0);
+    fn the_window_only_shrinks() {
         assert_eq!(pinch_shrink(0.4, 0.5), 1.0);
         assert!((pinch_shrink(-0.2, 0.5) - 0.8).abs() < 1e-5);
         assert_eq!(pinch_shrink(-0.8, 0.5), 0.5);

@@ -1,47 +1,52 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
+use std::time::{Duration, Instant};
 
+use ardia_app::control_scope::{ControlScope, Entered};
 use ardia_app::{AppCoordinator, CoordinatorConfig};
-use ardia_engine::{BrowserEngine, MockBrowserEngine};
+use ardia_engine::{BrowserEngine, EngineEvent, MockBrowserEngine, PipState};
 use ardia_state::actions::{Action, NewTab};
 use ardia_state::ids::IdGen;
-use ardia_state::persistence::session::{LoadOptions, SessionData};
+use ardia_state::model::Orientation;
 use ardia_state::windows::WindowKind;
-use ardia_state::{BrowserState, BrowserStore, TabId, WindowId};
+use ardia_state::{BrowserStore, TabId, WindowId};
 use serde_json::json;
+
+use crate::common::fresh_state;
 
 struct Harness {
     engine: Arc<MockBrowserEngine>,
     app: Arc<AppCoordinator>,
+    _scope: Entered,
 }
 
 impl Harness {
     fn new() -> Self {
+        let scope = ControlScope::isolated();
         let clock = AtomicI64::new(1_795_000_000_000);
         let store = Arc::new(BrowserStore::in_memory_with_clock(
-            BrowserState::from_session(
-                SessionData::fresh(LoadOptions::default()),
-                1_795_000_000_000,
-            ),
+            fresh_state(),
             IdGen::with_launch("strip-follow"),
             move || clock.fetch_add(1, Ordering::Relaxed),
         ));
         let engine = Arc::new(MockBrowserEngine::started());
         let shared: Arc<dyn BrowserEngine> = engine.clone();
         let app = AppCoordinator::new(store, shared, CoordinatorConfig::default());
+        let now = Instant::now();
+        app.set_clock(move || now);
         app.set_waker(|| {});
         app.start();
-        let h = Self { engine, app };
+        let h = Self {
+            engine,
+            app,
+            _scope: scope,
+        };
         h.pump();
         h
     }
 
     fn pump(&self) {
-        for _ in 0..12 {
-            if self.app.pump().rounds == 0 {
-                break;
-            }
-        }
+        crate::common::pump(&self.app);
     }
 
     fn window(&self) -> WindowId {
@@ -91,13 +96,17 @@ impl Harness {
     }
 
     fn chromium_selects(&self, window: &WindowId, tab: &TabId) {
+        self.queue_selection(window, tab);
+        self.pump();
+    }
+
+    fn queue_selection(&self, window: &WindowId, tab: &TabId) {
         self.engine
             .activate_tab(
                 self.app.engine_window(window).unwrap(),
                 self.app.engine_tab(tab).unwrap(),
             )
             .unwrap();
-        self.pump();
     }
 }
 
@@ -137,6 +146,87 @@ fn ardias_own_quick_switches_never_bounce_back() {
         c,
         "late echoes of the app's own switches stay echoes"
     );
+}
+
+#[test]
+fn a_late_selection_after_the_click_echo_cannot_undo_the_click() {
+    let h = Harness::new();
+    let window = h.window();
+    let b = h.open(&window, "https://b.example/");
+    let a = h.open(&window, "https://a.example/");
+    let clicked = Instant::now();
+    h.app.set_clock(move || clicked);
+    h.select(&b);
+    h.pump();
+    let engine_window = h.app.engine_window(&window).unwrap();
+    for elapsed in [35, 250] {
+        h.app
+            .set_clock(move || clicked + Duration::from_millis(elapsed));
+        if elapsed == 250 {
+            h.queue_selection(&window, &a);
+            h.queue_selection(&window, &b);
+        }
+        h.chromium_selects(&window, &a);
+        assert_eq!(h.active(&window), b, "the sidebar at {elapsed} ms");
+        assert_eq!(
+            h.engine.active_tab(engine_window),
+            h.app.engine_tab(&b),
+            "the engine at {elapsed} ms"
+        );
+    }
+    h.app
+        .set_clock(move || clicked + Duration::from_millis(251));
+    h.chromium_selects(&window, &a);
+    assert_eq!(h.active(&window), a, "the original click has expired");
+    assert_eq!(h.engine.active_tab(engine_window), h.app.engine_tab(&a));
+}
+
+#[test]
+fn a_click_still_allows_another_click_a_third_tab_and_pip_back_to_tab() {
+    let h = Harness::new();
+    let window = h.window();
+    let a = h.open(&window, "https://a.example/");
+    let b = h.open(&window, "https://b.example/");
+    let c = h.open(&window, "https://c.example/");
+    h.select(&b);
+    h.pump();
+    h.select(&c);
+    h.pump();
+    assert_eq!(h.active(&window), c);
+    h.chromium_selects(&window, &a);
+    assert_eq!(h.active(&window), a);
+    h.engine.emit(EngineEvent::PipChanged {
+        tab: h.app.engine_tab(&a).unwrap(),
+        state: PipState {
+            active: true,
+            ..PipState::default()
+        },
+    });
+    h.pump();
+    h.select(&b);
+    h.pump();
+    h.chromium_selects(&window, &a);
+    assert_eq!(h.active(&window), a, "Back to Tab");
+}
+
+#[test]
+fn chromium_can_focus_the_other_visible_pane_right_after_a_click() {
+    let h = Harness::new();
+    let window = h.window();
+    let a = h.open(&window, "https://a.example/");
+    let b = h.open(&window, "https://b.example/");
+    h.app
+        .dispatch_action(Action::SplitTabs {
+            tabs: vec![a.clone(), b.clone()],
+            orientation: Orientation::Horizontal,
+        })
+        .unwrap();
+    h.select(&a);
+    h.pump();
+    h.select(&b);
+    h.pump();
+    h.chromium_selects(&window, &a);
+    assert_eq!(h.active(&window), a);
 }
 
 #[test]

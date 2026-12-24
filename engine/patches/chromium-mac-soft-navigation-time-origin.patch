@@ -8,7 +8,7 @@ fix.
 
 --- a/third_party/blink/renderer/core/timing/soft_navigation_heuristics.cc
 +++ b/third_party/blink/renderer/core/timing/soft_navigation_heuristics.cc
-@@ -608,7 +608,7 @@ void SoftNavigationHeuristics::ReportSoftNavigationToMetrics(
+@@ -613,7 +613,7 @@ void SoftNavigationHeuristics::ReportSoftNavigationToMetrics(
    CHECK_EQ(context->GetSoftNavigationHeuristics(), this);
  
    if (LocalFrameClient* frame_client = frame->Client()) {

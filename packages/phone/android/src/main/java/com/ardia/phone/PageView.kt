@@ -36,10 +36,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.collectLatest
-import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 class PageView(context: Context, appContext: AppContext) : ExpoView(context, appContext) {
@@ -69,6 +65,19 @@ class PageView(context: Context, appContext: AppContext) : ExpoView(context, app
     var isPrivate: Boolean = false
     var savedState: String? = null
     var waitForSavedState: Boolean = false
+    var primed = false
+        set(value) {
+            if (field == value) return
+            field = value
+            if (value) return
+            val opened = page ?: return
+            PhonePages.activate(opened.id)
+            if (!isAttachedToWindow) return
+            (opened as? WebViewPage)?.logins?.let { logins ->
+                logins.show(this)
+                savePrompt.update(appContext.currentActivity, logins, logins.saveAsk.value)
+            }
+        }
     private val toneResamples = MutableStateFlow(0L)
     private var toneSampleRevision = 0L
     private val countDiscardedTone = PendingCounts.counter(context, "page_tone_samples_discarded")
@@ -142,6 +151,7 @@ class PageView(context: Context, appContext: AppContext) : ExpoView(context, app
         private set
 
     private val gestures = PageGestures(this, host).apply {
+        onSystemBackStripYielded = { if (page?.isPrivate == false) onPageEvent(mapOf("name" to "systemBackStripYielded")) }
         onSwipedPastHistory = { direction -> onPageEvent(mapOf("name" to "swipedPastHistory", "direction" to if (direction == SwipeDirection.Back) "back" else "forward")) }
     }
 
@@ -396,7 +406,7 @@ class PageView(context: Context, appContext: AppContext) : ExpoView(context, app
         if (waitForSavedState && restoreRequestedId == id) return
         unbind()
         val opened = try {
-            PhonePages.open(context, id, initialUrl, title, isPrivate, savedState, waitForSavedState)
+            PhonePages.open(context, id, initialUrl, title, isPrivate, savedState, waitForSavedState, primed)
         } catch (error: CodedException) {
             failedId = id
             onPageEvent(mapOf("name" to "error", "code" to error.code, "message" to (error.message ?: error.code)))
@@ -408,6 +418,7 @@ class PageView(context: Context, appContext: AppContext) : ExpoView(context, app
             return
         }
         page = opened
+        sentState = null
         document = PageDocument()
         toneSampledSinceBind = false
         gestures.page = opened
@@ -416,9 +427,11 @@ class PageView(context: Context, appContext: AppContext) : ExpoView(context, app
         scope = running
         running.launch { opened.view.collect(::show) }
         (opened as? com.ardia.browser.WebViewPage)?.logins?.let { logins ->
-            if (isAttachedToWindow) logins.show(this) else logins.hide(this)
+            if (isAttachedToWindow && !primed) logins.show(this) else logins.hide(this)
             running.launch { logins.offer.collect { showLoginChip(logins, it) } }
-            running.launch { logins.saveAsk.collect { savePrompt.update(appContext.currentActivity, logins, it) } }
+            running.launch {
+                logins.saveAsk.collect { if (!primed) savePrompt.update(appContext.currentActivity, logins, it) }
+            }
         }
         running.launch { opened.state.collect(::sendState) }
         if (opened is WebViewPage) running.launch { opened.coverNavigationAborted.collect { releaseAbortedSwipeCover() } }
@@ -487,8 +500,10 @@ class PageView(context: Context, appContext: AppContext) : ExpoView(context, app
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         waitForCoverFreeWindow()
-        page?.id?.let(PhonePages::activate)
-        (page as? com.ardia.browser.WebViewPage)?.logins?.show(this)
+        if (!primed) {
+            page?.id?.let(PhonePages::activate)
+            (page as? WebViewPage)?.logins?.show(this)
+        }
         page?.view?.value?.let { web -> if (web.parent !== host && (web.parent == null || PhonePages.parksMedia(web))) show(web) }
         viewTreeObserver.addOnPreDrawListener(asksWhenShown)
         viewTreeObserver.addOnScrollChangedListener(pageScrolled)
@@ -641,9 +656,15 @@ class PageView(context: Context, appContext: AppContext) : ExpoView(context, app
         }
     }
 
+    private var sentState: Map<String, Any>? = null
+
     private fun sendState(state: PageState) {
         documentChanged(document.saw(state.url, state.isLoading))
-        onPageEvent(present(mapOf("name" to "state") + PagePayloads.state(context, state, page?.isPrivate ?: isPrivate) + ("document" to document.generation.toDouble())))
+        val payload = present(mapOf("name" to "state") + PagePayloads.state(context, state, page?.isPrivate ?: isPrivate) + ("document" to document.generation.toDouble()))
+        if (payload != sentState) {
+            sentState = payload
+            onPageEvent(payload)
+        }
         sendTone(state)
     }
 
@@ -665,9 +686,12 @@ class PageView(context: Context, appContext: AppContext) : ExpoView(context, app
     }
 
     private suspend fun sampleTone(page: Page) {
-        val changes = page.state.map { Triple(it.isLoading, it.scrollDirection, it.isScrolledToTop) }.distinctUntilChanged()
-        combine(changes, toneResamples) { state, _ -> state }.collectLatest { (loading, _, _) ->
-            if (loading) return@collectLatest
+        PageToneSampling.observe(
+            states = page.state,
+            resamples = toneResamples,
+            scrolls = page.scrollRevision,
+            isPaused = { toneSamplingPaused },
+        ) {
             var counted = false
             fun discard() {
                 if (counted || isPrivate || page.isPrivate) return
@@ -823,17 +847,16 @@ class PageView(context: Context, appContext: AppContext) : ExpoView(context, app
             loginChip?.visibility = View.GONE
             return
         }
-        offerLoginChip {
+        val label = context.getString(if (offer.usernameOnly) com.ardia.browser.R.string.ardia_logins_fill_username else com.ardia.browser.R.string.ardia_logins_fill)
+        offerLoginChip(label) {
             val activity = appContext.currentActivity ?: return@offerLoginChip
             logins.fill(activity, (page as? com.ardia.browser.WebViewPage)?.webViewOrNull)
         }
     }
 
-    internal fun offerLoginChip(onTap: () -> Unit) {
+    internal fun offerLoginChip(label: String = context.getString(com.ardia.browser.R.string.ardia_logins_fill), onTap: () -> Unit) {
         val chip = loginChip ?: android.widget.TextView(context).also { made ->
             val density = resources.displayMetrics.density
-            made.text = context.getString(com.ardia.browser.R.string.ardia_logins_fill)
-            made.contentDescription = made.text
             made.isClickable = true
             made.isFocusable = true
             made.isFocusableInTouchMode = false
@@ -858,6 +881,8 @@ class PageView(context: Context, appContext: AppContext) : ExpoView(context, app
             addView(made, LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
             loginChip = made
         }
+        chip.text = label
+        chip.contentDescription = label
         chip.setOnClickListener { onTap() }
         chip.visibility = View.VISIBLE
         chip.bringToFront()

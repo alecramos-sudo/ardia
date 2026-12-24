@@ -1,14 +1,14 @@
-use ardia_theme::tokens::{hairline, radius};
+use ardia_theme::tokens::radius;
 use gpui::{
-    AnyElement, App, Div, Hsla, IntoElement, ParentElement, RenderOnce, Styled, Window, div,
-    prelude::*, relative,
+    AnyElement, App, Div, Hsla, IntoElement, ParentElement, RenderOnce, SharedString, Styled,
+    Window, div, prelude::*, relative,
 };
 
 use crate::look::Palette;
 use crate::primitives::icons::{Icon, icon};
 use crate::scale::px;
 
-pub const THICK_DIVIDER: f32 = hairline::PANEL * 2.0;
+pub const THICK_DIVIDER: f32 = crate::primitives::tokens::THICK_HAIRLINE;
 
 #[derive(IntoElement)]
 pub struct Divider {
@@ -37,6 +37,11 @@ impl Divider {
         }
     }
 
+    pub fn resize_handle(id: impl Into<gpui::ElementId>, p: &Palette) -> gpui::Stateful<Div> {
+        let line = p.divider;
+        div().id(id).hover(move |style| style.bg(line))
+    }
+
     pub fn length(mut self, length: f32) -> Self {
         self.length = Some(length);
         self
@@ -61,7 +66,7 @@ impl Divider {
         if self.thick {
             THICK_DIVIDER
         } else {
-            hairline::PANEL
+            crate::primitives::tokens::border::DIVIDER
         }
     }
 }
@@ -96,10 +101,6 @@ pub fn dot(size: f32, color: Hsla) -> Div {
         .justify_center()
 }
 
-pub fn ringed_dot(size: f32, color: Hsla, ring: Hsla, ring_width: f32) -> Div {
-    dot(size, color).border(px(ring_width)).border_color(ring)
-}
-
 pub const PROGRESS_TRACK_HEIGHT: f32 = 3.0;
 
 #[derive(IntoElement)]
@@ -107,16 +108,8 @@ pub struct ProgressTrack {
     value: f32,
     height: f32,
     color: Hsla,
-    track: Option<Hsla>,
-}
-
-pub fn progress_track(value: f32, p: &Palette) -> ProgressTrack {
-    ProgressTrack {
-        value,
-        height: PROGRESS_TRACK_HEIGHT,
-        color: p.accent,
-        track: Some(p.progress_track),
-    }
+    track: Hsla,
+    fill_selector: Option<SharedString>,
 }
 
 pub fn progress_fraction(value: f32) -> f32 {
@@ -128,6 +121,21 @@ pub fn progress_fraction(value: f32) -> f32 {
 }
 
 impl ProgressTrack {
+    pub(crate) fn new(value: f32, track: Hsla, color: Hsla) -> Self {
+        Self {
+            value,
+            height: PROGRESS_TRACK_HEIGHT,
+            track,
+            color,
+            fill_selector: None,
+        }
+    }
+
+    pub fn fill_selector(mut self, name: impl Into<SharedString>) -> Self {
+        self.fill_selector = Some(name.into());
+        self
+    }
+
     pub fn height(mut self, height: f32) -> Self {
         self.height = height;
         self
@@ -135,11 +143,6 @@ impl ProgressTrack {
 
     pub fn color(mut self, color: Hsla) -> Self {
         self.color = color;
-        self
-    }
-
-    pub fn no_track(mut self) -> Self {
-        self.track = None;
         self
     }
 }
@@ -153,9 +156,12 @@ impl RenderOnce for ProgressTrack {
             .h(px(self.height))
             .rounded(ends)
             .overflow_hidden()
-            .when_some(self.track, |this, track| this.bg(track))
+            .bg(self.track)
             .child(
                 div()
+                    .when_some(self.fill_selector, |fill, name| {
+                        fill.debug_selector(move || name.to_string())
+                    })
                     .h(px(self.height))
                     .w(relative(progress_fraction(self.value)))
                     .rounded(ends)
@@ -166,7 +172,6 @@ impl RenderOnce for ProgressTrack {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IconTileSize {
-    S,
     M,
     L,
 }
@@ -174,7 +179,6 @@ pub enum IconTileSize {
 impl IconTileSize {
     pub const fn metrics(self) -> (f32, f32) {
         match self {
-            IconTileSize::S => (26.0, 13.0),
             IconTileSize::M => (28.0, 13.0),
             IconTileSize::L => (36.0, 18.0),
         }
@@ -188,6 +192,7 @@ pub struct IconTile {
     fill: Hsla,
     glyph: Hsla,
     content: Option<AnyElement>,
+    round: bool,
 }
 
 impl IconTile {
@@ -198,6 +203,7 @@ impl IconTile {
             fill: p.prompt_fill,
             glyph: p.icon,
             content: None,
+            round: false,
         }
     }
 
@@ -223,6 +229,11 @@ impl IconTile {
         self.glyph = glyph;
         self
     }
+
+    pub fn round(mut self) -> Self {
+        self.round = true;
+        self
+    }
 }
 
 impl RenderOnce for IconTile {
@@ -231,7 +242,11 @@ impl RenderOnce for IconTile {
         div()
             .flex_none()
             .size(px(side))
-            .rounded(px(radius::tile()))
+            .rounded(px(if self.round {
+                radius::capsule(side)
+            } else {
+                radius::control()
+            }))
             .bg(self.fill)
             .flex()
             .items_center()
@@ -243,21 +258,118 @@ impl RenderOnce for IconTile {
     }
 }
 
-pub const HOVER_SLOT_WIDTH: f32 = ardia_theme::tokens::icon_button::S.box_size;
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum SlotWidth {
-    Fixed(f32),
-    Content,
+pub mod avatar {
+    pub const SIDE: f32 = 20.0;
+    pub const LETTER_SCALE: f32 = 0.42;
+    pub const STACK_RING: f32 = 1.5;
 }
+
+#[derive(IntoElement)]
+pub struct Avatar {
+    letters: SharedString,
+    side: f32,
+    fill: Hsla,
+    ink: Hsla,
+    ring: Option<(f32, Hsla)>,
+    image: Option<SharedString>,
+}
+
+impl Avatar {
+    pub fn new(letters: impl Into<SharedString>, p: &Palette) -> Self {
+        Avatar {
+            letters: letters.into(),
+            side: avatar::SIDE,
+            fill: p.favicon_tile,
+            ink: p.text,
+            ring: None,
+            image: None,
+        }
+    }
+
+    pub fn side(mut self, side: f32) -> Self {
+        self.side = side;
+        self
+    }
+
+    pub fn fill(mut self, fill: Hsla) -> Self {
+        self.fill = fill;
+        self
+    }
+
+    pub fn ink(mut self, ink: Hsla) -> Self {
+        self.ink = ink;
+        self
+    }
+
+    pub fn ring(mut self, width: f32, color: Hsla) -> Self {
+        self.ring = Some((width, color));
+        self
+    }
+
+    pub fn image(mut self, uri: impl Into<SharedString>) -> Self {
+        self.image = Some(uri.into());
+        self
+    }
+
+    pub fn letter_size(&self) -> f32 {
+        self.side * avatar::LETTER_SCALE
+    }
+
+    pub fn colors(&self) -> (Hsla, Hsla) {
+        (self.fill, self.ink)
+    }
+
+    pub fn ring_spec(&self) -> Option<(f32, Hsla)> {
+        self.ring
+    }
+}
+
+impl RenderOnce for Avatar {
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        let side = self.side;
+        let letter = self.letter_size();
+        div()
+            .flex_none()
+            .relative()
+            .size(px(side))
+            .rounded(px(radius::capsule(side)))
+            .overflow_hidden()
+            .bg(self.fill)
+            .when_some(self.ring, |disc, (width, color)| {
+                disc.border(px(width)).border_color(color)
+            })
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .text_size(px(letter))
+                    .line_height(px(side))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(self.ink)
+                    .whitespace_nowrap()
+                    .child(self.letters),
+            )
+            .when_some(self.image, |disc, uri| {
+                disc.child(
+                    div().absolute().inset_0().child(
+                        gpui::img(uri)
+                            .size(px(side))
+                            .object_fit(gpui::ObjectFit::Cover),
+                    ),
+                )
+            })
+    }
+}
+
+pub const HOVER_SLOT_WIDTH: f32 = ardia_theme::tokens::icon_button::S.box_size;
 
 #[derive(IntoElement)]
 pub struct HoverSlot {
     hovered: bool,
     hover: Option<AnyElement>,
     rest: Option<AnyElement>,
-    width: SlotWidth,
-    reserve_always: bool,
+    width: f32,
     align_start: bool,
 }
 
@@ -267,8 +379,7 @@ impl HoverSlot {
             hovered,
             hover: None,
             rest: None,
-            width: SlotWidth::Fixed(HOVER_SLOT_WIDTH),
-            reserve_always: true,
+            width: HOVER_SLOT_WIDTH,
             align_start: false,
         }
     }
@@ -284,17 +395,7 @@ impl HoverSlot {
     }
 
     pub fn width(mut self, width: f32) -> Self {
-        self.width = SlotWidth::Fixed(width);
-        self
-    }
-
-    pub fn content_width(mut self) -> Self {
-        self.width = SlotWidth::Content;
-        self
-    }
-
-    pub fn reserve_on_hover(mut self) -> Self {
-        self.reserve_always = false;
+        self.width = width;
         self
     }
 
@@ -302,26 +403,12 @@ impl HoverSlot {
         self.align_start = true;
         self
     }
-
-    pub fn shows_hover(&self) -> bool {
-        self.hovered && self.hover.is_some()
-    }
-
-    pub fn reserved_width(&self) -> Option<f32> {
-        match self.width {
-            SlotWidth::Fixed(width) if self.reserve_always || self.shows_hover() => Some(width),
-            SlotWidth::Fixed(_) => Some(0.0),
-            SlotWidth::Content => None,
-        }
-    }
 }
 
 impl RenderOnce for HoverSlot {
     fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
-        let showing = self.shows_hover();
-        let reserved = self.reserved_width();
-        let content = self.width == SlotWidth::Content;
-        let measures_hover = content && (self.reserve_always || showing);
+        let showing = self.hovered && self.hover.is_some();
+        let width = self.width;
         let align_start = self.align_start;
         let layer = move |child: Div| {
             let child = child
@@ -352,7 +439,7 @@ impl RenderOnce for HoverSlot {
             .self_stretch()
             .grid()
             .grid_cols_max_content(1)
-            .when_some(reserved, |this, width| this.min_w(px(width)))
+            .min_w(px(width))
             .map(|this| {
                 if align_start {
                     this.justify_start()
@@ -361,6 +448,34 @@ impl RenderOnce for HoverSlot {
                 }
             })
             .children(rest)
-            .when(showing || measures_hover, |this| this.children(hover))
+            .when(showing, |this| this.children(hover))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn avatars_draw_a_letter_disc_from_the_palette() {
+        let state = crate::mock::fresh_state();
+        for appearance in [gpui::WindowAppearance::Dark, gpui::WindowAppearance::Light] {
+            let p = crate::look::Look::new(&state, "missing", appearance).p;
+            let stock = Avatar::new("OD", &p);
+            assert_eq!(stock.colors(), (p.favicon_tile, p.text));
+            assert_eq!(stock.side, avatar::SIDE);
+            assert!((stock.letter_size() - 8.4).abs() < 1e-5);
+            assert_eq!(stock.ring_spec(), None);
+            let tinted = Avatar::new("W", &p)
+                .side(32.0)
+                .fill(p.accent)
+                .ink(p.on_accent)
+                .ring(avatar::STACK_RING, p.popover_fill)
+                .image("https://example.com/a.png");
+            assert_eq!(tinted.colors(), (p.accent, p.on_accent));
+            assert!((tinted.letter_size() - 13.44).abs() < 1e-4);
+            assert_eq!(tinted.ring_spec(), Some((1.5, p.popover_fill)));
+            assert!(tinted.image.is_some());
+        }
     }
 }

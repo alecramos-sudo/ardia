@@ -40,7 +40,7 @@ export function AttentionBoard({ items }: { items: AttentionItem[] }) {
     const ready = goal && goalReady(item);
     return {
       label: ready ? item.goal_label! : goal ? "Set a goal: " + item.label.slice(0, 38) : item.label,
-      preview: ready ? item.goal_preview_html! : goal ? '<span class="chip">New goal</span><h2>Tracking starts next run</h2><p>The routine will rewrite this as a goal, then check its progress each run.</p>' : item.preview_html,
+      preview: ready ? item.goal_preview_html! : goal ? '<h2>Tracking starts next run</h2><p>The routine will rewrite this as a goal, then check its progress each run.</p>' : item.preview_html,
       report: ready ? item.goal_report! : goal ? "Tracking starts next run. The routine will turn this task into an outcome, with progress and the next step.\n\nOriginal task\n" + item.report : item.report,
     };
   };

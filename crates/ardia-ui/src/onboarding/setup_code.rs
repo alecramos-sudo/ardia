@@ -21,9 +21,9 @@ pub const PIN_SITES: [&str; 12] = [
     "outlook", "youtube", "spotify",
 ];
 
-pub const PRESETS: [&str; 13] = [
+pub const PRESETS: [&str; 14] = [
     "arc", "dia", "chrome", "safari", "firefox", "zen", "brave", "edge", "fresh", "helium",
-    "chromium", "vivaldi", "opera",
+    "chromium", "vivaldi", "opera", "aside",
 ];
 
 pub const COLORS: [&str; 9] = [

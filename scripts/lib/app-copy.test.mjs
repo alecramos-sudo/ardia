@@ -1,12 +1,29 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
-import { INJECTION_ENTITLEMENTS, identityFromCodesign, isTestCopy, prepareApp, signTestCopy, untouchedCopy } from "./app-copy.mjs";
+import { fileURLToPath } from "node:url";
+import { INJECTION_ENTITLEMENTS, adhocEntitlements, isTestCopy, prepareApp, signTestCopy, untouchedCopy } from "./app-copy.mjs";
 
 const macTest = (name, fn) => test(name, { skip: process.platform !== "darwin" && "codesign is macOS only" }, fn);
+
+function standInLaunchServices() {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "app-copy-lsregister-")));
+  const log = join(dir, "calls.log");
+  const tool = join(dir, "lsregister");
+  const installed = join(dir, "Installed/Ardia.app");
+  mkdirSync(installed, { recursive: true });
+  writeFileSync(log, "");
+  writeFileSync(tool, `#!/bin/sh\nprintf '%s\\n' "$*" >> ${JSON.stringify(log)}\n`);
+  chmodSync(tool, 0o755);
+  return { tool, installed, calls: () => readFileSync(log, "utf8").split("\n").filter(Boolean) };
+}
+
+const launchServices = standInLaunchServices();
+process.env.ARDIA_LSREGISTER = launchServices.tool;
+process.env.ARDIA_INSTALLED_APP = launchServices.installed;
 
 const PLIST = `<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"><plist version="1.0"><dict><key>CFBundleExecutable</key><string>Fake</string><key>CFBundleIdentifier</key><string>dev.ardia.fake</string></dict></plist>`;
 const entitlements = (keys) => `<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"><plist version="1.0"><dict>${keys.map((k) => `<key>${k}</key><true/>`).join("")}</dict></plist>`;
@@ -31,6 +48,52 @@ function fakeApp({ debug = false, bundle = true } = {}) {
 }
 
 const inodeOf = (path) => statSync(path).ino;
+
+macTest("a copy is forgotten through the lsregister set after import, so tests never reach the real LaunchServices", () => {
+  const { dir, app, own } = fakeApp();
+  const stand = standInLaunchServices();
+  const appCopy = join(dirname(fileURLToPath(import.meta.url)), "app-copy.mjs");
+  const script = [
+    `import { prepareApp } from ${JSON.stringify(appCopy)};`,
+    `process.env.ARDIA_LSREGISTER = ${JSON.stringify(stand.tool)};`,
+    `process.env.ARDIA_INSTALLED_APP = ${JSON.stringify(stand.installed)};`,
+    `console.log(prepareApp(${JSON.stringify(app)}, ${JSON.stringify(join(dir, "out"))}, { bundle: ${JSON.stringify(own)} }));`,
+  ].join("\n");
+  const env = { ...process.env, ARDIA_LSREGISTER: join(dir, "missing-lsregister"), ARDIA_INSTALLED_APP: join(dir, "missing.app") };
+  const res = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", env });
+  assert.equal(res.status, 0, res.stderr);
+  const copy = res.stdout.trim();
+  assert.deepEqual(stand.calls(), [`-u ${copy}`, `-f ${stand.installed}`]);
+});
+
+macTest("exit hook reports LaunchServices unregister failures and exits non-zero unless already marked forgotten", () => {
+  const { dir, app, own } = fakeApp();
+  const failTool = join(dir, "fail-lsregister");
+  const installed = join(dir, "Installed/Ardia.app");
+  mkdirSync(installed, { recursive: true });
+  writeFileSync(failTool, "#!/bin/sh\nexit 1\n");
+  chmodSync(failTool, 0o755);
+  const appCopy = join(dirname(fileURLToPath(import.meta.url)), "app-copy.mjs");
+  const failingScript = [
+    `import { prepareApp } from ${JSON.stringify(appCopy)};`,
+    `process.env.ARDIA_LSREGISTER = ${JSON.stringify(failTool)};`,
+    `process.env.ARDIA_INSTALLED_APP = ${JSON.stringify(installed)};`,
+    `prepareApp(${JSON.stringify(app)}, ${JSON.stringify(join(dir, "out-fail"))}, { bundle: ${JSON.stringify(own)} });`,
+  ].join("\n");
+  const failRes = spawnSync(process.execPath, ["--input-type=module", "-e", failingScript], { encoding: "utf8" });
+  assert.notEqual(failRes.status, 0);
+  assert.match(failRes.stderr, /LaunchServices cleanup failed/);
+
+  const markedScript = [
+    `import { markAppCopyForgotten, prepareApp } from ${JSON.stringify(appCopy)};`,
+    `process.env.ARDIA_LSREGISTER = ${JSON.stringify(failTool)};`,
+    `process.env.ARDIA_INSTALLED_APP = ${JSON.stringify(installed)};`,
+    `const copy = prepareApp(${JSON.stringify(app)}, ${JSON.stringify(join(dir, "out-ok"))}, { bundle: ${JSON.stringify(own)} });`,
+    `markAppCopyForgotten(copy);`,
+  ].join("\n");
+  const okRes = spawnSync(process.execPath, ["--input-type=module", "-e", markedScript], { encoding: "utf8" });
+  assert.equal(okRes.status, 0, okRes.stderr);
+});
 
 macTest("a release app run with its own bundle and no injection is cloned untouched: no ip.txt, no re-sign", () => {
   const { dir, app, own } = fakeApp();
@@ -153,10 +216,21 @@ macTest("a cached copy isn't reused when any sealed resource of the source chang
   assert.throws(() => prepareApp(app, join(dir, "out"), { bundle: own }), /re-sign the source app/);
 });
 
-test("signingIdentity only falls back to ad-hoc when codesign succeeds without an Authority", () => {
-  assert.equal(identityFromCodesign({ status: 0, stderr: "Executable=/x\nAuthority=Developer ID Application: Ardia (ABC)\nAuthority=Apple Root CA\n" }), "Developer ID Application: Ardia (ABC)");
-  assert.equal(identityFromCodesign({ status: 0, stderr: "Executable=/x\nSignature=adhoc\n" }), "-");
-  assert.throws(() => identityFromCodesign({ status: null, signal: "SIGTERM", error: Object.assign(new Error("spawnSync codesign ETIMEDOUT"), { code: "ETIMEDOUT" }), stderr: "" }, "/b/A.app"), /could not read \/b\/A\.app's signature: ETIMEDOUT/);
-  assert.throws(() => identityFromCodesign({ status: 1, stderr: "/b/A.app: code object is not signed at all\n" }, "/b/A.app"), /exited 1: \/b\/A\.app: code object is not signed at all/);
-  assert.throws(() => identityFromCodesign({ status: null, signal: "SIGKILL", stderr: "" }), /exited SIGKILL/);
+macTest("a copy given extra permissions carries its own ad-hoc signature, never the source's", () => {
+  const { dir, app, own } = fakeApp();
+  const copy = prepareApp(app, join(dir, "out"), { bundle: own, entitlements: ["com.apple.security.cs.disable-library-validation"] });
+  const { stderr } = spawnSync("codesign", ["-dvv", copy], { encoding: "utf8" });
+  assert.match(stderr, /^Signature=adhoc$/m);
+  assert.doesNotMatch(stderr, /^Authority=/m);
+});
+
+test("app copies are only ever signed ad hoc", () => {
+  const source = readFileSync(fileURLToPath(new URL("./app-copy.mjs", import.meta.url)), "utf8");
+  const signings = [...source.matchAll(/"--sign", ([^,]+),/g)].map((found) => found[1]);
+  assert.deepEqual(signings, ['"-"']);
+});
+
+test("an ad-hoc copy drops the permissions only a release signature may carry", () => {
+  const plist = "<plist><dict><key>com.apple.developer.web-browser</key><true/><key>keychain-access-groups</key><array><string>T.a</string></array><key>com.apple.security.cs.allow-jit</key><true/></dict></plist>";
+  assert.equal(adhocEntitlements(plist), "<plist><dict><key>com.apple.security.cs.allow-jit</key><true/></dict></plist>");
 });

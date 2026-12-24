@@ -60,6 +60,7 @@ class Call {
   }
   bool Bool(std::string_view key, bool fallback = false) const { return args_.FindBool(key).value_or(fallback); }
   double Double(std::string_view key, double fallback = 0) const { return args_.FindDouble(key).value_or(fallback); }
+  bool off_the_record() const { return Bool("offTheRecord"); }
   Reply TakeReply() { return std::move(reply_); }
 
  private:

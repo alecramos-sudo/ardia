@@ -1,13 +1,17 @@
 package com.ardia.browser
 
 import android.app.Activity
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.ResolveInfo
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Rect
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -175,4 +179,59 @@ internal object ExternalLauncher {
     fun appLinkIntent(url: String): Intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
         .addCategory(Intent.CATEGORY_BROWSABLE)
         .addFlags(Intent.FLAG_ACTIVITY_REQUIRE_NON_BROWSER)
+
+    fun nonBrowserPackages(targetPackages: Iterable<String>, browserPackages: Set<String>, ownPackage: String): List<String> =
+        targetPackages.filter { it.isNotEmpty() && it != ownPackage && it !in browserPackages }.distinct()
+
+    fun canOpenInApp(context: Context, url: String): Boolean = nonBrowserPackages(context, url).isNotEmpty()
+
+    fun openInApp(context: Context, activity: Activity?, url: String): Boolean {
+        if (!BrowserUrl.isWeb(url)) return false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && start(context, activity, appLinkIntent(url))) return true
+        return nonBrowserPackages(context, url).any { target ->
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+                .addCategory(Intent.CATEGORY_BROWSABLE)
+                .setPackage(target)
+            start(context, activity, intent)
+        }
+    }
+
+    private fun nonBrowserPackages(context: Context, url: String): List<String> {
+        val scheme = BrowserUrl.scheme(url)?.takeIf { it == "http" || it == "https" } ?: return emptyList()
+        val pm = context.packageManager
+        val targets = queryActivities(pm, discoveryIntent(url))
+            .filter { it.activityInfo?.exported == true }
+            .mapNotNull { it.activityInfo?.packageName }
+        if (targets.isEmpty()) return emptyList()
+        val browsers = queryActivities(pm, discoveryIntent("$scheme://example.invalid/"))
+            .filter { it.activityInfo?.exported == true }
+            .mapNotNullTo(HashSet()) { it.activityInfo?.packageName }
+        return nonBrowserPackages(targets, browsers, context.packageName)
+    }
+
+    private fun discoveryIntent(url: String): Intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+        .addCategory(Intent.CATEGORY_BROWSABLE)
+        .addCategory(Intent.CATEGORY_DEFAULT)
+
+    private fun queryActivities(pm: PackageManager, intent: Intent): List<ResolveInfo> =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            pm.queryIntentActivities(intent, PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_ALL.toLong()))
+        } else {
+            @Suppress("DEPRECATION")
+            pm.queryIntentActivities(intent, PackageManager.MATCH_ALL)
+        }
+
+    private fun start(context: Context, activity: Activity?, intent: Intent): Boolean =
+        try {
+            if (activity != null) {
+                activity.startActivity(intent)
+            } else {
+                context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            }
+            true
+        } catch (_: ActivityNotFoundException) {
+            false
+        } catch (_: SecurityException) {
+            false
+        }
 }

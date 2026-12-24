@@ -1,15 +1,10 @@
-import os
 import pathlib
 import shutil
 import subprocess
 import tempfile
 import unittest
+from support import ROOT, SOURCE, LINUX, DESKTOP_SOURCE
 
-
-ROOT = pathlib.Path(__file__).resolve().parents[1]
-SOURCE = ROOT / 'src'
-DESKTOP_SOURCE = SOURCE.parents[1] / 'ardiacore-desktop' / 'src'
-LINUX = SOURCE / 'ardia' / 'linux'
 
 SCENARIOS = r'''#include <cassert>
 #include <cstdio>
@@ -83,6 +78,9 @@ int main(int, char** argv) {
   std::unique_ptr<SecretBytes> right = typed.Utf8();
   assert(right && right->view() == "correct horse");
   assert(RunHelper(helper, "me", right->view()) == Verdict::kMatch);
+  assert(RunHelper(helper, "me", std::string(kMaxPasswordBytes, 'a')) == Verdict::kMismatch);
+  assert(RunHelper(helper, "me", std::string(kMaxPasswordBytes + 1, 'a')) == Verdict::kFailed);
+  assert(RunHelper(helper, "me", std::string("correct horse\0extra", 19)) == Verdict::kFailed);
   assert(RunHelper(helper, "me", "wrong horse") == Verdict::kMismatch);
   assert(RunHelper(helper, "me", "correct") == Verdict::kMismatch);
   assert(RunHelper(helper, "someone", right->view()) == Verdict::kFailed);
@@ -97,14 +95,16 @@ FAKE_HELPER = '''#!/bin/bash
 [ "$#" = 2 ] && [ "$2" = nonull ] || exit 3
 [ -z "${HOME:-}${USER:-}${LD_PRELOAD:-}" ] || exit 4
 [ "$1" = me ] || exit 9
-IFS= read -r -d '' typed
+[ -p /dev/stdin ] || exit 7
+IFS= read -r -d '' typed || exit 5
+if IFS= read -r -d '' -n 1 extra; then exit 6; fi
 [ "$typed" = "correct horse" ] && exit 0
 exit 7
 '''
 
 
 class PasswordCheckTests(unittest.TestCase):
-    def test_the_login_password_is_checked_by_a_trusted_root_helper_on_stdin_and_never_on_the_command_line(self):
+    def test_the_trusted_login_helper_receives_one_terminated_password_only_through_a_stdin_pipe(self):
         compiler = shutil.which('clang++') or shutil.which('c++')
         if compiler is None:
             self.skipTest('C++ compiler is unavailable')
@@ -126,11 +126,43 @@ class PasswordCheckTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn('password check scenarios passed', result.stdout)
 
+    def test_every_order_of_answers_asks_again_after_a_wrong_password_and_answers_each_request_once(self):
+        compiler = shutil.which('clang++') or shutil.which('c++')
+        if compiler is None:
+            self.skipTest('C++ compiler is unavailable')
+        with tempfile.TemporaryDirectory(prefix='ardia-password-turn-') as scratch:
+            binary = pathlib.Path(scratch) / 'turn'
+            compiled = subprocess.run([compiler, '-std=c++20', '-O1', '-Wall', '-Wextra', '-Werror', '-g', '-fsanitize=address,undefined',
+                                       '-I', str(SOURCE), str(ROOT / 'tests/password_turn_test.cc'), '-o', str(binary)],
+                                      capture_output=True, text=True, timeout=180)
+            self.assertEqual(compiled.returncode, 0, compiled.stderr)
+            result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn('password turn:', result.stdout)
+        prompt = (LINUX / 'ac_linux_password_prompt.cc').read_text()
+        for needle in ['turn_.Submitted(submission)', 'turn_.Checked(check, verdict)', 'turn_.Closed()',
+                       'weak_factory_.GetWeakPtr(), turn_.check()', 'Pending().Take(profile, request)',
+                       'base::BindRepeating(&Cancel)']:
+            self.assertIn(needle, prompt)
+
+    def test_the_prompt_belongs_to_the_window_that_asked_and_ends_with_it(self):
+        prompt = (LINUX / 'ac_linux_password_prompt.cc').read_text()
+        show = prompt[prompt.index('  void Show(const std::string& problem) {'):prompt.index('  void OnWidgetDestroying(')]
+        steps = ['ParentInApp(profile_, request_)', 'SetX11DialogParent(dialog, asked_from.window);', 'widget_->Show();\n    ardiacore',
+                 'SetWaylandDialogParent(dialog, asked_from.toplevel);']
+        self.assertEqual(sorted(steps, key=show.index), steps)
+        gone = prompt[prompt.index('void HostWindowGone('):prompt.index('void InstallReauthFallback(')]
+        self.assertIn('Pending().AskedFromWindow(window)', gone)
+        self.assertIn('Finish(profile, request, Next::kCancelled);', gone)
+        host = (LINUX / 'ac_linux_app_host.cc').read_text()
+        detach = host[host.index('  void DetachWindow('):host.index('  void Emit(')]
+        self.assertIn('ardia::linux_password::HostWindowGone(window_handle);', detach)
+
     def test_the_prompt_is_native_installed_at_startup_and_hands_reauth_its_answer(self):
         prompt = (LINUX / 'ac_linux_password_prompt.cc').read_text()
         for needle in ['PasswordField>(u"Login password")', 'ModalType::kWindow', 'ForEachCurrentBrowserWindowInterfaceOrderedByActivation(',
                        'ardia::SetReauthFallback(', 'base::MayBlock()', 'field_->TakeUtf8()', 'std::unique_ptr<SecretBytes> password',
-                       'TheThrottle().WaitMs(NowMs())']:
+                       'TheThrottle().WaitMs(NowMs())', 'ardiacore::LinuxAppHostActive()', 'ModalType::kNone']:
             self.assertIn(needle, prompt)
         for needle in ['LOG(', 'Textfield', 'SetPromptField', 'GetText(', 'UTF16ToUTF8(', 'std::string password']:
             self.assertNotIn(needle, prompt)
@@ -140,7 +172,7 @@ class PasswordCheckTests(unittest.TestCase):
                       (LINUX / 'ac_linux_desktop_platform.cc').read_text())
         build = (LINUX / 'BUILD.gn').read_text()
         for name in ['"ac_linux_password_check.cc"', '"ac_linux_password_field.cc"', '"ac_linux_password_prompt.cc"',
-                     '"ac_linux_secret_text.cc"']:
+                     '"ac_linux_password_turn.h"', '"ac_linux_secret_text.cc"']:
             self.assertIn(name, build)
 
 

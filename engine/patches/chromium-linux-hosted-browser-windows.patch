@@ -11,7 +11,7 @@
  DEFINE_USER_DATA(WindowFeatureController);
  
  WindowFeatureController::WindowFeatureController(
-@@ -166,6 +170,12 @@
+@@ -160,6 +164,12 @@
  bool WindowFeatureController::SupportsWindowFeatureImpl(
      WindowFeature feature,
      bool check_can_support) const {
@@ -52,7 +52,7 @@
    opaque_browser_view->InitViews();
 --- a/chrome/browser/ui/views/frame/browser_native_widget_aura_linux.cc
 +++ b/chrome/browser/ui/views/frame/browser_native_widget_aura_linux.cc
-@@ -22,6 +22,7 @@
+@@ -25,6 +25,7 @@
  
  bool ArdiaLinuxFramelessApp(const BrowserWindowInterface* browser);
  
@@ -60,7 +60,7 @@
  const char* (*g_ardia_linux_window_class)(const BrowserWindowInterface*) =
      nullptr;
  bool (*g_ardia_linux_pins_window_size)(const BrowserWindowInterface*) =
-@@ -152,6 +153,10 @@
+@@ -161,6 +162,10 @@
      return false;
    }
  
@@ -71,7 +71,7 @@
    if (ArdiaLinuxFramelessApp(browser_view()->browser())) {
      return true;
    }
-@@ -186,6 +191,10 @@
+@@ -195,6 +200,10 @@
  }
  
  bool BrowserNativeWidgetAuraLinux::ShouldDrawRestoredFrameShadow() const {
@@ -84,7 +84,7 @@
  
 --- a/chrome/browser/ui/views/frame/browser_view.cc
 +++ b/chrome/browser/ui/views/frame/browser_view.cc
-@@ -477,6 +477,36 @@
+@@ -475,6 +475,36 @@
    return browser && g_ardia_linux_borderless_frame(browser);
  }
  
@@ -121,7 +121,7 @@
  namespace {
  
  bool ArdiaLinuxBackgroundInstance() {
-@@ -1150,6 +1180,11 @@
+@@ -1123,6 +1153,11 @@
    auto multi_contents_view = std::make_unique<MultiContentsView>(
        this, std::make_unique<MultiContentsViewDelegateImpl>(*browser_));
    multi_contents_view_ = AddChildView(std::move(multi_contents_view));

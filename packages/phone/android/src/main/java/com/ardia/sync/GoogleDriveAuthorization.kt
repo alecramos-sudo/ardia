@@ -50,7 +50,11 @@ internal class GoogleDriveAuthorization private constructor(private val context:
     }
 
     fun storage(account: String): GoogleDriveSyncStorage = GoogleDriveSyncStorage(
-        GoogleDriveClient({ token(account) }, { status, token -> refused(account, status, token) }),
+        GoogleDriveClient(
+            { token(account) },
+            { status, token -> refused(account, status, token) },
+            cachedToken = { cachedToken(account) },
+        ),
     )
 
     @Synchronized
@@ -64,10 +68,14 @@ internal class GoogleDriveAuthorization private constructor(private val context:
         previous401.remove(account)
     }
 
+    @Synchronized
+    private fun cachedToken(account: String): String? =
+        credentials[account]?.takeIf { it.expiresAt > SystemClock.elapsedRealtime() }?.token
+
     private fun token(account: String): String {
         val issuedAt = synchronized(this) {
             if (!hasAccess(account)) throw DriveAccessRequired()
-            credentials[account]?.takeIf { it.expiresAt > SystemClock.elapsedRealtime() }?.let { return it.token }
+            cachedToken(account)?.let { return it }
             generation
         }
         val result = try {

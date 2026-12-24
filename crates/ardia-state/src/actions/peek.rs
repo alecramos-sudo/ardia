@@ -95,12 +95,12 @@ impl Tx<'_> {
             self.note_tab(&old, Topics::LIVE, true);
         }
         let url = self.resolve_url(url);
-        let profile = source
-            .as_ref()
-            .and_then(|s| self.s.tabs.get(s))
-            .map_or_else(|| w.profile_id.clone(), |t| t.profile_id.clone());
+        let opener = source.as_ref().and_then(|s| self.s.tabs.get(s));
+        let profile = opener.map_or_else(|| w.profile_id.clone(), |t| t.profile_id.clone());
+        let container = self.owned_container(&profile, opener.and_then(|t| t.container_id.clone()));
         let id = self.ids.tab();
         let mut tab = Tab::new(id.clone(), window.clone(), profile, url, self.now);
+        tab.container_id = container;
         tab.zoom = self.s.settings.page_zoom();
         tab.live.peek = true;
         tab.opener_id = source.clone();

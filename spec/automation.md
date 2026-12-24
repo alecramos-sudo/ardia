@@ -50,12 +50,16 @@ Issue #717. Config files and themes are `spec/config.md`; page scripting over CD
   Approvals are keyed by Team ID + identifier for a program signed by an identified developer, `apple:` + identifier
   for one of macOS's own, and path + cdhash for anything else. That cdhash is checked against the running process
   (a `cdhash H"…"` requirement on the dynamic code), so a file swapped on disk can't borrow an approval; a program whose
-  running code doesn't validate has no cdhash and can only be allowed once.
+  running code doesn't validate has no cdhash and can only be allowed once. A program that acts for others (a shell,
+  interpreter, debugger, emulator or relay, the same names as on Linux below) is never remembered either: its
+  executable's file name or the last part of its signing identifier names one, so `/usr/bin/ssh` (`com.apple.ssh`), a
+  renamed copy of `/bin/zsh` that still carries `com.apple.zsh`, a team-signed `node` or a Homebrew `socat` get Allow
+  Once and Don't Allow only, and an Always Allow saved for one before is no longer used (`ControlPeer::acts_for_others`).
   They live in `<data dir>/ArdiaControlApprovals.json` (0600 with no access list, read only if it's a private regular
   file of the user's with no access list letting anyone else in, from a folder that passes the same check, and written
   by an `O_EXCL` temp file stripped of any inherited access list and flushed to disk (`F_FULLFSYNC`, `fsync` where
-  that isn't supported), then a rename and a flush of the folder, so a grant reported saved survives a power loss), are listed in Settings › Advanced › Command line and automation ›
-  Programs you let in, and removing one there closes its open connections; a 30-minute one also closes them when it
+  that isn't supported), then a rename and a flush of the folder, so a grant reported saved survives a power loss), are listed under Programs you let in on the Command Line plugin's page in Settings › Plugins
+  (shown only while there is one), and removing one there closes its open connections; a 30-minute one also closes them when it
   runs out, at the approval's own end time on the wall clock (sleep included), and after that end no line it sends is
   run and no new event is sent to it (only a frame already being written to it may finish). One doorbell shows at a time. Connections share one only when they come
   from the same process (pid and pid version from the audit token) with the same identity; another process gets its
@@ -66,7 +70,15 @@ Issue #717. Config files and themes are `spec/config.md`; page scripting over CD
   refused (a `{"id": null, "error": {"code": "refused", …}}` line, then close) when you choose Don't Allow, after 60 s,
   when nobody can see the question (no window on screen, or a background instance), or when control goes off; it's
   dropped without a word if the program leaves. After Don't Allow or a timeout the same program is refused without
-  asking for 30 s, and its other pending asks end with it. A grant checks every other waiting ask it lets in the same
+  asking for 30 s, and its other pending asks end with it; after a timeout each refusal says how many seconds are left.
+  A question that goes away unanswered refuses the program at once and never counts as a yes, and Ardia doesn't show it
+  again. If its window closed, the same 30 s apply. If another question took its place, the program may ask again right
+  away, but only once in a row; the next time the 30 s apply. The same waits apply
+  to a program that can only be allowed once. On Linux, where a window draws one question at a time, a program's question isn't shown over
+  one that is already open; the program hears that Ardia is asking something else, and the
+  rule for a question that lost its place applies. After two Don't Allow answers within a minute for programs
+  run by the same tool, such as `python3`, Ardia waits 30 s before it asks about that tool again and says so; an Allow
+  Once starts the count over. A grant checks every other waiting ask it lets in the same
   way as the one answered. At most 8 connections wait and 8 identity look-ups run at once (counted until each look-up returns,
   across stop and start); one that takes over 10 s is refused. When the JS bridge changes (a reload), its open asks
   end and Ardia takes their sheets away natively.
@@ -76,6 +88,37 @@ Issue #717. Config files and themes are `spec/config.md`; page scripting over CD
   `spec/control-socket.md` › The DevTools token), and can write its
   own entry into `ArdiaControlApprovals.json` (the file is the user's, and its entries carry no signature). The doorbell is
   so a program never drives Ardia without the user seeing its name, not a wall against malware running as the user.
+- **Who the program is (Linux).** The GPUI app reads the peer's credentials (`SO_PEERCRED`) and its start time, so a
+  reused pid can't stand in for it. A launch of the app's own install is admitted launch-only by path. Any other
+  program rings the same doorbell, keyed by path + a SHA-256 of the file it runs (`control_peer::resolve`): Ardia opens
+  `/proc/<pid>/exe` itself, so it hashes the inode the process runs rather than whatever the path names now, and keeps
+  the hash only when that file is a regular, linked file of at most 512 MiB that didn't change while it was read, its
+  path still names that same file afterwards and the process is still the one that connected. So a file changed or
+  swapped on disk can't borrow an approval, and Allow for 30 Minutes and Always Allow work as on macOS. A plugin
+  update moves the official command to a new version folder (`ProgramsV3/<plugin>/<version>/…`), so its path changes;
+  an approval saved for the old folder still lets it in when the file hashes the same, the plugin and the path inside
+  the version folder match, and the plugin's `current` link names the folder it now runs from
+  (`control_peer::carries_over`; macOS keys an unsigned program by cdhash and path the same way, so the rule applies
+  there too). The grant stays under the saved key, so removing that approval still ends it. A deleted,
+  replaced or in-memory executable, one the user can't read, the app's own install, and a program that acts for
+  others (a shell, `env`, `busybox` or `toybox`; an interpreter such as `python3`, `python3.13t`, `node`, `perl`,
+  `osascript` or `dotnet` whatever its version or ABI suffix; a code host such as `gdb`, `lldb`, `valgrind`,
+  `electron` (`ELECTRON_RUN_AS_NODE`), `box64`, `box86`, FEX, `rosetta`, `wine`, the dynamic loader `ld-*` or
+  `qemu-*`; a relay such as `socat`, `nc`, `ncat`, `netcat`, `websocat`, `curl --unix-socket`, `ssh`, `sshd`,
+  `sshd-session`, `dropbear` or `systemd-socket-proxyd`; matched case-insensitively on the name before its first dot,
+  so `nc.openbsd` is `nc` and `FEXInterpreter` is FEX; `control_peer::acts_for_others`), whose hash says nothing
+  about the script it runs or whom it forwards, have no hash and can only be allowed once. A renamed copy or hard link of such a program
+  counts too when the same file is installed under a runner's name on `PATH` or in `/usr/local/bin`, `/usr/bin`,
+  `/bin` or their `sbin` folders (`copies_a_runner`: a file of the same size that is the same inode or has the same
+  SHA-256), so `cp /usr/bin/python3 ~/bin/agent` can't turn one Always Allow into every script. That scan runs on its own
+  thread and admission waits for it at most 2 s, with at most 16 running at once, so a `PATH` folder on a stalled
+  network mount can't hold up the socket; a peer whose scan doesn't finish in time can only be allowed once. A runner Ardia can't
+  find there (copied from somewhere else, or built under another name) is keyed like any program, and allowing it
+  allows what it is given: the name and path in the doorbell are all Ardia can show for it. What it doesn't stop, beyond what the macOS paragraph below lists: Linux keeps no exec generation
+  for a socket peer (macOS's audit token has one), so a process of the user's that connects and then execs an allowed
+  program, or hands the connected socket to one, is keyed as that program, and one that preloads into or traces an
+  allowed program runs inside it. None of that gets further than writing an entry into `ArdiaControlApprovals.json`,
+  which the user's processes can already do.
 - **Test instances keep the old rule.** A test instance (a build not signed for distribution with a scratch
   `ARDIA_DATA_DIR`, `.agents/guides/architecture.md` › Launch variables) admits every process of the user, as before, so agents'
   and tests' clients keep working against hidden instances. `ARDIA_TEST controlDoorbell` gives one the doorbell to
@@ -181,6 +224,20 @@ bookmark searches) and their fixed page title.
   size its page (`spec/cli.md` › The engine's token connection). `refused` for the shown tab, one the command didn't
   open, one that has been shown, or a page Ardia couldn't move; `no_window` for an unknown or private tab. The tab
   never comes back: the command opens a new one to show the page.
+- `tabs.handoff` `{"tab", "reason", "doneHint"?, "seconds"?, "focus"?}` → `{tab, outcome, waitedMs, url, title}`:
+  hands a tab to the person for a step only they can do (a CAPTCHA, a passkey, a one-time code, a site's sign-in
+  approval). Ardia shows the tab, raises its window (unless `focus` is false) and puts a card over the page with the
+  reason, Cancel and Done, and the reply waits for them: `done`, `cancelled`, `timeout` or `closed`. A background
+  instance and a tab outside a browser window are refused (`spec/control-socket.md` › Handing a tab to the person).
+- `tabs.challenge` `{"tab"}` → `{tab, present, provider, kind, state, frame, box, frames, skipped, stale, reason,
+  tookMs}`: names a known bot challenge on the tab (reCAPTCHA, hCaptcha, Cloudflare Turnstile or interstitial,
+  GeeTest, Arkose) without touching it, so the agent can hand that tab over with `tabs.handoff`
+  (`spec/control-socket.md` › Seeing a bot challenge).
+- `tabs.clone` `{"tab"?, "background"?, "preserveState"?, "session"?, "untilDisconnect"?}` → `{tabId, windowId, url,
+  title, background, sourceTabId, preserved, session, untilDisconnect, tab}`: forks the person's tab into a background
+  copy the agent owns (same profile, container and cookies, history, session storage and scroll) without moving focus;
+  `tabs.closeClone` `{"tab", "session"?}` closes only that copy and refuses every other tab (`spec/control-socket.md` ›
+  Forking a tab into a background clone).
 
 ### Tabs and groups
 
@@ -257,19 +314,19 @@ profile goes where the store puts moved tabs.
 
 | `op` | Fields | Does |
 |---|---|---|
-| `open` | `urls` (one or a list), `window`?, `profile`?, `group`?, `before`?/`after`?, `pin`? (`tile`/`row`), `activate`? | `newTab` in the background for each, in order, where new tabs go (or as placed); `window` defaults to the last focused one, or one showing `profile`. `activate` shows the first (never focuses the window) |
-| `tab.move` | `tabs`, `group`? (id, or null for the top level), `before`?/`after`?, `window`?, `profile`? | Moves without reloading: into another profile (`moveTabToProfile`), window (`moveTabsToWindow`), then placed (`placeTabs`), keeping the order given. A group or anchor in another window or profile takes the tabs there. `null` with no anchor puts them just below their old top group |
+| `open` | `urls` (one or a list), `window`?, `profile`?, `group`?, `before`?/`after`?, `pin`? (`tile`/`row`), `activate`?, `container`? | `newTab` in the background for each, in order, where new tabs go (or as placed); `window` defaults to the last focused one, or one showing `profile`. `activate` shows the first (never focuses the window). `container` opens them in one of that profile's containers, by id or by a name only one has (`profiles.containers`); an unknown or ambiguous one opens nothing |
+| `tab.move` | `tabs`, `group`? (id, or null for the top level), `before`?/`after`?, `window`?, `profile`? | Moves without reloading: into another profile (`moveTabToProfile`), window (`moveTabsToWindow`), then placed (`placeTabs`), keeping the order given. A group or anchor in another window or profile takes the tabs there. `null` with no anchor puts them just below their old outermost group in the same section. Members of a pinned group become pinned rows. A top-level tab keeps its section |
 | `tab.pin` / `tab.unpin` | `tabs`, `as`? (`tile`/`row`) | `pinTabs`; unpinning a tab of a pinned group takes it out (`placeTabs`), as Unpin does. A split's panes pin together, as rows: `as: "tile"` on one is `bad_request` |
 | `tab.activate` | `tab` | `activate` |
 | `tab.mute` / `tab.unmute` | `tabs` | `setMuted`; unmute also unmutes the site, as the menu does |
-| `tab.sleep` | `tabs` | Pinned tabs unload (`closeTabs`, as their ✕); others are discarded by Chrome. A tab is left alone (`shown`) when it, a pinned copy sharing its page, or a pane of its split is shown in any window. `outcomes`: `asleep`, `already`, `shown`, `refused`, `unsupported`. Each tab's discard has 10 s: past that the op fails (`failed`, "outcome unknown"; `changed` lists the tabs it did put to sleep) and the batch stops there, so a stuck engine call never holds up other clients' batches. The tab stays busy (`refused`) until the engine answers, it closes, control goes off or 60 s pass, and the next `apply` on the same connection reports that answer once under `late` |
+| `tab.sleep` | `tabs` | Pinned tabs unload (`closeTabs`, as their ✕); others are discarded by Chrome. A tab is left alone (`shown`) when it, a pinned copy sharing its page, or a pane of its split is shown in any window. An unpinned tab in use (typed input, sound, capture, a live connection and the like) stays awake and answers `refused` while the reply is still `ok`, so read `outcomes` before calling a tab asleep. `outcomes`: `asleep`, `already`, `shown`, `refused`, `unsupported`, `asking` (a pinned tab whose page asks before it leaves; it unloads once the page lets go). Each tab's discard has 10 s: past that the op fails (`failed`, "outcome unknown"; `changed` lists the tabs it did put to sleep) and the batch stops there, so a stuck engine call never holds up other clients' batches. The tab stays busy (`refused`) until the engine answers, it closes, control goes off or 60 s pass, and the next `apply` on the same connection reports that answer once under `late` |
 | `tab.wake` | `tabs` | Loads a sleeping tab in the background (`updateTab` with its woken page, or a reload for a discarded one). `outcomes`: `awake` (reloaded, view still attached), `loading` (its page was asked to load), `no_view` (its view is known gone), `reload_unverified` (reloaded, attachment can't be checked on this platform), `already`, `failed`. A reload has 10 s, as `tab.sleep`'s discard does |
-| `tab.close` | `tabs` | `closeTabs`: as ✕, so pinned tabs unload; never closes a window (a window left empty gets a New Tab) |
+| `tab.close` | `tabs` | `closeTabs`: as ✕, so pinned tabs unload; never closes a window (a window left empty gets a New Tab). When a page in the close has a beforeunload handler the whole close waits for its answer, as ✕ does: the op still answers ok, with `outcomes` per tab (`asking` for every tab in that close, else `closed`, or `asleep` for a pinned tab that unloaded); it finishes once the page lets go and stays open if the page keeps it (a removed tab then fires `tab.closed`; a pinned tab that unloads stays listed and fires none, so read its `asleep` field from `workspace`). Without such a page the result has no `outcomes`, as before |
 | `tab.rename` / `tab.icon` | `tab`, `title` / `icon` (null resets) | `updateTab` `customTitle` / `customIcon`, as Rename… and Change Icon… |
 | `group.create` | `tabs`?, `urls`?, `window`?, `profile`?, `parent`?, `pinned`? (default true, like New Group with Tab), `name`?, `icon`?, `color`?, `collapsed`?, `before`?/`after`? | Opens `urls`, else one New Tab when no `tabs`; places them (out of their old groups, into the parent), `groupTabs`, then `updateGroup`. With no anchor and no parent, a group made from tabs of another group goes just above that group's outermost group (its first tab left), so groups made one after another from one group keep their creation order and the group, with the tabs left in it, stays below them; `group.ungroup` of it then leaves those tabs where they are, as the sidebar's Ungroup does. A group made from loose tabs goes where its first tab was. An anchor decides where the group goes, by the rule above: next to a pinned row or a top-level pinned group it is a pinned group there; next to a tab or group inside group P it is nested in P; next to a Top Apps tile it is refused; a `pinned` or `parent` that contradicts that is `bad_request`, before anything opens. Top Apps tiles in `tabs` are refused. The post-check covers its parent, pinned state and side of the anchor; if it fails, or a URL doesn't open (a `tab.opening` rule cancelled it: `refused`), the tabs it opened are closed again and the tabs it was given stay where they were moved (`error.changed`) |
 | `group.update` | `group`, `name`?, `icon`?, `color`?, `collapsed`? (at least one) | `updateGroup` |
 | `group.move` | `group`, `parent`? (id or null), `pinned`?, `before`?/`after`?, `window`?, `profile`? | `moveGroupToProfile`, `moveGroupToWindow` (not a pinned group: it is in every window of its profile), then `moveGroup`. A move to another profile gives the group a new id; the result has it |
-| `group.ungroup` / `group.close` / `group.delete` | `group` | `ungroup` (tabs stay), `closeGroup` (to Recently Closed Groups), `deleteGroup` |
+| `group.ungroup` / `group.close` / `group.delete` | `group` | `ungroup` (tabs stay), `closeGroup` (to Recently Closed Groups), `deleteGroup`. A close or delete that waits for a page asking before it leaves answers `outcomes` per member tab (`asking` or `closed`) and the group goes once the page lets go; it still fails as still there when a member left open isn't part of that waiting close (another close of one member was already asking, so this one was dropped) |
 
 - **No confirmations, no focus.** The sidebar's dialogs (closing a group, moving tabs to a profile) don't show: the
   caller asked for exactly this. Nothing focuses a window, and nothing changes which tab a window shows unless asked
@@ -570,7 +627,7 @@ an aborted query is cancelled (the program is killed). The program prints `[{"ti
 the request arrives until its reply is written, then the usual 3 s hold. A `run`, `apply` or `caller` on a connection whose
 `hello` named a caller puts that name (and app icon) on the pill, the most recent one winning (`spec/cli.md`). The indicator combines CDP connections and
 socket runs; neither overwrites the other. `hello`, `commands`, `windows`, `workspace` and `subscribe` don't show it, so a hooks
-runner connected all day doesn't keep it up. Stop turns control off and hides it at once; the close button hides the pill without stopping control until control is toggled off and back on, Ardia restarts or Settings › Advanced › Command line and automation › Show the control pill is turned back on. Turning Show the control pill off in Settings hides the pill persistently (programs can't change `showCliPill` through `config.json` or the control socket).
+runner connected all day doesn't keep it up. Stop turns control off and hides it at once; the close button hides the pill without stopping control until control is toggled off and back on, Ardia restarts or Show the control pill (on the Command Line plugin's page in Settings › Plugins, or Settings › Advanced › Automation where Command Line isn't installed) is turned back on. Turning Show the control pill off hides the pill persistently (programs can't change `showCliPill` through `config.json` or the control socket).
 
 ## The ardia command
 

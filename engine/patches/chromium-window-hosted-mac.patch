@@ -16,7 +16,7 @@
                          bounds:(gfx::Rect)rect;
 --- a/components/remote_cocoa/app_shim/bridged_content_view.mm
 +++ b/components/remote_cocoa/app_shim/bridged_content_view.mm
-@@ -221,6 +221,7 @@
+@@ -265,6 +265,7 @@
  @synthesize drawMenuBackgroundForBlur = _drawMenuBackgroundForBlur;
  @synthesize keyDownEventForTesting = _keyDownEvent;
  @synthesize deferInputContextActivation = _deferInputContextActivation;
@@ -24,7 +24,7 @@
  
  - (instancetype)initWithBridge:(remote_cocoa::NativeWidgetNSWindowBridge*)bridge
                          bounds:(gfx::Rect)bounds {
-@@ -369,6 +370,13 @@
+@@ -416,6 +417,13 @@
    // This is important when the window has a native titlebar, in which case the
    // superview is taller than the contentView.
    NSPoint pointInView = [self convertPoint:point fromView:self.superview];
@@ -38,7 +38,7 @@
    gfx::Point flippedPoint(point.x, NSHeight(self.frame) - pointInView.y);
    remote_cocoa::mojom::HitTestResult hitTestResult;
    _bridge->host()->GetHitTestResult(flippedPoint, &hitTestResult);
-@@ -1812,6 +1820,10 @@
+@@ -1920,6 +1928,10 @@
  // NSAccessibility formal protocol implementation:
  
  - (NSArray*)accessibilityChildren {
@@ -49,7 +49,7 @@
    if (id accessible = _bridge->host_helper()->GetNativeViewAccessible())
      return @[ accessible ];
    return [super accessibilityChildren];
-@@ -1820,10 +1832,22 @@
+@@ -1928,10 +1940,22 @@
  // NSAccessibility informal protocol implementation:
  
  - (id)accessibilityHitTest:(NSPoint)point {

@@ -2,11 +2,9 @@
 
 #include "chrome/browser/ardia/ac_engine.h"
 
-#include <algorithm>
-#include <map>
 #include <optional>
+#include <set>
 #include <string>
-#include <vector>
 
 #include "base/command_line.h"
 #include "base/no_destructor.h"
@@ -36,29 +34,12 @@ std::string ColorName(tab_groups::TabGroupColorId color) {
   return i >= 0 && i < static_cast<int>(std::size(kColors)) ? kColors[i] : "grey";
 }
 
-std::optional<tab_groups::TabGroupColorId> ColorNamed(const std::string& name) {
-  for (size_t i = 0; i < std::size(kColors); ++i) {
-    if (name == kColors[i]) {
-      return static_cast<tab_groups::TabGroupColorId>(i);
-    }
-  }
-  return std::nullopt;
+bool HasGroups(TabStripModel* model) {
+  return model->SupportsTabGroups() &&
+         !model->group_model()->ListTabGroups().empty();
 }
 
-std::optional<tab_groups::TabGroupId> GroupNamed(TabStripModel* model,
-                                                 const std::string& token) {
-  if (!model->SupportsTabGroups()) {
-    return std::nullopt;
-  }
-  for (const auto& id : model->group_model()->ListTabGroups()) {
-    if (id.ToString() == token) {
-      return id;
-    }
-  }
-  return std::nullopt;
-}
-
-base::DictValue StripOf(BrowserWindowInterface* browser, bool picked_by_close) {
+base::DictValue StripOf(BrowserWindowInterface* browser) {
   TabStripModel* model = browser->GetTabStripModel();
   base::ListValue tabs;
   for (int i = 0; i < model->count(); ++i) {
@@ -69,8 +50,6 @@ base::DictValue StripOf(BrowserWindowInterface* browser, bool picked_by_close) {
             .Set("tab",
                  sessions::SessionTabHelper::IdForTab(model->GetWebContentsAt(i))
                      .id())
-            .Set("index", i)
-            .Set("active", i == model->active_index())
             .Set("pinned", model->IsTabPinned(i))
             .Set("group", group ? base::Value(group->ToString()) : base::Value()));
   }
@@ -89,8 +68,7 @@ base::DictValue StripOf(BrowserWindowInterface* browser, bool picked_by_close) {
   return base::DictValue()
       .Set("window", browser->GetSessionID().id())
       .Set("tabs", std::move(tabs))
-      .Set("groups", std::move(groups))
-      .Set("activePickedOnClose", picked_by_close);
+      .Set("groups", std::move(groups));
 }
 
 class StripWatcher : public BrowserCollectionObserver,
@@ -110,7 +88,7 @@ class StripWatcher : public BrowserCollectionObserver,
     observation_.Observe(browsers);
     browsers->ForEach([this](BrowserWindowInterface* browser) {
       Watch(browser);
-      Emit("tabs.strip", browser->GetProfile(), StripOf(browser, false));
+      Report(browser->GetTabStripModel());
       return true;
     });
   }
@@ -120,9 +98,12 @@ class StripWatcher : public BrowserCollectionObserver,
   }
   void OnBrowserClosed(BrowserWindowInterface* browser) override {
     TabStripModel* model = browser->GetTabStripModel();
-    if (model) {
-      model->RemoveObserver(this);
-      picked_.erase(model);
+    if (!model) {
+      return;
+    }
+    model->RemoveObserver(this);
+    if (!grouped_.erase(model)) {
+      return;
     }
     Emit("tabs.strip", browser->GetProfile(),
          base::DictValue()
@@ -133,9 +114,6 @@ class StripWatcher : public BrowserCollectionObserver,
   void OnTabStripModelChanged(TabStripModel* model,
                               const TabStripModelChange& change,
                               const TabStripSelectionChange& selection) override {
-    if (selection.active_tab_changed()) {
-      picked_[model] = change.type() == TabStripModelChange::kRemoved;
-    }
     Report(model);
   }
   void OnTabPinnedStateChanged(tabs::TabInterface* tab, int index) override {
@@ -173,6 +151,11 @@ class StripWatcher : public BrowserCollectionObserver,
     if (!model) {
       return;
     }
+    if (HasGroups(model)) {
+      grouped_.insert(model);
+    } else if (!grouped_.erase(model)) {
+      return;
+    }
     BrowserWindowInterface* found = nullptr;
     GlobalBrowserCollection::GetInstance()->ForEach(
         [&](BrowserWindowInterface* browser) {
@@ -183,12 +166,12 @@ class StripWatcher : public BrowserCollectionObserver,
           return false;
         });
     if (found) {
-      Emit("tabs.strip", found->GetProfile(), StripOf(found, picked_[model]));
+      Emit("tabs.strip", found->GetProfile(), StripOf(found));
     }
   }
 
   bool started_ = false;
-  std::map<TabStripModel*, bool> picked_;
+  std::set<TabStripModel*> grouped_;
   base::ScopedObservation<BrowserCollection, BrowserCollectionObserver>
       observation_{this};
 };
@@ -199,68 +182,6 @@ class StripWatcher : public BrowserCollectionObserver,
 AC_PROFILE_CALL(ac_tabs_watch) {
   ardia::StripWatcher::Get().Start();
   call.TakeReply().Ok();
-}
-
-AC_PROFILE_CALL(ac_tabs_group) {
-  ardia::Reply out = call.TakeReply();
-  const std::optional<int> window = call.args().FindInt("window");
-  BrowserWindowInterface* browser =
-      window ? GlobalBrowserCollection::GetInstance()->FindBrowserWithID(
-                   SessionID::FromSerializedValue(*window))
-             : nullptr;
-  TabStripModel* model = browser ? browser->GetTabStripModel() : nullptr;
-  if (!model || !model->SupportsTabGroups()) {
-    return out.Error("no such window");
-  }
-  std::vector<int> indices;
-  if (const base::ListValue* tabs = call.args().FindList("tabs")) {
-    for (const base::Value& tab : *tabs) {
-      for (int i = 0; tab.is_int() && i < model->count(); ++i) {
-        if (sessions::SessionTabHelper::IdForTab(model->GetWebContentsAt(i))
-                .id() == tab.GetInt() &&
-            !model->IsTabPinned(i)) {
-          indices.push_back(i);
-        }
-      }
-    }
-  }
-  std::sort(indices.begin(), indices.end());
-  const std::string wanted = call.String("group");
-  std::optional<tab_groups::TabGroupId> group;
-  if (wanted.empty()) {
-    if (!indices.empty()) {
-      model->RemoveFromGroup(indices);
-    }
-    return out.Send(base::DictValue().Set("group", ""));
-  }
-  if (wanted == "new") {
-    if (indices.empty()) {
-      return out.Error("no tabs");
-    }
-    group = model->AddToNewGroup(indices);
-  } else {
-    group = ardia::GroupNamed(model, wanted);
-    if (!group) {
-      return out.Error("no such group");
-    }
-    if (!indices.empty()) {
-      model->AddToExistingGroup(indices, *group);
-    }
-  }
-  const std::string* title = call.args().FindString("title");
-  const std::string* color = call.args().FindString("color");
-  const std::optional<bool> collapsed = call.args().FindBool("collapsed");
-  if (title || color || collapsed) {
-    const tab_groups::TabGroupVisualData* now =
-        model->group_model()->GetTabGroup(*group)->visual_data();
-    tab_groups::TabGroupVisualData visuals(
-        title ? base::UTF8ToUTF16(*title) : now->title(),
-        color ? ardia::ColorNamed(*color).value_or(now->color())
-              : now->color(),
-        collapsed.value_or(now->is_collapsed()));
-    model->ChangeTabGroupVisuals(*group, visuals);
-  }
-  out.Send(base::DictValue().Set("group", group->ToString()));
 }
 
 AC_ARGS_CALL(ac_tabs_last_tab_policy) {

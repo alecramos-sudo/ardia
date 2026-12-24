@@ -1,15 +1,6 @@
-use std::sync::Arc;
-use std::time::{Duration, Instant};
-
-use ardia_engine::{BrowserEngine, MockBrowserEngine};
-use ardia_state::ids::IdGen;
-use ardia_state::persistence::session::{LoadOptions, SessionData};
-use ardia_state::settings::SettingsPatch;
-use ardia_state::{Action, BrowserState};
 use serde_json::json;
 
 use super::*;
-use crate::coordinator::{AppCoordinator, CoordinatorConfig};
 
 fn read_doc(doc: Value) -> ConfigSettings {
     let settings = Settings::default();
@@ -25,9 +16,17 @@ fn each_setting_is_checked_with_the_old_apps_words() {
         "tabLayout": "diagonal",
         "searchEngine": "altavista",
         "profileSwitcherIcons": true,
+        "keepTopAppsRunning": true,
+        "compactCliPill": true,
         "warnBeforeQuitting": true
     }}));
     assert_eq!(read.problems.len(), 5, "{:?}", read.problems);
+    assert!(
+        read.values
+            .iter()
+            .all(|(key, _)| key != "keepTopAppsRunning" && key != "compactCliPill"),
+        "a retired setting is skipped quietly"
+    );
     for expected in [
         "config.json: cliControl can't be set from a file".to_owned(),
         "config.json: nope isn't a setting".to_owned(),
@@ -98,7 +97,9 @@ fn the_link_keys_stay_apart_shortcuts_parse_and_launch_actions_must_run() {
         read_doc(json!({ "settings": { "launchActions": ["noSuchCommand", "togglePageEngine"] }}));
     assert_eq!(launch.problems.len(), 1, "{:?}", launch.problems);
     assert!(
-        launch.problems[0].starts_with("config.json: launchActions: noSuchCommand isn't a command; togglePageEngine can't run from launchActions"),
+        launch.problems[0].starts_with(
+            "config.json: launchActions: noSuchCommand isn't a command; togglePageEngine can't run "
+        ),
         "{:?}",
         launch.problems
     );
@@ -128,121 +129,39 @@ fn omnibox_providers_keep_their_good_entries_and_name_the_bad_ones() {
     assert_eq!(entries[1]["rows"].as_array().unwrap().len(), 1);
 }
 
-fn pump(app: &AppCoordinator) {
-    for _ in 0..12 {
-        if app.pump().rounds == 0 && app.poll_parked() == 0 {
-            break;
-        }
-    }
-}
-
-fn until(app: &AppCoordinator, what: &str, done: impl Fn(&AppCoordinator) -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while !done(app) {
-        assert!(Instant::now() < deadline, "timed out waiting for {what}");
-        pump(app);
-        std::thread::sleep(Duration::from_millis(10));
-    }
-}
-
 #[test]
-#[cfg(target_os = "macos")]
-fn config_settings_apply_at_start_win_when_the_file_changes_and_report_problems() {
-    let _scope = crate::control_scope::ControlScope::isolated();
+fn launch_restore_choices_are_read_from_the_file_at_launch() {
     let dir = tempfile::tempdir().unwrap();
-    let data = std::fs::canonicalize(dir.path()).unwrap();
-    std::fs::create_dir_all(data.join("config")).unwrap();
-    let write =
-        |doc: Value| std::fs::write(data.join("config/config.json"), doc.to_string()).unwrap();
-    write(json!({ "settings": { "warnBeforeQuitting": true, "nope": 1 } }));
-    let store = Arc::new(ardia_state::BrowserStore::in_memory(
-        BrowserState::from_session(
-            SessionData::fresh(LoadOptions::default()),
-            1_795_000_000_000,
-        ),
-        IdGen::with_launch("config-settings"),
-    ));
-    let engine: Arc<dyn BrowserEngine> = Arc::new(MockBrowserEngine::started());
-    let app = AppCoordinator::new(
-        store,
-        engine,
-        CoordinatorConfig {
-            data_dir: Some(data.clone()),
-            scratch: true,
-            ..CoordinatorConfig::default()
-        },
+    let read = |text: &str| {
+        std::fs::write(dir.path().join("config.json"), text).unwrap();
+        let options = launch_load_options(dir.path());
+        (options.restore_session, options.restore_tabs_unloaded)
+    };
+    let none = launch_load_options(dir.path());
+    assert_eq!(
+        (none.restore_session, none.restore_tabs_unloaded),
+        (None, None)
     );
-    app.set_waker(|| {});
-    app.start();
-    assert!(!app.store().snapshot().settings.warn_before_quitting);
-    let theme = crate::config_theme::wired(&app, data.join("config"));
-    theme.reconcile();
-    until(&app, "the file's setting", |a| {
-        a.store().snapshot().settings.warn_before_quitting
-    });
-    assert!(
-        theme
-            .problems()
-            .contains(&"config.json: nope isn't a setting".to_owned()),
-        "{:?}",
-        theme.problems()
+    assert_eq!(
+        read(r#"{"settings":{"restoreSession":false}}"#),
+        (Some(false), None)
     );
-    theme.watch();
-    std::thread::sleep(Duration::from_millis(300));
-    app.dispatch_action(Action::UpdateSettings {
-        patch: SettingsPatch::new().set("warnBeforeQuitting", false),
-        from_sync: false,
-    })
-    .unwrap();
-    pump(&app);
-    std::fs::write(data.join("config/hooks.json"), "{}").unwrap();
-    theme.reconcile();
-    pump(&app);
-    std::thread::sleep(Duration::from_millis(500));
-    pump(&app);
-    assert!(
-        !app.store().snapshot().settings.warn_before_quitting,
-        "your own change holds until the file changes"
+    assert_eq!(
+        read(r#"{"settings":{"restoreSession":true}}"#),
+        (Some(true), None)
     );
-    write(json!({ "settings": { "warnBeforeQuitting": true, "tabLayout": "top" } }));
-    theme.reconcile();
-    until(&app, "the edited file to apply", |a| {
-        let s = a.store().snapshot();
-        s.settings.warn_before_quitting && s.settings.get("tabLayout") == Some(json!("top"))
-    });
-    assert!(theme.problems().is_empty(), "{:?}", theme.problems());
-    app.dispatch_action(Action::UpdateSettings {
-        patch: SettingsPatch::new().set("warnBeforeQuitting", false),
-        from_sync: false,
-    })
-    .unwrap();
-    pump(&app);
-    write(json!({ "settings": { "warnBeforeQuitting": true } }));
-    theme.reconcile();
-    write(json!({ "settings": { "warnBeforeQuitting": false } }));
-    theme.reconcile();
-    pump(&app);
-    assert!(
-        !app.store().snapshot().settings.warn_before_quitting,
-        "the file's newest settings win over an older apply still waiting to run"
+    assert_eq!(
+        read(r#"{"settings":{"restoreSession":true,"restoreTabsUnloaded":true}}"#),
+        (Some(true), Some(true))
     );
-    theme.stop();
-}
-
-#[test]
-fn restore_session_is_read_from_the_file_at_launch() {
-    let dir = tempfile::tempdir().unwrap();
-    assert_eq!(launch_restore_session(dir.path()), None);
-    std::fs::write(
-        dir.path().join("config.json"),
-        r#"{"settings":{"restoreSession":false}}"#,
-    )
-    .unwrap();
-    assert_eq!(launch_restore_session(dir.path()), Some(false));
-    std::fs::write(
-        dir.path().join("config.json"),
-        r#"{"settings":{"restoreSession":"no"}}"#,
-    )
-    .unwrap();
-    assert_eq!(launch_restore_session(dir.path()), None);
+    assert_eq!(
+        read(r#"{"settings":{"restoreTabsUnloaded":false}}"#),
+        (None, Some(false))
+    );
+    assert_eq!(
+        read(r#"{"settings":{"restoreSession":"no","restoreTabsUnloaded":"yes"}}"#),
+        (None, None)
+    );
+    assert_eq!(read(r#"{"settings":[]}"#), (None, None));
+    assert_eq!(read("not json"), (None, None));
 }

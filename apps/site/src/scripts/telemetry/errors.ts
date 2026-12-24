@@ -98,7 +98,8 @@ let reported = 0;
 
 function report(list: Exception[]) {
   const top = list[0];
-  const lastFrame = top.stacktrace?.frames.at(-1);
+  const frames = top.stacktrace?.frames;
+  const lastFrame = frames?.[frames.length - 1];
   const fingerprint = hash(`${top.type}\n${top.value}\n${lastFrame?.filename ?? ""}:${lastFrame?.function ?? ""}`);
   if (seen.has(fingerprint) || reported >= 20) return;
   seen.add(fingerprint);

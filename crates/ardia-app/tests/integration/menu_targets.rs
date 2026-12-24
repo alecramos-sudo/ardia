@@ -1,109 +1,23 @@
-use std::sync::Arc;
-
 use ardia_app::menu_bridge::IDC_VIEW_SOURCE;
-use ardia_app::{AppCoordinator, CoordinatorConfig};
+use ardia_engine::TabAction;
 use ardia_engine::mock::MockCall;
-use ardia_engine::{MockBrowserEngine, TabAction};
-use ardia_state::actions::{Action, NewTab};
-use ardia_state::ids::IdGen;
-use ardia_state::persistence::session::{LoadOptions, SessionData};
+use ardia_state::TabId;
+use ardia_state::actions::Action;
 use ardia_state::settings::SettingsPatch;
-use ardia_state::windows::{CommandBarState, Popover, WindowKind};
-use ardia_state::{BrowserState, BrowserStore, TabId, WindowId};
+use ardia_state::windows::{CommandBarState, Popover};
 use serde_json::json;
 
-struct Harness {
-    app: Arc<AppCoordinator>,
-    engine: Arc<MockBrowserEngine>,
-}
+use crate::common::Harness;
 
-impl Harness {
-    fn new() -> Self {
-        let store = Arc::new(BrowserStore::in_memory(
-            BrowserState::from_session(
-                SessionData::fresh(LoadOptions::default()),
-                1_795_000_000_000,
-            ),
-            IdGen::with_launch("menutargets"),
-        ));
-        let engine = Arc::new(MockBrowserEngine::started());
-        let app = AppCoordinator::new(store, engine.clone(), CoordinatorConfig::default());
-        app.set_waker(|| {});
-        app.start();
-        let harness = Harness { app, engine };
-        harness.pump();
-        harness
-            .app
-            .dispatch_action(Action::UpdateSettings {
-                patch: SettingsPatch::new().set("cliControl", true),
-                from_sync: false,
-            })
-            .unwrap();
-        harness.pump();
-        harness
-    }
-
-    fn pump(&self) {
-        for _ in 0..12 {
-            self.app.poll_parked();
-            if self.app.pump().rounds == 0 && self.app.poll_parked() == 0 {
-                break;
-            }
-        }
-    }
-
-    fn window(&self) -> WindowId {
-        let state = self.app.store().snapshot();
-        state
-            .window_order
-            .iter()
-            .find(|id| {
-                state
-                    .window(id.as_str())
-                    .is_some_and(|w| w.kind == WindowKind::Main)
-            })
-            .cloned()
-            .expect("a main window")
-    }
-
-    fn open(&self, window: &WindowId, url: &str) -> TabId {
-        let tab = self
-            .app
-            .dispatch_action(Action::NewTab {
-                window: window.clone(),
-                tab: NewTab {
-                    url: Some(url.into()),
-                    ..NewTab::default()
-                },
-            })
-            .unwrap()
-            .tab
-            .unwrap();
-        self.pump();
-        tab
-    }
-
-    fn active(&self, window: &WindowId) -> TabId {
-        self.app
-            .store()
-            .snapshot()
-            .active_tab(window.as_str())
-            .map(|t| t.id.clone())
-            .expect("an active tab")
-    }
-
-    fn popover(&self, window: &WindowId) -> Option<Popover> {
-        self.app
-            .store()
-            .snapshot()
-            .window(window.as_str())
-            .and_then(|w| w.chrome.popover.clone())
-    }
+fn harness() -> Harness {
+    let harness = Harness::new("menutargets");
+    harness.settings(SettingsPatch::new().set("cliControl", true));
+    harness
 }
 
 #[test]
 fn a_find_aimed_at_a_background_tab_names_that_tab() {
-    let h = Harness::new();
+    let h = harness();
     let window = h.window();
     let background = h.open(&window, "https://background.example/");
     let front = h.open(&window, "https://front.example/");
@@ -170,7 +84,7 @@ fn a_find_aimed_at_a_background_tab_names_that_tab() {
 
 #[test]
 fn a_close_aimed_at_a_tab_closes_it_even_while_the_command_bar_is_open() {
-    let h = Harness::new();
+    let h = harness();
     let window = h.window();
     let background = h.open(&window, "https://background.example/");
     let front = h.open(&window, "https://front.example/");
@@ -227,7 +141,7 @@ fn a_close_aimed_at_a_tab_closes_it_even_while_the_command_bar_is_open() {
 
 #[test]
 fn close_tab_with_a_peek_open_closes_the_peek_unless_a_tab_is_named() {
-    let h = Harness::new();
+    let h = harness();
     let window = h.window();
     let other = h.open(&window, "https://other.example/");
     let under = h.open(&window, "https://under.example/");
@@ -280,7 +194,7 @@ fn close_tab_with_a_peek_open_closes_the_peek_unless_a_tab_is_named() {
 
 #[test]
 fn page_commands_with_a_peek_open_run_on_the_peek() {
-    let h = Harness::new();
+    let h = harness();
     let window = h.window();
     let under = h.open(&window, "https://under.example/");
     h.app
@@ -322,7 +236,7 @@ fn page_commands_with_a_peek_open_run_on_the_peek() {
 
 #[test]
 fn peek_control_zoom_keeps_an_explicit_tab_target() {
-    let h = Harness::new();
+    let h = harness();
     let window = h.window();
     let under = h.open(&window, "https://under-zoom.example/");
     h.app
@@ -360,7 +274,7 @@ fn peek_control_zoom_keeps_an_explicit_tab_target() {
 #[test]
 fn peek_control_view_source_uses_the_peek_or_the_named_tab() {
     for named in [false, true] {
-        let h = Harness::new();
+        let h = harness();
         let window = h.window();
         let background = h.open(&window, "https://background-source.example/");
         let under = h.open(&window, "https://under-source.example/");
@@ -406,7 +320,7 @@ fn peek_control_view_source_uses_the_peek_or_the_named_tab() {
 
 #[test]
 fn the_native_mute_title_follows_the_same_peek_as_the_command() {
-    let h = Harness::new();
+    let h = harness();
     let window = h.window();
     let under = h.open(&window, "https://under.example/");
     h.app

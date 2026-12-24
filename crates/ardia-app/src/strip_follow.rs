@@ -36,6 +36,7 @@ struct Switch {
 pub struct StripFollow {
     echoes: HashMap<WindowId, VecDeque<(EngineTabId, Instant)>>,
     switches: HashMap<WindowId, Switch>,
+    clicks: HashMap<WindowId, (TabId, TabId, Instant)>,
     inserted: VecDeque<(EngineTabId, Instant)>,
     closing_shown: HashMap<WindowId, Instant>,
 }
@@ -56,6 +57,7 @@ impl StripFollow {
     }
 
     pub fn shown_tab_closing(&mut self, window: &WindowId, now: Instant) {
+        self.clicks.remove(window);
         self.closing_shown.insert(window.clone(), now);
     }
 
@@ -119,6 +121,29 @@ impl StripFollow {
         true
     }
 
+    pub fn clicked(&mut self, window: &WindowId, from: &TabId, to: &TabId, now: Instant) {
+        self.clicks
+            .insert(window.clone(), (from.clone(), to.clone(), now));
+    }
+
+    pub fn undoes_click(
+        &mut self,
+        window: &WindowId,
+        shown: &TabId,
+        chosen: &TabId,
+        now: Instant,
+    ) -> bool {
+        let Some((left, clicked, at)) = self.clicks.get(window) else {
+            return false;
+        };
+        if left == chosen && clicked == shown && now.saturating_duration_since(*at) <= AWAIT_WINDOW
+        {
+            return true;
+        }
+        self.clicks.remove(window);
+        false
+    }
+
     pub fn switched(&mut self, window: &WindowId, from: Option<TabId>, to: TabId, now: Instant) {
         match from.filter(|from| *from != to) {
             Some(from) => {
@@ -169,6 +194,7 @@ impl StripFollow {
     pub fn forget(&mut self, window: &WindowId) {
         self.echoes.remove(window);
         self.switches.remove(window);
+        self.clicks.remove(window);
         self.closing_shown.remove(window);
     }
 
@@ -176,7 +202,7 @@ impl StripFollow {
     pub fn kept(&self) -> (usize, usize) {
         (
             self.echoes.len(),
-            self.switches.len() + self.closing_shown.len(),
+            self.switches.len() + self.clicks.len() + self.closing_shown.len(),
         )
     }
 }

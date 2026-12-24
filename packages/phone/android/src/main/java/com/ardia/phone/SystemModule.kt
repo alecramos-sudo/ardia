@@ -41,6 +41,31 @@ class SystemModule : Module() {
 
         Function("syncOffered") { SyncOffer.isOffered }
 
+        Function("databaseDirectory") {
+            val context = appContext.reactContext ?: return@Function null
+            BrowserDatabaseFiles.settle(java.io.File(context.filesDir.canonicalPath, "SQLite"))
+        }
+
+        Function("browserDatabaseExists") {
+            val context = appContext.reactContext ?: return@Function null
+            BrowserDatabaseFiles.exists(java.io.File(context.filesDir.canonicalPath, "SQLite"))
+        }
+
+        Function("browserDatabaseRecoveryPending") {
+            val context = appContext.reactContext ?: return@Function false
+            BrowserDatabaseFiles.recoveryPending(java.io.File(context.filesDir.canonicalPath, "SQLite"))
+        }
+
+        Function("acknowledgeBrowserDatabaseRecovery") {
+            val context = appContext.reactContext ?: return@Function Unit
+            BrowserDatabaseFiles.acknowledgeRecovery(java.io.File(context.filesDir.canonicalPath, "SQLite"))
+        }
+
+        Function("setAsideDatabase") { name: String, stamp: String ->
+            val context = appContext.reactContext ?: return@Function false
+            BrowserDatabaseFiles.setAside(java.io.File(context.filesDir.canonicalPath, "SQLite"), name, stamp)
+        }
+
         Function("hardwareKeyboardShown") {
             HardwareKeyboardWatch.isShown(appContext.reactContext?.resources?.configuration)
         }

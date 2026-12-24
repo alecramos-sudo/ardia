@@ -3,6 +3,9 @@
 #include "ardia/core/ac_video_upscaling.h"
 
 #import <AppKit/AppKit.h>
+#include <IOKit/ps/IOPSKeys.h>
+#include <IOKit/ps/IOPowerSources.h>
+#include <notify.h>
 
 #include <set>
 
@@ -32,16 +35,42 @@ NSString* const kLittleArdiaWindow = @"ardia.window.small";
 
 struct Conditions {
   bool enabled = true;
+  std::optional<bool> on_battery;
+  std::optional<bool> test_on_battery;
   std::optional<bool> test_low_power;
   std::optional<bool> test_thermal_pressure;
   std::optional<bool> test_capturing;
   bool update_posted = false;
+  bool stopped = false;
+  std::optional<int> power_source_token;
+  NSMutableArray<id<NSObject>>* observers = nil;
   std::set<content::WebContents*> allowed;
 };
 
 Conditions& State() {
   static base::NoDestructor<Conditions> state;
   return *state;
+}
+
+std::optional<bool> ReadBatteryPower() {
+  CFTypeRef info = IOPSCopyPowerSourcesInfo();
+  if (!info) {
+    return std::nullopt;
+  }
+  CFStringRef source = IOPSGetProvidingPowerSourceType(info);
+  const bool on_battery = source && CFEqual(source, CFSTR(kIOPSBatteryPowerValue));
+  CFRelease(info);
+  return on_battery;
+}
+
+bool OnBattery() {
+  if (State().test_on_battery) {
+    return *State().test_on_battery;
+  }
+  if (State().on_battery) {
+    return *State().on_battery;
+  }
+  return ReadBatteryPower().value_or(false);
 }
 
 bool LowPower() {
@@ -152,7 +181,11 @@ content::WebContents* FocusedTab(WindowHost* host) {
 void Update() {
   Conditions& state = State();
   state.update_posted = false;
-  const bool global = state.enabled && !LowPower() && !ThermalPressure() && NSApp.isActive;
+  if (state.stopped) {
+    return;
+  }
+  const bool global = state.enabled && !OnBattery() && !LowPower() &&
+                      !ThermalPressure() && NSApp.isActive;
   std::set<content::WebContents*> allowed;
   std::set<content::WebContents*> seen;
   for (WindowHost* host : WindowHost::All()) {
@@ -189,7 +222,7 @@ void VideoUpscalingInputsChanged() {
                                                  base::BindOnce(&VideoUpscalingInputsChanged));
     return;
   }
-  if (State().update_posted) {
+  if (State().stopped || State().update_posted) {
     return;
   }
   State().update_posted = true;
@@ -197,6 +230,23 @@ void VideoUpscalingInputsChanged() {
 }
 
 void StartVideoUpscaling() {
+  if (State().stopped) {
+    return;
+  }
+  int token;
+  const auto status = notify_register_dispatch(
+      kIOPSNotifyAnyPowerSource, &token, dispatch_get_main_queue(), ^(int) {
+        if (State().stopped) {
+          return;
+        }
+        State().on_battery = ReadBatteryPower();
+        VideoUpscalingInputsChanged();
+      });
+  if (status == NOTIFY_STATUS_OK) {
+    State().power_source_token = token;
+    State().on_battery = ReadBatteryPower();
+  }
+  State().observers = [NSMutableArray array];
   NSNotificationCenter* center = NSNotificationCenter.defaultCenter;
   for (NSNotificationName name : @[
          NSApplicationDidBecomeActiveNotification, NSApplicationDidResignActiveNotification,
@@ -207,14 +257,27 @@ void StartVideoUpscaling() {
          NSProcessInfoPowerStateDidChangeNotification,
          NSProcessInfoThermalStateDidChangeNotification
        ]) {
-    [center addObserverForName:name
-                        object:nil
-                         queue:nil
-                    usingBlock:^(NSNotification*) {
-                      VideoUpscalingInputsChanged();
-                    }];
+    [State().observers addObject:[center addObserverForName:name
+                                                     object:nil
+                                                      queue:nil
+                                                 usingBlock:^(NSNotification*) {
+                                                   VideoUpscalingInputsChanged();
+                                                 }]];
   }
   VideoUpscalingInputsChanged();
+}
+
+void StopVideoUpscaling() {
+  Conditions& state = State();
+  state.stopped = true;
+  if (state.power_source_token) {
+    notify_cancel(*state.power_source_token);
+    state.power_source_token.reset();
+  }
+  for (id<NSObject> observer in state.observers) {
+    [NSNotificationCenter.defaultCenter removeObserver:observer];
+  }
+  state.observers = nil;
 }
 
 void SetVideoUpscalingEnabled(bool enabled) {
@@ -225,12 +288,14 @@ void SetVideoUpscalingEnabled(bool enabled) {
   VideoUpscalingInputsChanged();
 }
 
-void SetVideoUpscalingTestConditions(std::optional<bool> low_power,
+void SetVideoUpscalingTestConditions(std::optional<bool> on_battery,
+                                     std::optional<bool> low_power,
                                      std::optional<bool> thermal_pressure,
                                      std::optional<bool> capturing) {
   if (!BackgroundInstance() || !TestInstance()) {
     return;
   }
+  State().test_on_battery = on_battery;
   State().test_low_power = low_power;
   State().test_thermal_pressure = thermal_pressure;
   State().test_capturing = capturing;
@@ -271,6 +336,7 @@ NSDictionary* VideoUpscalingState() {
   return @{
     @"windows" : windows,
     @"enabled" : @(State().enabled),
+    @"onBattery" : @(OnBattery()),
     @"lowPower" : @(LowPower()),
     @"thermalPressure" : @(ThermalPressure()),
     @"appActive" : @(NSApp.isActive),

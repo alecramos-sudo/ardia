@@ -76,4 +76,26 @@ class ExternalLinksTest {
         assertTrue(ExternalLinks.asksBeforeOpening(isMainFrame = false, hasGesture = true))
         assertFalse(ExternalLinks.asksBeforeOpening(isMainFrame = false, hasGesture = false))
     }
+
+    @Test
+    fun nonBrowserPackagesSkipsBrowsersAndArdiaInOrder() {
+        val browsers = setOf("com.android.chrome", "org.mozilla.firefox")
+        assertEquals(
+            listOf("com.google.android.youtube", "org.schabi.newpipe"),
+            ExternalLauncher.nonBrowserPackages(
+                listOf("com.android.chrome", "com.ardia.browser", "com.google.android.youtube", "com.google.android.youtube", "org.schabi.newpipe"),
+                browsers,
+                "com.ardia.browser",
+            ),
+        )
+        assertEquals(
+            emptyList<String>(),
+            ExternalLauncher.nonBrowserPackages(
+                listOf("com.android.chrome", "com.ardia.browser", "org.mozilla.firefox"),
+                browsers,
+                "com.ardia.browser",
+            ),
+        )
+        assertEquals(emptyList<String>(), ExternalLauncher.nonBrowserPackages(listOf(""), browsers, "com.ardia.browser"))
+    }
 }

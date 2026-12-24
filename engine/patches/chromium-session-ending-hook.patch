@@ -8,7 +8,7 @@ Mac-only ac_session_ending.h.
 
 --- a/chrome/browser/browser_process_impl.cc
 +++ b/chrome/browser/browser_process_impl.cc
-@@ -293,6 +293,7 @@
+@@ -296,6 +296,7 @@
  #if BUILDFLAG(IS_MAC)
  #include <stdlib.h>
  
@@ -16,7 +16,7 @@ Mac-only ac_session_ending.h.
  #include "base/process/process.h"
  #include "base/types/expected.h"
  #include "chrome/browser/ui/simple_message_box.h"
-@@ -939,8 +940,13 @@
+@@ -933,8 +934,13 @@
  #endif
  
  }  // namespace

@@ -5,6 +5,7 @@
 
 #include <string>
 
+#include "base/functional/callback_forward.h"
 #include "content/public/browser/media_stream_request.h"
 
 namespace content {
@@ -21,6 +22,10 @@ void AllowDesktopCapture(content::WebContents* contents,
 
 bool IsDesktopCaptureSystemAudioSupported();
 bool IsDesktopCaptureApplicationAudioSupported();
+
+bool IsNativeDisplayPickerAvailable();
+void PickNativeDisplaySource(bool window, base::OnceCallback<void(std::string)> done);
+void CloseNativeDisplaySource(const std::string& source);
 
 void ApplyDesktopCaptureGrant(content::WebContents* contents,
                               content::MediaStreamRequest& request);

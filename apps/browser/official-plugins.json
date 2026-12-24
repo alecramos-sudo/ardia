@@ -7,20 +7,36 @@
       "title": "Command Line",
       "blurb": "Drive Ardia from your terminal or an agent.",
       "icon": "terminal.fill",
-      "version": "0.8.0",
-      "release": "https://github.com/ardia-browser/plugins/releases/download/cli-v0.8.0",
+      "version": "0.11.0",
+      "release": "https://github.com/ardia-browser/plugins/releases/download/cli-v0.11.0",
       "artifacts": {
         "macos-arm64": {
-          "file": "cli-plugin-0.8.0-macos-arm64.tar.gz",
-          "sha256": "3d7b5617e192eca50149a556abf106514527e73e53bc870b24ee6df20faf6282"
+          "file": "cli-plugin-0.11.0-macos-arm64.tar.gz",
+          "sha256": "8d9a15df77539fc7eb9d76d266f27c5472f2c057622872f11d6d94c2e5f87124"
         },
         "linux-x64": {
-          "file": "ardia-cli-0.8.0-linux-x64.tar.gz",
-          "sha256": "a88fe09eb90abbbb6186e3627883db4239c9b58dfe209d40258a1f4349bd3146"
+          "file": "cli-plugin-0.11.0-linux-x64.tar.gz",
+          "sha256": "30690396e9e660b433b2144565a7807dfc64ecc450f86d36fd2c7927cdd13ca8"
+        },
+        "linux-x64-standalone": {
+          "file": "ardia-cli-0.11.0-linux-x64.tar.gz",
+          "sha256": "2b1d92816ee2f6fe50765cc98eaa9713c27f70975ca14d627efc3d62905a54bb"
         },
         "installer": {
           "file": "install.sh",
-          "sha256": "7e865385ba438f1623a14e7278b7d84e30b837855e0370e3c0d81727e60cb54d"
+          "sha256": "ee4455696daa5344c2e6f2888c7be89bd5f73cef97bcbc4f0b41fe5dbda88815"
+        },
+        "linux-arm64": {
+          "file": "cli-plugin-0.11.0-linux-arm64.tar.gz",
+          "sha256": "eb581a862885812537a64176d19fe53faa819213fd416e301c529e337342d3df"
+        },
+        "linux-arm64-standalone": {
+          "file": "ardia-cli-0.11.0-linux-arm64.tar.gz",
+          "sha256": "bd41d4f3f56a2050e3d48415212fd269410498e916a44b6df96e97b00d98c3e7"
+        },
+        "macos-arm64-standalone": {
+          "file": "ardia-cli-0.11.0-macos-arm64.tar.gz",
+          "sha256": "3a055ca1bcb70a1a7972e1d5d96e7a68b8209fb1a4ceef51d8fb7aef0286d3cf"
         }
       },
       "preselected": true,

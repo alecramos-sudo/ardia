@@ -12,15 +12,8 @@ use super::{style_shim, url_match};
 pub const MAX_SOURCE_BYTES: u64 = 1024 * 1024;
 pub const MAX_TOTAL_BYTES: usize = 8 * 1024 * 1024;
 pub const SCRIPTS_VERSION: &str = "1.0.0";
-pub const WEBKIT_STYLE_MARK: &str = "data-ardia-plugin-style";
+pub use ardia_webkit::plugin_bridge::{Rule, WEBKIT_STYLE_MARK, WebKitScript};
 pub const WEBKIT_STYLE_ID: &str = "data-ardia-plugin-style-id";
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Rule {
-    pub matches: Vec<String>,
-    pub exclude_matches: Vec<String>,
-    pub all_frames: bool,
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LiveScript {
@@ -44,15 +37,6 @@ pub struct LiveStyle {
 pub struct ScriptSet {
     pub scripts: Vec<LiveScript>,
     pub styles: Vec<LiveStyle>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WebKitScript {
-    pub source: String,
-    pub at_start: bool,
-    pub main_world: bool,
-    pub all_frames: bool,
-    pub style: bool,
 }
 
 pub fn allowed(pattern: &str, declared: Option<&[String]>) -> bool {

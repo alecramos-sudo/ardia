@@ -2,37 +2,23 @@ use std::sync::Arc;
 
 use ardia_app::{AppCoordinator, CoordinatorConfig};
 use ardia_engine::{BrowserEngine, MockBrowserEngine};
+use ardia_state::WindowId;
 use ardia_state::actions::{Action, NewTab};
-use ardia_state::ids::IdGen;
-use ardia_state::persistence::session::{LoadOptions, SessionData};
 use ardia_state::settings::SettingsPatch;
 use ardia_state::windows::WindowKind;
-use ardia_state::{BrowserState, BrowserStore, WindowId};
 use ardia_ui::UiHost;
 use serde_json::json;
 
+use crate::common::{fresh_store, pump};
+
 fn coordinator() -> Arc<AppCoordinator> {
-    let store = Arc::new(BrowserStore::in_memory(
-        BrowserState::from_session(
-            SessionData::fresh(LoadOptions::default()),
-            1_795_000_000_000,
-        ),
-        IdGen::with_launch("close-counts"),
-    ));
+    let store = Arc::new(fresh_store("close-counts"));
     let engine: Arc<dyn BrowserEngine> = Arc::new(MockBrowserEngine::started());
     let app = AppCoordinator::new(store, engine, CoordinatorConfig::default());
     app.set_waker(|| {});
     app.start();
     pump(&app);
     app
-}
-
-fn pump(app: &AppCoordinator) {
-    for _ in 0..12 {
-        if app.pump().rounds == 0 {
-            break;
-        }
-    }
 }
 
 fn default_window(app: &AppCoordinator) -> Option<WindowId> {
@@ -192,13 +178,7 @@ fn a_closed_window_counts_the_tabs_its_heir_keeps_under_the_consent_it_closed_in
 fn blocked_autoplay_counts_every_engine_report() {
     let sharing = sharing_on("autoplay-blocked");
     let engine = Arc::new(MockBrowserEngine::started());
-    let store = Arc::new(BrowserStore::in_memory(
-        BrowserState::from_session(
-            SessionData::fresh(LoadOptions::default()),
-            1_795_000_000_000,
-        ),
-        IdGen::with_launch("autoplay-counts"),
-    ));
+    let store = Arc::new(fresh_store("autoplay-counts"));
     let shared: Arc<dyn BrowserEngine> = engine.clone();
     let app = AppCoordinator::new(store, shared, CoordinatorConfig::default());
     app.set_waker(|| {});
@@ -255,13 +235,7 @@ fn blocked_autoplay_counts_every_engine_report() {
 #[test]
 fn block_autoplay_everywhere_reaches_the_engine_and_a_hello_sends_no_autoplay_config() {
     let engine = Arc::new(MockBrowserEngine::started());
-    let store = Arc::new(BrowserStore::in_memory(
-        BrowserState::from_session(
-            SessionData::fresh(LoadOptions::default()),
-            1_795_000_000_000,
-        ),
-        IdGen::with_launch("autoplay-engine"),
-    ));
+    let store = Arc::new(fresh_store("autoplay-engine"));
     let shared: Arc<dyn BrowserEngine> = engine.clone();
     let app = AppCoordinator::new(store, shared, CoordinatorConfig::default());
     app.set_waker(|| {});
@@ -321,13 +295,7 @@ fn block_autoplay_everywhere_reaches_the_engine_and_a_hello_sends_no_autoplay_co
 fn a_closing_tabs_last_refusal_count_is_still_counted() {
     let sharing = sharing_on("autoplay-close");
     let engine = Arc::new(MockBrowserEngine::started());
-    let store = Arc::new(BrowserStore::in_memory(
-        BrowserState::from_session(
-            SessionData::fresh(LoadOptions::default()),
-            1_795_000_000_000,
-        ),
-        IdGen::with_launch("autoplay-close"),
-    ));
+    let store = Arc::new(fresh_store("autoplay-close"));
     let shared: Arc<dyn BrowserEngine> = engine.clone();
     let app = AppCoordinator::new(store, shared, CoordinatorConfig::default());
     app.set_waker(|| {});
@@ -433,13 +401,7 @@ fn a_new_tab_with_nothing_saved_isnt_counted_as_missing_its_history() {
 
 fn engine_counts_app(launch: &str) -> (Arc<MockBrowserEngine>, Arc<AppCoordinator>) {
     let engine = Arc::new(MockBrowserEngine::started());
-    let store = Arc::new(BrowserStore::in_memory(
-        BrowserState::from_session(
-            SessionData::fresh(LoadOptions::default()),
-            1_795_000_000_000,
-        ),
-        IdGen::with_launch(launch),
-    ));
+    let store = Arc::new(fresh_store(launch));
     let shared: Arc<dyn BrowserEngine> = engine.clone();
     let app = AppCoordinator::new(store, shared, CoordinatorConfig::default());
     app.set_waker(|| {});

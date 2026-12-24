@@ -1,100 +1,11 @@
 use std::sync::Arc;
 
+use ardia_engine::mock::MockCall;
+use ardia_state::actions::Action;
+use ardia_ui::{HostCommand, UiHost};
 use parking_lot::Mutex;
 
-use ardia_app::{AppCoordinator, CoordinatorConfig};
-use ardia_engine::mock::MockCall;
-use ardia_engine::{BrowserEngine, MockBrowserEngine, TabCommand};
-use ardia_state::actions::{Action, NewTab};
-use ardia_state::ids::IdGen;
-use ardia_state::persistence::session::{LoadOptions, SessionData};
-use ardia_state::windows::WindowKind;
-use ardia_state::{BrowserState, BrowserStore, TabId, WindowId};
-use ardia_ui::UiHost;
-
-struct Harness {
-    engine: Arc<MockBrowserEngine>,
-    app: Arc<AppCoordinator>,
-}
-
-impl Harness {
-    fn new() -> Self {
-        let store = Arc::new(BrowserStore::in_memory(
-            BrowserState::from_session(
-                SessionData::fresh(LoadOptions::default()),
-                1_795_000_000_000,
-            ),
-            IdGen::with_launch("reader"),
-        ));
-        let engine = Arc::new(MockBrowserEngine::started());
-        let shared: Arc<dyn BrowserEngine> = engine.clone();
-        let app = AppCoordinator::new(store, shared, CoordinatorConfig::default());
-        app.set_waker(|| {});
-        app.start();
-        let harness = Harness { engine, app };
-        harness.pump();
-        harness
-    }
-
-    fn pump(&self) {
-        for _ in 0..12 {
-            self.app.poll_parked();
-            if self.app.pump().rounds == 0 && self.app.poll_parked() == 0 {
-                break;
-            }
-        }
-    }
-
-    fn state(&self) -> Arc<BrowserState> {
-        self.app.store().snapshot()
-    }
-
-    fn windows(&self, kind: WindowKind) -> Vec<WindowId> {
-        let state = self.state();
-        state
-            .window_order
-            .iter()
-            .filter(|id| state.window(id.as_str()).is_some_and(|w| w.kind == kind))
-            .cloned()
-            .collect()
-    }
-
-    fn window(&self) -> WindowId {
-        self.windows(WindowKind::Main)[0].clone()
-    }
-
-    fn open(&self, window: &WindowId, url: &str) -> TabId {
-        let tab = self
-            .app
-            .dispatch_action(Action::NewTab {
-                window: window.clone(),
-                tab: NewTab {
-                    url: Some(url.into()),
-                    ..NewTab::default()
-                },
-            })
-            .unwrap()
-            .tab
-            .unwrap();
-        self.pump();
-        tab
-    }
-
-    fn url(&self, tab: &TabId) -> String {
-        self.state().tab(tab.as_str()).expect("the tab").url.clone()
-    }
-
-    fn loads(&self) -> Vec<String> {
-        self.engine
-            .calls()
-            .into_iter()
-            .filter_map(|call| match call {
-                MockCall::Tab(_, TabCommand::LoadUrl { url, .. }) => Some(url),
-                _ => None,
-            })
-            .collect()
-    }
-}
+use crate::common::{Harness, poll_until};
 
 #[derive(Default)]
 struct FakePage {
@@ -145,13 +56,6 @@ fn reader_page(h: &Harness, article: bool) -> Arc<Mutex<FakePage>> {
     page
 }
 
-fn settle(h: &Harness) {
-    for _ in 0..6 {
-        std::thread::sleep(std::time::Duration::from_millis(320));
-        h.pump();
-    }
-}
-
 fn devtools(h: &Harness, method: &str) -> Vec<Option<serde_json::Value>> {
     h.engine
         .calls()
@@ -165,13 +69,15 @@ fn devtools(h: &Harness, method: &str) -> Vec<Option<serde_json::Value>> {
 
 #[test]
 fn reader_opens_inside_the_page_and_closes_again() {
-    let h = Harness::new();
+    let h = Harness::new("reader");
     let page = reader_page(&h, true);
     let window = h.window();
     let tab = h.open(&window, "https://reads.example/story");
-    settle(&h);
     assert!(
-        h.app.reader_status(&tab).available,
+        poll_until(|| {
+            h.pump();
+            h.app.reader_status(&tab).available
+        }),
         "the page is checked once it settles"
     );
     assert!(!h.app.reader_status(&tab).active);
@@ -208,9 +114,11 @@ fn reader_opens_inside_the_page_and_closes_again() {
         page.lock().looks
     );
     page.lock().shown = false;
-    settle(&h);
     assert!(
-        !h.app.reader_status(&tab).active,
+        poll_until(|| {
+            h.pump();
+            !h.app.reader_status(&tab).active
+        }),
         "closing the reader inside the page is noticed"
     );
     h.app.run_command("toggleReader", None).unwrap();
@@ -223,11 +131,11 @@ fn reader_opens_inside_the_page_and_closes_again() {
 
 #[test]
 fn a_page_without_an_article_says_so() {
-    let h = Harness::new();
+    let h = Harness::new("reader");
     reader_page(&h, false);
     let window = h.window();
     let tab = h.open(&window, "https://short.example/");
-    h.app.toggle_reader(tab.clone());
+    h.app.send(HostCommand::ToggleReader(tab.clone()));
     h.pump();
     let status = h.app.reader_status(&tab);
     assert!(!status.active && !status.available);
@@ -251,11 +159,11 @@ fn a_page_without_an_article_says_so() {
 
 #[test]
 fn leaving_the_page_hides_the_reader() {
-    let h = Harness::new();
+    let h = Harness::new("reader");
     let page = reader_page(&h, true);
     let window = h.window();
     let tab = h.open(&window, "https://reads.example/a");
-    h.app.toggle_reader(tab.clone());
+    h.app.send(HostCommand::ToggleReader(tab.clone()));
     h.pump();
     assert!(h.app.reader_status(&tab).active);
     h.app
@@ -282,7 +190,7 @@ fn leaving_the_page_hides_the_reader() {
 
 #[test]
 fn an_oversized_reply_is_ignored() {
-    let h = Harness::new();
+    let h = Harness::new("reader");
     let huge = format!(
         "{{\"active\":true{}}}",
         " ".repeat(ardia_app::reader::MAX_REPORT_BYTES)
@@ -291,18 +199,18 @@ fn an_oversized_reply_is_ignored() {
         .set_evaluator(move |_, _| Ok(Some(serde_json::Value::String(huge.clone()))));
     let window = h.window();
     let tab = h.open(&window, "https://big.example/");
-    h.app.toggle_reader(tab.clone());
+    h.app.send(HostCommand::ToggleReader(tab.clone()));
     h.pump();
     assert!(!h.app.reader_status(&tab).active);
 }
 
 #[test]
 fn reader_only_answers_for_web_pages() {
-    let h = Harness::new();
+    let h = Harness::new("reader");
     reader_page(&h, true);
     let window = h.window();
     let tab = h.open(&window, "ardia://history");
-    h.app.toggle_reader(tab);
+    h.app.send(HostCommand::ToggleReader(tab));
     h.pump();
     assert!(devtools(&h, "Runtime.evaluate").is_empty());
 }

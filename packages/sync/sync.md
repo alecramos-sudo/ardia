@@ -261,11 +261,17 @@ Each scope holds a replica: `key → { h: HLC, v: value | null, o: [device, seq]
 
 - **Last writer wins per record** by hybrid logical clock. The HLC is
   `wall(ms, base 36, 9 digits).counter(4).device`, fixed width, so string comparison is clock
-  comparison and the device id breaks ties.
+  comparison and the device id breaks ties. If an entire stamp repeats, a deletion wins over
+  a live record, then the greater origin device id and sequence number win. Device ids compare
+  in UTF-16 order. Each device and sequence pair identifies one immutable log.
 - A deletion is a record with `v: null`, a tombstone.
 - Merging is a join: commutative, associative and idempotent. Devices converge whatever order
   files arrive in, and a file read twice changes nothing.
-- **Clock skew.** A clock never goes below the newest timestamp it has seen, so an edit made
+- **Clock skew.** A replica defers a stamp more than 30 days ahead. It merges valid neighbors,
+  keeps the vector below the deferred write, and retries the file when its earliest deferred stamp
+  enters range. A deferred file counts as pending so missing spaces cannot be treated as deleted
+  while a valid write waits. The retry cache lasts one process session. Malformed stamps leave the same gap
+  and wait until restart. A clock never goes below the newest timestamp it has accepted, so an edit made
   after seeing another device's edit is newer even if this Mac's clock is behind. Only truly
   concurrent edits are ordered by the (possibly skewed) wall clocks. A Mac whose clock is days
   ahead wins edits concurrent with it, but the next edit anywhere after it syncs wins again (tested).
@@ -329,6 +335,11 @@ Each scope holds a replica: `key → { h: HLC, v: value | null, o: [device, seq]
   in a rebase (tested in `packages/sync/src/scope.test.ts`, `state/sync/syncDataLoss.test.mjs` and
   `state/sync/settingEditsRebase.test.mjs`: an older session, a backup from the same launch, a rebase cut short, a
   setting changed before a crash).
+- **Desktop settings replay.** The session saves a per-setting choice revision with each explicit edit. A local
+  receipt pairs the revision with the exact sync record when startup queues it or when the store applies it.
+  The store checks the expected revision under the same lock as the replay write. A subsequent local edit keeps
+  its value and can publish even if the clock stood still or moved backward. Older time-only receipts still use
+  the saved choice time. Remote record ordering still uses the sync clock.
 - **Joining.** A scope set to wait for the other devices (`awaitRemote`: the app scope of a Mac
   that connected with a recovery phrase, and each profile scope it paired) joins once it has read
   a file from another device and nothing in it is still downloading or damaged, or a day after
@@ -343,7 +354,18 @@ Each scope holds a replica: `key → { h: HLC, v: value | null, o: [device, seq]
   ones still on their way). Local data is published before remote data is applied, so joining is a union: no
   local bookmark, visit or password is lost. Settings and profile names are the exception
   (`adoptRemoteOnJoin`): a joining Mac takes the synced values and doesn't publish its defaults
-  until it has read another device's file (`awaitRemote`). Data that existed before sync was
+  until it has read another device's file (`awaitRemote`). Pinned tabs, pinned groups and open tabs are keyed by each
+  computer's own tab and group ids, so a union would give a computer that joins with the same pins, groups and tabs a
+  second copy of each (#12569). Their adapters publish nothing until the profile scope has joined, and the joining
+  apply first lets each local pinned group, pin and open tab that has never synced take the key of an unclaimed
+  remote record for the same thing: a pinned group with the same name, a standalone pin with the same home page
+  (never the page it happens to show), a group member with the same page or home in the same group, an open tab with
+  the same page. Claims run before any pinned-area adapter applies, so a remote row or tile folder lands on the
+  claimed tab, and a claimed group keeps the members only this computer had, which then publish into it. Each record
+  and each local item is claimed at most once, only a computer joining another one claims, and nothing is deleted,
+  so a pin only one computer had is kept (tested for every overlap of two computers' pins and groups in
+  `crates/ardia-sync/src/join_claims_tests.rs`). Duplicates made by
+  earlier builds stay until removed by hand. Data that existed before sync was
   turned on (passwords, history) is published with its own creation time
   (`Clock.at(editedAt)`), so it doesn't beat a later edit made elsewhere.
 - **Version vectors.** `vv[device]` is the highest seq such that every file of that device up to
@@ -462,10 +484,14 @@ Profiles).
   can't hold it back for good), so a Mac back on an older saved state sees what's out there first. Such an adapter
   still takes its timestamps in the cycle's first pass, before the pull, so a newer edit from another Mac pulled in
   the same cycle beats an older one held back here (pinned homes rely on it). A sharing profile's `prof:` goes out with its `share:`, in the same batch, so no
-  Mac offers it without its sharing. Never as a tombstone, so a deleted profile offered again by "Add to This Mac"
-  shares as before, and never over a value this Mac has. Known residual: a value another Mac published that this Mac
+  Mac offers it without its sharing. Local deletion preserves the record, so a profile offered again by "Add to This Mac"
+  shares as before. Sync keeps any existing local data assignment. Known residual: a value another Mac published that this Mac
   hasn't pulled yet can lose to this Mac's, when a profile's owner starts syncing here mid-session (the cycle's first
   publish runs before its pull); both Macs then keep their own data.
+- Removing a profile from Sync checks incoming `share:` records against local data ownership and the synced profile
+  lists published by other desktops. A pending download or a desktop without a profile list keeps the dependency
+  protected. Once no desktop uses it, explicit removal also tombstones the stale sharing record at its confirmed
+  version. This leaves the sharing profile and its local browser data intact.
 - Limit: a profile that shares the data of an owner deleted on its Mac publishes no `share:`; on other Macs it gets
   data of its own, as before 0.2.39. That data group's bookmarks, history and passwords no longer sync from that Mac
   anyway: only a profile without `dataId` syncs data.
@@ -475,7 +501,7 @@ Profiles).
 | `set:<name>` | app | the settings that follow the user (`SYNCED_SETTINGS`: search engine and custom engines, appearance, address bar, tab layout and behaviour, bookmarks bar, full URL, muted sites, clean-up, keyboard shortcuts…) | not window sizes, battery saver, extension engines or the default profile id. A setting this Mac doesn't follow yet (one added in a newer version, received while it ran an older one, which counted it applied) takes the synced value once it does, unless it was chosen on this Mac: each time the saved state loads (an update always relaunches), any synced setting whose value differs from this Mac's and that this Mac never chose goes back to the settings adapter, and waits there while settings sync is off (tested) |
 | `prof:<sync id>` | app | a profile's name, colour, icon (`d` for the default) | deleting a profile on one Mac doesn't delete it on another. A `th` field written by development builds of 0.2.40 is read once, as the profile's theme, when it has none |
 | `pth:<sync id>` | app | a profile's custom theme `{ t }`, or `{ preset: true }` after going back to a preset colour | its own record, so a rename and a theme change on two Macs both survive, and Macs before 0.2.40, which rebuild `prof:` from what they know, never strip or republish it (tested with a 0.2.38 adapter). Written once a profile has had a custom theme. A profile paired on joining takes the synced theme (or a legacy `th`) before it can publish its own, and a legacy `th` never applies once a `pth:` record is known (tested). A profile paired on joining or added from sync is adopting (`themeAdopting` on its link in `sync.json`, so a restart keeps it): its theme isn't published, with no time limit, until its `pth:` record is applied (also by an older build: a valid `pth:` already in the base ends it when the state loads and after each app-scope sync), a pull with nothing downloading, damaged or given up as bad shows there is none, or the user edits its theme or picks a preset on this Mac. Every change to the flag is made in `syncThemes.ts`, the same as v0.2.43-nightly.4 would (tested against its code). Turning the profile's sync off and on keeps it adopting. Other profiles, and links from before this flag, publish edits at once, whatever else is still downloading; none publishes over a `pth:` record that has arrived but isn't applied yet (tested). Older Macs keep showing the preset colour, which choosing a custom theme doesn't change |
-| `share:<sync id>` | app | `{ o }`: the sync id of the profile whose data this one shares | its own key, not a field of `prof:`, so Macs before 0.2.39 keep it untouched instead of republishing `prof:` without it on every cycle; written once, while both sync; never deleted |
+| `share:<sync id>` | app | `{ o }`: the sync id of the profile whose data this one shares | its own key, not a field of `prof:`, so Macs before 0.2.39 keep it untouched instead of republishing `prof:` without it on every cycle; written once while both sync, retained on local deletion and cleared on explicit removal from Sync |
 | `ptab:<sync id>` | app | `{ on }`: whether the profile syncs all open tabs | modelled on `pta:` (adopted on joining, by pairing and by Add to This Mac). No released adapter's prefix starts it (`pta:` needs the colon), so older Macs keep it unapplied |
 | `dev:<device id>` | app | `{ n (name), k (kind: "mac" or "phone"), f (what it takes: ["send"]) }` | removed when it stops syncing. `k` and `f` are new (the iPhone, and Macs on this build, which republish their record once); a record without them is a Mac that takes no sent tabs, and older Macs read only `n` |
 | `bm:<sync key>` | profile | `{ k, p (parent: its sync key, "bar" or "other"), t, u, a (added), pos }` | Bookmarks are Chrome's (BookmarkModel). A node's sync key is its Chrome UUID, or, for a bookmark synced before 0.2.20, its old id (`bm-…`, kept on Chrome's node as meta info `ac_sync_key`); every Mac makes an old key the node `bookmarkUuidFor` gives it, so Macs on either version name a bookmark alike (no renames, no duplicates; tested). Favicons stay local. A node whose folder was deleted elsewhere lands in Other Bookmarks; a cycle from two concurrent moves is broken the same way on every Mac (tested). Nothing is published or applied until the tree has been read from Chrome |
@@ -512,7 +538,7 @@ It covers profiles that share another's data (tabs are each profile's own).
   within each window; sync never moves a tab between windows, so a group whose tabs sit in two windows here is two
   groups with one key.
 - **Closing.** Only a close made here goes out as a deletion: a store watcher (`closed_open_tabs` in
-  `crates/ardia-app/src/sync_engine/adapters/pinned/open_tabs.rs`) records each regular
+  `crates/ardia-sync/src/adapters/pinned/open_tabs.rs`) records each regular
   tab (whatever its page, so one that navigated to a page that doesn't sync still closes its old record) that leaves while its window stays, while another main window still shows the profile, or by ⌘W on a window's last
   tab, and keeps the list in `sync.json` (`tabCloses`) until its batch is on disk. A tab moved to another profile, or whose
   key changes, counts as closed in the profile it left. Clean Up, by hand or automatic, stays on this Mac: a tab that
@@ -627,6 +653,11 @@ Saved passwords are Chrome's (its password manager).
   Chrome never clears undecryptable passwords when `--user-data-dir` is set, which ArdiaHost always sets), and the
   engine refuses to read at all with that feature on. A store error, the profile going away mid-read, no reply within
   30 s or a malformed entry all give `null`, so the cycle skips passwords and nothing is tombstoned.
+- **Passwordless logins.** Chrome can successfully read an empty stored password blob. Omitting that login from
+  a successful read would tell Sync to delete it on other devices. The engine returns `"passwordless": true`
+  without a password for these rows, excluding blocked sites and federated sign-ins. When the selected copy is
+  passwordless, Sync skips publishing or deleting that key and defers incoming changes to it. Other logins
+  continue syncing (#1933).
 - **Sealed for JS.** Plain passwords never reach JS (#241). The native read gives JS each login's
   origin, username, creation time and the password sealed with the sync key (AES-256-GCM, its
   own HKDF key, bound to origin and username). The nonce is an HMAC of the login and password,
@@ -817,17 +848,12 @@ bookmark, settings, profile or group edit, and on Sync Now. A cycle:
       version or other permissions; pending installs (retried, changed, cancelled by a removal); older Macs keep the
       records through their snapshots; on a framework without the engine calls nothing is published or applied.
     - `companion/companion.test.ts`: the iPhone's adapters and cycle.
-  - `apps/phone/scripts/bundle-shared.mjs --check`: the iPhone's bundle of this code is up to date.
-  - `pnpm -C packages/sync run test:bundle`: `companion.test.ts` again, against that bundle instead of the sources, the way
-    Android's `compileDebugSyncBundle` runs it, so a name the tests import that the bundle's entry
-    (`companion/index.ts`) doesn't export fails here and not only in the Android build.
   - `scripts/legacy-migration-e2e.mjs`: the migration tool run end to end on a scratch install.
 - Rust core (`packages/core-rs`; the Mac app, the iPhone and Linux link it, Windows still has its own C++):
   `packages/core-rs/scripts/build-xcframework.sh` builds `ArdiaCoreRS.xcframework` (Mac, iPhone, simulator; release,
   `panic = abort`, RustCrypto) into `packages/sync/ios/Frameworks`, untracked. The `ArdiaSync` podspec runs it at
-  `pod install` and vendors it, `packages/sync/Package.swift` takes it as a `binaryTarget` (so `swift test`, `ArdiaKit`
-  and `PhoneSync` link it), the iPhone's Podfile runs it before Xcode resolves its packages, and `scripts/agent/build-app`,
-  `apps/phone/scripts/build-sim-app` and `release-ios` run it before building. It does nothing while its inputs'
+  `pod install` and vendors it, `packages/sync/Package.swift` takes it as a `binaryTarget` (so `swift test`
+  links it). It does nothing while its inputs'
   hash is unchanged. CI installs the toolchain with `.github/actions/core-rs-xcframework`. `ardia-sync-core` is this format and the recovery
   phrase once more, matching Swift byte for byte, behind `ardia-crypto` (RustCrypto under cargo, BoringSSL inside
   Chromium's GN build: [linux-port.md](../../scripts/linux/linux-port.md) › The Rust sync core in the engine build) and a C ABI in `ardia-ffi` (`include/ardia_core.h`; ownership, caps and error rules in

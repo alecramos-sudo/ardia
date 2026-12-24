@@ -1,4 +1,3 @@
-use crate::primitives::a11y::Accessible;
 use crate::primitives::symbol_glyphs::tinted_png_mask;
 use crate::scale::px;
 use ardia_state::BrowserState;
@@ -11,20 +10,15 @@ use gpui::{
 use crate::content::toolbar::{ToolbarInk, ink_for};
 use crate::look::Palette;
 use crate::msg::{Emit, Msg};
-use crate::primitives::controls::tooltip;
+use crate::primitives::controls::{ReadOnlyFace, ReadOnlyText, read_only_field, tooltip};
 use crate::window::chrome::Chrome;
 
 pub const HEIGHT: f32 = 34.0;
 pub const BUTTON: f32 = 24.0;
-pub const BUTTON_RADIUS: f32 = 6.0;
-pub fn url_size() -> f32 {
-    crate::primitives::tokens::type_size::caption()
-}
 pub const DIVIDER_LENGTH: f32 = 14.0;
-pub const LEADING_EDGE: f32 = 7.0;
-pub const TRAILING_EDGE: f32 = 5.0;
-pub const URL_GAP: f32 = 6.0;
-pub const GROUP_GAP: f32 = 7.5;
+pub const BUTTON_INSET: f32 = ardia_theme::tokens::centered_inset(HEIGHT, BUTTON);
+pub const URL_GAP: f32 = ardia_theme::tokens::space::S;
+pub const GROUP_GAP: f32 = ardia_theme::tokens::space::M;
 pub const GLYPH: f32 = 15.0;
 pub const EXTENSIONS_GLYPH: f32 = 14.0;
 pub const FIELD_GLYPH: f32 = 13.0;
@@ -109,7 +103,16 @@ pub fn can_choose_developer_mode(url: &str) -> bool {
 }
 
 pub fn developer_mode_shown(state: &BrowserState, url: &str) -> bool {
-    DEVELOPER_BAR_IN_CORE && developer_mode_on(state, url)
+    #[cfg(test)]
+    let enabled = DEVELOPER_BAR_IN_CORE || TEST_DEVELOPER_BAR.get();
+    #[cfg(not(test))]
+    let enabled = DEVELOPER_BAR_IN_CORE;
+    enabled && developer_mode_on(state, url)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_DEVELOPER_BAR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 pub fn set_developer_mode(state: &BrowserState, url: &str, on: bool) -> Vec<Msg> {
@@ -125,10 +128,9 @@ pub fn set_developer_mode(state: &BrowserState, url: &str, on: bool) -> Vec<Msg>
     } else {
         sites.shift_remove(&host);
     }
-    let mut msgs = vec![Msg::Store(ardia_state::Action::UpdateSettings {
-        patch: ardia_state::settings::SettingsPatch::new().set("developerModeSites", sites),
-        from_sync: false,
-    })];
+    let mut msgs = vec![Msg::Store(crate::settings::panes::update_settings(
+        ardia_state::settings::SettingsPatch::new().set("developerModeSites", sites),
+    ))];
     if on {
         msgs.push(Msg::Count("developer_mode_turned_on"));
     } else {
@@ -173,19 +175,6 @@ pub fn without_user_info(url: &str) -> String {
     }
 }
 
-pub fn middle_ellipsis(text: &str, max_chars: usize) -> String {
-    let count = text.chars().count();
-    if count <= max_chars || max_chars < 3 {
-        return text.to_owned();
-    }
-    let keep = max_chars - 1;
-    let head = keep.div_ceil(2);
-    let tail = keep - head;
-    let start: String = text.chars().take(head).collect();
-    let end: String = text.chars().skip(count - tail).collect();
-    format!("{start}…{end}")
-}
-
 pub struct DevButton {
     pub id: ElementId,
     pub icon: DevIcon,
@@ -205,29 +194,77 @@ impl DevButton {
         let (hover, pressed) = (self.ink.hover, self.ink.pressed);
         let emit = self.emit;
         let msgs = self.msgs;
-        div()
-            .id(self.id)
-            .a11y_button(self.tip.clone())
-            .flex_none()
-            .size(px(self.square))
-            .rounded(px(self.radius))
-            .flex()
-            .items_center()
-            .justify_center()
-            .when(self.toggled, move |this| this.bg(pressed))
-            .hover(move |style| style.bg(hover))
-            .active(move |style| style.bg(pressed))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(move |_, window, cx| {
-                cx.stop_propagation();
-                for msg in msgs.clone() {
-                    emit.send(msg, window, cx);
-                }
-            })
-            .tooltip(tooltip(self.tip, &self.p))
-            .child(tinted_png_mask(png(self.icon), self.glyph, self.ink.icon))
-            .into_any_element()
+        crate::primitives::controls::IconButton::toolbar_surface_on(
+            div(),
+            self.id,
+            self.tip.clone(),
+            self.square,
+            self.radius,
+            self.toggled,
+            (hover, pressed),
+        )
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            for msg in msgs.clone() {
+                emit.send(msg, window, cx);
+            }
+        })
+        .tooltip(tooltip(self.tip, &self.p))
+        .child(tinted_png_mask(png(self.icon), self.glyph, self.ink.icon))
+        .into_any_element()
     }
+}
+
+pub(super) fn tools(
+    c: &Chrome,
+    tab: &Tab,
+) -> [(DevIcon, crate::popovers::context_menu::MenuItem); 3] {
+    use crate::DevToolsTool;
+    use crate::popovers::context_menu::MenuItem;
+
+    let item = |key: &'static str, title: &'static str, hint: Option<&str>, count, tool| {
+        MenuItem::new(key, title)
+            .shortcut(hint.and_then(|id| crate::keybindings::hint(c.state, id)))
+            .msg(Msg::Store(ardia_state::Action::ActivateTab {
+                tab: tab.id.clone(),
+            }))
+            .msg(Msg::FocusPanePage)
+            .msg(Msg::Count(count))
+            .msg(Msg::DevToolsTool(tab.id.clone(), tool))
+    };
+    [
+        (
+            DevIcon::Console,
+            item(
+                "console",
+                "Toggle Console",
+                Some("javaScriptConsole"),
+                "developer_bar_console_opens",
+                DevToolsTool::Console,
+            ),
+        ),
+        (
+            DevIcon::Network,
+            item(
+                "network",
+                "Toggle Network Panel",
+                None,
+                "developer_bar_network_opens",
+                DevToolsTool::Network,
+            ),
+        ),
+        (
+            DevIcon::Inspect,
+            item(
+                "inspect",
+                "Inspect Element",
+                Some("inspectElements"),
+                "developer_bar_inspects",
+                DevToolsTool::Inspect,
+            ),
+        ),
+    ]
 }
 
 pub fn tools_buttons(
@@ -237,78 +274,37 @@ pub fn tools_buttons(
     square: f32,
     radius: f32,
     glyph: f32,
-    focus: Option<Msg>,
 ) -> Vec<AnyElement> {
-    let panel = |key: &'static str,
-                 icon: DevIcon,
-                 title: &str,
-                 hint: Option<&str>,
-                 command: &'static str| {
-        let tip = crate::content::find_bar::with_shortcut(
-            title,
-            hint.and_then(|id| crate::keybindings::hint(c.state, id)),
-        );
-        DevButton {
-            id: ElementId::Name(SharedString::from(format!("dev-{key}:{}", tab.id))),
-            icon,
-            glyph,
-            square,
-            radius,
-            ink,
-            toggled: false,
-            tip,
-            p: *c.p,
-            msgs: focus
-                .clone()
-                .into_iter()
-                .chain([
-                    Msg::Count(match key {
-                        "console" => "developer_bar_console_opens",
-                        "network" => "developer_bar_network_opens",
-                        _ => "developer_bar_inspects",
-                    }),
-                    Msg::Store(ardia_state::Action::ActivateTab {
-                        tab: tab.id.clone(),
-                    }),
-                    Msg::command(command),
-                ])
-                .collect(),
-            emit: c.emit.clone(),
-        }
-        .render()
-    };
-    vec![
-        panel(
-            "console",
-            DevIcon::Console,
-            "Toggle Console",
-            Some("javaScriptConsole"),
-            "javaScriptConsole",
-        ),
-        panel(
-            "network",
-            DevIcon::Network,
-            "Toggle Network Panel",
-            None,
-            "devTools",
-        ),
-        panel(
-            "inspect",
-            DevIcon::Inspect,
-            "Inspect Element",
-            Some("inspectElements"),
-            "inspectElements",
-        ),
-    ]
+    tools(c, tab)
+        .into_iter()
+        .map(|(icon, item)| {
+            DevButton {
+                id: ElementId::Name(SharedString::from(format!("dev-{}:{}", item.key, tab.id))),
+                icon,
+                glyph,
+                square,
+                radius,
+                ink,
+                toggled: false,
+                tip: crate::content::find_bar::with_shortcut(&item.title, item.shortcut),
+                p: *c.p,
+                msgs: item.msgs,
+                emit: c.emit.clone(),
+            }
+            .render()
+        })
+        .collect()
 }
 
-fn divider(color: Hsla) -> AnyElement {
+fn divider(p: &Palette, color: Hsla) -> AnyElement {
     div()
         .flex_none()
         .mx(px(GROUP_GAP))
-        .w(px(0.5))
-        .h(px(DIVIDER_LENGTH))
-        .bg(color)
+        .child(
+            crate::primitives::shapes::Divider::vertical(p)
+                .length(DIVIDER_LENGTH)
+                .color(color),
+        )
         .into_any_element()
 }
 
@@ -337,7 +333,7 @@ pub fn developer_bar(c: &Chrome, tab: &Tab, width: f32) -> AnyElement {
                 icon,
                 glyph,
                 square: BUTTON,
-                radius: BUTTON_RADIUS,
+                radius: ardia_theme::tokens::radius::toolbar(),
                 ink,
                 toggled,
                 tip,
@@ -371,12 +367,12 @@ pub fn developer_bar(c: &Chrome, tab: &Tab, width: f32) -> AnyElement {
             div()
                 .absolute()
                 .inset_0()
-                .pl(px(LEADING_EDGE))
+                .pl(px(BUTTON_INSET + c.layout.toolbar_lights_inset()))
                 .pr(px(crate::window::caption_buttons::bar_trailing_edge(
                     c.layout,
                     crate::window::caption_buttons::platform(),
                     width,
-                    TRAILING_EDGE,
+                    BUTTON_INSET,
                 )))
                 .flex()
                 .items_center()
@@ -392,56 +388,38 @@ pub fn developer_bar(c: &Chrome, tab: &Tab, width: f32) -> AnyElement {
                     ],
                 ))
                 .child(
-                    div()
-                        .id("developer-bar-url")
-                        .a11y_button("Edit Address")
-                        .flex_1()
-                        .min_w_0()
-                        .h(px(BUTTON))
-                        .pl(px(URL_GAP))
-                        .pr(px(GROUP_GAP))
-                        .flex()
-                        .items_center()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .font_family(crate::look::mono_font())
-                        .text_size(px(url_size()))
-                        .text_color(ink.text)
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click({
-                            let emit = c.emit.clone();
-                            move |_, window, cx| {
+                    read_only_field(
+                        "developer-bar-url",
+                        "Edit Address",
+                        without_user_info(&tab.url),
+                        ReadOnlyFace::Bare { ink: ink.text },
+                        ReadOnlyText::Mono,
+                        &p,
+                    )
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(BUTTON))
+                    .mr(px(GROUP_GAP - URL_GAP))
+                    .map(|field| {
+                        let emit = c.emit.clone();
+                        c.ui.address_press
+                            .drags_window(field, move |_, window, cx| {
                                 emit.send(Msg::Count("developer_bar_address_opens"), window, cx);
-                                emit.send(
-                                    Msg::OpenCommandPanel {
-                                        new_tab: false,
-                                        text: None,
-                                    },
-                                    window,
-                                    cx,
-                                );
-                            }
-                        })
-                        .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+                                emit.send(Msg::OPEN_COMMAND_BAR, window, cx);
+                            })
+                    })
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        move |event, window, cx| {
                             cx.stop_propagation();
-                            let paste = cx
-                                .read_from_clipboard()
-                                .and_then(|item| item.text())
-                                .and_then(|text| ardia_state::omnibox::classify_paste(&text));
-                            menu_emit.send(
-                                Msg::Menu(Some((
-                                    crate::msg::MenuTarget::UrlBar(menu_tab.clone(), paste),
-                                    event.position,
-                                ))),
+                            menu_emit.open_url_bar_menu(
+                                menu_tab.clone(),
+                                event.position,
                                 window,
                                 cx,
                             );
-                        })
-                        .child(
-                            div()
-                                .truncate()
-                                .child(SharedString::from(without_user_info(&tab.url))),
-                        ),
+                        },
+                    ),
                 )
                 .when(
                     crate::content::toolbar::incognito_cue_placement(c)
@@ -462,17 +440,16 @@ pub fn developer_bar(c: &Chrome, tab: &Tab, width: f32) -> AnyElement {
                         Msg::command("copyUrl"),
                     ],
                 ))
-                .child(divider(ink.divider))
+                .child(divider(c.p, ink.divider))
                 .children(tools_buttons(
                     c,
                     tab,
                     ink,
                     BUTTON,
-                    BUTTON_RADIUS,
+                    ardia_theme::tokens::radius::toolbar(),
                     GLYPH,
-                    None,
                 ))
-                .child(divider(ink.divider))
+                .child(divider(c.p, ink.divider))
                 .child(button(
                     "extensions",
                     DevIcon::Extensions,
@@ -640,8 +617,6 @@ mod tests {
             without_user_info("https://site.test/"),
             "https://site.test/"
         );
-        assert_eq!(middle_ellipsis("abcdefghij", 5), "ab…ij");
-        assert_eq!(middle_ellipsis("abc", 5), "abc");
     }
 
     #[test]

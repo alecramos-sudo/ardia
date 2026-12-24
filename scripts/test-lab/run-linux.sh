@@ -62,7 +62,7 @@ if [ "$host" != local ]; then
   remote="$lab_remote_root/runs/$run_id"
   note "syncing scripts to $host:$remote"
   remote_sh "$host" 'cd ~ && mkdir -p "$1/repo" "$1/out"' "$remote"
-  tar -C "$repo_root" -cf - scripts/test-lab scripts/linux | remote_sh "$host" 'cd ~ && tar -C "$1/repo" -xf -' "$remote"
+  tar -C "$repo_root" -cf - scripts/test-lab scripts/lib/launchservices.sh scripts/linux | remote_sh "$host" 'cd ~ && tar -C "$1/repo" -xf -' "$remote"
   if [ -n "$package" ]; then
     note "copying $(basename "$package") to $host"
     remote_sh "$host" 'cd ~ && cat >"$1"' "$remote/package.$package_kind" <"$package"

@@ -8,6 +8,7 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
+import { forgetApps } from "./lib/launchservices.mjs";
 import { binaryOf, binaryPids, launch, session, sleep } from "./lib/instance.mjs";
 
 const probeSource = fileURLToPath(new URL("./lib/gpui-ux-probe.swift", import.meta.url));
@@ -17,7 +18,6 @@ const idleMs = 12_000;
 const windowId = "fixture-window";
 const profileId = "fixture-work";
 const pageId = "fixture-page";
-const lsregister = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister";
 
 const exec = (file, args, timeout = 30_000) => execFileSync(file, args, { encoding: "utf8", timeout }).trim();
 const point = (node) => ({ x: node.x + node.w / 2, y: node.y + node.h / 2 });
@@ -31,6 +31,24 @@ export function blankFrame(frame) {
 
 function isSettingsWindow(window) {
   return window.title === "Settings" || window.nodes?.some((node) => node.role === "AXWindow" && named(node, "Settings"));
+}
+
+export function visibleNamed(nodes, text) {
+  return nodes?.find((node) => node.role !== "AXWindow" && named(node, text) && node.w > 0 && node.h > 0);
+}
+
+export function sidebarHeaderButtons(nodes, width, tileY) {
+  return nodes.filter((node) => node.role === "AXButton" && node.x >= 0 && node.x < width && node.y < tileY && node.w > 0);
+}
+
+const sidebarSiteControl = /^(Connection|Site Controls)/;
+const sidebarTrailingAction = /^(Copy URL|Bookmark This Page|Edit Bookmark|Remove Bookmark|Share…|Find on Page)(?: \(|$)/;
+
+export function sidebarAddressControls(sidebarButtons) {
+  return {
+    site: sidebarButtons.find((node) => sidebarSiteControl.test(node.title ?? "")),
+    trailing: sidebarButtons.find((node) => sidebarTrailingAction.test(node.title ?? "")),
+  };
 }
 
 export function mainWindow(windows, expectedFrame = null) {
@@ -203,7 +221,7 @@ function seed(width, url) {
     settings: {
       defaultProfileId: "default", onboardingCompleted: true, cliControl: true, restoreSession: true, appearance: "dark",
       tabLayout: "sidebar", sidebarWidth: width, addressBar: "sidebar", addressBarButtons: "always",
-      showFullUrl: true, reduceMotion: true, autoHideTabs: false, keepTopAppsRunning: true, showBookmarks: true,
+      showFullUrl: true, reduceMotion: true, autoHideTabs: false, showBookmarks: true,
       warnBeforeQuitting: false, warnBeforeClosingWindow: false, warnBeforeClosingLastTab: false,
     },
   });
@@ -253,6 +271,18 @@ async function recorder(probe, pid, refresh) {
     await stop().catch(() => {});
     throw problem;
   }
+}
+
+export async function checkNativeForwarding(rpc) {
+  const before = await rpc("status");
+  assert.equal(before.activeTab, pageId);
+  assert.ok(Number.isInteger(before.cursorUpdates), "native cursor delivery accounting is unavailable");
+  await rpc("input", { window: windowId, type: "cursorUpdate" });
+  await until("AppKit cursor and mouse forwarding on the promoted fixture page", async () => {
+    const status = await rpc("status");
+    assert.equal(status.activeTab, pageId);
+    return status.cursorUpdates === before.cursorUpdates + 1;
+  });
 }
 
 export async function transition(capture, name, action, ready) {
@@ -327,11 +357,10 @@ async function checkWidth(instance, probe, width, fixture, data, runFull, failur
   const expectedFrame = geometry?.frame?.[2] > 0 && geometry?.frame?.[3] > 0 ? geometry.frame : null;
   const ax = () => JSON.parse(exec(probe, ["ax", String(instance.pid)], 8_000)).windows;
   const main = () => mainWindow(ax(), expectedFrame);
-  const visible = (nodes, text) => nodes?.find((node) => named(node, text) && node.w > 0 && node.h > 0);
-  const mainNode = (text) => visible(main()?.nodes, text);
+  const mainNode = (text) => visibleNamed(main()?.nodes, text);
   const mainNodes = (...texts) => {
     const nodes = main()?.nodes;
-    const found = texts.map((text) => visible(nodes, text));
+    const found = texts.map((text) => visibleNamed(nodes, text));
     return found.every(Boolean) ? found : null;
   };
   const settled = (label) => steady(label, () => mainNode(label));
@@ -339,13 +368,12 @@ async function checkWidth(instance, probe, width, fixture, data, runFull, failur
   const row = await until("pinned row accessibility bounds", () => mainNode("Fixture pin"));
   assert.ok(tile.x >= 0 && tile.x + tile.w <= width + 2, `Top App exceeds the ${width}pt sidebar: ${JSON.stringify(tile)}`);
   assert.ok(row.x >= 0 && row.x + row.w <= width + 2, `pinned row exceeds the ${width}pt sidebar: ${JSON.stringify(row)}`);
-  const sidebarButtons = main().nodes.filter((node) => node.role === "AXButton" && node.x >= 0 && node.x < width && node.y < 80 && node.w > 0);
+  const sidebarButtons = sidebarHeaderButtons(main().nodes, width, tile.y);
   assert.ok(sidebarButtons.length >= 3, "the accessibility tree must expose the sidebar header buttons");
   for (const button of sidebarButtons) assert.ok(button.x + button.w <= width + 2, `sidebar header exceeds ${width}pt: ${JSON.stringify(button)}`);
-  const site = sidebarButtons.find((node) => /^(Connection|Site Controls)/.test(node.title));
-  const bookmark = sidebarButtons.find((node) => /^(Bookmark This Page|Remove Bookmark)/.test(node.title));
-  assert.ok(site && bookmark && site.y === bookmark.y, "expected both address controls in the sidebar field");
-  assert.ok(bookmark.x - (site.x + site.w) >= 76, "the address retains at least 76pt between its controls");
+  const { site, trailing } = sidebarAddressControls(sidebarButtons);
+  assert.ok(site && trailing && site.y === trailing.y, "expected both address controls in the sidebar field");
+  assert.ok(trailing.x - (site.x + site.w) >= 76, "the address retains at least 76pt between its controls");
   console.log(`PASS  sidebar bounds and usable address width at ${width}pt`);
   await recordCheck(failures, `toolbar bounds at ${width}pt`, async () => {
     await rpc("settings.set", { values: { addressBar: "toolbar" } });
@@ -378,6 +406,8 @@ async function checkWidth(instance, probe, width, fixture, data, runFull, failur
       await until("capture after restoring the fixture sidebar width", () =>
         capture.rows.slice(frames).some((frame) => colorIn(frame, "blue")));
     }
+    await checkNativeForwarding(rpc);
+    console.log("PASS  cursorUpdate and unhandled mouse forwarding on a promoted Chromium page");
     let newTab;
     await recordCheck(failures, "open New Tab without flashing", () =>
       transition(capture, "open New Tab", async () => { newTab = await rpc("new_tab", { window: windowId }); },
@@ -445,6 +475,18 @@ async function checkWidth(instance, probe, width, fixture, data, runFull, failur
       await input([{ type: "click", x: frame[2] / 2, y: frame[3] / 2, native: true }], little.id);
       await until("native click focuses the fixture input", () =>
         page.eval('document.activeElement.id === "fixture-input"', { timeout: 2_000 }));
+      await recordCheck(failures, "Copy URL preempts a focused editor's keydown handler", async () => {
+        await page.eval(`window.editorKeys = [];
+          document.activeElement.addEventListener("keydown", event => {
+            if (event.code !== "KeyC" && event.code !== "KeyX") return;
+            event.preventDefault();
+            window.editorKeys.push(event.code);
+          })`);
+        await input(["cmd-shift-c", "x"].map(key => ({ type: "key", key, native: true })), little.id);
+        const keys = await until("the next key reaches the editor", () =>
+          page.eval('window.editorKeys.includes("KeyX") && window.editorKeys', { timeout: 2_000 }));
+        assert.deepEqual(keys, ["KeyX"]);
+      });
       await input([{ type: "key", key: "escape", native: true }], little.id);
     } finally {
       page.close();
@@ -466,7 +508,7 @@ async function checkWidth(instance, probe, width, fixture, data, runFull, failur
     await rpc("open_url", { url: "ardia://settings/tabs" });
     await until("Settings Tabs destination", () => ax().some((window) =>
       window.nodes.some((node) => node.role === "AXWindow" && named(node, "Settings")) &&
-      window.nodes.some((node) => named(node, "Keep Top Apps running when closed"))));
+      window.nodes.some((node) => named(node, "Reopen closed pinned tabs at their pinned URL"))));
   });
 }
 
@@ -538,7 +580,7 @@ export async function main(args) {
       for (const pid of binaryPids(binaryOf(app))) {
         try { process.kill(pid, "SIGTERM"); } catch (error) { if (error.code !== "ESRCH") throw error; }
       }
-      try { exec(lsregister, ["-u", app], 5_000); } catch {}
+      try { forgetApps([app], { timeout: 5_000 }); } catch {}
     }
     rmSync(dir, { recursive: true, force: true });
   }

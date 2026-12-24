@@ -16,6 +16,10 @@ series_win.py takes them, and lists every problem with the file and line it come
   through $AC_MAC_BUILD_DIR, $AC_WIN_BUILD_DIR, $AC_REPO, the script's own folder, or a variable the script sets to
   a repository folder with `cd … && pwd`; other variables point into the Chromium build tree, outside the repository.
   Each path is judged by engine-key.py's own plan, so the declaration is normalized and excluded as the key does it.
+  A test tree engine/engine-key.test-paths names may ride along with a layer the build copies whole, as the shared
+  layer's tests do: the key leaves it out, so the build may list its folders and copy its files, but read none of
+  them otherwise (engine-key.py refuses a build file that names one). The key must not hash this check or its
+  accepted lists either: no build reads them, so accepting a list would move the key without changing the engine.
 - the engine/ardiacore-linux files //ardia/win compiles as they are (the WebUI shell) all exist and are
   accepted-linux-sources.txt, and linux-probe.gn still makes the compile probe's BUILD.gn.
 
@@ -45,6 +49,7 @@ import series_win as build
 ACCEPTED_PATCHES = os.path.join(build.HERE, 'accepted-patches.txt')
 ACCEPTED_SOURCES = os.path.join(build.HERE, 'accepted-layer-sources.txt')
 ACCEPTED_LINUX = os.path.join(build.HERE, 'accepted-linux-sources.txt')
+ACCEPTED_LISTS = (ACCEPTED_PATCHES, ACCEPTED_SOURCES, ACCEPTED_LINUX)
 CALL = re.compile(r'^AC_(?:PROFILE|ARGS|ENGINE)_CALL\((ac_\w+)', re.M)
 
 
@@ -124,7 +129,17 @@ def repo_rel(path):
     return os.path.relpath(full, root).replace(os.sep, '/')
 
 
-def script_inputs():
+def script_inputs(key):
+    skipped = set()
+    skipped_dirs = set()
+    if os.path.exists(os.path.join(build.REPO, '.git')):
+        listing = key.git('ls-files', '-t', '-z').stdout
+        skipped = {os.fsdecode(entry[2:]) for entry in listing.split(b'\0') if entry.startswith(b'S ')}
+        for path in skipped:
+            parent = os.path.dirname(path)
+            while parent and parent not in skipped_dirs:
+                skipped_dirs.add(parent)
+                parent = os.path.dirname(parent)
     here = os.path.relpath(build.HERE, build.REPO).replace(os.sep, '/')
     pending = [f'{here}/{name}' for name in sorted(os.listdir(build.HERE)) if STEP_SCRIPT.match(name)]
     found = set()
@@ -133,10 +148,16 @@ def script_inputs():
         if script in found:
             continue
         found.add(script)
-        if not script.endswith(('.sh', '.py')) or not os.path.isfile(build.checkout_path(script)):
+        if not script.endswith(('.sh', '.py')):
             continue
-        with open(build.checkout_path(script), encoding='utf-8', errors='replace') as f:
-            text = f.read()
+        full = build.checkout_path(script)
+        if os.path.isfile(full):
+            with open(full, encoding='utf-8', errors='replace') as f:
+                text = f.read()
+        elif script in skipped:
+            text = key.git('show', f':{script}').stdout.decode('utf-8', errors='replace')
+        else:
+            continue
         folder = os.path.dirname(script)
         references = []
         for match in SCRIPT_REFERENCE.finditer(text):
@@ -152,7 +173,7 @@ def script_inputs():
             references += [(base, rest) for rest in re.findall(r'\$\{?' + name + r'\}?/([A-Za-z0-9_.@+-][A-Za-z0-9_./@+-]*)', text)]
         for base, rest in references:
             target = repo_rel(os.path.join(build.REPO, base, rest.rstrip('/.')))
-            if target and target != '.' and os.path.exists(build.checkout_path(target)):
+            if target and target != '.' and (target in skipped or target in skipped_dirs or os.path.exists(build.checkout_path(target))):
                 pending.append(target)
     return found
 
@@ -174,7 +195,16 @@ def observe_into(tree):
             target = os.path.join(tree, 'src', rel)
             os.makedirs(os.path.dirname(target), exist_ok=True)
             open(target, 'w').close()
-    files, folders, listings = set(), set(), set()
+    files, folders, listings, carried = set(), set(), set(), set()
+    copying = [0]
+    whole_copy = shutil.copytree
+
+    def copy_whole(*args, **kwargs):
+        copying[0] += 1
+        try:
+            return whole_copy(*args, **kwargs)
+        finally:
+            copying[0] -= 1
 
     def note(path, into):
         if isinstance(path, (str, bytes, os.PathLike)) and os.path.isabs(os.fsdecode(path)):
@@ -188,7 +218,7 @@ def observe_into(tree):
             writes = (mode is not None and any(c in mode for c in 'wax+')) or \
                 (mode is None and isinstance(flags, int) and flags & (os.O_WRONLY | os.O_RDWR))
             if not writes:
-                note(path, files)
+                note(path, carried if copying[0] else files)
         elif event in ('os.listdir', 'os.scandir') and args:
             note(args[0], folders)
         elif event == 'shutil.copytree':
@@ -202,6 +232,7 @@ def observe_into(tree):
                 note(cwd, folders)
 
     build.apply_one = lambda path, tree: ('clean', '')
+    shutil.copytree = copy_whole
     os.environ['CHROMIUM_SRC'] = os.path.join(tree, 'src')
     os.chdir(tree)
     sys.addaudithook(hook)
@@ -231,7 +262,8 @@ def observe_into(tree):
                                                                   tree=work / 'src', platform='win'))
         finally:
             sys.stdout = stdout
-    print(json.dumps({'files': sorted(files), 'folders': sorted(folders), 'resource_lists': sorted(listings)}))
+    print(json.dumps({'files': sorted(files), 'carried': sorted(carried), 'folders': sorted(folders),
+                      'resource_lists': sorted(listings)}))
     return 0
 
 
@@ -271,9 +303,14 @@ def declared_inputs(problems):
         if declared[field] != wanted:
             problems.append(f'{where}: {field} is {declared[field]!r}, but series_win.py reads {wanted!r}')
     hashed = lambda path: path in plan.series or plan.counts(path)
-    for script in sorted(script_inputs()):
+    test_only = lambda path: key.test_only(plan.test_paths, path)
+    for script in sorted(script_inputs(key)):
         if not hashed(script):
             problems.append(f'{where}: a Windows build step runs or sources {script}, which the Windows key does not hash')
+    for check_only in sorted(filter(None, map(repo_rel, (os.path.abspath(__file__), *ACCEPTED_LISTS)))):
+        if hashed(check_only):
+            problems.append(f'{where}: the Windows key hashes {check_only}, which only this check reads, so accepting '
+                            'a list would move the key without changing the engine: exclude it')
     observed = observed_reads(problems)
     if observed is None:
         return
@@ -283,8 +320,11 @@ def declared_inputs(problems):
     for path in observed['files']:
         if not hashed(path):
             problems.append(f'{where}: the Windows build reads {path}, which the Windows key does not hash')
+    for path in observed['carried']:
+        if not hashed(path) and not test_only(path):
+            problems.append(f'{where}: the Windows build copies {path}, which the Windows key does not hash')
     for folder in observed['folders']:
-        if not hashed(folder):
+        if not hashed(folder) and not test_only(folder):
             problems.append(f'{where}: the Windows build lists {folder}, which no Windows key tree covers')
 
 

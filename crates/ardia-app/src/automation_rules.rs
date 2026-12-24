@@ -14,8 +14,10 @@ use parking_lot::Mutex;
 use serde_json::Value;
 
 use crate::coordinator::AppCoordinator;
+use crate::plugins::folders::FoundFile;
 
 const MAX_HOOKS_BYTES: u64 = 1 << 20;
+const MAX_APPROVALS_BYTES: u64 = 16 << 20;
 const LAUNCH_UI_WAIT: Duration = Duration::from_millis(50);
 const LAUNCH_UI_WAITS: u32 = 40;
 
@@ -35,8 +37,11 @@ const SNAPSHOT_FRESH_FOR: Duration = Duration::from_millis(500);
 
 type Stamp = Option<(SystemTime, u64)>;
 
+const UNREAD: Stamp = Some((SystemTime::UNIX_EPOCH, u64::MAX));
+
 #[derive(Clone, Default)]
 struct Loaded {
+    hooks_path: PathBuf,
     hooks_stamp: Stamp,
     hooks: Vec<HookSpec>,
     problems: Vec<String>,
@@ -46,6 +51,24 @@ struct Loaded {
     refreshed_at: Option<Instant>,
     generation: u64,
     folders_stale: bool,
+    decisions_outdated: bool,
+}
+
+impl Loaded {
+    fn settle_decisions(&mut self) {
+        if std::mem::take(&mut self.decisions_outdated) {
+            crate::control_decide::cancel_all();
+        }
+    }
+
+    fn sources(&self) -> (bool, PathBuf, Stamp, Stamp) {
+        (
+            self.read,
+            self.hooks_path.clone(),
+            self.hooks_stamp,
+            self.approvals_stamp,
+        )
+    }
 }
 
 #[derive(Default)]
@@ -133,9 +156,9 @@ fn refresh_detached(slot: &Mutex<Option<Loaded>>, config_dir: &Path, data_dir: &
 
 fn reread(mut copy: Loaded, config_dir: &Path, data_dir: &Path) -> (Loaded, u64, bool) {
     let generation = copy.generation;
-    let before = (copy.read, copy.hooks_stamp, copy.approvals_stamp);
+    let before = copy.sources();
     refresh(&mut copy, config_dir, data_dir);
-    let changed = before != (copy.read, copy.hooks_stamp, copy.approvals_stamp);
+    let changed = before != copy.sources();
     (copy, generation, changed)
 }
 
@@ -151,6 +174,7 @@ fn commit_refresh(
     }
     copy.folders_stale = current.folders_stale || changed;
     copy.generation = generation + 1;
+    copy.settle_decisions();
     *current = copy;
 }
 
@@ -185,22 +209,43 @@ fn read_text(path: &Path, limit: u64) -> Result<String, String> {
 }
 
 fn read_approvals(path: &Path) -> Approvals {
-    crate::opened_file::read_regular(path, u64::MAX, crate::opened_file::Links::Follow)
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .map(|doc| Approvals::from_value(&doc))
-        .unwrap_or_default()
+    crate::state_files::read_recovering(
+        path,
+        MAX_APPROVALS_BYTES,
+        crate::state_files::json_object,
+        crate::state_files::Restore::Queued,
+    )
+    .ok()
+    .and_then(|recovered| recovered.bytes)
+    .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+    .map(|doc| Approvals::from_value(&doc))
+    .unwrap_or_default()
 }
 
 fn refresh(loaded: &mut Loaded, config_dir: &Path, data_dir: &Path) {
-    let hooks_path = config_dir.join(HOOKS_FILE);
+    let found = crate::plugins::folders::hooks_file(config_dir, data_dir);
+    refresh_from(loaded, found, data_dir);
+}
+
+fn refresh_from(loaded: &mut Loaded, found: FoundFile, data_dir: &Path) {
+    let hooks_path = found.path;
     let hooks_stamp = stamp_of(&hooks_path);
-    if !loaded.read || hooks_stamp != loaded.hooks_stamp {
+    if !loaded.read || hooks_stamp != loaded.hooks_stamp || hooks_path != loaded.hooks_path {
+        if found.ignored > 0 {
+            log::warn!(
+                "[automation] more than one {HOOKS_FILE}; only the first one is used, see spec/config.md"
+            );
+        }
+        if hooks_path != loaded.hooks_path {
+            loaded.decisions_outdated |= !loaded.hooks.is_empty();
+            loaded.hooks.clear();
+            loaded.problems.clear();
+        }
         loaded.hooks_stamp = hooks_stamp;
+        loaded.hooks_path.clone_from(&hooks_path);
         match hooks_stamp {
             None => {
-                if loaded.read && !loaded.hooks.is_empty() {
-                    crate::control_decide::cancel_all();
-                }
+                loaded.decisions_outdated |= loaded.read && !loaded.hooks.is_empty();
                 loaded.hooks.clear();
                 loaded.problems.clear();
             }
@@ -211,9 +256,7 @@ fn refresh(loaded: &mut Loaded, config_dir: &Path, data_dir: &Path) {
                 Ok(text) => {
                     let parsed = parse_hooks_text(&text);
                     if parsed.problems.is_empty() {
-                        if loaded.read && loaded.hooks != parsed.hooks {
-                            crate::control_decide::cancel_all();
-                        }
+                        loaded.decisions_outdated |= loaded.read && loaded.hooks != parsed.hooks;
                         loaded.hooks = parsed.hooks;
                         loaded.problems.clear();
                     } else {
@@ -225,6 +268,7 @@ fn refresh(loaded: &mut Loaded, config_dir: &Path, data_dir: &Path) {
                     }
                 }
                 Err(problem) => {
+                    loaded.hooks_stamp = UNREAD;
                     loaded.problems = vec![format!("{HOOKS_FILE} can't be read ({problem})")];
                 }
             },
@@ -232,7 +276,10 @@ fn refresh(loaded: &mut Loaded, config_dir: &Path, data_dir: &Path) {
     }
     let approvals_path = data_dir.join(APPROVALS_DOC);
     let approvals_stamp = stamp_of(&approvals_path);
-    if !loaded.read || approvals_stamp != loaded.approvals_stamp {
+    if !loaded.read
+        || (approvals_stamp != loaded.approvals_stamp
+            && !ardia_fs::durable::is_pending(&approvals_path))
+    {
         loaded.approvals_stamp = approvals_stamp;
         loaded.approvals = read_approvals(&approvals_path);
     }
@@ -299,9 +346,7 @@ fn now_ms() -> f64 {
 impl AppCoordinator {
     pub(crate) fn rule_dirs(&self) -> Option<(PathBuf, PathBuf)> {
         let data = self.config.data_dir.clone()?;
-        let home = std::env::var_os("HOME").map(PathBuf::from);
-        let config =
-            crate::plugins::folders::config_dir_for(&data, self.config.scratch, home.as_deref());
+        let config = crate::plugins::folders::config_dir_for(&data, self.config.scratch);
         Some((config, data))
     }
 
@@ -311,12 +356,12 @@ impl AppCoordinator {
         let (result, changed) = {
             let mut guard = slot.loaded.lock();
             let loaded = guard.get_or_insert_with(Loaded::default);
-            let before = (loaded.read, loaded.hooks_stamp, loaded.approvals_stamp);
+            let before = loaded.sources();
             refresh(loaded, &config, &data);
+            loaded.settle_decisions();
             loaded.generation += 1;
             let folders_stale = std::mem::take(&mut loaded.folders_stale);
-            let changed = folders_stale
-                || before != (loaded.read, loaded.hooks_stamp, loaded.approvals_stamp);
+            let changed = folders_stale || before != loaded.sources();
             (read(loaded), changed.then(|| download_folders(loaded)))
         };
         if let Some(folders) = changed {
@@ -523,21 +568,23 @@ impl AppCoordinator {
             return;
         };
         let slot = slot_for(&config, &data);
-        let next = {
+        let path = data.join(APPROVALS_DOC);
+        {
             let mut guard = slot.loaded.lock();
             let loaded = guard.get_or_insert_with(Loaded::default);
             refresh(loaded, &config, &data);
+            loaded.settle_decisions();
             let offered = self.offered_rules(loaded);
             change(&mut loaded.approvals, &offered);
             loaded.generation += 1;
-            loaded.approvals.to_value()
-        };
-        let path = data.join(APPROVALS_DOC);
-        let written = serde_json::to_vec(&next)
-            .map_err(|e| e.to_string())
-            .and_then(|bytes| std::fs::write(&path, bytes).map_err(|e| e.to_string()));
-        if let Err(problem) = written {
-            log::warn!("[automation] couldn't save the approvals: {problem}");
+            match serde_json::to_vec(&loaded.approvals.to_value()) {
+                Ok(bytes) => ardia_fs::durable::save_later(
+                    path.clone(),
+                    bytes,
+                    ardia_fs::durable::Options::keeping_backup(crate::state_files::json_object),
+                ),
+                Err(problem) => log::warn!("[automation] couldn't save the approvals: {problem}"),
+            }
         }
         let folders = slot.loaded.lock().as_mut().map(|loaded| {
             loaded.approvals_stamp = stamp_of(&path);
@@ -575,13 +622,7 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().expect("dir");
         std::fs::create_dir_all(dir.path().join("config")).expect("config");
         std::fs::write(dir.path().join("config").join(HOOKS_FILE), hooks).expect("hooks");
-        let store = std::sync::Arc::new(ardia_state::BrowserStore::in_memory(
-            ardia_state::BrowserState::from_session(
-                ardia_state::persistence::session::SessionData::fresh(
-                    ardia_state::persistence::session::LoadOptions::default(),
-                ),
-                1_795_000_000_000,
-            ),
+        let store = std::sync::Arc::new(crate::test_fixtures::fresh_store(
             ardia_state::ids::IdGen::with_launch("rules"),
         ));
         let engine: std::sync::Arc<dyn BrowserEngine> =
@@ -622,6 +663,88 @@ pub(crate) mod tests {
         assert_eq!(a.loaded_hooks().len(), 1);
     }
 
+    fn two_hooks() -> &'static str {
+        r#"{"hooks": [
+            {"name": "Ask", "on": "tab.opening", "match": ["*://ask.test/*"], "run": ["/bin/cat"]},
+            {"name": "Echo", "on": "tab.opening", "match": ["*://echo.test/*"], "run": ["/bin/echo"]}
+        ]}"#
+    }
+
+    fn pending_keys(app: &AppCoordinator) -> Vec<String> {
+        app.automation_rules_view()
+            .pending
+            .iter()
+            .map(|rule| rule.key.clone())
+            .collect()
+    }
+
+    #[test]
+    fn a_torn_approvals_file_comes_back_from_its_last_good_copy() {
+        let _scope = crate::control_scope::ControlScope::isolated();
+        let (dir, app) = coordinator_with_hooks(two_hooks());
+        let keys = pending_keys(&app);
+        assert_eq!(keys.len(), 2);
+        let path = dir.path().join(APPROVALS_DOC);
+        app.approve_rule(&keys[0]);
+        assert!(ardia_fs::durable::flush_path(
+            &path,
+            Duration::from_secs(10)
+        ));
+        app.approve_rule(&keys[1]);
+        assert!(ardia_fs::durable::flush_path(
+            &path,
+            Duration::from_secs(10)
+        ));
+        let saved = read_approvals(&path);
+        assert!(keys.iter().all(|key| saved.is_approved(key)));
+        let text = std::fs::read(&path).expect("saved");
+        std::fs::write(&path, &text[..text.len() / 2]).expect("tear");
+        let restored = read_approvals(&path);
+        assert!(
+            restored.is_approved(&keys[0]),
+            "the approval saved before the torn write survives"
+        );
+        assert!(ardia_fs::durable::flush_path(
+            &path,
+            std::time::Duration::from_secs(10)
+        ));
+    }
+
+    #[test]
+    fn approvals_changed_from_many_threads_land_on_disk_as_the_last_change() {
+        let _scope = crate::control_scope::ControlScope::isolated();
+        let (dir, app) = coordinator_with_hooks(two_hooks());
+        let keys = pending_keys(&app);
+        std::thread::scope(|scope| {
+            for round in 0..8 {
+                let (app, keys) = (&app, &keys);
+                scope.spawn(move || {
+                    for step in 0..20 {
+                        let key = &keys[(round + step) % keys.len()];
+                        if step % 2 == 0 {
+                            app.approve_rule(key);
+                        } else {
+                            app.revoke_approved_rule(key);
+                        }
+                    }
+                });
+            }
+        });
+        let path = dir.path().join(APPROVALS_DOC);
+        assert!(ardia_fs::durable::flush_path(
+            &path,
+            Duration::from_secs(10)
+        ));
+        let on_disk = read_approvals(&path);
+        for key in &keys {
+            assert_eq!(
+                on_disk.is_approved(key),
+                app.is_automation_approved(key),
+                "{key}"
+            );
+        }
+    }
+
     #[test]
     fn hooks_reload_when_the_file_changes_and_keep_the_last_good_set() {
         let _scope = crate::control_scope::ControlScope::isolated();
@@ -643,6 +766,57 @@ pub(crate) mod tests {
         refresh(&mut loaded, &config, dir.path());
         assert_eq!(loaded.hooks.len(), 1);
         assert!(!loaded.problems.is_empty());
+    }
+
+    #[test]
+    fn hooks_follow_the_first_folder_that_has_them_and_never_outlive_their_file() {
+        let _scope = crate::control_scope::ControlScope::isolated();
+        let dir = tempfile::tempdir().expect("dir");
+        let own = dir.path().join("own");
+        let inner = own.join("config");
+        std::fs::create_dir_all(&inner).expect("folders");
+        let written = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let write = |folder: &Path, text: &str| {
+            let path = folder.join(HOOKS_FILE);
+            std::fs::write(&path, text).expect("write");
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .and_then(|file| file.set_modified(written))
+                .expect("same time");
+        };
+        let hook = |name: &str| {
+            serde_json::json!({"hooks": [{"name": name, "on": "link.opening", "route": {"profile": "Work"}}]})
+                .to_string()
+        };
+        let mut loaded = Loaded::default();
+        let mut look = || {
+            let before = loaded.sources();
+            let found = crate::plugins::folders::first_present(
+                HOOKS_FILE,
+                [own.clone(), inner.clone()].into_iter(),
+            )
+            .expect("a hooks file");
+            refresh_from(&mut loaded, found, dir.path());
+            let names: Vec<String> = loaded.hooks.iter().map(|hook| hook.name.clone()).collect();
+            (names, before != loaded.sources(), loaded.problems.len())
+        };
+        write(&inner, &hook("inner"));
+        assert_eq!(look(), (vec!["inner".to_owned()], true, 0));
+        write(&own, &hook("owned"));
+        assert_eq!(
+            look(),
+            (vec!["owned".to_owned()], true, 0),
+            "the same time and size in another folder is still another file"
+        );
+        assert_eq!(look(), (vec!["owned".to_owned()], false, 0));
+        write(&inner, "{");
+        std::fs::remove_file(own.join(HOOKS_FILE)).expect("remove");
+        assert_eq!(
+            look(),
+            (Vec::new(), true, 1),
+            "a broken file never keeps the hooks of another one"
+        );
     }
 
     #[test]
@@ -698,6 +872,87 @@ pub(crate) mod tests {
             slot.lock().as_ref().map(|loaded| loaded.problems.clone()),
             Some(vec!["saved meanwhile".to_owned()])
         );
+    }
+
+    #[test]
+    fn only_a_refresh_that_counts_cancels_open_decisions() {
+        use crate::control_decide::{answer, tests::open_decision};
+        let _scope = crate::control_scope::ControlScope::isolated();
+        let dir = tempfile::tempdir().expect("dir");
+        let config = dir.path().join("config");
+        std::fs::create_dir_all(&config).expect("config");
+        let write = |name: &str| {
+            let hooks = serde_json::json!({"hooks": [{"name": name, "on": "link.opening", "route": {"profile": "Work"}}]});
+            std::fs::write(config.join(HOOKS_FILE), hooks.to_string()).expect("write");
+        };
+        let slot = Mutex::new(None);
+        write("old");
+        refresh_detached(&slot, &config, dir.path());
+        let started = slot.lock().clone().expect("loaded");
+        write("a newer one");
+        if let Some(loaded) = slot.lock().as_mut() {
+            refresh(loaded, &config, dir.path());
+            loaded.settle_decisions();
+            loaded.generation += 1;
+        }
+        let (kept, outdated) = (open_decision(9401), open_decision(9402));
+        commit_refresh(&slot, reread(started, &config, dir.path()));
+        assert!(
+            answer(
+                9401,
+                &serde_json::json!({"decide": kept.id, "answer": null})
+            )
+            .is_ok(),
+            "a dropped refresh cancels nothing"
+        );
+        write("the newest of all");
+        refresh_detached(&slot, &config, dir.path());
+        assert!(
+            answer(
+                9402,
+                &serde_json::json!({"decide": outdated.id, "answer": null})
+            )
+            .is_err(),
+            "changed hooks still cancel what the old ones were asked"
+        );
+        for connection in [9401, 9402] {
+            crate::control_events::closed(connection);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hooks_load_as_soon_as_their_file_can_be_read_again() {
+        use std::os::unix::fs::PermissionsExt;
+        let _scope = crate::control_scope::ControlScope::isolated();
+        let dir = tempfile::tempdir().expect("dir");
+        let config = dir.path().join("config");
+        std::fs::create_dir_all(&config).expect("config");
+        let file = config.join(HOOKS_FILE);
+        std::fs::write(
+            &file,
+            r#"{"hooks": [{"name": "Work", "on": "link.opening", "route": {"profile": "Work"}}]}"#,
+        )
+        .expect("write");
+        let mut loaded = Loaded::default();
+        for (mode, readable) in [(0o000, false), (0o600, true)] {
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).expect("mode");
+            let readable = readable || std::fs::read(&file).is_ok();
+            refresh(&mut loaded, &config, dir.path());
+            assert_eq!(loaded.hooks.len(), usize::from(readable), "{mode:o}");
+            assert_eq!(loaded.problems.is_empty(), readable, "{mode:o}");
+        }
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).expect("mode");
+        loaded.hooks_stamp = UNREAD;
+        refresh(&mut loaded, &config, dir.path());
+        assert_eq!(loaded.hooks.len(), 1, "the last good hooks stay");
+        std::fs::remove_file(&file).expect("remove");
+        refresh(&mut loaded, &config, dir.path());
+        assert!(
+            loaded.hooks.is_empty(),
+            "a file that is gone takes them along"
+        );
+        assert!(loaded.problems.is_empty());
     }
 
     #[test]
@@ -782,7 +1037,7 @@ pub(crate) mod tests {
         use ardia_engine::{BrowserEngine, MockBrowserEngine};
         use ardia_state::actions::Action;
         use ardia_state::ids::IdGen;
-        use ardia_state::persistence::session::{LoadOptions, SessionData};
+
         use ardia_state::settings::SettingsPatch;
 
         std::fs::create_dir_all(dir.join("config")).expect("config");
@@ -792,13 +1047,9 @@ pub(crate) mod tests {
         }
         std::fs::write(dir.join(APPROVALS_DOC), approvals.to_value().to_string())
             .expect("approvals");
-        let store = std::sync::Arc::new(ardia_state::BrowserStore::in_memory(
-            ardia_state::BrowserState::from_session(
-                SessionData::fresh(LoadOptions::default()),
-                1_795_000_000_000,
-            ),
-            IdGen::with_launch("bb8-launch"),
-        ));
+        let store = std::sync::Arc::new(crate::test_fixtures::fresh_store(IdGen::with_launch(
+            "bb8-launch",
+        )));
         let engine: std::sync::Arc<dyn BrowserEngine> =
             std::sync::Arc::new(MockBrowserEngine::started());
         let app = AppCoordinator::new(
@@ -845,6 +1096,7 @@ pub(crate) mod tests {
 
     #[gpui::test]
     fn approved_launch_actions_run_once_the_first_window_is_up(cx: &mut gpui::TestAppContext) {
+        let _threads = crate::test_fixtures::AppThreads::may_wake_windows(cx);
         use ardia_ui::host::UiHost;
 
         let _scope = crate::control_scope::ControlScope::isolated();
@@ -910,6 +1162,7 @@ pub(crate) mod tests {
 
     #[gpui::test]
     fn launch_actions_wait_for_config_json_read_at_launch(cx: &mut gpui::TestAppContext) {
+        let _threads = crate::test_fixtures::AppThreads::may_wake_windows(cx);
         use ardia_ui::host::UiHost;
 
         let _scope = crate::control_scope::ControlScope::isolated();
@@ -955,6 +1208,7 @@ pub(crate) mod tests {
 
     #[gpui::test]
     fn a_launch_action_the_window_runs_is_taken_before_the_next_one(cx: &mut gpui::TestAppContext) {
+        let _threads = crate::test_fixtures::AppThreads::may_wake_windows(cx);
         use ardia_state::actions::Action;
         use ardia_state::windows::Popover;
         use ardia_ui::host::UiHost;

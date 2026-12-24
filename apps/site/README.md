@@ -1,93 +1,124 @@
-# Ardia site
+# [ardia.dev](https://ardia.dev)
 
-The landing page. Astro, built to static files (`dist/`) and served by nginx on Hexclave (`infra/site`,
-`pnpm run deploy`).
+The Astro site has its own lockfile. With Node 24 and pnpm 12 installed, start at the repository root.
 
-It's a standalone package: the repo's pnpm workspace excludes it (the root hoists `node_modules` for React
-Native), so install it on its own.
-
-```bash
+```sh
 cd apps/site
 pnpm install
-pnpm dev        # http://localhost:4321
-pnpm build      # → dist/
-pnpm preview    # serve dist/
+pnpm dev
 ```
 
-`SITE_URL` sets the canonical/OG origin.
+Open [localhost:4321](http://localhost:4321/). Check changes with `pnpm test`, `pnpm check` and `pnpm typecheck`.
+`pnpm build` writes static files to `dist/`. Inspect them with `pnpm preview`. `SITE_URL` sets the canonical origin.
 
-## Updating
+## Local previews
 
-- **A release:** `.claude/skills/release/scripts/site-version.mjs <version>` writes `src/data/release.json` (the
-  version and the DMG's size) from the published release. The download button links to
-  `releases/download/v<version>/Ardia-<version>.dmg`. Run it for a nightly too: it moves only `linux`, the version
-  whose `Ardia-<version>-linux-x64.tar.xz` Linux visitors get, and only when that release has the tarball.
-- **Who sees which download:** `Device.astro` sets `data-device`, `data-os`, `data-pc` (`windows` or `linux` on a
-  desktop) and `data-arch="arm"` (Windows on Arm, when the browser says so through `userAgentData`). The
-  `.not-pc`, `.windows-only`, `.linux-only`, `.x64-only` and `.arm-only` classes in `global.css` follow them; Windows
-  installers come from the `windows-alpha` prerelease, which every release refreshes. Locally, check a platform with a
-  different user agent (devtools' device toolbar).
-- **Release notes:** `/release-notes` renders the repo's `apps/site/src/content/release-notes/<version>.md` (one file per version,
-  `src/content.config.ts`), newest first, each at `/release-notes#<version>`. The app opens that anchor after it
-  updates, so rebuild and redeploy the site when a release ships (`.agents/guides/releasing-reference.md`).
-- **Hero poster:** until WebGL draws its first frame, the hero shows a WebP of that exact frame (dawn, or
-  morning with reduced motion) in five framings: `tall` (phones), `mid`, `laptop` (16:10), `wide` (16:9) and
-  `wider`. `src/data/heroPoster.ts` holds the media queries; the canvas crossfades in over it. After changing
-  the meadow's look or the hero text, run `pnpm dev` and `node scripts/hero-posters.mjs --url <dev url>`: it
-  captures each frame in headless Chrome on the GPU, works out the text tones the scene picks, and rewrites
-  `src/assets/hero/`.
-- **Screenshots:** `src/assets/shots/*.webp` are real window captures of Ardia (2×, transparent outside
-  the window). Every shot but the Picture in Picture set is a 0.2.35 capture (the export, re-signed to inject
-  the dylib): `screencapture -l <windowID> -o` of a hidden test instance drawn as the active window by
-  `scripts/draw-active.m` (how to build and inject it is in its header), at 1440 × 900 pt (`address-sidebar` 1360 × 860,
-  `little-ardia` 900 × 640, `privacy` 820 × 640), light appearance except `split`, `extensions` and `privacy`
-  (dark). The PNGs' Display P3 values go into the WebP as they are (`cwebp -q 85 -m 6 -alpha_q 100`), no colour
-  conversion. The profiles are Personal (plum), Work (blue) and Side project (orange). `window.webp` is the
-  showcase: the Liquid Glass pinned tiles and Wikipedia's article on The Hay Wain. `tab-group.webp` is a tab
-  dropped on a tab (0.2.34) and `little-ardia.webp` a Little Ardia window. `pip.webp` is 0.2.13 (a hidden
-  instance's PiP window never draws): the window on Wikipedia with the Picture in Picture window where Chrome
-  opened it, its real shadow from `screencapture -l`. `game/crowd.webp` is the offline game's
-  canvas; its hotspot is in `Game.astro`. Replace a file with a new capture of the same name; Astro makes the
-  AVIF/WebP sizes. On phones a shot shows only its `focus` region (see `Shot.astro`), so
-  check the crop after replacing one. Each shot sits on a painted `Plate.astro` (sky, hills, sun and grass in its
-  hour of the day).
-- **Paint:** the page walks from morning to night: each section's `--bg`/`--wash` is a time of day (tokens in
-  `global.css`), joined by brush-edged tops (`.paint.edge`). `src/assets/paint/` holds the textures:
-  `impasto.webp` (strong, for small fills, plates and buttons), `impasto-soft.webp` (behind text), `grain.webp`
-  (the canvas weave on the body), `edge-{a,b}.svg` (the brush edges), `grass.svg` (the plates' fringe), and
-  `hills.png` / `sun.png`, the logo split in two so the closing's sun can set behind its hills.
-- **the logo:** `src/assets/ardia-mark.png` is the painted hills and sun (the brand's `mark-trim.png`, from
-  `output/brand/ardia/final/` in the main checkout), the source of `paint/hills.png` and `paint/sun.png`.
-  `app-icon.png` (the header) is the macOS icon cropped close to its tile; `public/favicon.png` is
-  the tile, rounded, at 64 px (and `favicon.ico`, the same at 16, 32 and 48 px, for clients that ask for `/favicon.ico`); `public/og.png` is the share card.
-- **Fonts:** Fontsource's variable faces, with each Latin file split into the characters the site sets
-  (preloaded) and the rest (`src/styles/fonts.css` and `src/assets/fonts/`, both from
-  `node scripts/build-fonts.mjs`). Rerun it when new copy or a release note brings in a Latin character the
-  core lacks; until then that character still renders, from the full file.
+| View | URL |
+| --- | --- |
+| Christmas | [December 25](http://localhost:4321/?winter=2026-12-25) |
+| Regular meadow | [January 1](http://localhost:4321/?winter=2027-01-01) |
+| Windows on Arm | [Desktop downloads](http://localhost:4321/?nndevice=other&nnos=windows&nnarch=arm) |
+| Android | [Phone downloads](http://localhost:4321/?nndevice=phone&nnos=android) |
+
+The [winter scene](src/scripts/season.ts) follows the visitor’s local date. Only the dev server accepts
+`?winter=YYYY-MM-DD`. [Device.astro](src/components/Device.astro) accepts platform overrides on localhost.
+
+Scrolling scales the homepage hero into the content area of the interactive Ardia demo.
+The first sidebar interaction reveals the selected GPUI page. The same WebAssembly instance
+keeps its active tab and profile when you scroll back to the hero and return to the demo.
+The browser then scrolls away and all later sections keep their normal layout.
+The demo loads on scroll or when a visitor selects Demo.
+With reduced motion or without JavaScript, the page keeps its normal document flow.
+
+The [GPUI web demo](../../crates/ardia-web-demo/README.md) builds the browser
+from pinned Ardia sources for the dev server. Its profiles and sidebar layout
+come from the [Rust seed](../../crates/ardia-web-demo/src/seed.rs).
+GPUI measures each visible page. On the dev server, the host opens original
+URLs directly or runs them in isolated local Chromium sessions. Install the
+headless browser with `pnpm exec playwright-core install chromium --only-shell`
+in this directory. Sessions run only on loopback and use temporary profiles.
+
+Without an active local build, the site uses the integrity-checked
+[web-demo-v1 release](https://github.com/ardia-browser/ardia/releases/tag/web-demo-v1).
+Only this older release needs the homepage's Browser Layout menu selection
+to put the address bar in the sidebar.
+
+The demo uses a solid ink-blue backdrop and a light frame. In development, open
+[`?palette#demo`](http://localhost:4321/?palette#demo) and switch between Browser and Backdrop to compare
+ten browser gradients with ten independent painted backgrounds. Select a swatch or use
+the arrow keys. Share both choices with [`?palette&chrome=aurora&theme=fjord#demo`](http://localhost:4321/?palette&chrome=aurora&theme=fjord#demo).
+The browser previews use a CSS layer clipped to the demo chrome. They leave the embedded
+page and native Ardia preferences alone.
+
+Dev builds currently cancel installer and file download clicks so the press animations can be tried
+repeatedly. The links still point to their real destinations.
+
+## Site design system
+
+[Base](src/layouts/Base.astro) loads the site styles. The [component directory](src/components/) is flat.
+
+| Responsibility | Components |
+| --- | --- |
+| Controls | Button, CopyCommand, SegmentedControl, Tooltip, SiteHints |
+| Shell and documents | Header, Footer, Legal, NotesBody |
+| Downloads | DesktopIcon, Device, DownloadButton, DownloadLabel, DownloadPicker, InstallCommands, MacOnlyNote, PcNote, ProcessorMarks, SendToMac |
+| Artwork | Hero, Plate, SeasonBackdrop, Shot |
+| Sections | Bench, Closing, ComputerUse, Contributors, Donate, Faq, Showcase, Sponsors, UsedBy, Voices |
+
+Use the [site control styles](src/styles/site-controls.css) for floating panels and selectors.
+[Global styles](src/styles/global.css) supply the seasonal palette, fonts and paint textures.
+Shared spacing comes from [the platform tokens](../../spec/design-tokens/tokens.json). The
+[CSS export](src/styles/design-tokens.css) is generated.
+
+| Element | How to style it |
+| --- | --- |
+| Page layout | Put a plain `<section>` or `<article>` directly in `<main>`. It and the site footer get the same centered width and side gutters automatically. Skip the wrapper and keep column gaps on `--column-gap`. Use `.page-grid` for 12 columns. Combine `.page-grid.split-section` with `.split-heading` and a definition list for a sticky heading and stacked mobile layout. |
+| Section spacing | `site-layout.css` pads every section. Never set it in a component. Use `--section-head` between a heading group and its content, and `--section-stack` between a title, its subtitle and its buttons. |
+| Content card | Use `.surface-card` inside a painted section. Add `.dark` on night sections to switch washes, outlines and focus colors. |
+| Floating panel | Add `.paper-panel` for the textured background, ink, rounded corners and shadow. Set position, width and padding in the component. |
+| Tooltip | Give [Tooltip](src/components/Tooltip.astro) a unique `id` and an accessible `label`. Put the description in the default slot and use the optional `trigger` slot to replace the info icon. The pointer and animation origin follow the trigger when the tooltip flips or shifts near a viewport edge. |
+| Existing targets | Add `data-hint` to an existing button, link or chart mark. [SiteHints](src/components/SiteHints.astro) reuses the Tooltip panel on hover and keyboard focus. Keep accessible names and descriptions on the target itself. |
+| Segmented selector | Use [SegmentedControl](src/components/SegmentedControl.astro) with a unique `name`, a `legend`, `options` with keys and labels, and an initial `value`. The default has soft corners. Use `shape="pill"` for round ends, `size="small"` for a compact track with 44px targets, and `inverse` on dark surfaces. |
+| Control | Use `--control-height` or `--control-height-small`, `--radius-control` and `--surface-ring`. Use `--radius-pill` for fully rounded ends. |
+| Keyboard focus | The default outline follows the focused element’s radius. For an enlarged hit target, put `outline: var(--control-focus)` on its visible face with `outline-offset: var(--focus-gap)`. Use `--focus-inset` inside clipped controls. Set `--focus-color` on inverse surfaces. |
+| Navbar | [Header](src/components/Header.astro) stays transparent at every scroll position. For artwork behind the navbar, use `.navbar-underlay` on the opening section and add `var(--navbar-height)` to its top padding. Use `.paint.dark` on dark sections for light navigation text. |
+| Navbar mark | The site uses Painted Default and switches to Painted Midnight with `:root[data-nightly]`. The two 80px PNGs in [site assets](src/assets/) come from the matching [desktop icons](../../crates/ardia-app/resources/app-icons/). The press kit keeps the official winter tile. |
+| Navbar actions | Use [Button](src/components/Button.astro) with `variant="ghost"` for quiet actions. The group sets the gap, radius and inset. Buttons keep a 44px target even when the visible surface is smaller. |
+| Download | Use `variant="download"` with [DownloadLabel](src/components/DownloadLabel.astro) for a compact action that follows the selected channel. The `--download-*` tokens define its size, texture and colors. Use [DownloadButton](src/components/DownloadButton.astro) for a specific installer so its color follows its own release channel. |
+| Interaction | Use `--control-wash` for a light tint, `--control-hover` for stronger emphasis and `--control-motion` for transitions that respect reduced motion. |
+
+[Donate](src/components/Donate.astro) and the [changelog](src/pages/release-notes/index.astro)
+use the same radio group and sliding highlight. Keep placement and content changes in the caller.
+[DownloadPicker](src/components/DownloadPicker.astro) uses the expanding icon variant inside a shared tray.
+
+[Layout styles](src/styles/site-layout.css) are shared across routes. Import [guides](src/styles/guides.css),
+[benchmarks](src/styles/benchmarks.css) or [release notes](src/styles/release-notes.css) with the
+templates that use them. [Paint bands](src/data/paint.ts) provide the background and contrast-adjusted
+inks for each section. Add `.continue-paint` to carry the final color into a following section with the same band.
+
+Use [InstallCommands](src/components/InstallCommands.astro) for platform install instructions and
+[CopyCommand](src/components/CopyCommand.astro) for individual commands. Keep other copy and
+navigation actions with their existing components.
+
+## Releases
+
+Add [release notes](src/content/release-notes/README.md) in `src/content/release-notes/<version>.md`.
+The app opens `/release-notes/#<version>` after updating. After publication, follow the
+[release guide](../../.agents/guides/releasing.md) to refresh [download versions](src/data/release.json),
+the root README and Nix pins. A skipped platform keeps its previous download.
+
+## Screenshots
+
+Replace files in [src/assets/shots](src/assets/shots) with 2× transparent captures from a
+[hidden test instance](../../.agents/guides/verification.md). Keep filenames and check each
+[mobile crop](src/components/Shot.astro). Astro generates the smaller sizes.
+
+With the dev server running, refresh meadow posters using
+`node scripts/hero-posters.mjs --url 'http://localhost:4321/?winter=2027-01-01'`.
+Run `node scripts/build-fonts.mjs` when new copy needs additional Latin characters.
 
 ## Analytics
 
-ardia.dev counts its own visitors: `src/scripts/telemetry/` posts events to `/otel/v1/logs` on the same
-origin (OTLP/HTTP JSON; ardia.dev's nginx hands them to our OpenTelemetry Collector, which writes
-ClickHouse) and rrweb session replays to `/otel/replay/<session>/<seq>.json[.gz]` (SeaweedFS, kept 30 days).
-No third-party script loads. Event and property names follow PostHog's convention (`$pageview`, `$pageleave`,
-`$autocapture`, `$rageclick`, `$dead_click`, `$dead_swipe`, `$exception`, `$web_vitals`, `$feature_flag_called`,
-`$browser`, `$os`, `$device_type` …), so the September history in `telemetry.posthog_events` and new events read
-the same. Console warnings and errors go out as plain logs. Replays mask every input and the text of anything marked `.ac-private` or
-`data-private`; rrweb and web-vitals load in their own chunks after the page has. Settings (hosts, sample rate,
-minimum session length, flags) are in `src/data/telemetry.ts`, with the event names (`SITE_EVENTS`), the
-sources and libs, the noise rules and the replay upload contract that `scripts/stats.mjs` and `scripts/replay.mjs` import
-too. Tag a link with `data-track="event"` and `data-track-<prop>="value"`, or call `capture()` from
-`src/scripts/telemetry`; `src/data/telemetry.test.ts` (in `pnpm test`) fails when an event isn't listed or a listed one
-is no longer sent. Every event carries `ardia_device` (`mac`, `phone`, `other`) and `ardia_os` from `Device.astro`, the
-same answer the page acted on.
-
-Visitors are sorted before the first paint (`src/components/Device.astro`): phones and tablets get
-"Send to my Mac" instead of Download (`src/scripts/send-to-mac.ts`), Windows and Linux get a "Mac only for now"
-line, and only Macs evaluate the `download-band` experiment (`src/components/Showcase.astro`). The `donate-floor`
-experiment (`src/components/Donate.astro`) is evaluated by anyone who nears the donate amounts. On localhost,
-`?nndevice=phone|mac|other` and `?nnflag=band|control|five|ten` force them. The experiment log is `apps/site/growth.md`.
-
-Only ardia.dev reports. `pnpm dev`, `pnpm preview` and any other host stay silent unless you opt in from
-the console with `localStorage.setItem("ac:telemetry", "dev")`, and then
-events go to the same paths on that host and carry `environment: development`. Remove the item when you're done.
+Register events in [SITE_EVENTS](src/data/telemetry.ts) and send them with `data-track` or `capture()`.
+Replays mask inputs and elements marked `.ac-private` or `data-private`. Local telemetry is off by default.
+To test it, set `localStorage.setItem("ac:telemetry", "dev")` and reload. Remove the key afterward and reload.

@@ -145,12 +145,7 @@ impl AppCoordinator {
             return false;
         }
         if to == PageEngine::Webkit {
-            #[cfg(target_os = "macos")]
-            page::set_host_zoom(
-                &state.engine_profile(&listed.profile_id),
-                &host,
-                listed.zoom,
-            );
+            super::host::carry_host_zoom(&state, listed, &host);
         }
         (listed.zoom - 1.0).abs() > 0.001
     }
@@ -205,8 +200,9 @@ impl AppCoordinator {
             });
             let weak = Arc::downgrade(&me);
             let watched = tab.clone();
+            let deadline = me.clock().sleep("ardia-engine-swap-timer", SWAP_DEADLINE);
             me.spawn_under(consent, async move {
-                let _ = timer(SWAP_DEADLINE).await;
+                let _ = deadline.await;
                 if let Some(me) = weak.upgrade() {
                     me.finish_swap(&watched, id, true);
                 }
@@ -234,10 +230,15 @@ impl AppCoordinator {
         }
     }
 
-    fn release_held(&self, tab: &TabId, held: Held) {
-        if self.store().snapshot().tab(tab.as_str()).is_none() {
-            return;
-        }
+    pub(super) fn release_held(&self, tab: &TabId, held: Held) {
+        let keep_opening = {
+            let state = self.store().snapshot();
+            let Some(listed) = state.tab(tab.as_str()) else {
+                return;
+            };
+            held.loading == Some(false)
+                && listed.live.new_tab_home == Some(ardia_state::new_tab_home::NewTabHome::Opening)
+        };
         if held.loading.is_none() && held.progress.is_none() {
             return;
         }
@@ -250,6 +251,8 @@ impl AppCoordinator {
             update: PageUpdate {
                 loading: held.loading,
                 progress,
+                new_tab_home: keep_opening
+                    .then_some(Some(ardia_state::new_tab_home::NewTabHome::Opening)),
                 ..PageUpdate::default()
             },
         });
@@ -524,6 +527,21 @@ mod tests {
         let (app, _, peek) = with_peek("swap-peek");
         assert!(shown_in_its_window(&app.store().snapshot(), &peek));
         assert!(swap_keeps_its_old_page(&app, &peek));
+    }
+
+    #[test]
+    fn a_page_being_replaced_opens_a_tab_and_ardia_stays_in_the_background() {
+        let _scope = crate::control_scope::ControlScope::isolated();
+        let (app, engine) = started_with_engine("swap-focus");
+        let tab = opened(&app, "https://old.example/");
+        let old_page = app.engine_tab(&tab).expect("a Chromium page");
+        assert!(hold_old_page(&app, &tab, 13));
+        assert!(app.state_tab(old_page).is_none());
+        assert!(
+            !crate::test_fixtures::link_brings_ardia_forward(&app, &engine, old_page),
+            "an Ardia page being replaced must not bring Ardia forward"
+        );
+        app.drop_swap(&tab, None);
     }
 
     #[test]

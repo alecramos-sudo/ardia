@@ -43,6 +43,21 @@ class CountMatchingTest(unittest.TestCase):
             screen_color.count_matching(b'\0' * 8, 2, 2, 8, MASKS_888, (0, 0, 0), 0)
 
 
+class ToPpmTest(unittest.TestCase):
+    def test_writes_each_pixel_as_rgb_after_a_p6_header(self):
+        data = rows([[0xFF00FF, 0x102030], [0x000000, 0xFFFFFF]], pad_words=1)
+        self.assertEqual(screen_color.to_ppm(data, 2, 2, 12, MASKS_888),
+                         b'P6\n2 2\n255\n' + bytes([255, 0, 255, 16, 32, 48, 0, 0, 0, 255, 255, 255]))
+
+    def test_scales_narrow_channels_to_eight_bits(self):
+        self.assertEqual(screen_color.to_ppm(rows([[0xF800]]), 1, 1, 4, (0xF800, 0x07E0, 0x001F)),
+                         b'P6\n1 1\n255\n' + bytes([255, 0, 0]))
+
+    def test_refuses_data_too_short_for_its_rows(self):
+        with self.assertRaises(ValueError):
+            screen_color.to_ppm(b'\0' * 8, 2, 2, 8, MASKS_888)
+
+
 class ParseRgbTest(unittest.TestCase):
     def test_reads_three_channels(self):
         self.assertEqual(screen_color.parse_rgb('31,161,91'), (31, 161, 91))

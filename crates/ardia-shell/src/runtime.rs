@@ -317,18 +317,6 @@ impl RuntimeStats {
     pub fn commits(&self) -> u64 {
         self.commits.load(Ordering::Acquire)
     }
-
-    pub fn last_invalidation(&self) -> Duration {
-        Duration::from_nanos(self.last_invalidation_ns.load(Ordering::Acquire))
-    }
-
-    pub fn last_js_render(&self) -> Duration {
-        Duration::from_nanos(self.last_js_render_ns.load(Ordering::Acquire))
-    }
-
-    pub fn last_snapshot(&self) -> Duration {
-        Duration::from_nanos(self.last_snapshot_ns.load(Ordering::Acquire))
-    }
 }
 
 pub(crate) enum WorkerMsg {
@@ -365,6 +353,16 @@ pub(crate) enum WorkerMsg {
         event: Arc<str>,
         payload: String,
     },
+    ScheduleTimer {
+        epoch: Epoch,
+        id: u64,
+        delay_ms: u64,
+        repeat: bool,
+    },
+    CancelTimer {
+        epoch: Epoch,
+        id: u64,
+    },
     SetPalette(Arc<ThemePalette>),
     Barrier(SyncSender<()>),
     Shutdown,
@@ -382,6 +380,19 @@ impl HostLink {
             call,
             outcome,
         })
+    }
+
+    pub fn schedule_timer(&self, epoch: Epoch, id: u64, delay_ms: u64, repeat: bool) -> bool {
+        self.queue.send(WorkerMsg::ScheduleTimer {
+            epoch,
+            id,
+            delay_ms,
+            repeat,
+        })
+    }
+
+    pub fn cancel_timer(&self, epoch: Epoch, id: u64) -> bool {
+        self.queue.send(WorkerMsg::CancelTimer { epoch, id })
     }
 
     pub fn emit(&self, module: &Arc<str>, event: &Arc<str>, payload: String) -> bool {
@@ -493,15 +504,27 @@ impl EventSink {
     }
 }
 
+struct OnExit(Option<Box<dyn FnOnce() + Send>>);
+
+impl Drop for OnExit {
+    fn drop(&mut self) {
+        if let Some(callback) = self.0.take() {
+            callback();
+        }
+    }
+}
+
 pub struct RuntimeConfig {
     pub limits: EngineLimits,
     pub palette: Arc<ThemePalette>,
     pub sources: Arc<dyn ModuleSource>,
     pub host_modules: Vec<HostModule>,
     pub widgets: Arc<NativeWidgetRegistry>,
+    pub image_loader: Option<crate::materialize::ImageLoader>,
     pub thread_name: String,
     pub diagnostics: Arc<Diagnostics>,
     carry: Option<Carry>,
+    on_exit: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl RuntimeConfig {
@@ -512,9 +535,11 @@ impl RuntimeConfig {
             sources,
             host_modules: Vec::new(),
             widgets: Arc::new(NativeWidgetRegistry::new()),
+            image_loader: None,
             thread_name: "ardia-shell".to_owned(),
             diagnostics: Arc::new(Diagnostics::new()),
             carry: None,
+            on_exit: None,
         }
     }
 
@@ -553,14 +578,26 @@ impl RuntimeConfig {
         self.palette = Arc::new(palette);
         self
     }
+
+    pub fn image_loader(mut self, loader: crate::materialize::ImageLoader) -> Self {
+        self.image_loader = Some(loader);
+        self
+    }
+
+    pub fn on_exit(mut self, callback: impl FnOnce() + Send + 'static) -> Self {
+        self.on_exit = Some(Box::new(callback));
+        self
+    }
 }
 
 struct Inner {
     queue: Queue,
+    cancelled: Arc<AtomicBool>,
     pending_events: Arc<AtomicUsize>,
     next_seq: Arc<AtomicU64>,
     stats: Arc<RuntimeStats>,
     widgets: Arc<NativeWidgetRegistry>,
+    image_loader: Option<crate::materialize::ImageLoader>,
     host: Arc<HostRegistry>,
     palette: RwLock<Arc<ThemePalette>>,
     next_view: AtomicU64,
@@ -570,6 +607,7 @@ struct Inner {
 
 impl Drop for Inner {
     fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
         let _ = self.queue.send(WorkerMsg::Shutdown);
     }
 }
@@ -595,6 +633,9 @@ impl ShellRuntime {
             config.carry.as_ref().map(|carry| Arc::clone(&carry.stamp)),
         );
         let carry = config.carry.clone();
+        let on_exit = config.on_exit;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let timer_origin = Instant::now();
         let env = EngineEnv {
             limits: config.limits,
             host: host.clone(),
@@ -610,6 +651,8 @@ impl ShellRuntime {
             },
             epoch: 0,
             diagnostics: config.diagnostics.clone(),
+            timer_origin,
+            cancelled: Arc::clone(&cancelled),
         };
         let stats = Arc::new(RuntimeStats::default());
         let pending_events = Arc::new(AtomicUsize::new(0));
@@ -621,6 +664,7 @@ impl ShellRuntime {
             .name(config.thread_name)
             .stack_size(WORKER_STACK_BYTES)
             .spawn(move || {
+                let _on_exit = OnExit(on_exit);
                 Worker {
                     env,
                     carry,
@@ -640,6 +684,8 @@ impl ShellRuntime {
                     event_seq: 0,
                     next_revision: 0,
                     retired_revisions: 0,
+                    timers: BTreeMap::new(),
+                    timer_origin,
                 }
                 .run(rx)
             })
@@ -649,10 +695,12 @@ impl ShellRuntime {
         Ok(Self {
             inner: Arc::new(Inner {
                 queue,
+                cancelled,
                 pending_events,
                 next_seq: Arc::new(AtomicU64::new(0)),
                 stats,
                 widgets: config.widgets,
+                image_loader: config.image_loader,
                 host,
                 palette: RwLock::new(config.palette),
                 next_view: AtomicU64::new(1),
@@ -680,6 +728,10 @@ impl ShellRuntime {
 
     pub fn widgets(&self) -> &Arc<NativeWidgetRegistry> {
         &self.inner.widgets
+    }
+
+    pub fn image_loader(&self) -> Option<&crate::materialize::ImageLoader> {
+        self.inner.image_loader.as_ref()
     }
 
     pub fn host(&self) -> &Arc<HostRegistry> {
@@ -796,6 +848,7 @@ impl ShellRuntime {
     }
 
     pub fn shutdown(&self, timeout: Duration) -> bool {
+        self.inner.cancelled.store(true, Ordering::Release);
         self.send(WorkerMsg::Shutdown);
         let Some(thread) = self.inner.thread.lock().take() else {
             return true;
@@ -838,6 +891,16 @@ struct Worker {
     event_seq: u64,
     next_revision: u64,
     retired_revisions: usize,
+    timers: BTreeMap<u64, TimerEntry>,
+    timer_origin: Instant,
+}
+
+const MAX_TIMERS: usize = 4096;
+const MIN_INTERVAL_MS: u64 = 4;
+
+struct TimerEntry {
+    deadline: Instant,
+    interval: Option<Duration>,
 }
 
 fn coalesce<T: Carried>(batch: Vec<T>) -> Vec<T> {
@@ -905,9 +968,9 @@ fn scroll_delta(text: &str) -> Option<(f64, f64, serde_json::Map<String, JsonVal
 fn sum_scroll(earlier: &str, later: &str) -> Option<String> {
     let (earlier_dx, earlier_dy, earlier_fields) = scroll_delta(earlier)?;
     let (later_dx, later_dy, mut later_fields) = scroll_delta(later)?;
-    let unit = earlier_fields.get("unit").and_then(JsonValue::as_str)?;
-    if !matches!(unit, "pixels" | "lines")
-        || later_fields.get("unit").and_then(JsonValue::as_str) != Some(unit)
+    if !matches!(earlier_fields.get("unit")?.as_str()?, "pixels" | "lines")
+        || earlier_fields.get("modifiers") != later_fields.get("modifiers")
+        || earlier_fields.get("unit") != later_fields.get("unit")
     {
         return None;
     }
@@ -951,43 +1014,132 @@ impl Worker {
         self.pending_render.entry(view).or_insert(stamp);
     }
 
+    fn next_timer_deadline(&self) -> Option<Instant> {
+        self.timers.values().map(|entry| entry.deadline).min()
+    }
+
+    fn fire_due_timers(&mut self) {
+        const MAX_TIMERS_PER_TICK: usize = 16;
+        const MAX_TIMER_BATCH_TIME: Duration = Duration::from_millis(50);
+
+        let now = Instant::now();
+        let mut due: Vec<(Instant, u64)> = self
+            .timers
+            .iter()
+            .filter_map(|(&id, entry)| (entry.deadline <= now).then_some((entry.deadline, id)))
+            .collect();
+        if due.is_empty() {
+            return;
+        }
+        due.sort_by_key(|&(deadline, id)| (deadline, id));
+        let batch_started = Instant::now();
+        for (_, id) in due.into_iter().take(MAX_TIMERS_PER_TICK) {
+            if self.env.cancelled.load(Ordering::Acquire)
+                || batch_started.elapsed() >= MAX_TIMER_BATCH_TIME
+            {
+                break;
+            }
+            let Some(entry) = self.timers.remove(&id) else {
+                continue;
+            };
+            let now_ms = self.timer_origin.elapsed().as_secs_f64() * 1000.0;
+            let outcome = self
+                .engine
+                .as_mut()
+                .map(|engine| engine.fire_timer(id, now_ms));
+            let mut failed = false;
+            if let Some(outcome) = outcome {
+                match outcome {
+                    Ok(failures) => {
+                        failed = !failures.is_empty();
+                        for (owner, error) in failures {
+                            match owner {
+                                Some(view) => self.fail_view(view, error),
+                                None => self.fail_all(error),
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        failed = true;
+                        self.fail_all(error);
+                    }
+                }
+            }
+            if !failed && let Some(interval) = entry.interval {
+                self.timers.insert(
+                    id,
+                    TimerEntry {
+                        deadline: Instant::now() + interval,
+                        interval: Some(interval),
+                    },
+                );
+            }
+        }
+        self.after_turn(&None);
+    }
+
     fn run(mut self, rx: Receiver<Queued>) {
         let _closes = ClosesBudget(Arc::clone(&self.budget));
         let mut batch = Vec::with_capacity(MAX_BATCH);
-        while let Ok(first) = rx.recv() {
-            if matches!(first.message, WorkerMsg::Event { .. }) {
-                self.pending_events.fetch_sub(1, Ordering::AcqRel);
+        loop {
+            if self.env.cancelled.load(Ordering::Acquire) {
+                break;
             }
-            batch.push(first);
-            while batch.len() < MAX_BATCH
-                && let Ok(next) = rx.try_recv()
-            {
-                if matches!(next.message, WorkerMsg::Event { .. }) {
+            let received = match self.next_timer_deadline() {
+                Some(deadline) => {
+                    let wait = deadline.saturating_duration_since(Instant::now());
+                    match rx.recv_timeout(wait) {
+                        Ok(first) => Some(first),
+                        Err(RecvTimeoutError::Timeout) => None,
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+                None => match rx.recv() {
+                    Ok(first) => Some(first),
+                    Err(_) => break,
+                },
+            };
+            let mut running = true;
+            if let Some(first) = received {
+                if matches!(first.message, WorkerMsg::Event { .. }) {
                     self.pending_events.fetch_sub(1, Ordering::AcqRel);
                 }
-                batch.push(next);
-            }
-            let mut running = true;
-            let mut last: Option<DispatchStamp> = None;
-            for queued in coalesce(std::mem::take(&mut batch)) {
-                let Queued {
-                    stamp,
-                    held,
-                    message,
-                } = queued;
-                if let Some(previous) = last.take()
-                    && previous != stamp
+                batch.push(first);
+                while batch.len() < MAX_BATCH
+                    && let Ok(next) = rx.try_recv()
                 {
-                    self.after_turn(&previous);
+                    if matches!(next.message, WorkerMsg::Event { .. }) {
+                        self.pending_events.fetch_sub(1, Ordering::AcqRel);
+                    }
+                    batch.push(next);
                 }
-                running = self.deliver(&stamp, |worker| worker.handle(message));
-                drop(held);
-                last = Some(stamp);
-                if !running {
-                    break;
+                let mut last: Option<DispatchStamp> = None;
+                for queued in coalesce(std::mem::take(&mut batch)) {
+                    let Queued {
+                        stamp,
+                        held,
+                        message,
+                    } = queued;
+                    if let Some(previous) = last.take()
+                        && previous != stamp
+                    {
+                        self.after_turn(&previous);
+                    }
+                    running = self.deliver(&stamp, |worker| worker.handle(message));
+                    drop(held);
+                    last = Some(stamp);
+                    if !running || self.env.cancelled.load(Ordering::Acquire) {
+                        running = false;
+                        break;
+                    }
+                }
+                if running {
+                    self.after_turn(&last.flatten());
                 }
             }
-            self.after_turn(&last.flatten());
+            if running && !self.env.cancelled.load(Ordering::Acquire) {
+                self.fire_due_timers();
+            }
             for barrier in self.barriers.drain(..) {
                 let _ = barrier.send(());
             }
@@ -1005,6 +1157,7 @@ impl Worker {
             let engine = self.factory.create(env)?;
             self.stats.engine_starts.fetch_add(1, Ordering::Relaxed);
             self.loaded.clear();
+            self.timers.clear();
             self.retired_revisions = 0;
             for record in self.views.values_mut() {
                 record.mounted = false;
@@ -1138,6 +1291,35 @@ impl Worker {
                     }
                 }
             }
+            WorkerMsg::ScheduleTimer {
+                epoch,
+                id,
+                delay_ms,
+                repeat,
+            } => {
+                if epoch == self.epoch
+                    && (self.timers.contains_key(&id) || self.timers.len() < MAX_TIMERS)
+                {
+                    let effective_ms = if repeat {
+                        delay_ms.max(MIN_INTERVAL_MS)
+                    } else {
+                        delay_ms
+                    };
+                    let delay = Duration::from_millis(effective_ms);
+                    self.timers.insert(
+                        id,
+                        TimerEntry {
+                            deadline: Instant::now() + delay,
+                            interval: repeat.then_some(delay),
+                        },
+                    );
+                }
+            }
+            WorkerMsg::CancelTimer { epoch, id } => {
+                if epoch == self.epoch {
+                    self.timers.remove(&id);
+                }
+            }
             WorkerMsg::SetPalette(palette) => {
                 self.cache.set_palette(palette);
                 let live: Vec<ViewId> = self
@@ -1199,6 +1381,7 @@ impl Worker {
             .collect();
         self.engine = None;
         self.loaded.clear();
+        self.timers.clear();
         self.retired_revisions = 0;
         self.pending_render.clear();
         for record in self.views.values_mut() {
@@ -1348,6 +1531,7 @@ impl Worker {
         self.engine = None;
         self.loaded.clear();
         self.pending_render.clear();
+        self.timers.clear();
         for (view, record) in self.views.iter_mut() {
             record.mounted = false;
             if !record.failed {
@@ -1534,6 +1718,18 @@ mod tests {
     }
 
     #[test]
+    fn a_modifier_change_starts_a_new_scroll_batch() {
+        let delta = |control| {
+            serde_json::json!({
+                "dx": 0.0, "dy": 2.0, "unit": "lines", "modifiers": { "control": control }
+            })
+            .to_string()
+        };
+        assert!(sum_scroll(&delta(false), &delta(true)).is_none());
+        assert!(sum_scroll(&delta(true), &delta(true)).is_some());
+    }
+
+    #[test]
     fn scrolls_queued_under_different_consent_are_never_summed() {
         let stamped = |stamp: Option<&str>, dx: f64| Queued {
             stamp: stamp.map(Arc::from),
@@ -1602,5 +1798,41 @@ mod tests {
         assert_eq!(error.kind, ErrorKind::Link, "{}", error.message);
         assert!(runtime.shutdown(Duration::from_secs(30)));
         assert!(!runtime.barrier(Duration::from_millis(50)));
+    }
+
+    #[test]
+    fn shutdown_interrupts_a_long_turn_and_runs_on_exit() {
+        let exited = Arc::new(AtomicBool::new(false));
+        let exited_flag = Arc::clone(&exited);
+        let (entered_tx, entered_rx) = sync_channel(1);
+        let source = MemorySource::new();
+        source.insert(
+            "spin.js",
+            r#"import { entered } from "test/probe"; entered(); while (true) {}"#,
+        );
+        let probe =
+            HostModule::new("test/probe").sync_fn("entered", crate::Signature::new(), move |_| {
+                let _ = entered_tx.send(());
+                Ok(JsonValue::Null)
+            });
+        let config = RuntimeConfig::memory(source)
+            .host_module(probe)
+            .limits(EngineLimits {
+                turn_budget: Duration::from_secs(10),
+                ..EngineLimits::default()
+            })
+            .on_exit(move || {
+                exited_flag.store(true, Ordering::Release);
+            });
+        let runtime = ShellRuntime::spawn(config).unwrap();
+        let loader = runtime.clone();
+        let handle =
+            std::thread::spawn(move || loader.load_blocking("spin.js", Duration::from_secs(10)));
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let started = Instant::now();
+        assert!(runtime.shutdown(Duration::from_secs(2)));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(exited.load(Ordering::Acquire));
+        let _ = handle.join();
     }
 }

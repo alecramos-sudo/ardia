@@ -18,15 +18,18 @@ use std::{
     ffi::{CStr, c_void},
     ptr::{self, NonNull},
     rc::{Rc, Weak},
-    sync::atomic::{AtomicPtr, Ordering},
+    sync::{
+        OnceLock,
+        atomic::{AtomicPtr, Ordering},
+    },
 };
 
 use anyhow::{Context as _, Result, anyhow};
 use collections::{FxHashMap, FxHashSet};
 use gpui::{
-    Bounds, ComposedScene, ComposedSceneLayer, CompositionSurfaceId, DevicePixels,
-    PlatformCompositionSurface, PlatformCompositionSurfaceContent, PlatformSurfaceAttachment,
-    Point, Scene, Size, px,
+    Bounds, ComposedScene, CompositionSurfaceId, DevicePixels, PlatformCompositionSurface,
+    PlatformCompositionSurfaceContent, PlatformSurfaceAttachment, Point, Size, px,
+    whole_scene_layer,
 };
 use objc2::{
     class, msg_send,
@@ -64,6 +67,8 @@ type Id = *mut AnyObject;
 const NIL: Id = ptr::null_mut();
 
 /// The `GPUIOverlayView` class, registered by [`build_overlay_view_class`].
+static OVERLAY_OFFSET: OnceLock<isize> = OnceLock::new();
+static INPUT_OFFSETS: OnceLock<[(&'static AnyClass, isize); 2]> = OnceLock::new();
 static OVERLAY_VIEW_CLASS: AtomicPtr<AnyClass> = AtomicPtr::new(ptr::null_mut());
 
 /// A window's composition state: which surface the window's own view draws,
@@ -183,29 +188,43 @@ pub(crate) unsafe fn build_overlay_view_class() {
     } else {
         AnyClass::get(c"GPUIOverlayView").map_or(ptr::null(), |class| class)
     };
+    if let Some(overlay) = unsafe { class.as_ref() } {
+        OVERLAY_OFFSET.get_or_init(|| {
+            overlay
+                .instance_variable(OVERLAY_INPUT_IVAR)
+                .unwrap()
+                .offset()
+        });
+    }
+    if let (Some(window), Some(panel)) = (AnyClass::get(c"GPUIWindow"), AnyClass::get(c"GPUIPanel"))
+    {
+        INPUT_OFFSETS.get_or_init(|| {
+            [window, panel].map(|class| {
+                (
+                    class,
+                    class.instance_variable(NATIVE_INPUT_IVAR).unwrap().offset(),
+                )
+            })
+        });
+    }
     OVERLAY_VIEW_CLASS.store(class.cast_mut(), Ordering::Release);
 }
 
 extern "C" fn overlay_hit_test(this: &AnyObject, _: Sel, point: NSPoint) -> Id {
     let regions = unsafe {
-        let raw = *ivar(this, OVERLAY_INPUT_IVAR).load::<*mut c_void>(this);
+        let raw = *ptr::from_ref(this)
+            .byte_offset(*OVERLAY_OFFSET.get().unwrap())
+            .cast::<*mut c_void>();
         &*(raw as *const RefCell<Vec<gpui::Hitbox>>)
     };
     let local: NSPoint = unsafe {
         let parent: Id = msg_send![this, superview];
         msg_send![this, convertPoint: point, fromView: parent]
     };
-    let flipped: Bool = unsafe { msg_send![this, isFlipped] };
+
     let bounds: NSRect = unsafe { msg_send![this, bounds] };
     let height = bounds.size.height;
-    let point = gpui::point(
-        px(local.x as f32),
-        px(if flipped.as_bool() {
-            local.y
-        } else {
-            height - local.y
-        } as f32),
-    );
+    let point = gpui::point(px(local.x as f32), px((height - local.y) as f32));
     if regions
         .borrow()
         .iter()
@@ -240,10 +259,24 @@ pub(crate) fn send_event(
     state: &Rc<Mutex<MacWindowState>>,
     clicked_native_view: Option<gpui::NativeViewId>,
 ) -> bool {
-    let Some(input_ivar) = this.class().instance_variable(NATIVE_INPUT_IVAR) else {
+    let class = this.class();
+    let offset = INPUT_OFFSETS
+        .get()
+        .and_then(|entries| {
+            entries
+                .iter()
+                .find(|(known, _)| ptr::eq(*known, class))
+                .map(|(_, offset)| *offset)
+        })
+        .or_else(|| {
+            class
+                .instance_variable(NATIVE_INPUT_IVAR)
+                .map(|ivar| ivar.offset())
+        });
+    let Some(offset) = offset else {
         return false;
     };
-    if !unsafe { *input_ivar.load::<Bool>(this) }.as_bool() {
+    if !unsafe { *ptr::from_ref(this).byte_offset(offset).cast::<Bool>() }.as_bool() {
         return false;
     }
     let kind: NSEventType = unsafe { msg_send![event, type] };
@@ -679,6 +712,138 @@ fn window_move_follows_press(current: NSEventType) -> bool {
     current == NSEventType::LeftMouseDragged
 }
 
+const WINDOW_MOVE_SLOP: f64 = 3.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct HandedWindowMove {
+    serial: u64,
+    pointer: NSPoint,
+    origin: NSPoint,
+    following: bool,
+    travelled: bool,
+}
+
+impl HandedWindowMove {
+    fn origin_at(&mut self, pointer: NSPoint) -> Option<NSPoint> {
+        let dx = pointer.x - self.pointer.x;
+        let dy = pointer.y - self.pointer.y;
+        if !self.travelled && dx.hypot(dy) <= WINDOW_MOVE_SLOP {
+            return None;
+        }
+        self.travelled = true;
+        Some(NSPoint::new(self.origin.x + dx, self.origin.y + dy))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HandedMoveStep {
+    Pass,
+    Follow,
+    FollowAndRelease,
+    Release,
+}
+
+fn handed_move_step(handed: Option<&HandedWindowMove>, event: NSEventType) -> HandedMoveStep {
+    let Some(handed) = handed else {
+        return HandedMoveStep::Pass;
+    };
+    match (handed.following, event) {
+        (true, NSEventType::LeftMouseDragged) => HandedMoveStep::Follow,
+        (_, NSEventType::LeftMouseDown) => HandedMoveStep::Release,
+        (true, NSEventType::LeftMouseUp) => HandedMoveStep::FollowAndRelease,
+        (false, NSEventType::LeftMouseUp) => HandedMoveStep::Release,
+        _ => HandedMoveStep::Pass,
+    }
+}
+
+fn native_move_declined(handed: &HandedWindowMove, serial: u64, button_held: bool) -> bool {
+    handed.serial == serial && !handed.following && button_held
+}
+
+fn left_button_held() -> bool {
+    let buttons: NSUInteger = unsafe { msg_send![class!(NSEvent), pressedMouseButtons] };
+    buttons & 1 != 0
+}
+
+unsafe fn screen_point_of(window: Id, event: Id) -> NSPoint {
+    unsafe {
+        let in_window: NSPoint = msg_send![event, locationInWindow];
+        msg_send![window, convertPointToScreen: in_window]
+    }
+}
+
+fn follow_pointer(state: &Rc<Mutex<MacWindowState>>) {
+    let (window, next) = {
+        let mut state = state.lock();
+        let window = state.native_window;
+        let Some(handed) = state
+            .handed_window_move
+            .as_mut()
+            .filter(|handed| handed.following)
+        else {
+            return;
+        };
+        let pointer: NSPoint = unsafe { msg_send![class!(NSEvent), mouseLocation] };
+        let Some(next) = handed.origin_at(pointer) else {
+            return;
+        };
+        (window, next)
+    };
+    unsafe {
+        let frame: NSRect = msg_send![window, frame];
+        if frame.origin == next {
+            return;
+        }
+        let screen: Id = msg_send![window, screen];
+        let constrained: NSRect = msg_send![
+            window,
+            constrainFrameRect: NSRect::new(next, frame.size),
+            toScreen: screen
+        ];
+        let _: () = msg_send![window, setFrameOrigin: constrained.origin];
+    }
+}
+
+fn follow_if_native_declined(state: &Rc<Mutex<MacWindowState>>, serial: u64) {
+    {
+        let mut state = state.lock();
+        let Some(handed) = state.handed_window_move.as_mut() else {
+            return;
+        };
+        if handed.serial != serial {
+            return;
+        }
+        if !native_move_declined(handed, serial, left_button_held()) {
+            state.handed_window_move = None;
+            return;
+        }
+        handed.following = true;
+        state.synthetic_drag_counter += 1;
+    }
+    follow_pointer(state);
+}
+
+pub(crate) fn follow_handed_window_move(state: &Rc<Mutex<MacWindowState>>, event: Id) -> bool {
+    let event_type: NSEventType = unsafe { msg_send![event, type] };
+    let step = handed_move_step(state.lock().handed_window_move.as_ref(), event_type);
+    match step {
+        HandedMoveStep::Pass => false,
+        HandedMoveStep::Follow => {
+            follow_pointer(state);
+            true
+        }
+        HandedMoveStep::FollowAndRelease => {
+            follow_pointer(state);
+            state.lock().handed_window_move = None;
+            false
+        }
+        HandedMoveStep::Release => {
+            state.lock().handed_window_move = None;
+            false
+        }
+    }
+}
+
 pub(crate) fn start_window_move(
     state: &Rc<Mutex<MacWindowState>>,
     press: Option<Retained<AnyObject>>,
@@ -703,7 +868,40 @@ pub(crate) fn start_window_move(
             (Some(press), Some(current_type)) if window_move_follows_press(current_type) => press,
             _ => current,
         };
-        let _: () = msg_send![window, performWindowDragWithEvent: event];
+        let event_type: Option<NSEventType> = (!event.is_null()).then(|| msg_send![event, type]);
+        let selector = sel!(performWindowDragWithEvent:completionHandler:);
+        let completes: bool = msg_send![window, respondsToSelector: selector];
+        let pressed = matches!(
+            event_type,
+            Some(NSEventType::LeftMouseDown | NSEventType::LeftMouseDragged)
+        );
+        if !(completes && pressed) {
+            let _: () = msg_send![window, performWindowDragWithEvent: event];
+            return;
+        }
+        let pointer = screen_point_of(window, event);
+        let frame: NSRect = msg_send![window, frame];
+        let origin = frame.origin;
+        let serial = {
+            let mut state = state.lock();
+            state.window_move_serial = state.window_move_serial.wrapping_add(1);
+            state.handed_window_move = Some(HandedWindowMove {
+                serial: state.window_move_serial,
+                pointer,
+                origin,
+                following: false,
+                travelled: false,
+            });
+            state.window_move_serial
+        };
+        let weak = Rc::downgrade(state);
+        let finished = block2::RcBlock::new(move |_: Bool| {
+            if let Some(state) = weak.upgrade() {
+                follow_if_native_declined(&state, serial);
+            }
+        });
+        let _: () =
+            msg_send![window, performWindowDragWithEvent: event, completionHandler: &*finished];
     }
 }
 
@@ -823,87 +1021,69 @@ extern "C" fn handle_overlay_event(this: &AnyObject, selector: Sel, native_event
 extern "C" fn dealloc_overlay_view(this: &AnyObject, _: Sel) {
     unsafe {
         drop_window_state(this);
-        let raw = *ivar(this, OVERLAY_INPUT_IVAR).load::<*mut c_void>(this);
+        let raw = *ptr::from_ref(this)
+            .byte_offset(*OVERLAY_OFFSET.get().unwrap())
+            .cast::<*mut c_void>();
         drop(Rc::from_raw(raw as *const RefCell<Vec<gpui::Hitbox>>));
         let _: () = msg_send![super(this, class!(NSView)), dealloc];
     }
 }
 
-pub(crate) fn draw_composed(window: &MacWindow, scene: ComposedScene<'_>) {
+pub(crate) fn draw_composed(window: &MacWindow, scene: ComposedScene<'_>) -> bool {
     let window_state = &window.0;
     let base_surface = window_state.lock().fast_composition.base_surface;
     let Some(base_surface) = base_surface else {
-        gpui::PlatformWindow::draw(window, scene.scene());
-        return;
+        return gpui::PlatformWindow::draw(window, scene.scene());
     };
+    let mut base_submitted = None;
     let whole_scene = whole_scene_layer(scene.scene(), scene.layers());
     for (layer_index, layer) in scene.layers().iter().enumerate() {
-        let replayed_scene;
+        let replayed;
         let surface_scene = match whole_scene {
             Some((target_index, whole_scene)) if target_index == layer_index => whole_scene,
-            _ => {
-                replayed_scene = match scene.layer_scene(layer) {
-                    Ok(surface_scene) => surface_scene,
-                    Err(error) => {
-                        log::error!("replaying AppKit composition scene: {error:#}");
-                        return;
-                    }
-                };
-                &replayed_scene
-            }
+            _ => match scene.layer_scene(layer) {
+                Ok(scene) => {
+                    replayed = scene;
+                    &replayed
+                }
+                Err(error) => {
+                    log::error!("replaying AppKit composition scene: {error:#}");
+                    return base_submitted.unwrap_or(false);
+                }
+            },
         };
         if layer.surface == base_surface {
-            gpui::PlatformWindow::draw(window, surface_scene);
-            continue;
-        }
-        let mut lock = window_state.lock();
-        let state = &mut *lock;
-        if let Some(surface) = state.fast_composition.gpui_surfaces.get_mut(&layer.surface) {
-            let moved = {
-                let hitboxes = scene.layer_hitboxes(layer);
-                let mut regions = surface.input_regions.borrow_mut();
-                let moved = regions.len() != hitboxes.len()
-                    || regions
-                        .iter()
-                        .zip(hitboxes)
-                        .any(|(old, new)| old.bounds != new.bounds);
-                regions.clear();
-                regions.extend(hitboxes.iter().cloned());
-                moved
-            };
-            surface.renderer.draw(surface_scene);
-            let composition = &mut state.fast_composition;
-            composition.cursor_views_moved |= moved && !composition.cursor_views.is_empty();
+            base_submitted = Some(gpui::PlatformWindow::draw(window, surface_scene));
         } else {
-            log::error!(
-                "missing AppKit GPUI composition surface {:?}",
-                layer.surface
-            );
+            let mut lock = window_state.lock();
+            let state = &mut *lock;
+            if let Some(surface) = state.fast_composition.gpui_surfaces.get_mut(&layer.surface) {
+                let moved = {
+                    let hitboxes = scene.layer_hitboxes(layer);
+                    let mut regions = surface.input_regions.borrow_mut();
+                    let moved = regions.len() != hitboxes.len()
+                        || regions.iter().zip(hitboxes).any(|(old, new)| {
+                            old.bounds != new.bounds || old.behavior != new.behavior
+                        });
+                    if moved {
+                        regions.clear();
+                        regions.extend_from_slice(hitboxes);
+                    }
+                    moved
+                };
+                surface.renderer.draw(surface_scene);
+                let composition = &mut state.fast_composition;
+                composition.cursor_views_moved |= moved && !composition.cursor_views.is_empty();
+            } else {
+                log::error!(
+                    "missing AppKit GPUI composition surface {:?}",
+                    layer.surface
+                );
+            }
         }
     }
     unsafe { follow_native_cursor_now(window_state) };
-}
-
-/// `present` supplies the current frame's scene after `Frame::finish`.
-/// Only the layer covering its full stream may borrow it; other layers must
-/// have empty range lists and still replay and draw to clear their surfaces.
-fn whole_scene_layer<'a>(
-    scene: &'a Scene,
-    layers: &[ComposedSceneLayer],
-) -> Option<(usize, &'a Scene)> {
-    let mut target = None;
-    for (index, layer) in layers.iter().enumerate() {
-        if !layer.ranges.is_empty() {
-            let [range] = layer.ranges.as_slice() else {
-                return None;
-            };
-            if target.is_some() || range.start != 0 || range.end != scene.len() {
-                return None;
-            }
-            target = Some((index, scene));
-        }
-    }
-    target
+    base_submitted.unwrap_or(true)
 }
 
 #[cfg(test)]

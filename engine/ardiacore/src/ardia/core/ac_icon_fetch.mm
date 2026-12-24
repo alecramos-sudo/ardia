@@ -21,6 +21,7 @@
 #include "chrome/browser/profiles/profile_observer.h"
 #include "content/public/browser/storage_partition.h"
 #include "net/base/data_url.h"
+#include "net/base/load_flags.h"
 #include "net/base/mime_sniffer.h"
 #include "net/base/net_errors.h"
 #include "net/http/http_response_headers.h"
@@ -65,7 +66,7 @@ constexpr net::NetworkTrafficAnnotationTag kTrafficAnnotation =
           "an icon a page in a WebKit tab names. The request carries the "
           "page's origin as its initiator and never reaches a loopback or "
           "local network address."
-        trigger: "The sidebar, bookmarks or history list a page with no icon."
+        trigger: "An icon is missing or a live page updates its favicon."
         data: "None: no cookies, credentials or client certificates are sent."
         destination: WEBSITE
       }
@@ -183,6 +184,7 @@ class IconFetch : public ProfileObserver {
     request->request_initiator = url::Origin::Create(page_);
     request->mode = network::mojom::RequestMode::kNoCors;
     request->credentials_mode = network::mojom::CredentialsMode::kOmitBug_775438_Workaround;
+    request->load_flags = net::LOAD_VALIDATE_CACHE;
     request->destination = network::mojom::RequestDestination::kImage;
     request->trusted_params = network::ResourceRequest::TrustedParams();
     request->trusted_params->client_security_state = PublicClient(page_);

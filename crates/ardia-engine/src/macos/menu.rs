@@ -1,3 +1,6 @@
+mod profiles;
+
+pub use profiles::ProfileEntry;
 use std::ffi::c_char;
 
 use serde::Serialize;
@@ -25,6 +28,7 @@ impl Shortcut {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum MenuRole {
+    Edit,
     Services,
     Windows,
     Help,
@@ -43,6 +47,8 @@ pub struct CommandItem {
     pub alternate: bool,
     pub enabled: bool,
     pub checked: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub swatch: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -107,7 +113,7 @@ pub struct MenuBookmarks {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MenuContext {
     pub app_name: String,
-    pub profiles: Vec<MenuEntry>,
+    pub profiles: Vec<ProfileEntry>,
     pub windows: Vec<MenuEntry>,
     pub recently_closed: Vec<MenuEntry>,
     pub recently_closed_groups: Vec<MenuEntry>,
@@ -146,6 +152,7 @@ fn command(title: &str, id: &str) -> CommandItem {
         alternate: false,
         enabled: true,
         checked: false,
+        swatch: None,
     }
 }
 
@@ -218,12 +225,7 @@ impl StandardItem {
 }
 
 fn submenu(title: &str, items: Vec<MenuItem>) -> MenuItem {
-    MenuItem::Submenu(Menu {
-        title: title.to_owned(),
-        role: None,
-        hidden: false,
-        items,
-    })
+    hidden_submenu(title, items, false)
 }
 
 fn hidden_submenu(title: &str, items: Vec<MenuItem>, hidden: bool) -> MenuItem {
@@ -403,7 +405,7 @@ pub fn dia_menu_bar(context: &MenuContext) -> MenuBar {
                 .item(),
             hidden_submenu(
                 "New Little Ardia Window in Profile",
-                entries(&context.profiles, "newLittleArdia"),
+                profiles::entries(&context.profiles, "newLittleArdia"),
                 !many_profiles,
             ),
             command(
@@ -452,7 +454,7 @@ pub fn dia_menu_bar(context: &MenuContext) -> MenuBar {
     );
     let edit = menu(
         "Edit",
-        None,
+        Some(MenuRole::Edit),
         vec![
             standard("Undo", "undo:").key("z", CMD).item(),
             standard("Redo", "redo:").key("z", SHIFT | CMD).item(),
@@ -592,6 +594,12 @@ pub fn dia_menu_bar(context: &MenuContext) -> MenuBar {
                     command("Show Address Bar in Sidebar", "toggleAddressBar").item(),
                     command("Compact Toolbar", "toggleCompactToolbar").item(),
                     command("Show Full URL", "toggleFullUrl").item(),
+                    command("Adaptive Dark Mode", "toggleAdaptiveDarkMode").item(),
+                    command(
+                        "Adaptive Dark Mode for This Site",
+                        "toggleAdaptiveDarkModeForSite",
+                    )
+                    .item(),
                     sep(),
                     command("Auto-Hide Tabs", "toggleSidebar")
                         .key("s", CMD)
@@ -781,7 +789,7 @@ pub fn dia_menu_bar(context: &MenuContext) -> MenuBar {
         sep(),
         submenu(
             "Move to Profile",
-            entries(&context.profiles, "moveTabToProfile"),
+            profiles::entries(&context.profiles, "moveTabToProfile"),
         ),
         submenu("Move to Window", {
             let mut items = entries(&context.windows, "moveTabToWindow");
@@ -866,16 +874,11 @@ pub fn dia_menu_bar(context: &MenuContext) -> MenuBar {
         .profiles
         .iter()
         .flat_map(|entry| {
+            let mut alternate = entry.command("newWindow").key("", OPT).alternate();
+            alternate.title.push_str(" ↗");
             [
-                command(&entry.title, "switchProfile")
-                    .arg(&entry.id)
-                    .checked(entry.current)
-                    .item(),
-                command(&format!("{} \u{2197}", entry.title), "newWindow")
-                    .arg(&entry.id)
-                    .key("", OPT)
-                    .alternate()
-                    .item(),
+                entry.command("switchProfile").checked(entry.current).item(),
+                alternate.item(),
             ]
         })
         .collect();
@@ -1043,15 +1046,17 @@ mod tests {
         MenuContext {
             app_name: "Ardia".into(),
             profiles: vec![
-                MenuEntry {
+                ProfileEntry {
                     id: "p1".into(),
                     title: "Personal".into(),
                     current: true,
+                    swatch: 0x112233,
                 },
-                MenuEntry {
+                ProfileEntry {
                     id: "p2".into(),
                     title: "Work".into(),
                     current: false,
+                    swatch: 0x778899,
                 },
             ],
             windows: vec![MenuEntry {
@@ -1103,6 +1108,47 @@ mod tests {
         assert!(
             matches!(&bar.menus[0].items[6], MenuItem::Submenu(menu) if menu.role == Some(MenuRole::Services))
         );
+    }
+
+    #[test]
+    fn only_the_edit_menu_is_left_for_appkit_to_customize() {
+        let bar = dia_menu_bar(&context());
+        let edits: Vec<&Menu> = bar
+            .menus
+            .iter()
+            .filter(|menu| menu.role == Some(MenuRole::Edit))
+            .collect();
+        assert_eq!(edits.len(), 1);
+        assert_eq!(edits[0].title, "Edit");
+        let actions: Vec<&str> = edits[0]
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                MenuItem::Standard(standard) => Some(standard.action.as_str()),
+                _ => None,
+            })
+            .collect();
+        for action in ["cut:", "copy:", "paste:", "selectAll:"] {
+            assert!(actions.contains(&action), "Edit lacks {action}");
+        }
+        fn appkit_owned(items: &[MenuItem]) -> Vec<String> {
+            items
+                .iter()
+                .flat_map(|item| match item {
+                    MenuItem::Standard(standard)
+                        if ["orderFrontCharacterPalette:", "startDictation:"]
+                            .contains(&standard.action.as_str()) =>
+                    {
+                        vec![standard.title.clone()]
+                    }
+                    MenuItem::Submenu(menu) => appkit_owned(&menu.items),
+                    _ => Vec::new(),
+                })
+                .collect()
+        }
+        for menu in &bar.menus {
+            assert_eq!(appkit_owned(&menu.items), Vec::<String>::new());
+        }
     }
 
     #[test]
@@ -1171,6 +1217,16 @@ mod tests {
     fn dynamic_lists_fill_their_menus() {
         let bar = dia_menu_bar(&context());
         let commands = bar.commands();
+        for profile in context().profiles {
+            let rows: Vec<_> = commands
+                .iter()
+                .filter(|c| c.arg.as_deref() == Some(&profile.id))
+                .collect();
+            assert_eq!(rows.len(), 4);
+            for row in rows {
+                assert_eq!(row.swatch, Some(profile.swatch));
+            }
+        }
         let switches: Vec<_> = commands
             .iter()
             .filter(|c| c.command == "switchProfile")

@@ -11,9 +11,10 @@ use super::manager::{Manager, ManagerConfig};
 use super::manifest::parse;
 use super::programs::{FILES_UNAPPROVED, LinkState, Request, files_now};
 use super::programs_tests::{
-    Bench, NoBrowser, Quiet, bench, enable, launcher, programs_manifest, tool, trust, write_plugin,
+    Bench, bench, enable, launcher, programs_manifest, tool, trust, write_plugin,
 };
 use super::safe_mode::SafeModeReason;
+use super::test_support::{NoBrowser, Quiet};
 use crate::plugins::programs::tests::{program_file, write_script};
 
 fn card(bench: &Bench, id: &str) -> AccessDisclosure {

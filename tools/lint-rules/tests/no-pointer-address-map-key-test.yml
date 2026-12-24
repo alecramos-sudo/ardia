@@ -1,0 +1,19 @@
+id: no-pointer-address-map-key
+valid:
+  - "struct S { windows: HashMap<WindowId, State> }"
+  - "struct S { rows: HashMap<usize, Row> }"
+  - "fn f(v: &mut Vec<u8>, i: i32) { v.insert(i as usize, 0); }"
+  - "fn f(map: &mut HashMap<usize, Row>, index: u32, r: Row) { map.insert(index as usize, r); }"
+  - "fn f(w: &NSWindow, native: usize) -> bool { w.as_ptr() as usize == native }"
+  - "fn f(v: &mut Vec<usize>, buf: &[u8]) { v.insert(0, buf.as_ptr() as usize); }"
+  - "fn f(w: &NSWindow, native: usize) -> bool { let at = w.as_ptr() as usize; at == native }"
+  - "fn f(v: &mut Vec<usize>, buf: &[u8]) { let at = buf.as_ptr() as usize; v.insert(0, at); }"
+  - "#[cfg(test)]\nmod tests {\n    fn t(map: &mut HashMap<usize, u8>, w: &AnyObject) { map.insert(w as *const AnyObject as usize, 1); }\n}"
+invalid:
+  - "fn f(map: &mut HashMap<usize, State>, w: &AnyObject, s: State) { map.insert(w as *const AnyObject as usize, s); }"
+  - "fn f(map: &HashMap<usize, State>, v: &Retained<NSView>) -> bool { map.contains_key(&(v.as_ptr() as usize)) }"
+  - "fn f(map: &mut HashMap<usize, Sub>, h: Handle) { let _ = map.entry(h.as_ptr() as usize); }"
+  - "fn f(map: &mut HashMap<usize, Sub>, h: Handle) { map.remove(&(h.as_ptr() as usize)); }"
+  - "fn f(map: &mut HashMap<usize, u8>, x: &Arc<T>) { map.insert(Arc::as_ptr(x) as usize, 1); }"
+  - "impl V { fn f(&self) { let key = self as *const Self as usize; PENDING.with(|p| { p.borrow_mut().insert(key); }); } }"
+  - "fn f(web: &WKWebView) { let key = web as *const WKWebView as usize; PENDING.with(|p| { p.borrow_mut().remove(&key); }); }"

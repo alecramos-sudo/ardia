@@ -277,7 +277,7 @@ impl Loader for ShellLoader {
 }
 
 pub struct QuickJsEngine {
-    runtime: Runtime,
+    _runtime: Runtime,
     context: Context,
     watchdog: Arc<Watchdog>,
     heap: Arc<HeapBudget>,
@@ -366,7 +366,10 @@ impl QuickJsEngine {
         runtime.set_max_stack_size(env.limits.max_stack_bytes);
         let watchdog = Arc::new(Watchdog::new());
         let interrupt = watchdog.clone();
-        runtime.set_interrupt_handler(Some(Box::new(move || interrupt.should_interrupt())));
+        let cancelled = Arc::clone(&env.cancelled);
+        runtime.set_interrupt_handler(Some(Box::new(move || {
+            cancelled.load(Ordering::Relaxed) || interrupt.should_interrupt()
+        })));
         let last_transpile_error = Arc::new(Mutex::new(None));
         let load_root = Arc::new(Mutex::new(None));
         runtime.set_loader(
@@ -385,7 +388,7 @@ impl QuickJsEngine {
         let context =
             Context::full(&runtime).map_err(|error| ScriptError::internal(error.to_string()))?;
         let mut engine = Self {
-            runtime,
+            _runtime: runtime,
             context,
             watchdog,
             heap,
@@ -400,6 +403,7 @@ impl QuickJsEngine {
         let diagnostics = env.diagnostics.clone();
         let link = env.link;
         let epoch = env.epoch;
+        let timer_origin = env.timer_origin;
         engine.turn(move |ctx| {
             let native = Object::new(ctx.clone())?;
             let sync_host = host_registry.clone();
@@ -413,6 +417,7 @@ impl QuickJsEngine {
                 )?,
             )?;
             let async_host = host_registry;
+            let async_link = link.clone();
             native.set(
                 "callAsync",
                 Function::new(
@@ -423,9 +428,41 @@ impl QuickJsEngine {
                         } else {
                             0
                         };
-                        async_host.call_async(epoch, call, &module, &name, &args, &link);
+                        async_host.call_async(epoch, call, &module, &name, &args, &async_link);
                     },
                 )?,
+            )?;
+            let set_timer_link = link.clone();
+            native.set(
+                "setTimer",
+                Function::new(ctx.clone(), move |id: f64, delay_ms: f64, repeat: bool| {
+                    let id = if id.is_finite() && id >= 0.0 {
+                        id as u64
+                    } else {
+                        return;
+                    };
+                    let delay = if delay_ms.is_finite() && delay_ms >= 0.0 {
+                        (delay_ms.min(f64::from(i32::MAX))) as u64
+                    } else {
+                        0
+                    };
+                    set_timer_link.schedule_timer(epoch, id, delay, repeat);
+                })?,
+            )?;
+            let clear_timer_link = link;
+            native.set(
+                "clearTimer",
+                Function::new(ctx.clone(), move |id: f64| {
+                    if id.is_finite() && id >= 0.0 {
+                        clear_timer_link.cancel_timer(epoch, id as u64);
+                    }
+                })?,
+            )?;
+            native.set(
+                "nowMs",
+                Function::new(ctx.clone(), move || {
+                    timer_origin.elapsed().as_secs_f64() * 1000.0
+                })?,
             )?;
             native.set(
                 "log",
@@ -445,14 +482,6 @@ impl QuickJsEngine {
             Ok(())
         })?;
         Ok(engine)
-    }
-
-    pub fn memory_used(&self) -> usize {
-        usize::try_from(self.runtime.memory_usage().memory_used_size).unwrap_or(usize::MAX)
-    }
-
-    pub fn heap_bytes(&self) -> usize {
-        self.heap.used()
     }
 
     fn turn<R>(
@@ -662,6 +691,40 @@ impl ScriptEngine for QuickJsEngine {
             emit.call::<_, String>(arguments)
         })?;
         let raw: Vec<EmitFailure> = serde_json::from_str(&encoded)
+            .map_err(|error| ScriptError::internal(error.to_string()))?;
+        Ok(raw
+            .into_iter()
+            .map(|entry| {
+                let owner = entry
+                    .view
+                    .filter(|id| id.is_finite() && *id >= 0.0)
+                    .map(|id| id as ViewId);
+                let error = ScriptError {
+                    kind: ErrorKind::Exception,
+                    message: entry.message,
+                    stack: entry.stack,
+                };
+                (owner, error)
+            })
+            .collect())
+    }
+
+    fn fire_timer(
+        &mut self,
+        id: u64,
+        now_ms: f64,
+    ) -> Result<Vec<(Option<ViewId>, ScriptError)>, ScriptError> {
+        #[derive(serde::Deserialize)]
+        struct TimerFailure {
+            view: Option<f64>,
+            message: String,
+            stack: Option<String>,
+        }
+        let encoded = self.turn(move |ctx| {
+            let fire: Function = host(ctx)?.get("fireTimer")?;
+            fire.call::<_, String>((id as f64, now_ms))
+        })?;
+        let raw: Vec<TimerFailure> = serde_json::from_str(&encoded)
             .map_err(|error| ScriptError::internal(error.to_string()))?;
         Ok(raw
             .into_iter()

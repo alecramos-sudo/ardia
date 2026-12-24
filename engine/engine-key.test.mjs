@@ -20,12 +20,13 @@ import { availableParallelism, tmpdir } from 'node:os'
 import { dirname, join, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
+import { SCRATCH_GIT_CONFIG } from '../scripts/lib/scratch-git.mjs';
 
 const execFileAsync = promisify(execFile)
 const repo = join(dirname(fileURLToPath(import.meta.url)), '..')
 const gitEnv = {
   ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('GIT_') && name !== 'AC_TARGET_OS')),
-  GIT_CONFIG_GLOBAL: '/dev/null',
+  GIT_CONFIG_GLOBAL: SCRATCH_GIT_CONFIG,
   GIT_CONFIG_NOSYSTEM: '1',
   GIT_AUTHOR_NAME: 'Test',
   GIT_AUTHOR_EMAIL: 'test@example.com',
@@ -38,6 +39,7 @@ const declarationsPath = `${win}/key-inputs.json`
 const real = [
   'engine/engine-key.sh',
   'engine/engine-key.py',
+  'engine/pgo-profiles.json',
   'engine/patches/series.py',
   'engine/patches/build/pathguard.py',
   'engine/patches/build/target_config.py',
@@ -45,14 +47,16 @@ const real = [
   'scripts/windows/engine/series_win.py',
   'scripts/windows/engine/key-inputs.json',
   'engine/engine-key.win-v1.json',
+  'engine/engine-key.test-paths',
 ]
 
 const BATCH_RUNNER = `
-import importlib.util, json, sys
+import functools, importlib.util, json, sys
 sys.dont_write_bytecode = True
 spec = importlib.util.spec_from_file_location("ek", sys.argv[1])
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
+mod.git = functools.lru_cache(maxsize=128)(mod.git)
 items = json.loads(sys.stdin.read())
 out = []
 for item in items:
@@ -144,6 +148,8 @@ const files = {
   'engine/patches/build/ardia-icons/app.png': 'icon\n',
   'engine/patches/build/env.sh': 'export CHROMIUM_VERSION=1.2.3.4\n',
   'engine/patches/build/tests/test_tooling.py': 'pass\n',
+  'engine/patches/build/helium-check-build.py': 'checks a built engine, run by hand\n',
+  'engine/desktop-unsupported-ops.json': '{"linuxApiVersion": 1}\n',
   'engine/chromium/apply.sh': '#!/usr/bin/env bash\n',
   'engine/chromium/src/chrome/app/theme/chromium/product_logo_16.png': 'logo\n',
   [`${ardia}/BUILD.gn`]: build,
@@ -166,6 +172,7 @@ const files = {
   'engine/ardiacore/src/ardia/core/ardiacore_engine.mm': 'mac engine\n',
   'engine/ardiacore/src/ardia/core/ac_content_hooks.h': 'content hooks\n',
   'engine/ardiacore/src/ardia/core/ac_host_visibility.h': 'host visibility\n',
+  'engine/ardiacore/src/ardia/core/ac_windowless_page.h': 'windowless page\n',
   'engine/ardiacore/src/ardia/core/ardia_page_snapshot.h': 'page snapshot\n',
   'engine/ardiacore/src/ardia/core/ac_launch_switches.cc': 'launch switches\n',
   'engine/ardiacore/src/ardia/core/ac_launch_switches.h': 'launch switches header\n',
@@ -210,21 +217,26 @@ const files = {
   [`${win}/patches/chromium-win-unlisted.patch`]: 'not in series-win\n',
   [`${win}/ardia_resources_win.txt`]: 'scripts/windows/engine/inputs/Ardia.ico chrome/app/theme/chromium/win/chromium.ico\n',
   [`${win}/accepted-patches.txt`]: 'chromium-shared.patch\n',
+  [`${win}/accepted-layer-sources.txt`]: 'ac_engine.cc\n',
+  [`${win}/accepted-linux-sources.txt`]: 'ac_linux_session.cc\n',
   [`${win}/env.sh`]: 'export AC_TARGET_OS=mac\n',
   [`${win}/src/ardia/win/app.cc`]: 'app\n',
   [`${win}/check_inputs.py`]: 'check\n',
   [`${win}/check_inputs_test.py`]: 'check test\n',
   [`${win}/prebuilt_test.py`]: 'prebuilt test\n',
   [`${win}/prebuilt.json`]: '{}\n',
+  [`${win}/syntax_check.py`]: 'compile check, run by hand\n',
   'scripts/windows/engine/inputs/EngineApi.h': 'engine api\n',
   'scripts/windows/engine/inputs/Ardia.ico': 'ico\n',
   'scripts/windows/legacy-ui/App.cpp': 'not in the engine\n',
   'README.md': 'fixture\n',
-  'engine/engine-key.test-paths': 'engine/*/tests/**\npackages/core-rs/tests/**\n',
   'engine/ardiacore-linux/tests/test_layer.py': 'linux layer test\n',
   'engine/ardiacore-desktop/tests/test_desktop.py': 'desktop layer test\n',
   'packages/core-rs/tests/chromium/core_unittest.cc': 'core-rs test\n',
   [`${ardia}/tests/harness.h`]: 'a test harness inside the shared layer source\n',
+  [`${ardia}/tests/scenarios/scenarios.cc`]: 'a standalone scenario the layer tests compile\n',
+  [`${ardia}/test_helpers.h`]: 'a layer file whose name only starts like tests\n',
+  [`${win}/tests/webui_policy_test.cc`]: 'a Windows policy test\n',
 }
 
 const templateRoot = mkdtempSync(join(tmpdir(), 'engine-key-tpl-'))
@@ -388,6 +400,7 @@ const cases = [
   ['a unit a source-root path under is_linux names in two layers', 'engine/chromium/src/ardia/core/twice.cc', { macos: true, linux: true, win: true }],
   ['the BUILD.gn', `${ardia}/BUILD.gn`, { macos: true, linux: true, win: true }],
   ['the build scripts', 'engine/patches/build/env.sh', { macos: true, linux: true, win: true }],
+  ['the PGO profile manifest', 'engine/pgo-profiles.json', { macos: true, linux: true, win: true }],
   ['series.py, the series parser', 'engine/patches/series.py', { macos: true, linux: true, win: true }],
   ['the offline game', 'apps/browser/assets/offline-game/game.js', { macos: true, linux: true, win: true }],
   ['the offline game pipeline', 'apps/browser/assets/offline-game-pipeline/inline.py', { macos: true, linux: true, win: true }],
@@ -401,7 +414,9 @@ const cases = [
   ['a Windows patch series-win does not name', `${win}/patches/chromium-win-unlisted.patch`, { macos: false, linux: false, win: false }],
   ['the Windows sources', `${win}/src/ardia/win/app.cc`, { macos: false, linux: false, win: true }],
   ['a Windows build script', `${win}/env.sh`, { macos: false, linux: false, win: true }],
-  ['the Windows accepted patch list', `${win}/accepted-patches.txt`, { macos: false, linux: false, win: true }],
+  ['the Windows accepted patch list, which only check_inputs.py reads', `${win}/accepted-patches.txt`, { macos: false, linux: false, win: false }],
+  ['the Windows accepted layer sources, which only check_inputs.py reads', `${win}/accepted-layer-sources.txt`, { macos: false, linux: false, win: false }],
+  ['the Windows accepted Linux sources, which only check_inputs.py reads', `${win}/accepted-linux-sources.txt`, { macos: false, linux: false, win: false }],
   ['series_win.py, the Windows build plan', `${win}/series_win.py`, { macos: false, linux: false, win: true }],
   ['key-inputs.json, the Windows key inputs', `${win}/key-inputs.json`, { macos: false, linux: false, win: true }],
   ['the Windows input check', `${win}/check_inputs.py`, { macos: false, linux: false, win: false }],
@@ -418,7 +433,13 @@ const cases = [
   ['a Linux layer test, which engine-key.test-paths names', 'engine/ardiacore-linux/tests/test_layer.py', { macos: false, linux: false, win: false }],
   ['a desktop layer test, which engine-key.test-paths names', 'engine/ardiacore-desktop/tests/test_desktop.py', { macos: false, linux: false, win: false }],
   ['a core-rs test, which engine-key.test-paths names', 'packages/core-rs/tests/chromium/core_unittest.cc', { macos: false, linux: false, win: false }],
-  ['a tests folder deeper in a layer source, which no pattern names', `${ardia}/tests/harness.h`, { macos: true, linux: true, win: true }],
+  ['a test harness in the shared layer tests, which engine-key.test-paths names', `${ardia}/tests/harness.h`, { macos: false, linux: false, win: false }],
+  ['a nested shared layer test scenario, which engine-key.test-paths names', `${ardia}/tests/scenarios/scenarios.cc`, { macos: false, linux: false, win: false }],
+  ['a shared layer file beside its tests folder', `${ardia}/test_helpers.h`, { macos: true, linux: true, win: true }],
+  ['a Windows policy test, which engine-key.test-paths names', `${win}/tests/webui_policy_test.cc`, { macos: false, linux: false, win: false }],
+  ['the desktop op allowlist, which only op-coverage.test.mjs reads', 'engine/desktop-unsupported-ops.json', { macos: false, linux: false, win: false }],
+  ['the post-build Helium check, which no build step runs', 'engine/patches/build/helium-check-build.py', { macos: false, linux: false, win: false }],
+  ['the Windows syntax check, which no build step runs', `${win}/syntax_check.py`, { macos: false, linux: false, win: false }],
 ]
 
 const appendable = new Set([
@@ -448,14 +469,25 @@ const dirtyCases = [
   ['an uncommitted edit to series-win', (fx) => appendFileSync(join(fx.root, win, 'series-win'), '\n'), { macos: false, linux: false, win: true }],
   ['a new untracked file in the Windows sources', (fx) => fx.write(`${win}/src/ardia/win/new.cc`, 'new\n'), { macos: false, linux: false, win: true }],
   ['an uncommitted edit to the Windows input check', (fx) => appendFileSync(join(fx.root, win, 'check_inputs.py'), 'more\n'), { macos: false, linux: false, win: false }],
+  ['an uncommitted edit to the Windows accepted patch list', (fx) => appendFileSync(join(fx.root, win, 'accepted-patches.txt'), 'chromium-new.patch\n'), { macos: false, linux: false, win: false }],
   ['an uncommitted edit to a Windows patch series-win does not name', (fx) => appendFileSync(join(fx.root, win, 'patches/chromium-win-unlisted.patch'), 'more\n'), { macos: false, linux: false, win: false }],
   ['an uncommitted edit to a Linux layer test', (fx) => appendFileSync(join(fx.root, 'engine/ardiacore-linux/tests/test_layer.py'), 'more\n'), { macos: false, linux: false, win: false }],
+  ['an uncommitted edit to a shared layer test', (fx) => appendFileSync(join(fx.root, ardia, 'tests/harness.h'), 'more\n'), { macos: false, linux: false, win: false }],
+  ['a new untracked shared layer test', (fx) => fx.write(`${ardia}/tests/test_new.py`, 'new\n'), { macos: false, linux: false, win: false }],
+  ['an uncommitted edit to a Windows policy test', (fx) => appendFileSync(join(fx.root, win, 'tests/webui_policy_test.cc'), 'more\n'), { macos: false, linux: false, win: false }],
+  ['an uncommitted edit to the desktop op allowlist', (fx) => appendFileSync(join(fx.root, 'engine/desktop-unsupported-ops.json'), '\n'), { macos: false, linux: false, win: false }],
+  ['an uncommitted edit to the post-build Helium check', (fx) => appendFileSync(join(fx.root, 'engine/patches/build/helium-check-build.py'), 'more\n'), { macos: false, linux: false, win: false }],
+  ['an uncommitted edit to the Windows syntax check', (fx) => appendFileSync(join(fx.root, win, 'syntax_check.py'), 'more\n'), { macos: false, linux: false, win: false }],
 ]
 
 const shasum = spawnSync('shasum', ['--version']).status === 0
 const xz = spawnSync('xz', ['--version']).status === 0
 const frozenBase = '08f2f45cf61703f8d9b3776d312216b8c01e7eb3'
-const inRepo = (rev) => spawnSync('git', ['cat-file', '-e', `${rev}^{commit}`], { cwd: repo }).status === 0
+const inRepo = (rev, cwd = repo) =>
+  spawnSync('git', ['merge-base', '--is-ancestor', rev, 'HEAD'], {
+    cwd,
+    env: { ...process.env, GIT_NO_LAZY_FETCH: '1' },
+  }).status === 0
 
 function frozenScript() {
   const scratch = mkdtempSync(join(tmpdir(), 'engine-key-frozen-'))
@@ -487,14 +519,42 @@ function frozenScript() {
   return { script: join(scratch, 'engine-key.py'), cleanup: () => rmSync(scratch, { recursive: true, force: true }) }
 }
 
-function treeWithout(path, rev = 'HEAD') {
-  const index = join(mkdtempSync(join(tmpdir(), 'engine-key-index-')), 'index')
-  const env = { ...gitEnv, GIT_INDEX_FILE: index }
-  execFileSync('git', ['read-tree', rev], { cwd: repo, env })
-  execFileSync('git', ['rm', '-q', '--cached', '--ignore-unmatch', '--', path], { cwd: repo, env })
-  const tree = execFileSync('git', ['write-tree'], { cwd: repo, env, encoding: 'utf8' }).trim()
-  rmSync(dirname(index), { recursive: true, force: true })
-  return tree
+async function treeWithoutAsync(path, rev = 'HEAD') {
+  const dir = mkdtempSync(join(tmpdir(), 'engine-key-index-'))
+  const env = { ...gitEnv, GIT_INDEX_FILE: join(dir, 'index') }
+  try {
+    await execFileAsync('git', ['read-tree', rev], { cwd: repo, env })
+    await execFileAsync('git', ['update-index', '--force-remove', '--', path], { cwd: repo, env })
+    return (await execFileAsync('git', ['write-tree', '--missing-ok'], { cwd: repo, env, encoding: 'utf8' })).stdout.trim()
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+async function importCommits(fx, specs) {
+  const chunks = []
+  const refs = []
+  const stamp = 'Test <test@example.com> 1700000000 +0000'
+  specs.forEach((spec, idx) => {
+    const ref = `refs/heads/fi-${idx}-${Date.now()}`
+    refs.push(ref)
+    const msg = Buffer.from(spec.message ?? `commit ${idx}`)
+    chunks.push(Buffer.from(`commit ${ref}\nmark :${idx + 1}\ncommitter ${stamp}\ndata ${msg.length}\n`))
+    chunks.push(msg)
+    chunks.push(Buffer.from(`\nfrom ${spec.from}\n`))
+    for (const [path, content] of spec.files) {
+      const buf = Buffer.isBuffer(content) ? content : Buffer.from(content)
+      const mode = path.endsWith('.sh') ? '100755' : '100644'
+      chunks.push(Buffer.from(`M ${mode} inline ${path}\ndata ${buf.length}\n`))
+      chunks.push(buf)
+      chunks.push(Buffer.from('\n'))
+    }
+    chunks.push(Buffer.from('\n'))
+  })
+  chunks.push(Buffer.from('done\n'))
+  const res = await spawnAsync('git', ['fast-import', '--quiet', '--done'], { cwd: fx.root, env: gitEnv, input: Buffer.concat(chunks) })
+  assert.equal(res.status, 0, res.stderr)
+  return (await fx.git('rev-parse', ...refs)).split('\n')
 }
 
 const PREBUILT_TABLES = [
@@ -503,6 +563,73 @@ const PREBUILT_TABLES = [
   'packages/ardiacore/prebuilt-engines-linux.tsv',
   'packages/ardiacore/prebuilt-engines-linux-arm64.tsv',
 ]
+
+const PROMISOR_FETCH_ATTEMPTS = 3
+const PROMISOR_FETCH_CHUNK = 10000
+const PROMISOR_FETCH_ARGS = [
+  '-c',
+  'fetch.negotiationAlgorithm=noop',
+  'fetch',
+  '--no-tags',
+  '--no-write-fetch-head',
+  '--no-auto-gc',
+  '--recurse-submodules=no',
+  '--no-filter',
+  'origin',
+  '--stdin',
+]
+const TRANSIENT_PROMISOR_ERROR = /did not send all necessary objects|early EOF|unexpected disconnect|RPC failed|connection reset|timed out|could not resolve host|TLS|HTTP\/2|50[0234]|remote end hung up/i
+
+function waitBriefly(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+}
+
+function fetchPromisorObjects(oids, { cwd = repo, run = execFileSync, wait = waitBriefly, attempts = PROMISOR_FETCH_ATTEMPTS, baseDelayMs = 1000 } = {}) {
+  for (let start = 0; start < oids.length; start += PROMISOR_FETCH_CHUNK) {
+    const input = oids.slice(start, start + PROMISOR_FETCH_CHUNK).join('\n') + '\n'
+    for (let attempt = 1; attempt <= attempts; attempt++) {
+      try {
+        run('git', PROMISOR_FETCH_ARGS, {
+          cwd,
+          input,
+          encoding: 'utf8',
+          stdio: ['pipe', 'pipe', 'pipe'],
+        })
+        break
+      } catch (error) {
+        const detail = `${error.stderr ?? ''}\n${error.message ?? ''}`
+        if (attempt >= attempts || /fatal: bad revision/i.test(detail) || !TRANSIENT_PROMISOR_ERROR.test(detail)) throw error
+        wait(baseDelayMs * attempt)
+      }
+    }
+  }
+}
+
+function prefetchKeyHistory() {
+  if (spawnSync('git', ['config', '--bool', '--get', 'remote.origin.promisor'], { cwd: repo, encoding: 'utf8' }).stdout.trim() !== 'true') return
+  const manifests = execFileSync('git', ['ls-files', '-z', '--', 'engine/*/copies.tsv', 'engine/**/BUILD.gn'], { cwd: repo, encoding: 'utf8' })
+    .split('\0')
+    .filter(Boolean)
+  const copied = manifests.filter((path) => path.endsWith('/copies.tsv')).flatMap((path) =>
+    readFileSync(join(repo, path), 'utf8').split('\n').filter(Boolean).map((row) => row.split('\t')[0]),
+  )
+  const paths = [
+    ...PREBUILT_TABLES,
+    ...manifests,
+    ...copied,
+    'engine/engine-key.test-paths',
+    'engine/patches/series',
+    'engine/engine-key.py',
+    'engine/patches/series.py',
+    'engine/patches/build/pathguard.py',
+    'engine/patches/build/target_config.py',
+  ]
+  const objects = execFileSync('git', ['--literal-pathspecs', 'rev-list', '--objects', '--no-object-names', '--missing=print', 'HEAD', '--', ...paths], { cwd: repo, encoding: 'utf8' })
+  const missing = objects.match(/^\?[0-9a-f]{40}$/gm)
+  if (missing) {
+    fetchPromisorObjects(missing.map((oid) => oid.slice(1)))
+  }
+}
 
 function pinnedRevisions() {
   const revisions = new Set()
@@ -515,7 +642,56 @@ function pinnedRevisions() {
       else if (commit && /^\+[0-9a-f]{40}\t/.test(line)) revisions.add(commit)
     }
   }
-  return [...revisions].sort()
+  return [...revisions]
+}
+
+const ENGINE_TOOLING_FILE = /^(engine\/[^/]+(\/[^/]+)?|engine\/patches\/build\/.+|scripts\/windows\/engine\/(?!src\/|patches\/).+)$/
+
+function notABuildReader(path) {
+  const name = path.split('/').at(-1)
+  return (
+    path.startsWith('engine/engine-key.') ||
+    path === declarationsPath ||
+    /\.mdx?$/.test(path) ||
+    /^(spec|docs)\//.test(path) ||
+    path.split('/').slice(0, -1).includes('tests') ||
+    /\.test\.\w+$|_test\.\w+$|^test_/.test(name)
+  )
+}
+
+async function keyInputsNoBuildNames(root) {
+  const env = { ...gitEnv }
+  const tracked = execFileSync('git', ['ls-files', '-z'], { cwd: root, env, encoding: 'utf8', maxBuffer: 1 << 28 }).split('\0').filter(Boolean)
+  const hashedBy = new Map()
+  await Promise.all(
+    ['macos', 'linux', 'win'].map(async (platform) => {
+      const { stdout } = await execFileAsync(join(root, 'engine/engine-key.sh'), ['--platform', platform, '--paths'], { cwd: root, env })
+      const specs = stdout.split('\n').filter(Boolean)
+      const { stdout: listed } = await execFileAsync('git', ['ls-files', '-z', '--', ...specs], { cwd: root, env, maxBuffer: 1 << 28 })
+      for (const path of listed.split('\0').filter((path) => ENGINE_TOOLING_FILE.test(path) && !path.endsWith('.patch'))) {
+        hashedBy.set(path, [...(hashedBy.get(path) ?? []), platform])
+      }
+    }),
+  )
+  const named = (name) => new RegExp(`(?<![\\w.@+-])${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?=$|[\\s"'\`)\\]},;:|&>]|\\.(?:$|[\\s"'\`)\\]}]))`, 'm')
+  const unnamed = new Map([...hashedBy.keys()].map((path) => [path, named(path.split('/').at(-1))]))
+  for (const reader of tracked) {
+    if (unnamed.size === 0) break
+    if (notABuildReader(reader)) continue
+    let text
+    try {
+      if (statSync(join(root, reader)).size > 1 << 21) continue
+      text = readFileSync(join(root, reader))
+    } catch {
+      continue
+    }
+    if (text.subarray(0, 8000).includes(0)) continue
+    text = text.toString('utf8')
+    for (const [path, name] of unnamed) {
+      if (reader !== path && name.test(text)) unnamed.delete(path)
+    }
+  }
+  return [...unnamed.keys()].sort().map((path) => `${path} (${hashedBy.get(path).sort().join(', ')})`)
 }
 
 function rows(table) {
@@ -525,18 +701,19 @@ function rows(table) {
     .map((line) => line.split('\t'))
 }
 
-describe('engine-key', { concurrency: true }, () => {
+describe('engine-key', { concurrency: Math.min(availableParallelism(), 6) }, () => {
   test(
     'every file change affects the exact expected platform keys',
     withFixture(async (fx) => {
       const base = await fx.git('rev-parse', 'HEAD')
-      const revs = []
-      for (const [, path] of cases) {
-        const content = appendable.has(path) ? `${readFileSync(join(fx.root, path), 'utf8')}\n` : `changed ${path}\n`
-        fx.write(path, content)
-        revs.push(await fx.commitOnly(`change ${path}`))
-        await fx.git('reset', '--hard', '-q', base)
-      }
+      const revs = await importCommits(
+        fx,
+        cases.map(([, path]) => ({
+          from: base,
+          message: `change ${path}`,
+          files: [[path, appendable.has(path) ? `${readFileSync(join(fx.root, path), 'utf8')}\n` : `changed ${path}\n`]],
+        })),
+      )
       const pairs = [base, ...revs].flatMap((rev) => ['macos', 'linux', 'win'].map((p) => [p, rev]))
       const out = (await Promise.all(splitChunks(pairs, 6).map((chunk) => fx.batch(chunk)))).flat()
       const before = { macos: out[0], linux: out[1], win: out[2] }
@@ -547,34 +724,41 @@ describe('engine-key', { concurrency: true }, () => {
     }),
   )
 
-  test(
-    'uncommitted edits dirty the exact expected platform --paths',
-    withFixture(async (fx) => {
-      const dirtyWith = (specs) => fx.git('status', '--porcelain', '--untracked-files=all', '--', ...specs)
-      const [cleanMacSpecs, cleanLinuxSpecs, cleanWinSpecs] = await fx.batch([
-        ['paths', 'macos'],
-        ['paths', 'linux'],
-        ['paths', 'win'],
-      ])
-      for (const [name, edit, expected] of dirtyCases) {
-        assert.equal(await dirtyWith(cleanMacSpecs), '', `${name}: clean macOS`)
-        assert.equal(await dirtyWith(cleanLinuxSpecs), '', `${name}: clean Linux`)
-        assert.equal(await dirtyWith(cleanWinSpecs), '', `${name}: clean Windows`)
-        edit(fx)
-        const [macSpecs, linuxSpecs, winSpecs] = await fx.batch([
-          ['paths', 'macos'],
-          ['paths', 'linux'],
-          ['paths', 'win'],
-        ])
-        const [macDirty, linuxDirty, winDirty] = await Promise.all([dirtyWith(macSpecs), dirtyWith(linuxSpecs), dirtyWith(winSpecs)])
-        assert.equal(macDirty !== '', expected.macos, `${name}: macOS --paths ${expected.macos ? 'should' : 'should not'} be dirty`)
-        assert.equal(linuxDirty !== '', expected.linux, `${name}: Linux --paths ${expected.linux ? 'should' : 'should not'} be dirty`)
-        assert.equal(winDirty !== '', expected.win, `${name}: Windows --paths ${expected.win ? 'should' : 'should not'} be dirty`)
-        await fx.git('checkout', '--', '.')
-        await fx.git('clean', '-fd', '-q')
-      }
-    }),
-  )
+  test('uncommitted edits dirty the exact expected platform --paths', async () => {
+    await Promise.all(
+      splitChunks(dirtyCases, 4).map(async (chunk) => {
+        const fx = fixture()
+        try {
+          const dirtyWith = (specs) => fx.git('status', '--porcelain', '--untracked-files=all', '--', ...specs)
+          const [cleanMacSpecs, cleanLinuxSpecs, cleanWinSpecs] = await fx.batch([
+            ['paths', 'macos'],
+            ['paths', 'linux'],
+            ['paths', 'win'],
+          ])
+          for (const [name, edit, expected] of chunk) {
+            const [cMac, cLinux, cWin] = await Promise.all([dirtyWith(cleanMacSpecs), dirtyWith(cleanLinuxSpecs), dirtyWith(cleanWinSpecs)])
+            assert.equal(cMac, '', `${name}: clean macOS`)
+            assert.equal(cLinux, '', `${name}: clean Linux`)
+            assert.equal(cWin, '', `${name}: clean Windows`)
+            edit(fx)
+            const [macSpecs, linuxSpecs, winSpecs] = await fx.batch([
+              ['paths', 'macos'],
+              ['paths', 'linux'],
+              ['paths', 'win'],
+            ])
+            const [macDirty, linuxDirty, winDirty] = await Promise.all([dirtyWith(macSpecs), dirtyWith(linuxSpecs), dirtyWith(winSpecs)])
+            assert.equal(macDirty !== '', expected.macos, `${name}: macOS --paths ${expected.macos ? 'should' : 'should not'} be dirty`)
+            assert.equal(linuxDirty !== '', expected.linux, `${name}: Linux --paths ${expected.linux ? 'should' : 'should not'} be dirty`)
+            assert.equal(winDirty !== '', expected.win, `${name}: Windows --paths ${expected.win ? 'should' : 'should not'} be dirty`)
+            await fx.git('checkout', '--', '.')
+            await fx.git('clean', '-fd', '-q')
+          }
+        } finally {
+          fx.cleanup()
+        }
+      }),
+    )
+  })
 
   test(
     'engine-key.test-paths absence and validation',
@@ -590,6 +774,36 @@ describe('engine-key', { concurrency: true }, () => {
       const refused = await run(['--platform', 'linux'])
       assert.equal(refused.status, 1)
       assert.match(refused.stderr, /^engine-key: .*engine\/\*\*\/tests is not a relative path pattern with \*\* only at its end/)
+    }),
+  )
+
+  test(
+    'a build file that names a file a test path leaves out has no key on any platform',
+    withFixture(async ({ root, write, git, run }) => {
+      const base = await git('rev-parse', 'HEAD')
+      const builds = [
+        [`${ardia}/BUILD.gn`, 'source_set("harness") {\n  sources = [ "tests/harness.h" ]\n}\n', `${ardia}/tests/harness.h`],
+        [`${win}/src/ardia/win/BUILD.gn`, 'source_set("policy") {\n  sources = [ "../../../tests/webui_policy_test.cc" ]\n}\n', `${win}/tests/webui_policy_test.cc`],
+      ]
+      for (const [build, target, named] of builds) {
+        const existing = existsSync(join(root, build)) ? readFileSync(join(root, build), 'utf8') : ''
+        write(build, `${existing}\n${target}`)
+        await git('add', '-A')
+        await git('commit', '-q', '-m', `build ${named}`)
+        const platforms = build.startsWith(win) ? ['win'] : ['macos', 'linux', 'win']
+        for (const platform of platforms) {
+          for (const args of [['--platform', platform], ['--platform', platform, '--paths']]) {
+            const refused = await run(args)
+            assert.equal(refused.status, 1, `${build} ${args.join(' ')}`)
+            assert.ok(
+              refused.stderr.startsWith(`engine-key: ${build} names ${named}, which engine/engine-key.test-paths leaves out of every engine key`),
+              refused.stderr,
+            )
+          }
+        }
+        await git('reset', '--hard', '-q', base)
+        await git('clean', '-fdq')
+      }
     }),
   )
 
@@ -817,6 +1031,62 @@ describe('engine-key', { concurrency: true }, () => {
     assert.ok(!linux.includes(`:(exclude)${ardia}/ac_external_apps.h`))
   })
 
+  test('the real checkout keys no engine tooling file that no build file names', async () => {
+    assert.deepEqual(
+      await keyInputsNoBuildNames(repo),
+      [],
+      'no build step names these, so an edit to one would move an engine key without changing the engine: list it in ' +
+        'engine/engine-key.test-paths, or a Windows-only one in key-inputs.json excluded',
+    )
+  })
+
+  test(
+    'a dropped exclusion or a new dev-only file brings back a key input that no build file names',
+    withFixture(async ({ root, write, git }) => {
+      const allowlist = 'engine/desktop-unsupported-ops.json'
+      const heliumCheck = 'engine/patches/build/helium-check-build.py'
+      const syntaxCheck = `${win}/syntax_check.py`
+      const flaggedNow = async () => {
+        await git('add', '-A')
+        await git('commit', '-q', '--allow-empty', '-m', 'state')
+        return keyInputsNoBuildNames(root)
+      }
+      write('scripts/engine/op-coverage.test.mjs', `read("${allowlist}")\n`)
+      const clean = await flaggedNow()
+      for (const path of [allowlist, heliumCheck, syntaxCheck]) {
+        assert.ok(!clean.some((line) => line.startsWith(`${path} `)), clean.join('\n'))
+      }
+
+      const patterns = readFileSync(join(root, 'engine/engine-key.test-paths'), 'utf8')
+      write('engine/engine-key.test-paths', patterns.replace(`${allowlist}\n`, '').replace(`${heliumCheck}\n`, ''))
+      declare(root, write, (declared) => {
+        declared.excluded = declared.excluded.filter((path) => path !== syntaxCheck)
+      })
+      write('engine/new-allowlist.json', '[]\n')
+      write('scripts/engine/new-allowlist.test.mjs', 'read("engine/new-allowlist.json")\n')
+      write('engine/patches/build/01-sync.sh', 'python3 "$(dirname "$0")/chromium-pin.py"\n')
+      write('engine/patches/build/chromium-pin.py', 'pin\n')
+      write('engine/patches/build/pin.py', 'a dev-only pin check\n')
+      write('engine/patches/build/02-gn-args.sh', 'cp "$(dirname "$0")/pin.py.bak" pin.py~ pin.py.-backup .\nrun chromium-pin.py.\n')
+      write('scripts/engine/new-allowlist.test.py', 'open("engine/new-allowlist.json")\n')
+      write('scripts/engine/new-allowlist.test.sh', 'cat engine/new-allowlist.json\n')
+      write('apps/docs/docs/ops.mdx', 'The allowlist is `engine/new-allowlist.json`.\n')
+      write('engine/patches/build/tools/check-symbols.py', 'a dev-only symbol check\n')
+      const dropped = await flaggedNow()
+      assert.ok(dropped.includes(`${allowlist} (linux, macos)`), dropped.join('\n'))
+      assert.ok(dropped.includes(`${heliumCheck} (linux, macos, win)`), dropped.join('\n'))
+      assert.ok(dropped.includes(`${syntaxCheck} (win)`), dropped.join('\n'))
+      assert.ok(dropped.includes('engine/new-allowlist.json (linux, macos)'), dropped.join('\n'))
+      assert.ok(dropped.includes('engine/patches/build/pin.py (linux, macos, win)'), dropped.join('\n'))
+      assert.ok(dropped.includes('engine/patches/build/tools/check-symbols.py (linux, macos, win)'), dropped.join('\n'))
+      assert.ok(!dropped.some((line) => line.startsWith('engine/patches/build/chromium-pin.py ')), dropped.join('\n'))
+
+      write(`${win}/05-build.sh`, 'python3 "$(dirname "$0")/syntax_check.py"\n')
+      const namedByBuild = await flaggedNow()
+      assert.ok(!namedByBuild.some((line) => line.startsWith(`${syntaxCheck} `)), namedByBuild.join('\n'))
+    }),
+  )
+
   test('every workflow names the platform of each engine key it computes', () => {
     const dir = join(repo, '.github/workflows')
     for (const name of readdirSync(dir).filter((file) => file.endsWith('.yml'))) {
@@ -921,6 +1191,7 @@ describe('engine-key', { concurrency: true }, () => {
     'the macOS and Linux keys of every revision that added a prebuilt row and HEAD match the two-platform code',
     { skip: !inRepo(frozenBase) && `needs the history back to ${frozenBase.slice(0, 12)} (fetch-depth: 0)` },
     async () => {
+      prefetchKeyHistory()
       const revisions = pinnedRevisions()
       assert.ok(revisions.length >= 100, `found ${revisions.length} revisions that added a prebuilt row`)
       const frozen = frozenScript()
@@ -935,8 +1206,11 @@ describe('engine-key', { concurrency: true }, () => {
           .stdout.trim()
           .split('\n')
         const hasRule = new Set(revisions.filter((_, i) => batchCheck[i] && !batchCheck[i].endsWith(' missing')))
-        const keyed = new Map(revisions.map((rev) => [rev, hasRule.has(rev) ? treeWithout('engine/engine-key.test-paths', rev) : rev]))
-        const headWithoutRule = treeWithout('engine/engine-key.test-paths', 'HEAD')
+        const keyed = new Map(revisions.map((rev) => [rev, rev]))
+        await Promise.all(splitChunks([...hasRule], 8).map(async (chunk) => {
+          for (const rev of chunk) keyed.set(rev, await treeWithoutAsync('engine/engine-key.test-paths', rev))
+        }))
+        const headWithoutRule = await treeWithoutAsync('engine/engine-key.test-paths', 'HEAD')
         const curItems = [
           ...revisions.flatMap((rev) => ['macos', 'linux'].map((p) => [p, keyed.get(rev)])),
           ['macos', headWithoutRule],
@@ -1276,25 +1550,44 @@ describe('engine-key', { concurrency: true }, () => {
         ['mac,linux,win', { macos: true, linux: true, win: true }],
         ['win,linux', { macos: false, linux: true, win: true }],
       ]
-      const revs = []
+      const selSpecs = []
       for (const [selector] of selectorCases) {
-        fx.write('engine/patches/chromium-set.patch', 'set\n')
-        fx.write(
-          'engine/patches/series',
-          series.replace('chromium chromium-linux-only.patch linux\n', `chromium chromium-linux-only.patch linux\nchromium chromium-set.patch ${selector}\n`),
-        )
-        const listed = await fx.commitOnly(`list ${selector}`)
-        fx.write('engine/patches/chromium-set.patch', 'set, changed\n')
-        const edited = await fx.commitOnly(`edit ${selector}`)
-        revs.push([listed, edited])
-        await fx.git('reset', '--hard', '-q', base)
-        await fx.git('clean', '-fd', '-q')
+        const listedIdx = selSpecs.length
+        selSpecs.push({
+          from: base,
+          message: `list ${selector}`,
+          files: [
+            ['engine/patches/chromium-set.patch', 'set\n'],
+            [
+              'engine/patches/series',
+              series.replace('chromium chromium-linux-only.patch linux\n', `chromium chromium-linux-only.patch linux\nchromium chromium-set.patch ${selector}\n`),
+            ],
+          ],
+        })
+        selSpecs.push({
+          from: `:${listedIdx + 1}`,
+          message: `edit ${selector}`,
+          files: [['engine/patches/chromium-set.patch', 'set, changed\n']],
+        })
       }
-      fx.write('engine/patches/series', series.replace('chromium chromium-shared.patch\n', 'chromium chromium-shared.patch linux,win\n'))
-      const retaggedRev = await fx.commitOnly('retag shared linux,win')
-      await fx.git('reset', '--hard', '-q', base)
-      const allRevs = [base, ...revs.flat(), retaggedRev]
-      const out = await fx.batch(allRevs.flatMap((rev) => ['macos', 'linux', 'win'].map((p) => [p, rev])))
+      selSpecs.push({
+        from: base,
+        message: 'retag shared linux,win',
+        files: [['engine/patches/series', series.replace('chromium chromium-shared.patch\n', 'chromium chromium-shared.patch linux,win\n')]],
+      })
+      const badSelectors = ['windows', 'linux,', ',win', 'linux,linux', 'all,win', 'linux;win', 'Linux']
+      for (const selector of badSelectors) {
+        selSpecs.push({
+          from: base,
+          message: `bad ${selector}`,
+          files: [['engine/patches/series', series.replace('chromium chromium-linux-only.patch linux', `chromium chromium-linux-only.patch ${selector}`)]],
+        })
+      }
+      const imported = await importCommits(fx, selSpecs)
+      const selCount = selectorCases.length * 2 + 1
+      const allRevs = [base, ...imported.slice(0, selCount)]
+      const badRevs = imported.slice(selCount)
+      const out = (await Promise.all(splitChunks(allRevs.flatMap((rev) => ['macos', 'linux', 'win'].map((p) => [p, rev])), 4).map((chunk) => fx.batch(chunk)))).flat()
       const at = (idx) => ({ macos: out[idx * 3], linux: out[idx * 3 + 1], win: out[idx * 3 + 2] })
       const before = at(0)
       selectorCases.forEach(([sel, expected], i) => {
@@ -1315,16 +1608,7 @@ describe('engine-key', { concurrency: true }, () => {
       assert.notEqual(await fx.dirty('win'), '')
       assert.ok((await fx.pathspecs('macos')).includes(':(exclude)engine/patches/chromium-set.patch'))
 
-      await fx.git('reset', '--hard', '-q', base)
-      await fx.git('clean', '-fd', '-q')
-      const badSelectors = ['windows', 'linux,', ',win', 'linux,linux', 'all,win', 'linux;win', 'Linux']
-      const badRevs = []
-      for (const selector of badSelectors) {
-        fx.write('engine/patches/series', series.replace('chromium chromium-linux-only.patch linux', `chromium chromium-linux-only.patch ${selector}`))
-        badRevs.push(await fx.commitOnly(`bad ${selector}`))
-        await fx.git('reset', '--hard', '-q', base)
-      }
-      const badOut = await fx.batch(badRevs.flatMap((rev) => ['macos', 'linux', 'win'].map((p) => [p, rev])))
+      const badOut = (await Promise.all(splitChunks(badRevs.flatMap((rev) => ['macos', 'linux', 'win'].map((p) => [p, rev])), 4).map((chunk) => fx.batch(chunk)))).flat()
       for (const msg of badOut) assert.match(msg, /^error .*unknown platform/)
       const badSelCli = await fx.run(['--platform', 'macos', badRevs[0]])
       assert.equal(badSelCli.status, 1)
@@ -1425,13 +1709,15 @@ describe('engine-key', { concurrency: true }, () => {
         ...nestedSetCases.map(([unit, , , expected]) => [unit, expected]),
         ...parenUnits.map((unit) => [unit, { macos: true, linux: true, win: true }]),
       ]
-      const editRevs = []
-      for (const [unit] of checks) {
-        fx.write(`${ardia}/${unit}`, `${unit}, changed\n`)
-        editRevs.push(await fx.commitOnly(`edit ${unit}`))
-        await fx.git('reset', '--hard', '-q', setBase)
-      }
-      const out = await fx.batch([setBase, ...editRevs].flatMap((rev) => ['macos', 'linux', 'win'].map((p) => [p, rev])))
+      const editRevs = await importCommits(
+        fx,
+        checks.map(([unit]) => ({
+          from: setBase,
+          message: `edit ${unit}`,
+          files: [[`${ardia}/${unit}`, `${unit}, changed\n`]],
+        })),
+      )
+      const out = (await Promise.all(splitChunks([setBase, ...editRevs].flatMap((rev) => ['macos', 'linux', 'win'].map((p) => [p, rev])), 4).map((chunk) => fx.batch(chunk)))).flat()
       const before = { macos: out[0], linux: out[1], win: out[2] }
       checks.forEach(([unit, expected], i) => {
         const offset = (i + 1) * 3
@@ -1467,44 +1753,48 @@ describe('engine-key', { concurrency: true }, () => {
         ['a header after the interpolation', '"${stem}.h"', { macos: false, linux: true, win: true }],
         ['a generated include', '"$target_gen_dir/ac_dispatch.inc"', { macos: false, linux: true, win: true }],
       ]
-      const broadRevs = []
+      const interpSpecs = []
       for (const [name, expr] of broadCases) {
-        fx.write(`${ardia}/ac_desktop.cc`, 'desktop\n')
         const blocks = `if (is_linux || is_win) {\n  ardia_sources += [ "ac_desktop.cc" ]\n}\n\nif (is_mac) {\n  ardia_sources += [ ${expr} ]\n}\n\n`
-        fx.write(`${ardia}/BUILD.gn`, baseBuild.replace('source_set("ardia") {', `${blocks}source_set("ardia") {`))
-        const r0 = await fx.commitOnly(`broad ${name}`)
-        fx.write(`${ardia}/ac_desktop.cc`, 'desktop, changed\n')
-        const r1 = await fx.commitOnly(`broad desktop ${name}`)
-        fx.write(`${ardia}/ac_external_apps_linux.cc`, 'linux external apps, changed\n')
-        const r2 = await fx.commitOnly(`broad linux ${name}`)
-        broadRevs.push([r0, r1, r2])
-        await fx.git('reset', '--hard', '-q', orig)
-        await fx.git('clean', '-fd', '-q')
+        const idx0 = interpSpecs.length
+        interpSpecs.push({
+          from: orig,
+          message: `broad ${name}`,
+          files: [
+            [`${ardia}/ac_desktop.cc`, 'desktop\n'],
+            [`${ardia}/BUILD.gn`, baseBuild.replace('source_set("ardia") {', `${blocks}source_set("ardia") {`)],
+          ],
+        })
+        interpSpecs.push({ from: `:${idx0 + 1}`, message: `broad desktop ${name}`, files: [[`${ardia}/ac_desktop.cc`, 'desktop, changed\n']] })
+        interpSpecs.push({ from: `:${idx0 + 2}`, message: `broad linux ${name}`, files: [[`${ardia}/ac_external_apps_linux.cc`, 'linux external apps, changed\n']] })
       }
-      fx.write(`${ardia}/ac_desktop.cc`, 'desktop\n')
       const outputBlocks =
         'if (is_linux || is_win) {\n  ardia_sources += [ "ac_desktop.cc" ]\n}\n\nif (is_mac) {\n  outputs = [ "$target_gen_dir/ac_dispatch.inc", "${root_gen_dir}/ac_header.h" ]\n}\n\n'
-      fx.write(`${ardia}/BUILD.gn`, baseBuild.replace('source_set("ardia") {', `${outputBlocks}source_set("ardia") {`))
-      const outputsBefore = await fx.commitOnly('generated outputs under is_mac')
-      fx.write(`${ardia}/ac_desktop.cc`, 'desktop, changed\n')
-      const outputsAfter = await fx.commitOnly('edit desktop after generated outputs')
-      await fx.git('reset', '--hard', '-q', orig)
-      await fx.git('clean', '-fd', '-q')
-
-      const targetedRevs = []
+      const outIdx = interpSpecs.length
+      interpSpecs.push({
+        from: orig,
+        message: 'generated outputs under is_mac',
+        files: [
+          [`${ardia}/ac_desktop.cc`, 'desktop\n'],
+          [`${ardia}/BUILD.gn`, baseBuild.replace('source_set("ardia") {', `${outputBlocks}source_set("ardia") {`)],
+        ],
+      })
+      interpSpecs.push({ from: `:${outIdx + 1}`, message: 'edit desktop after generated outputs', files: [[`${ardia}/ac_desktop.cc`, 'desktop, changed\n']] })
       for (const [name, expr] of targetedCases) {
-        fx.write(`${ardia}/ac_desktop.cc`, 'desktop\n')
         const blocks = `if (is_linux || is_win) {\n  ardia_sources += [ "ac_desktop.cc" ]\n}\n\nif (is_mac) {\n  ardia_sources += [ ${expr} ]\n}\n\n`
-        fx.write(`${ardia}/BUILD.gn`, baseBuild.replace('source_set("ardia") {', `${blocks}source_set("ardia") {`))
-        const r0 = await fx.commitOnly(`targeted ${name}`)
-        fx.write(`${ardia}/ac_desktop.cc`, 'desktop, changed\n')
-        const r1 = await fx.commitOnly(`targeted desktop ${name}`)
-        targetedRevs.push([r0, r1])
-        await fx.git('reset', '--hard', '-q', orig)
-        await fx.git('clean', '-fd', '-q')
+        const idx0 = interpSpecs.length
+        interpSpecs.push({
+          from: orig,
+          message: `targeted ${name}`,
+          files: [
+            [`${ardia}/ac_desktop.cc`, 'desktop\n'],
+            [`${ardia}/BUILD.gn`, baseBuild.replace('source_set("ardia") {', `${blocks}source_set("ardia") {`)],
+          ],
+        })
+        interpSpecs.push({ from: `:${idx0 + 1}`, message: `targeted desktop ${name}`, files: [[`${ardia}/ac_desktop.cc`, 'desktop, changed\n']] })
       }
-      const allRevs = [...broadRevs.flat(), outputsBefore, outputsAfter, ...targetedRevs.flat()]
-      const out = await fx.batch(allRevs.flatMap((rev) => ['macos', 'linux', 'win'].map((p) => [p, rev])))
+      const allRevs = await importCommits(fx, interpSpecs)
+      const out = (await Promise.all(splitChunks(allRevs.flatMap((rev) => ['macos', 'linux', 'win'].map((p) => [p, rev])), 4).map((chunk) => fx.batch(chunk)))).flat()
       const at = (idx) => ({ macos: out[idx * 3], linux: out[idx * 3 + 1], win: out[idx * 3 + 2] })
       let cursor = 0
       for (const [name] of broadCases) {
@@ -1520,4 +1810,153 @@ describe('engine-key', { concurrency: true }, () => {
       }
     }),
   )
+
+  test('promisor history prefetch retries transient fetch failures with backoff and fails immediately on permanent errors', () => {
+    const oids = ['a'.repeat(40), 'b'.repeat(40)]
+    let calls = 0
+    const waits = []
+    fetchPromisorObjects(oids, {
+      run: (cmd, args, opts) => {
+        calls += 1
+        assert.equal(cmd, 'git')
+        assert.ok(args.includes('fetch.negotiationAlgorithm=noop'), args.join(' '))
+        assert.ok(args.includes('--no-filter'), args.join(' '))
+        assert.ok(!args.includes('--filter=blob:none'), args.join(' '))
+        assert.equal(opts.input, `${oids.join('\n')}\n`)
+        if (calls < 3) throw Object.assign(new Error('Command failed'), { stderr: 'fatal: remote did not send all necessary objects\n' })
+      },
+      wait: (ms) => waits.push(ms),
+    })
+    assert.equal(calls, 3)
+    assert.deepEqual(waits, [1000, 2000])
+
+    let exhaustedCalls = 0
+    const exhaustedWaits = []
+    assert.throws(
+      () =>
+        fetchPromisorObjects(oids, {
+          run: () => {
+            exhaustedCalls += 1
+            throw Object.assign(new Error('Command failed'), { stderr: 'fatal: remote did not send all necessary objects\n' })
+          },
+          wait: (ms) => exhaustedWaits.push(ms),
+        }),
+      /Command failed/,
+    )
+    assert.equal(exhaustedCalls, 3)
+    assert.deepEqual(exhaustedWaits, [1000, 2000])
+
+    let permanentCalls = 0
+    const permanentWaits = []
+    assert.throws(
+      () =>
+        fetchPromisorObjects(oids, {
+          run: () => {
+            permanentCalls += 1
+            throw Object.assign(new Error('fatal: not a git repository'), { stderr: 'fatal: not a git repository\n' })
+          },
+          wait: (ms) => permanentWaits.push(ms),
+        }),
+      /not a git repository/,
+    )
+    assert.equal(permanentCalls, 1)
+    assert.deepEqual(permanentWaits, [])
+
+    let badRevisionCalls = 0
+    const badRevisionWaits = []
+    assert.throws(
+      () =>
+        fetchPromisorObjects(oids, {
+          run: () => {
+            badRevisionCalls += 1
+            throw Object.assign(new Error('Command failed'), {
+              stderr: `fatal: bad revision '${oids[0]}'\nerror: remote did not send all necessary objects\n`,
+            })
+          },
+          wait: (ms) => badRevisionWaits.push(ms),
+        }),
+      /Command failed/,
+    )
+    assert.equal(badRevisionCalls, 1)
+    assert.deepEqual(badRevisionWaits, [])
+  })
+
+  test('fetchPromisorObjects fetches a missing blob from a bitmapped partial-clone origin whose commits are already local', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'engine-key-promisor-'))
+    try {
+      const originDir = join(dir, 'origin.git')
+      const workDir = join(dir, 'work')
+      const cloneDir = join(dir, 'clone')
+      const gitAt = (cwd, ...args) => {
+        const res = spawnSync('git', args, { cwd, env: gitEnv, encoding: 'utf8' })
+        assert.equal(res.status, 0, `git ${args.join(' ')}: ${res.stderr}`)
+        return res.stdout.trim()
+      }
+      gitAt(dir, 'init', '--bare', '-q', '-b', 'main', originDir)
+      gitAt(originDir, 'config', 'uploadpack.allowFilter', 'true')
+      gitAt(originDir, 'config', 'uploadpack.allowAnySHA1InWant', 'true')
+      gitAt(dir, 'init', '-q', '-b', 'main', workDir)
+      writeFileSync(join(workDir, 'a.txt'), 'one\n')
+      gitAt(workDir, 'add', 'a.txt')
+      gitAt(workDir, 'commit', '-q', '-m', 'first')
+      const blob = gitAt(workDir, 'rev-parse', 'HEAD:a.txt')
+      writeFileSync(join(workDir, 'a.txt'), 'two\n')
+      gitAt(workDir, 'commit', '-qam', 'second')
+      gitAt(workDir, 'push', '-q', originDir, 'main')
+      gitAt(originDir, 'repack', '-adb', '-q')
+
+      gitAt(dir, 'clone', '-q', '--filter=blob:none', `file://${originDir}`, cloneDir)
+      const before = gitAt(cloneDir, 'rev-list', '--objects', '--no-object-names', '--missing=print', 'HEAD')
+      assert.ok(before.split('\n').includes(`?${blob}`), `expected ${blob} to be missing before prefetch`)
+
+      fetchPromisorObjects([blob], { cwd: cloneDir, attempts: 1 })
+
+      const content = spawnSync('git', ['cat-file', '-p', blob], {
+        cwd: cloneDir,
+        env: { ...gitEnv, GIT_NO_LAZY_FETCH: '1' },
+        encoding: 'utf8',
+      })
+      assert.equal(content.status, 0, content.stderr)
+      assert.equal(content.stdout, 'one\n')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('inRepo requires local ancestry and never lazily fetches an unreached commit in a shallow partial clone', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'engine-key-inrepo-'))
+    try {
+      const originDir = join(dir, 'origin')
+      const shallowDir = join(dir, 'shallow')
+      const fullDir = join(dir, 'full')
+      mkdirSync(originDir)
+      const gitAt = (cwd, ...args) => {
+        const res = spawnSync('git', args, { cwd, env: gitEnv, encoding: 'utf8' })
+        assert.equal(res.status, 0, `git ${args.join(' ')}: ${res.stderr}`)
+        return res.stdout.trim()
+      }
+      gitAt(originDir, 'init', '-q', '-b', 'main')
+      gitAt(originDir, 'config', 'uploadpack.allowFilter', 'true')
+      gitAt(originDir, 'config', 'uploadpack.allowAnySHA1InWant', 'true')
+      writeFileSync(join(originDir, 'a.txt'), 'one\n')
+      gitAt(originDir, 'add', 'a.txt')
+      gitAt(originDir, 'commit', '-q', '-m', 'first')
+      const base = gitAt(originDir, 'rev-parse', 'HEAD')
+      writeFileSync(join(originDir, 'a.txt'), 'two\n')
+      gitAt(originDir, 'commit', '-qam', 'second')
+      gitAt(dir, 'clone', '-q', '--depth=1', '--filter=blob:none', `file://${originDir}`, shallowDir)
+      gitAt(dir, 'clone', '-q', '--filter=blob:none', `file://${originDir}`, fullDir)
+      assert.equal(inRepo(base, shallowDir), false)
+      assert.equal(
+        spawnSync('git', ['cat-file', '-e', `${base}^{commit}`], {
+          cwd: shallowDir,
+          env: { ...gitEnv, GIT_NO_LAZY_FETCH: '1' },
+        }).status !== 0,
+        true,
+      )
+      assert.equal(inRepo(base, fullDir), true)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
 })

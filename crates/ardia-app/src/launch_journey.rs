@@ -24,6 +24,7 @@ struct Journey {
     appkit_will_finish: Option<i64>,
     appkit_did_finish: Option<i64>,
     keys: Option<Vec<String>>,
+    obscured: Option<(String, i64)>,
     tabs: HashMap<String, TabMarks>,
 }
 
@@ -88,6 +89,59 @@ pub fn note_launch_keys(state: &BrowserState) {
     });
 }
 
+pub fn note_release_notes(state: &BrowserState, tab: &ardia_state::TabId) {
+    if watching_pages() {
+        with(|j| j.note_release_notes(state, tab, now_ms()));
+    }
+}
+
+impl Journey {
+    fn note_release_notes(&mut self, state: &BrowserState, tab: &ardia_state::TabId, at: i64) {
+        let (Some(keys), Some(notes)) = (&mut self.keys, state.tab(tab.as_str())) else {
+            return;
+        };
+        if notes.url.is_empty()
+            || notes.page.is_asleep()
+            || state
+                .active_tab(notes.window_id.as_str())
+                .is_none_or(|active| active.id != *tab)
+            || keys.iter().any(|key| key == tab.as_str())
+        {
+            return;
+        }
+        let Some(previous) = keys.iter().find(|key| {
+            state
+                .tab(key)
+                .is_some_and(|old| old.window_id == notes.window_id)
+        }) else {
+            return;
+        };
+        self.obscured = Some((previous.clone(), at));
+        keys.insert(0, tab.as_str().to_owned());
+    }
+
+    fn snapshot(&self) -> LaunchJourney {
+        let mut keys = self.keys.clone().unwrap_or_default();
+        if let Some((old, at)) = &self.obscured
+            && self
+                .tabs
+                .get(old)
+                .and_then(|m| m.fcp)
+                .is_none_or(|paint| paint > *at)
+        {
+            keys.retain(|key| key != old);
+        }
+        LaunchJourney {
+            startup: self.startup,
+            chromium: self.chromium,
+            appkit_will_finish: self.appkit_will_finish,
+            appkit_did_finish: self.appkit_did_finish,
+            keys,
+            tabs: self.tabs.clone(),
+        }
+    }
+}
+
 fn note_tab(tab: &str, at: i64, pick: impl FnOnce(&mut TabMarks) -> &mut Option<i64>) {
     if OVER.load(Ordering::Acquire) {
         return;
@@ -107,7 +161,10 @@ pub fn note_commit(tab: &str, at: i64) {
 }
 
 pub fn note_fcp(tab: &str, at: i64) {
-    note_tab(tab, at, |m| &mut m.fcp);
+    if watching_pages() {
+        note_tab(tab, at, |m| &mut m.fcp);
+        crate::telemetry_events::launch_mark_arrived();
+    }
 }
 
 fn epoch_field(message_json: &str, field: &str) -> Option<i64> {
@@ -151,14 +208,7 @@ pub struct LaunchJourney {
 }
 
 pub fn snapshot() -> LaunchJourney {
-    with(|j| LaunchJourney {
-        startup: j.startup,
-        chromium: j.chromium,
-        appkit_will_finish: j.appkit_will_finish,
-        appkit_did_finish: j.appkit_did_finish,
-        keys: j.keys.clone().unwrap_or_default(),
-        tabs: j.tabs.clone(),
-    })
+    with(|j| j.snapshot())
 }
 
 impl LaunchJourney {
@@ -237,48 +287,9 @@ pub fn launch_mark_properties(
     props
 }
 
-#[cfg(target_os = "macos")]
 pub fn watch_appkit() {
-    use block2::RcBlock;
-    use objc2::rc::Retained;
-    use objc2::runtime::AnyObject;
-    use objc2::{class, msg_send};
-    use objc2_foundation::NSString;
-
-    static WATCHING: AtomicBool = AtomicBool::new(false);
-    if WATCHING.swap(true, Ordering::AcqRel) {
-        return;
-    }
-    let center: Option<Retained<AnyObject>> =
-        unsafe { msg_send![class!(NSNotificationCenter), defaultCenter] };
-    let Some(center) = center else {
-        return;
-    };
-    let observe = |name: &str, mark: fn()| {
-        let name = NSString::from_str(name);
-        let carried = crate::counted::carried();
-        let block = RcBlock::new(move |_: *mut AnyObject| {
-            let _counting = carried.enter();
-            mark();
-        });
-        let observer: Option<Retained<AnyObject>> = unsafe {
-            msg_send![&*center, addObserverForName: &*name, object: std::ptr::null::<AnyObject>(), queue: std::ptr::null::<AnyObject>(), usingBlock: &*block]
-        };
-        std::mem::forget(observer);
-        std::mem::forget(block);
-    };
-    observe(
-        "NSApplicationWillFinishLaunchingNotification",
-        mark_appkit_will_finish,
-    );
-    observe(
-        "NSApplicationDidFinishLaunchingNotification",
-        mark_appkit_did_finish,
-    );
+    crate::platform::boot::watch_appkit();
 }
-
-#[cfg(not(target_os = "macos"))]
-pub fn watch_appkit() {}
 
 #[cfg(test)]
 mod tests {
@@ -318,6 +329,86 @@ mod tests {
         assert_eq!(props["usable_ms"], json!(650));
         assert_eq!(props["startup_ms"], json!(10));
         assert_eq!(props["appkit_did_finish_ms"], json!(150));
+    }
+
+    #[test]
+    fn update_launch_follows_foreground_notes_without_losing_an_earlier_paint() {
+        use ardia_state::{Action, NewTab, windows::WindowKind};
+        let store =
+            crate::test_fixtures::fresh_store(ardia_state::ids::IdGen::with_launch("update"));
+        let open = || {
+            store
+                .dispatch(Action::OpenWindow {
+                    kind: WindowKind::Main,
+                    profile: None,
+                    url: Some("https://restored.example/".into()),
+                    frame: None,
+                })
+                .unwrap()
+                .window
+                .unwrap()
+        };
+        let window = open();
+        let other = open();
+        let initial = store.snapshot();
+        let restored = initial.active_tab(window.as_str()).unwrap().id.as_str();
+        let other = initial.active_tab(other.as_str()).unwrap().id.as_str();
+        let mut j = Journey {
+            keys: Some(launch_keys(&initial)),
+            ..Journey::default()
+        };
+        let notes = store
+            .dispatch(Action::NewTab {
+                window,
+                tab: NewTab {
+                    url: Some("https://notes.example/".into()),
+                    ..NewTab::default()
+                },
+            })
+            .unwrap()
+            .tab
+            .unwrap();
+        let state = store.snapshot();
+        assert_eq!(j.snapshot().keys, launch_keys(&initial));
+        for keys in [Vec::new(), vec![other.to_owned()]] {
+            let mut unrelated = Journey {
+                keys: Some(keys.clone()),
+                ..Journey::default()
+            };
+            unrelated.note_release_notes(&state, &notes, 1_130);
+            assert_eq!(unrelated.snapshot().keys, keys);
+            assert_eq!(unrelated.obscured, None);
+        }
+        let foreground = TabMarks {
+            request: Some(1_140),
+            commit: Some(1_200),
+            fcp: None,
+        };
+        j.tabs.insert(notes.as_str().to_owned(), foreground);
+        j.note_release_notes(&state, &notes, 1_130);
+        assert_eq!(j.snapshot().keys, [notes.as_str(), other]);
+        j.tabs.insert(
+            restored.to_owned(),
+            TabMarks {
+                request: Some(6_000),
+                commit: Some(6_600),
+                fcp: Some(6_800),
+            },
+        );
+        assert_eq!(j.snapshot().shown_tab(1_000), (Some(&foreground), None));
+        j.tabs.get_mut(notes.as_str()).unwrap().fcp = Some(1_350);
+        let props =
+            launch_mark_properties(&j.snapshot(), 1_000, None, None, |at| at.map(|t| t - 1_000));
+        assert_eq!(props["tab_request_ms"], 140);
+        assert_eq!(props["tab_commit_ms"], 200);
+        assert_eq!(props["tab_paint_ms"], 350);
+        let earlier = TabMarks {
+            request: Some(1_030),
+            commit: Some(1_080),
+            fcp: Some(1_120),
+        };
+        j.tabs.insert(restored.to_owned(), earlier);
+        assert_eq!(j.snapshot().shown_tab(1_000), (Some(&earlier), Some(1_120)));
     }
 
     #[test]
@@ -378,15 +469,9 @@ mod tests {
 
     #[test]
     fn only_activating_another_tab_starts_a_switch() {
-        use ardia_state::persistence::session::{LoadOptions, SessionData};
-        use ardia_state::{Action, BrowserStore, NewTab};
-        let store = BrowserStore::in_memory(
-            BrowserState::from_session(
-                SessionData::fresh(LoadOptions::default()),
-                1_795_000_000_000,
-            ),
-            ardia_state::ids::IdGen::with_launch("w129-switch"),
-        );
+        use ardia_state::{Action, NewTab};
+        let store =
+            crate::test_fixtures::fresh_store(ardia_state::ids::IdGen::with_launch("w129-switch"));
         let window = store
             .dispatch(Action::OpenLastWindowOrNew)
             .ok()

@@ -1,6 +1,6 @@
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use ardia_theme::motion::{CubicBezier, Spring};
+use ardia_theme::motion::{Spring, SpringCurve};
 
 use crate::window::swipe_overlay::{PageSwipe, SwipePhase};
 
@@ -9,12 +9,14 @@ pub const PAGE_ZOOM_FROM: f32 = 0.02;
 pub const SWIPE_DISTANCE: f32 = 120.0;
 pub const SWIPE_VELOCITY: f32 = 600.0;
 pub const SWIPE_FADE_OVER: f32 = 280.0;
-pub const SWIPE_LEAVE: Duration = Duration::from_millis(140);
-pub const SETTLE_SPRING: Spring = Spring::new(0.2, 0.9);
+pub const SETTLE_SPRING: Spring = Spring::SPLIT_SIZE;
+pub const LEAVE_SPRING: Spring = Spring::SNAPPY;
+pub const GONE_OPACITY: f32 = 1.0 / 255.0;
 pub const REST_DISPLACEMENT: f32 = 0.001;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Settle {
+    curve: SpringCurve,
     from: f32,
     to: f32,
     start: Instant,
@@ -23,11 +25,28 @@ struct Settle {
 impl Settle {
     fn value(&self, now: Instant) -> (f32, bool) {
         let t = now.saturating_duration_since(self.start).as_secs_f64();
-        let p = SETTLE_SPRING.value(t, 0.0).min(1.0) as f32;
+        let p = self.curve.value(t, 0.0).min(1.0) as f32;
         let value = self.from + (self.to - self.from) * p;
         let span = (self.to - self.from).abs().max(1e-6);
         let done = (self.to - value).abs() <= REST_DISPLACEMENT * span.max(1.0) || p >= 1.0;
         (if done { self.to } else { value }, done)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Leave {
+    curve: SpringCurve,
+    from: f32,
+    velocity: f32,
+    start: Instant,
+}
+
+impl Leave {
+    fn value(&self, now: Instant) -> f32 {
+        let span = SWIPE_FADE_OVER - self.from;
+        let t = now.saturating_duration_since(self.start).as_secs_f64();
+        let pace = f64::from(self.velocity / span.max(1.0));
+        self.from + span * self.curve.value(t, pace) as f32
     }
 }
 
@@ -75,6 +94,7 @@ impl LittleZoom {
     pub fn settle(&mut self, now: Instant) {
         let from = self.value(now);
         self.settle = ((from - 1.0).abs() > 1e-6).then_some(Settle {
+            curve: SETTLE_SPRING.snapshot(),
             from,
             to: 1.0,
             start: now,
@@ -96,7 +116,7 @@ pub fn swipe_closes(
 enum SwipeMotion {
     Rest,
     Following,
-    Leaving { from: f32, start: Instant },
+    Leaving(Leave),
     Settling(Settle),
     Gone,
 }
@@ -104,6 +124,7 @@ enum SwipeMotion {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LittleSwipe {
     x: f32,
+    base: f32,
     motion: SwipeMotion,
     sample: Option<(Instant, f32)>,
     velocity: f32,
@@ -114,6 +135,7 @@ impl Default for LittleSwipe {
     fn default() -> Self {
         LittleSwipe {
             x: 0.0,
+            base: 0.0,
             motion: SwipeMotion::Rest,
             sample: None,
             velocity: 0.0,
@@ -131,12 +153,7 @@ pub enum SwipeOutcome {
 impl LittleSwipe {
     pub fn offset(&mut self, now: Instant) -> f32 {
         match self.motion {
-            SwipeMotion::Leaving { from, start } => {
-                let t =
-                    now.saturating_duration_since(start).as_secs_f64() / SWIPE_LEAVE.as_secs_f64();
-                let eased = CubicBezier::EASE_IN_OUT.ease(t.min(1.0)) as f32;
-                self.x = from + (SWIPE_FADE_OVER - from) * eased;
-            }
+            SwipeMotion::Leaving(leave) => self.x = leave.value(now),
             SwipeMotion::Settling(settle) => {
                 let (value, done) = settle.value(now);
                 self.x = value;
@@ -157,13 +174,13 @@ impl LittleSwipe {
     pub fn running(&self) -> bool {
         matches!(
             self.motion,
-            SwipeMotion::Leaving { .. } | SwipeMotion::Settling(_)
+            SwipeMotion::Leaving(_) | SwipeMotion::Settling(_)
         )
     }
 
     pub fn left(&mut self, now: Instant) -> bool {
-        if let SwipeMotion::Leaving { start, .. } = self.motion
-            && now.saturating_duration_since(start) >= SWIPE_LEAVE
+        if let SwipeMotion::Leaving(leave) = self.motion
+            && Self::opacity(leave.value(now)) <= GONE_OPACITY
         {
             self.motion = SwipeMotion::Gone;
             return true;
@@ -171,17 +188,30 @@ impl LittleSwipe {
         false
     }
 
+    pub fn interrupt(&mut self) -> bool {
+        if !matches!(self.motion, SwipeMotion::Following) {
+            return false;
+        }
+        self.reset();
+        true
+    }
+
     pub fn reset(&mut self) {
         *self = LittleSwipe::default();
     }
 
-    pub fn close(&mut self, reduce: bool, now: Instant) -> SwipeOutcome {
+    fn leave(&mut self, reduce: bool, velocity: f32, now: Instant) -> SwipeOutcome {
         ardia_telemetry::counts::count("little_ardia_swipe_closes");
         if reduce {
             return SwipeOutcome::Close;
         }
         let from = self.offset(now);
-        self.motion = SwipeMotion::Leaving { from, start: now };
+        self.motion = SwipeMotion::Leaving(Leave {
+            curve: LEAVE_SPRING.snapshot(),
+            from,
+            velocity: velocity.max(0.0),
+            start: now,
+        });
         SwipeOutcome::None
     }
 
@@ -192,7 +222,7 @@ impl LittleSwipe {
         reduce: bool,
         now: Instant,
     ) -> SwipeOutcome {
-        if matches!(self.motion, SwipeMotion::Leaving { .. } | SwipeMotion::Gone) {
+        if matches!(self.motion, SwipeMotion::Leaving(_) | SwipeMotion::Gone) {
             return SwipeOutcome::None;
         }
         if matches!(swipe.phase, SwipePhase::Began | SwipePhase::Swipe) {
@@ -203,9 +233,9 @@ impl LittleSwipe {
             return SwipeOutcome::None;
         }
         match swipe.phase {
-            SwipePhase::Swipe => self.close(reduce, now),
+            SwipePhase::Swipe => self.leave(reduce, 0.0, now),
             SwipePhase::Began => {
-                self.offset(now);
+                self.base = self.offset(now);
                 self.motion = SwipeMotion::Following;
                 self.sample = Some((now, swipe.distance));
                 self.velocity = 0.0;
@@ -220,11 +250,11 @@ impl LittleSwipe {
                 }
                 self.sample = Some((now, swipe.distance));
                 self.motion = SwipeMotion::Following;
-                self.x = swipe.distance.max(0.0);
+                self.x = (self.base + swipe.distance).max(0.0);
                 SwipeOutcome::None
             }
             SwipePhase::Ended | SwipePhase::Cancelled => {
-                let far = swipe.distance >= SWIPE_DISTANCE;
+                let far = self.base + swipe.distance >= SWIPE_DISTANCE;
                 let velocity = if swipe.velocity != 0.0 {
                     swipe.velocity
                 } else {
@@ -232,11 +262,12 @@ impl LittleSwipe {
                 };
                 let fast = swipe.distance > 0.0 && velocity >= SWIPE_VELOCITY;
                 if swipe.phase == SwipePhase::Ended && (far || fast) {
-                    return self.close(reduce, now);
+                    return self.leave(reduce, velocity, now);
                 }
                 ardia_telemetry::counts::count("little_ardia_swipe_close_cancels");
                 let from = self.offset(now);
                 self.motion = SwipeMotion::Settling(Settle {
+                    curve: SETTLE_SPRING.snapshot(),
                     from,
                     to: 0.0,
                     start: now,
@@ -252,6 +283,7 @@ mod tests {
     use super::*;
     use crate::window::page_overlays::HistoryDirection;
     use ardia_state::TabId;
+    use std::time::Duration;
 
     #[test]
     fn only_a_back_swipe_without_history_outside_full_screen_closes() {
@@ -270,6 +302,21 @@ mod tests {
             dy: 0.0,
             velocity: 0.0,
         }
+    }
+
+    #[test]
+    fn settling_samples_the_curve_captured_at_release() {
+        let start = Instant::now();
+        let curve = Spring::new(1.5, 1.0).snapshot();
+        let settle = Settle {
+            curve,
+            from: 0.0,
+            to: 1.0,
+            start,
+        };
+        let (value, done) = settle.value(start + Duration::from_millis(100));
+        assert!(!done);
+        assert_eq!(value, curve.value(0.1, 0.0) as f32);
     }
 
     #[test]
@@ -294,6 +341,22 @@ mod tests {
     }
 
     #[test]
+    fn interruption_restores_the_window_without_aborting_a_committed_close() {
+        let now = Instant::now();
+        let mut s = LittleSwipe::default();
+        s.on_swipe(&swipe(SwipePhase::Began, 0.0), false, false, now);
+        s.on_swipe(&swipe(SwipePhase::Changed, 60.0), false, false, now);
+        assert!(s.offset(now) > 0.0);
+        assert!(s.interrupt());
+        assert_eq!(s.offset(now), 0.0);
+        assert_eq!(LittleSwipe::opacity(s.offset(now)), 1.0);
+        assert!(!s.interrupt());
+        s.on_swipe(&swipe(SwipePhase::Swipe, 0.0), false, false, now);
+        assert!(!s.interrupt());
+        assert!(s.left(now + Duration::from_secs(1)));
+    }
+
+    #[test]
     fn a_back_swipe_with_no_history_slides_away_and_closes() {
         let now = Instant::now();
         let mut s = LittleSwipe::default();
@@ -301,11 +364,23 @@ mod tests {
             s.on_swipe(&swipe(SwipePhase::Swipe, 0.0), false, false, now),
             SwipeOutcome::None
         );
-        let mid = s.offset(now + Duration::from_millis(70));
-        assert!((mid - SWIPE_FADE_OVER / 2.0).abs() < 1.0);
-        assert!(!s.left(now + Duration::from_millis(100)));
-        assert!(s.left(now + SWIPE_LEAVE));
-        assert_eq!(LittleSwipe::opacity(s.offset(now + SWIPE_LEAVE)), 0.0);
+        let mut last = s.offset(now);
+        let mut left_at = None;
+        for ms in (10..=400).step_by(10) {
+            let at = now + Duration::from_millis(ms);
+            let x = s.offset(at);
+            assert!(x >= last && x <= SWIPE_FADE_OVER);
+            last = x;
+            if s.left(at) {
+                left_at = Some(ms);
+                break;
+            }
+        }
+        assert!(left_at.is_some_and(|ms| (100..=300).contains(&ms)));
+        assert_eq!(
+            LittleSwipe::opacity(s.offset(now + Duration::from_secs(1))),
+            0.0
+        );
     }
 
     #[test]
@@ -316,7 +391,84 @@ mod tests {
         let mut fling = swipe(SwipePhase::Ended, 40.0);
         fling.velocity = 900.0;
         s.on_swipe(&fling, false, false, now);
-        assert!(s.left(now + SWIPE_LEAVE));
+        assert!(s.left(now + Duration::from_millis(250)));
+    }
+
+    const FRAME: Duration = Duration::from_micros(16_667);
+
+    #[test]
+    fn a_fling_leaves_at_the_finger_speed_instead_of_stalling() {
+        let start = Instant::now();
+        let speed = 1000.0;
+        let mut s = LittleSwipe::default();
+        s.on_swipe(&swipe(SwipePhase::Began, 0.0), false, false, start);
+        let mut release = start;
+        for n in 1..=3 {
+            release = start + FRAME * n;
+            let distance = speed * (FRAME * n).as_secs_f32();
+            s.on_swipe(&swipe(SwipePhase::Changed, distance), false, false, release);
+        }
+        let held = s.offset(release);
+        let mut fling = swipe(SwipePhase::Ended, held);
+        fling.velocity = speed;
+        assert_eq!(
+            s.on_swipe(&fling, false, false, release),
+            SwipeOutcome::None
+        );
+        let tick = Duration::from_millis(1);
+        let early = (s.offset(release + tick) - held) / tick.as_secs_f32();
+        assert!(
+            (0.8..=1.6).contains(&(early / speed)),
+            "left at {early} pt/s after a {speed} pt/s fling"
+        );
+        let first = s.offset(release + FRAME) - held;
+        assert!(
+            first >= speed * FRAME.as_secs_f32() - 0.5,
+            "the first frame moved only {first} pt"
+        );
+        let mut last = s.offset(release + FRAME);
+        let mut left_at = None;
+        for n in 2..=30 {
+            let now = release + FRAME * n;
+            let x = s.offset(now);
+            assert!(x >= last - 1e-3, "frame {n} moved back");
+            last = x;
+            if s.left(now) {
+                assert!(LittleSwipe::opacity(x) <= 1.0 / 255.0);
+                left_at = Some(n);
+                break;
+            }
+        }
+        assert!(left_at.is_some_and(|n| n <= 15), "left at {left_at:?}");
+    }
+
+    #[test]
+    fn regrabbing_a_settling_swipe_continues_from_where_it_is() {
+        let start = Instant::now();
+        let mut s = LittleSwipe::default();
+        s.on_swipe(&swipe(SwipePhase::Began, 0.0), false, false, start);
+        let released = start + Duration::from_millis(200);
+        s.on_swipe(&swipe(SwipePhase::Changed, 80.0), false, false, released);
+        let mut slow = swipe(SwipePhase::Ended, 80.0);
+        slow.velocity = 100.0;
+        s.on_swipe(&slow, false, false, released);
+        let regrab = released + Duration::from_millis(50);
+        let settled = s.offset(regrab);
+        assert!(settled > 5.0 && settled < 80.0);
+        s.on_swipe(&swipe(SwipePhase::Began, 0.0), false, false, regrab);
+        assert!((s.offset(regrab) - settled).abs() < 1e-3);
+        let moved = regrab + FRAME;
+        s.on_swipe(&swipe(SwipePhase::Changed, 3.0), false, false, moved);
+        let x = s.offset(moved);
+        assert!(
+            (x - (settled + 3.0)).abs() < 1e-3,
+            "jumped from {settled} to {x} on re-grab"
+        );
+        let far = SWIPE_DISTANCE - settled + 10.0;
+        let later = moved + Duration::from_millis(400);
+        s.on_swipe(&swipe(SwipePhase::Changed, far), false, false, later);
+        s.on_swipe(&swipe(SwipePhase::Ended, far), false, false, later);
+        assert!(s.left(later + Duration::from_secs(1)));
     }
 
     #[test]

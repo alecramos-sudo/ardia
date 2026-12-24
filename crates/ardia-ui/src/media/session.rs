@@ -37,6 +37,7 @@ pub struct NowPlaying {
     pub actions: Vec<String>,
     pub controllable: bool,
     pub looping: bool,
+    pub volume: Option<f64>,
 }
 
 fn clipped(value: Option<&Value>, max: usize) -> Option<String> {
@@ -49,6 +50,10 @@ fn clipped(value: Option<&Value>, max: usize) -> Option<String> {
 
 fn finite(value: Option<&Value>) -> Option<f64> {
     value?.as_f64().filter(|n| n.is_finite())
+}
+
+pub fn volume_level(value: f64) -> Option<f64> {
+    (value.is_finite() && (0.0..=1.0).contains(&value)).then_some(value)
 }
 
 impl NowPlaying {
@@ -91,6 +96,7 @@ impl NowPlaying {
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
             looping: fields.get("loop").and_then(Value::as_bool).unwrap_or(false),
+            volume: finite(fields.get("volume")).and_then(volume_level),
         })
     }
 
@@ -305,6 +311,7 @@ pub enum MediaCommand {
     Previous,
     SeekBy(f64),
     SeekTo(f64),
+    SetVolume(f64),
 }
 
 impl MediaCommand {
@@ -317,6 +324,7 @@ impl MediaCommand {
             MediaCommand::Previous => ("previous", 0.0),
             MediaCommand::SeekBy(seconds) => ("seekBy", seconds),
             MediaCommand::SeekTo(seconds) => ("seekTo", seconds),
+            MediaCommand::SetVolume(level) => ("volume", level),
         }
     }
 
@@ -331,6 +339,55 @@ pub enum MediaAction {
     Back,
     Ahead,
     SeekTo(f64),
+    SetVolume(f64),
+}
+
+pub const VOLUME_STEP: f64 = 0.05;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct VolumeStep {
+    pub mute: Option<bool>,
+    pub volume: Option<f64>,
+}
+
+pub fn shown_volume(volume: Option<f64>, silenced: bool) -> f64 {
+    if silenced {
+        0.0
+    } else {
+        volume.and_then(volume_level).unwrap_or(1.0)
+    }
+}
+
+pub fn volume_step(level: f64, silenced: bool, settled: bool, restore: Option<f64>) -> VolumeStep {
+    let Some(level) = volume_level(level) else {
+        return VolumeStep::default();
+    };
+    if level > 0.0 {
+        return VolumeStep {
+            mute: silenced.then_some(false),
+            volume: Some(level),
+        };
+    }
+    VolumeStep {
+        mute: (!silenced).then_some(true),
+        volume: restore
+            .and_then(volume_level)
+            .filter(|r| settled && *r > 0.0),
+    }
+}
+
+pub fn keyed_volume(shown: f64, key: &str) -> Option<f64> {
+    let next = match key {
+        "right" | "up" => shown + VOLUME_STEP,
+        "left" | "down" => shown - VOLUME_STEP,
+        "pageup" => shown + 2.0 * VOLUME_STEP,
+        "pagedown" => shown - 2.0 * VOLUME_STEP,
+        "home" => 0.0,
+        "end" => 1.0,
+        _ => return None,
+    };
+    let steps = (1.0 / VOLUME_STEP).round();
+    Some(((next.clamp(0.0, 1.0) * steps).round() / steps).clamp(0.0, 1.0))
 }
 
 pub fn resume_commands(
@@ -595,9 +652,82 @@ impl MediaBook {
                 })
                 .cloned()
                 .collect();
-        let order = |id: &TabId| w.tab_ids.iter().position(|t| t == id).unwrap_or(usize::MAX);
+        let order = |id: &TabId| {
+            (
+                w.tab_ids.iter().position(|t| t == id).unwrap_or(usize::MAX),
+                id.clone(),
+            )
+        };
         ids.sort_by_key(order);
         ids
+    }
+
+    fn sidebar_candidates(
+        &self,
+        state: &BrowserState,
+        window: &WindowId,
+        profile: &ProfileId,
+    ) -> Vec<TabId> {
+        self.hidden_player_tabs(state, window, profile)
+            .into_iter()
+            .filter(|id| !self.left_paused.contains(id))
+            .collect()
+    }
+
+    pub fn sidebar_player_tabs(
+        &mut self,
+        state: &BrowserState,
+        window: &WindowId,
+        profile: &ProfileId,
+    ) -> Vec<TabId> {
+        let Some(primary) = self.sidebar_player_tab(state, window, profile) else {
+            return Vec::new();
+        };
+        let candidates: Vec<TabId> = self
+            .sidebar_candidates(state, window, profile)
+            .into_iter()
+            .filter(|id| *id == primary || self.has_player(id))
+            .collect();
+        let after = candidates
+            .iter()
+            .position(|id| *id == primary)
+            .map_or(0, |at| at + 1);
+        let others = candidates[after..]
+            .iter()
+            .chain(&candidates[..after])
+            .filter(|id| **id != primary)
+            .cloned();
+        std::iter::once(primary.clone()).chain(others).collect()
+    }
+
+    pub fn choose_sidebar_player(
+        &mut self,
+        state: &BrowserState,
+        window: &WindowId,
+        profile: &ProfileId,
+        tab: &TabId,
+    ) -> bool {
+        self.note_left_paused(state);
+        if !self.has_player(tab)
+            || !self
+                .sidebar_candidates(state, window, profile)
+                .contains(tab)
+        {
+            return false;
+        }
+        let key = (window.clone(), profile.clone());
+        let before = if state.settings.playing_now_across_profiles {
+            self.shared_players
+                .insert(window.clone(), Some(tab.clone()))
+        } else {
+            self.own_players.get(&key).cloned().map(Some)
+        };
+        self.own_players.insert(key, tab.clone());
+        let switched = before.flatten().as_ref() != Some(tab);
+        if switched {
+            ardia_telemetry::counts::count("sidebar_player_session_switches");
+        }
+        switched
     }
 
     pub fn player_tab_for(&self, tabs: &[TabId], current: Option<&TabId>) -> Option<TabId> {
@@ -634,11 +764,7 @@ impl MediaBook {
         profile: &ProfileId,
     ) -> Option<TabId> {
         self.note_left_paused(state);
-        let candidates: Vec<TabId> = self
-            .hidden_player_tabs(state, window, profile)
-            .into_iter()
-            .filter(|id| !self.left_paused.contains(id))
-            .collect();
+        let candidates = self.sidebar_candidates(state, window, profile);
         let across = state.settings.playing_now_across_profiles;
         let key = (window.clone(), profile.clone());
         let current = if across {
@@ -691,6 +817,11 @@ impl MediaBook {
         let session = self.sessions.get_mut(tab)?;
         Some(match action {
             MediaAction::Toggle => MediaCommand::Toggle,
+            MediaAction::SetVolume(level) => {
+                let level = volume_level(level)?;
+                session.now.volume = Some(level);
+                MediaCommand::SetVolume(level)
+            }
             MediaAction::SeekTo(seconds) => {
                 session.now.position = seconds;
                 session.now.timestamp = now_ms;
@@ -912,6 +1043,18 @@ mod tests {
     }
 
     #[test]
+    fn transport_icons_draw_without_sf_symbols() {
+        let mut now = report("playing", true);
+        let skip = transport_icons(&now);
+        now.actions.push("nexttrack".into());
+        let tracks = transport_icons(&now);
+        for icons in [skip, tracks] {
+            crate::icon_picker::symbols::assert_draws_own_bundled_glyph(icons.back);
+            crate::icon_picker::symbols::assert_draws_own_bundled_glyph(icons.ahead);
+        }
+    }
+
+    #[test]
     fn skipping_seeks_optimistically_and_tracks_use_next_previous() {
         let mut book = MediaBook::default();
         let state = BrowserState::default();
@@ -987,6 +1130,138 @@ mod tests {
         assert_eq!(book.player_tab_for(&tabs, Some(&a)), Some(a.clone()));
         book.apply(&state, &b, Some(report("paused", true)), 3000.0);
         assert_eq!(book.player_tab_for(&tabs, None), Some(a.clone()));
+    }
+
+    #[test]
+    fn only_a_shown_sidebar_session_can_be_chosen() {
+        let mut book = MediaBook::default();
+        let state = BrowserState::default();
+        let (window, profile) = (WindowId::from("w"), ProfileId::new("p"));
+        let tab = TabId::from("t1");
+        book.apply(&state, &tab, Some(report("playing", true)), 1000.0);
+        assert!(book.has_player(&tab));
+        assert!(
+            !book.choose_sidebar_player(&state, &window, &profile, &tab),
+            "a tab outside the window is never put in its sidebar"
+        );
+        assert!(
+            book.sidebar_player_tabs(&state, &window, &profile)
+                .is_empty()
+        );
+        assert!(book.own_players.is_empty() && book.shared_players.is_empty());
+    }
+
+    #[test]
+    fn a_page_volume_is_kept_only_as_a_finite_level_from_zero_to_one() {
+        let volume = |v: Value| {
+            NowPlaying::sanitized(&json!({ "title": "Song", "volume": v }))
+                .expect("a report")
+                .volume
+        };
+        assert_eq!(volume(json!(0.42)), Some(0.42));
+        assert_eq!(volume(json!(0)), Some(0.0));
+        assert_eq!(volume(json!(1)), Some(1.0));
+        for hostile in [
+            json!(-0.01),
+            json!(1.01),
+            json!(1e308),
+            json!("0.5"),
+            json!(true),
+            json!(null),
+            json!([0.5]),
+            json!({"level": 0.5}),
+        ] {
+            assert_eq!(volume(hostile.clone()), None, "{hostile}");
+        }
+        assert_eq!(volume_level(f64::NAN), None);
+        assert_eq!(volume_level(f64::INFINITY), None);
+        assert_eq!(shown_volume(None, false), 1.0);
+        assert_eq!(shown_volume(Some(0.3), false), 0.3);
+        assert_eq!(shown_volume(Some(0.3), true), 0.0);
+        assert_eq!(shown_volume(Some(f64::NAN), false), 1.0);
+    }
+
+    #[test]
+    fn the_volume_slider_mutes_at_zero_and_keeps_the_level_to_come_back_to() {
+        assert_eq!(
+            volume_step(0.4, false, false, Some(0.8)),
+            VolumeStep {
+                mute: None,
+                volume: Some(0.4)
+            }
+        );
+        assert_eq!(
+            volume_step(0.4, true, false, Some(0.8)),
+            VolumeStep {
+                mute: Some(false),
+                volume: Some(0.4)
+            },
+            "dragging up from muted unmutes"
+        );
+        assert_eq!(
+            volume_step(0.0, false, false, Some(0.8)),
+            VolumeStep {
+                mute: Some(true),
+                volume: None
+            },
+            "reaching 0 mid-drag mutes and never sends 0"
+        );
+        assert_eq!(
+            volume_step(0.0, true, true, Some(0.8)),
+            VolumeStep {
+                mute: None,
+                volume: Some(0.8)
+            },
+            "letting go at 0 puts back the level the drag started from"
+        );
+        assert_eq!(
+            volume_step(0.0, false, true, Some(0.0)),
+            VolumeStep {
+                mute: Some(true),
+                volume: None
+            }
+        );
+        assert_eq!(
+            volume_step(f64::NAN, false, true, Some(0.8)),
+            VolumeStep::default()
+        );
+        assert_eq!(volume_step(-1.0, false, true, None), VolumeStep::default());
+        assert_eq!(volume_step(0.0, false, true, Some(7.0)).volume, None);
+
+        assert_eq!(keyed_volume(0.5, "right"), Some(0.55));
+        assert_eq!(keyed_volume(0.5, "up"), Some(0.55));
+        assert_eq!(keyed_volume(0.5, "left"), Some(0.45));
+        assert_eq!(keyed_volume(0.5, "pagedown"), Some(0.4));
+        assert_eq!(keyed_volume(0.98, "right"), Some(1.0));
+        assert_eq!(keyed_volume(0.03, "down"), Some(0.0));
+        assert_eq!(keyed_volume(0.5, "home"), Some(0.0));
+        assert_eq!(keyed_volume(0.5, "end"), Some(1.0));
+        assert_eq!(keyed_volume(0.5, "space"), None);
+
+        let mut book = MediaBook::default();
+        let tab = TabId::new("t");
+        book.sessions.insert(
+            tab.clone(),
+            Session {
+                now: NowPlaying {
+                    volume: Some(1.0),
+                    ..NowPlaying::default()
+                },
+                played_at: 1.0,
+            },
+        );
+        assert_eq!(
+            book.action(&tab, MediaAction::SetVolume(0.25), 0.0),
+            Some(MediaCommand::SetVolume(0.25))
+        );
+        assert_eq!(book.session(&tab).and_then(|s| s.now.volume), Some(0.25));
+        assert_eq!(book.action(&tab, MediaAction::SetVolume(1.5), 0.0), None);
+        assert_eq!(
+            book.action(&tab, MediaAction::SetVolume(f64::NAN), 0.0),
+            None
+        );
+        assert_eq!(book.session(&tab).and_then(|s| s.now.volume), Some(0.25));
+        assert_eq!(MediaCommand::SetVolume(0.25).wire(), ("volume", 0.25));
     }
 
     #[test]

@@ -13,11 +13,24 @@ pub const STANDARD_WIDGETS: &[&str] = &[
     "TextInput",
     "LiquidGlass",
     "VirtualList",
+    "ScrollView",
+    "Icon",
     "Markdown",
     "TabViewport",
+    "TabThumbnail",
     "NativeSlot",
     "DockArea",
     "WebView",
+    "Canvas",
+    "Favicon",
+    "Modal",
+    "Animated",
+    "PinnedTile",
+    "TabRow",
+    "StripTab",
+    "PinnedFolder",
+    "TabGroup",
+    "TabHoverCard",
 ];
 
 #[derive(Clone)]
@@ -60,12 +73,15 @@ impl WidgetEmitter {
     }
 
     pub fn emit_seq(&self, event: &str, payload: &JsonValue) -> Option<u64> {
+        self.post(event, payload, Coalesce::Never)
+    }
+
+    pub(crate) fn post(&self, event: &str, payload: &JsonValue, mode: Coalesce) -> Option<u64> {
         let (_, handler) = self
             .events
             .iter()
             .find(|(name, _)| name.as_ref() == event)?;
-        self.sink
-            .post(self.generation, *handler, payload, Coalesce::Never)
+        self.sink.post(self.generation, *handler, payload, mode)
     }
 }
 
@@ -76,6 +92,8 @@ pub struct WidgetContext<'a> {
     pub style: Option<&'a CompiledStyle>,
     pub palette: &'a ThemePalette,
     pub emitter: WidgetEmitter,
+    pub children: Vec<AnyElement>,
+    pub image_loader: Option<&'a crate::materialize::ImageLoader>,
 }
 
 impl WidgetContext<'_> {
@@ -106,6 +124,10 @@ pub trait NativeWidget: Send + Sync + 'static {
 
     fn doc(&self) -> Option<&str> {
         None
+    }
+
+    fn accepts_children(&self) -> bool {
+        false
     }
 
     fn render(&self, cx: WidgetContext<'_>, window: &mut Window, app: &mut App) -> AnyElement;

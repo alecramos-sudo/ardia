@@ -127,7 +127,7 @@ SPDX-License-Identifier: GPL-3.0-only
       kOsAll, SINGLE_VALUE_TYPE_AND_VALUE(switches::kQuicVersion, "RFCv2")},
      {helium::kHeliumSplitClientHelloCommandLine,
       "Random TLS ClientHello splitting",
-@@ -86,27 +71,26 @@
+@@ -86,32 +71,31 @@
       "filtering, but it does not hide DNS queries or destination IP addresses "
       "and makes TLS traffic unusual and potentially recognizable. Some "
       "middleboxes and TLS endpoints mishandle this behavior and may become "
@@ -160,6 +160,12 @@ SPDX-License-Identifier: GPL-3.0-only
       kOsDesktop, FEATURE_VALUE_TYPE(tabs::kTabStripUnification)},
      // platform
  #if BUILDFLAG(IS_LINUX)
+     {helium::kMiddleClickPasteEnabledCommandLine, "Middle Click Paste",
+-     "Controls middle click paste functionality. Helium flag.", kOsLinux,
++     "Controls middle click paste functionality. Ardia flag.", kOsLinux,
+      FEATURE_VALUE_TYPE(features::kMiddleClickPasteEnabled)},
+ #endif
+ #endif  // CHROME_BROWSER_HELIUM_FLAG_ENTRIES_H_
 --- a/chrome/browser/ui/webui/settings/brave_full_disk_access_confirm_dialog_delegate_mac.mm
 +++ b/chrome/browser/ui/webui/settings/brave_full_disk_access_confirm_dialog_delegate_mac.mm
 @@ -39,7 +39,7 @@

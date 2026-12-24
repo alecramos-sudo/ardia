@@ -1,3 +1,6 @@
+mod file_dialog;
+
+pub use file_dialog::FileDialog;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -7,6 +10,7 @@ use ardia_shell::{MountSpec, Responder, ShellRuntime, ShellView};
 use ardia_state::docks::DockEdge;
 use ardia_ui::chrome_slots::{self, Composition, DockPanel, SlotHandle, SlotId, SlotPolicy};
 use ardia_ui::keybindings::plugins::{KeymapHandle, PluginBinding, PluginKeymapRegistry};
+use ardia_ui::plugins::commands::PluginCommandRegistry;
 use futures::StreamExt as _;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use gpui::{App, AppContext as _, ClipboardItem, Entity};
@@ -37,6 +41,7 @@ pub struct DockMount {
 }
 
 pub struct SlotMount {
+    pub key: Option<String>,
     pub view: ViewMount,
     pub slot: SlotId,
     pub mode: Composition,
@@ -53,6 +58,14 @@ pub struct ShortcutBind {
 }
 
 pub enum UiOp {
+    FileDialog(FileDialog, Live, Responder),
+    ActionHook {
+        owner: String,
+        event: String,
+        binding: Option<(String, bool)>,
+        live: Live,
+        reply: Responder,
+    },
     Dock(Box<DockMount>, Option<Responder>),
     Slot(Box<SlotMount>, Option<Responder>),
     Unmount {
@@ -61,6 +74,11 @@ pub enum UiOp {
         reply: Option<Responder>,
     },
     Bind(Box<ShortcutBind>, Option<Responder>),
+    Commands {
+        owner: String,
+        commands: Vec<(String, String)>,
+        live: Live,
+    },
     Unbind {
         owner: String,
         command: String,
@@ -137,6 +155,7 @@ struct Owned {
 #[derive(Default)]
 pub struct UiState {
     owners: HashMap<String, Owned>,
+    dialog_open: Rc<std::cell::Cell<bool>>,
     clipboard: Option<String>,
     isolated_clipboard: bool,
 }
@@ -145,6 +164,7 @@ impl UiState {
     pub fn new(isolated_clipboard: bool) -> Self {
         UiState {
             owners: HashMap::new(),
+            dialog_open: Rc::default(),
             clipboard: None,
             isolated_clipboard,
         }
@@ -185,6 +205,20 @@ impl UiState {
 
     pub fn apply(&mut self, op: UiOp, cx: &mut App) {
         match op {
+            UiOp::ActionHook {
+                owner,
+                event,
+                binding,
+                live,
+                reply,
+            } => {
+                let result = if alive(&live) {
+                    ardia_ui::plugins::hooks::set(&owner, &event, binding, cx).map(Value::Bool)
+                } else {
+                    Err(super::host::STOPPED.into())
+                };
+                answer(Some(reply), result);
+            }
             UiOp::Dock(mount, reply) if !alive(&mount.view.live) => {
                 answer(reply, Err(super::host::STOPPED.into()));
             }
@@ -193,6 +227,14 @@ impl UiState {
             }
             UiOp::Bind(bind, reply) if !alive(&bind.live) => {
                 answer(reply, Err(super::host::STOPPED.into()));
+            }
+            UiOp::Commands { live, .. } if !alive(&live) => {}
+            UiOp::Commands {
+                owner, commands, ..
+            } => {
+                cx.default_global::<PluginCommandRegistry>()
+                    .set_owner(&owner, commands);
+                self.owners.entry(owner).or_default();
             }
             UiOp::Dock(mount, reply) => {
                 let DockMount {
@@ -222,6 +264,7 @@ impl UiState {
             }
             UiOp::Slot(mount, reply) => {
                 let SlotMount {
+                    key,
                     view,
                     slot,
                     mode,
@@ -246,6 +289,10 @@ impl UiState {
                         shown.clone().into(),
                     );
                     (owner, contribution, Some(shown))
+                };
+                let contribution = match key {
+                    Some(key) => contribution.for_key(key),
+                    None => contribution,
                 };
                 let outcome =
                     chrome_slots::register_checked(contribution.priority(priority), policy, cx)
@@ -327,13 +374,40 @@ impl UiState {
                     self.owners.entry(owner).or_default().private = allowed;
                 }
             }
+            UiOp::FileDialog(request, live, reply) => {
+                if !alive(&live) {
+                    return reply.reject(super::host::STOPPED);
+                }
+                if self.isolated_clipboard || cfg!(test) {
+                    return reply.resolve(request.cancel());
+                }
+                if self.dialog_open.replace(true) {
+                    return reply.reject("a file dialog is already open");
+                }
+                let open = Rc::clone(&self.dialog_open);
+                let picked = request.show(cx);
+                crate::counted::spawn_in_app(cx, async move |_| {
+                    let result = picked.await;
+                    open.set(false);
+                    if alive(&live) {
+                        answer(
+                            Some(reply),
+                            result.and_then(|paths| request.selected(paths)),
+                        );
+                    } else {
+                        reply.reject(super::host::STOPPED);
+                    }
+                })
+                .detach();
+            }
             UiOp::ReadClipboard(reply) => {
-                let text = if self.isolated_clipboard {
-                    self.clipboard.clone()
+                if self.isolated_clipboard {
+                    reply.resolve(self.clipboard.clone().map_or(Value::Null, Value::String));
                 } else {
-                    cx.read_from_clipboard().and_then(|item| item.text())
-                };
-                reply.resolve(text.map_or(Value::Null, Value::String));
+                    ardia_ui::primitives::text_input::read_clipboard_text(cx, move |text, _| {
+                        reply.resolve(text.map_or(Value::Null, Value::String));
+                    });
+                }
             }
             UiOp::WriteClipboard(text, reply) => {
                 if text.len() > MAX_CLIPBOARD_BYTES {
@@ -356,12 +430,16 @@ impl UiState {
     }
 
     pub fn release(&mut self, owner: &str, cx: &mut App) -> usize {
+        ardia_ui::plugins::hooks::release(owner, cx);
+        super::image_loader::release_owner_assets(owner, cx);
+        let mut released = cx
+            .default_global::<PluginCommandRegistry>()
+            .unregister_owner(owner);
         let Some(owned) = self.owners.remove(owner) else {
             cx.default_global::<PluginKeymapRegistry>()
                 .unregister_owner(owner);
-            return 0;
+            return released;
         };
-        let mut released = 0;
         for mount in owned.mounts {
             released += 1 + usize::from(mount.handle.dispose(cx));
         }
@@ -442,7 +520,7 @@ fn bind_key(
         .map_err(|error| error.to_string())
 }
 
-pub type CommandFired = Arc<dyn Fn(&str, &str) + Send + Sync>;
+pub type CommandFired = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
 
 pub fn install(
     cx: &mut App,

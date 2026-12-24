@@ -1,13 +1,13 @@
 #import "ardia/core/public/ArdiaCore.h"
 
 #include <memory>
+#include <set>
 #include <sstream>
 #include <string>
 #include <vector>
 
 #include "base/cancelable_callback.h"
 #include "base/files/file_path.h"
-#include "base/files/file_util.h"
 #include "base/functional/bind.h"
 #include "base/no_destructor.h"
 #include "base/scoped_observation.h"
@@ -15,30 +15,31 @@
 #include "base/strings/sys_string_conversions.h"
 #include "base/task/single_thread_task_runner.h"
 #include "chrome/common/chrome_paths.h"
-#include "base/task/thread_pool.h"
 #include "base/time/time.h"
 #include "chrome/browser/apps/platform_apps/shortcut_manager.h"
 #include "chrome/browser/ardia/ac_cli_tab_interceptors.h"
 #include "chrome/browser/ardia/ac_engine.h"
+#include "chrome/browser/ardia/ac_profile_deletion.h"
 #include "chrome/browser/ardia/ac_tab_restore.h"
 #include "chrome/browser/browser_process.h"
 #include "chrome/browser/content_settings/host_content_settings_map_factory.h"
 #include "chrome/browser/lifetime/browser_shutdown.h"
-#include "chrome/browser/profiles/delete_profile_helper.h"
-#include "chrome/browser/profiles/nuke_profile_directory_utils.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/profiles/profile_destroyer.h"
 #include "chrome/browser/profiles/profile_manager.h"
 #include "chrome/browser/profiles/profile_manager_observer.h"
-#include "chrome/browser/profiles/profile_metrics.h"
+#include "chrome/browser/profiles/profiles_state.h"
+#include "chrome/browser/sessions/session_restore.h"
 #include "chrome/browser/ui/browser.h"
 #include "chrome/browser/ui/browser_window.h"
+#include "chrome/browser/ui/startup/startup_tab.h"
 #include "chrome/browser/webauthn/chrome_authenticator_request_delegate_mac.h"
 #include "components/content_settings/core/browser/host_content_settings_map.h"
 #include "components/keep_alive_registry/keep_alive_registry.h"
 #include "components/prefs/pref_service.h"
 #include "components/version_info/version_info.h"
 #include "content/public/browser/browser_thread.h"
+#include "crypto/apple/keychain_v2.h"
 #include "ardia/core/ac_autoplay.h"
 #include "ardia/core/ac_browser.h"
 #include "ardia/core/ac_browser_window.h"
@@ -51,6 +52,7 @@
 #include "ardia/core/ac_external_apps.h"
 #include "ardia/core/ac_hooks.h"
 #include "ardia/core/ac_host_visibility.h"
+#include "ardia/core/ac_launch_switches.h"
 #include "ardia/core/ac_lifetime.h"
 #include "ardia/core/ac_main_delegate.h"
 #include "ardia/core/ac_page_script.h"
@@ -131,12 +133,33 @@ void PrepareProfilePrefs(Profile* profile) {
   ApplyAutoPictureInPicture(profile);
 }
 
+void RestoreAppWindows(Profile* profile) {
+  if (g_browser_process->IsShuttingDown()) {
+    return;
+  }
+  if (!profile || !profile->IsRegularProfile() ||
+      ardiacore::BackgroundInstance() || ardiacore::TestInstance() ||
+      profiles::IsProfileLocked(profile->GetPath())) {
+    return;
+  }
+  static base::NoDestructor<std::set<base::FilePath>> restored;
+  if (!restored->insert(profile->GetPath()).second) {
+    return;
+  }
+  ardiacore::WindowHost::HoldStartingProfile(profile);
+  SessionRestore::RestoreSession(profile, nullptr,
+                                  SessionRestore::RESTORE_APPS, {});
+}
+
 class ProfilePrefsApplier : public ProfileManagerObserver {
  public:
   explicit ProfilePrefsApplier(ProfileManager* manager) {
     observation_.Observe(manager);
   }
-  void OnProfileAdded(Profile* profile) override { PrepareProfilePrefs(profile); }
+  void OnProfileAdded(Profile* profile) override {
+    PrepareProfilePrefs(profile);
+    RestoreAppWindows(profile);
+  }
   void OnProfileManagerDestroying() override { observation_.Reset(); }
 
  private:
@@ -163,8 +186,35 @@ void NotifyShutdownWillBegin(BOOL session_ending) {
 
 namespace ardiacore {
 
+namespace {
+
+class MacDeletionHost : public ardia::ProfileDeletionHost {
+ public:
+  std::optional<std::string> FolderOnDisk(
+      std::string_view app_folder) override {
+    return std::string(app_folder);
+  }
+  void ReleaseProfile(Profile* profile) override {
+    NoteProfileDeleting(profile);
+    WindowHost::ReleaseProfileKeepAlives(profile);
+  }
+};
+
+}
+
+std::unique_ptr<ardia::ProfileDeletionHost> MacProfileDeletionHost() {
+  return std::make_unique<MacDeletionHost>();
+}
+
 void OnEngineStarted() {
+  if (g_browser_process->IsShuttingDown()) {
+    return;
+  }
   StartApplyingProfilePrefs();
+  for (Profile* profile :
+       g_browser_process->profile_manager()->GetLoadedProfiles()) {
+    RestoreAppWindows(profile);
+  }
   ardia::StartTabHistoryCleaner();
   ardia::InstallCliTabInterceptors();
   InstallPermissionPrompts();
@@ -189,13 +239,16 @@ int OnProfileAcquired() {
 }
 
 void OnEngineShuttingDown() {
+  StopVideoUpscaling();
   NotifyShutdownWillBegin(NO);
   CloseAllExtensionViews();
   WindowHost::CloseBrowserlessWindows();
+  WindowHost::ReleaseAllProfileKeepAlives();
   [g_delegate engineWillShutDown];
 }
 
 void OnSessionEnding() {
+  StopVideoUpscaling();
   NotifyShutdownWillBegin(YES);
   CloseAllExtensionViews();
   id<ArdiaCoreEngineDelegate> delegate = g_delegate;
@@ -233,6 +286,8 @@ extern "C" __attribute__((visibility("default"))) int ArdiaCoreMain(
   g_engine = [[ArdiaCoreEngine alloc] init];
   AppShortcutManager::SuppressShortcutsForTesting();
 
+  WarmICloudKeychainAnswerForPrefDefaults();
+  crypto::apple::KeychainV2::WarmTokenWatcher();
   int rv = ChromeMain(argc, argv);
   g_delegate = nil;
   return rv;
@@ -263,13 +318,12 @@ extern "C" __attribute__((visibility("default"))) int ArdiaCoreMain(
     return;
   }
   Profile* loaded = manager->GetProfileByPath(path);
-  if (IsProfileDirectoryMarkedForDeletion(path) ||
+  if (ardia::IsProfileDeletionPending(path) ||
       (loaded && ardiacore::IsProfileDeleting(loaded))) {
     completion(nil);
     return;
   }
-  ScopedICloudKeychainAnswerForPrefDefaults cached_passkey_default;
-  manager->CreateProfileAsync(
+  ardia::LoadProfileUnlessDeleted(
       path, base::BindOnce(
                 [](void (^completion)(ArdiaCoreProfile*), Profile* profile) {
                   completion(profile && !ardiacore::IsProfileDeleting(profile)
@@ -317,10 +371,12 @@ extern "C" __attribute__((visibility("default"))) int ArdiaCoreMain(
 }
 
 + (void)setVideoUpscalingTestConditions:(NSDictionary<NSString*, NSNumber*>*)conditions {
+  NSNumber* on_battery = conditions[@"onBattery"];
   NSNumber* low_power = conditions[@"lowPower"];
   NSNumber* thermal = conditions[@"thermalPressure"];
   NSNumber* capturing = conditions[@"capturing"];
   ardiacore::SetVideoUpscalingTestConditions(
+      on_battery ? std::optional<bool>(on_battery.boolValue) : std::nullopt,
       low_power ? std::optional<bool>(low_power.boolValue) : std::nullopt,
       thermal ? std::optional<bool>(thermal.boolValue) : std::nullopt,
       capturing ? std::optional<bool>(capturing.boolValue) : std::nullopt);
@@ -332,6 +388,10 @@ extern "C" __attribute__((visibility("default"))) int ArdiaCoreMain(
 
 + (void)setPictureInPictureClosePausesVideo:(BOOL)pauses {
   g_ardia_pip_close_pauses_video = pauses;
+}
+
++ (void)setPictureInPictureGlass:(BOOL)glass {
+  g_ardia_pip_glass = glass;
 }
 
 + (void)setAutoPictureInPicture:(BOOL)enabled {
@@ -371,46 +431,6 @@ extern "C" __attribute__((visibility("default"))) int ArdiaCoreMain(
   ardiacore::ResolveExtensionInstallPrompt(base::SysNSStringToUTF8(requestId), accepted);
 }
 
-- (void)deleteProfile:(ArdiaCoreProfile*)profile completion:(void (^)(BOOL deleted))completion {
-  Profile* chrome_profile = profile.chromeProfile;
-  ProfileManager* manager = g_browser_process->profile_manager();
-  if (!chrome_profile || !chrome_profile->IsRegularProfile() ||
-      chrome_profile->GetPath() ==
-          manager->user_data_dir().Append(ProfileManager::GetInitialProfileDir())) {
-    if (completion) {
-      completion(NO);
-    }
-    return;
-  }
-  ardiacore::NoteProfileDeleting(chrome_profile);
-  base::WeakPtr<Profile> weak = chrome_profile->GetWeakPtr();
-  const base::FilePath path = chrome_profile->GetPath();
-  manager->GetDeleteProfileHelper().MaybeScheduleProfileForDeletion(
-      chrome_profile->GetPath(), base::DoNothing(),
-      ProfileMetrics::DELETE_PROFILE_SETTINGS);
-  if (weak) {
-    manager->ClearFirstBrowserWindowKeepAlive(weak.get());
-  }
-  for (const base::TimeDelta delay : {base::Seconds(2), base::Seconds(10)}) {
-    content::GetUIThreadTaskRunner({})->PostDelayedTask(
-        FROM_HERE, base::BindOnce([](const base::FilePath& dir) {
-          if (!IsProfileDirectoryMarkedForDeletion(dir) ||
-              g_browser_process->profile_manager()->GetProfileByPath(dir)) {
-            return;
-          }
-          base::ThreadPool::PostTask(
-              FROM_HERE,
-              {base::MayBlock(), base::TaskPriority::BEST_EFFORT,
-               base::TaskShutdownBehavior::SKIP_ON_SHUTDOWN},
-              base::BindOnce(base::IgnoreResult(&base::DeletePathRecursively), dir));
-        }, path),
-        delay);
-  }
-  if (completion) {
-    completion(YES);
-  }
-}
-
 - (void)releaseProfile:(ArdiaCoreProfile*)profile {
   Profile* chrome_profile = profile.chromeProfile;
   if (!chrome_profile || !chrome_profile->IsOffTheRecord()) {
@@ -448,6 +468,27 @@ extern "C" __attribute__((visibility("default"))) int ArdiaCoreMain(
 
 + (void)setPagesPickDisplayMedia:(BOOL)pagesPick {
   ardiacore::SetPagesPickDisplayMedia(pagesPick);
+}
+
++ (BOOL)nativeDisplayPicker {
+  return ardiacore::IsNativeDisplayPickerAvailable();
+}
+
++ (void)pickNativeDisplaySource:(BOOL)window
+                     completion:(void (^)(NSString* _Nullable sourceId))completion {
+  ardiacore::PickNativeDisplaySource(
+      window, base::BindOnce(
+                  [](void (^completion)(NSString*), std::string source) {
+                    completion(source.empty() ? nil : base::SysUTF8ToNSString(source));
+                  },
+                  completion));
+}
+
++ (void)closeNativeDisplaySource:(NSString*)sourceId {
+  if (!sourceId.length) {
+    return;
+  }
+  ardiacore::CloseNativeDisplaySource(base::SysNSStringToUTF8(sourceId));
 }
 
 + (NSDictionary<NSString*, NSNumber*>*)desktopCaptureAudio {

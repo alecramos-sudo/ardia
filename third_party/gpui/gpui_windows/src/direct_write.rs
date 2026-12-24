@@ -21,6 +21,7 @@ use windows::{
 };
 use windows_numerics::Vector2;
 
+use crate::fast::text_format_cache::{self, ShapeError, Shaper, TextFormatCache};
 use crate::*;
 use gpui::*;
 
@@ -34,12 +35,12 @@ pub(crate) struct FontInfo {
 }
 
 pub(crate) struct DirectWriteTextSystem {
-    components: DirectWriteComponents,
-    state: RwLock<DirectWriteState>,
+    pub(crate) components: DirectWriteComponents,
+    pub(crate) state: RwLock<DirectWriteState>,
 }
 
 pub(crate) struct DirectWriteComponents {
-    locale: HSTRING,
+    pub(crate) locale: HSTRING,
     pub(crate) factory: IDWriteFactory5,
     in_memory_loader: IDWriteInMemoryFontFileLoader,
     builder: IDWriteFontSetBuilder1,
@@ -61,10 +62,10 @@ impl Drop for DirectWriteComponents {
 pub(crate) struct DirectWriteState {
     pub(crate) system_font_collection: IDWriteFontCollection1,
     pub(crate) custom_font_collection: IDWriteFontCollection1,
-    fonts: Vec<FontInfo>,
+    pub(crate) fonts: Vec<FontInfo>,
     font_to_font_id: HashMap<Font, FontId>,
     font_info_cache: HashMap<usize, FontId>,
-    layout_line_scratch: Vec<u16>,
+    pub(crate) text_formats: TextFormatCache,
 }
 
 impl DirectWriteTextSystem {
@@ -115,7 +116,7 @@ impl DirectWriteTextSystem {
                 fonts: Vec::new(),
                 font_to_font_id: HashMap::default(),
                 font_info_cache: HashMap::default(),
-                layout_line_scratch: Vec::new(),
+                text_formats: TextFormatCache::default(),
             }),
         })
     }
@@ -175,14 +176,7 @@ impl PlatformTextSystem for DirectWriteTextSystem {
     }
 
     fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
-        self.state
-            .write()
-            .layout_line(&self.components, text, font_size, runs)
-            .log_err()
-            .unwrap_or(LineLayout {
-                font_size,
-                ..Default::default()
-            })
+        text_format_cache::layout_line(self, text, font_size, runs)
     }
 
     fn recommended_rendering_mode(
@@ -238,6 +232,7 @@ impl DirectWriteState {
             .is_some();
             if font_collection_updated && let Some(collection) = collection {
                 self.system_font_collection = collection;
+                self.text_formats.clear();
             }
             font_id = select_font(self, font);
         };
@@ -280,6 +275,7 @@ impl DirectWriteState {
         let set = unsafe { components.builder.CreateFontSet()? };
         let collection = unsafe { components.factory.CreateFontCollectionFromFontSet(&set)? };
         self.custom_font_collection = collection;
+        self.text_formats.clear();
 
         Ok(())
     }
@@ -412,24 +408,23 @@ impl DirectWriteState {
         None
     }
 
-    fn layout_line(
-        &mut self,
+    pub(crate) fn shape_line(
+        shaper: &mut Shaper<'_>,
         components: &DirectWriteComponents,
         text: &str,
         font_size: Pixels,
         font_runs: &[FontRun],
-    ) -> Result<LineLayout> {
+        text_wide: &mut Vec<u16>,
+    ) -> Result<LineLayout, ShapeError> {
         if !text.contains(is_line_separator) {
-            return self.layout_line_without_separators(components, text, font_size, font_runs);
+            return Self::layout_line_without_separators(
+                shaper, components, text, font_size, font_runs, text_wide,
+            );
         }
 
         // DirectWrite honors mandatory breaks even without wrapping. Keep each
         // separator at a segment's end so no subsequent text moves to a new baseline.
-        let mut layout = LineLayout {
-            font_size,
-            len: text.len(),
-            ..Default::default()
-        };
+        let mut layout = glyphless_layout(text, font_size);
         let mut remaining_runs = font_runs;
         let mut run_offset = 0;
         let mut text_offset = 0;
@@ -456,8 +451,14 @@ impl DirectWriteState {
                 }
             }
 
-            let segment_layout =
-                self.layout_line_without_separators(components, segment, font_size, &segment_runs)?;
+            let segment_layout = Self::layout_line_without_separators(
+                shaper,
+                components,
+                segment,
+                font_size,
+                &segment_runs,
+                text_wide,
+            )?;
             for mut run in segment_layout.runs {
                 for glyph in &mut run.glyphs {
                     glyph.index += text_offset;
@@ -480,51 +481,34 @@ impl DirectWriteState {
     }
 
     fn layout_line_without_separators(
-        &mut self,
+        shaper: &mut Shaper<'_>,
         components: &DirectWriteComponents,
         text: &str,
         font_size: Pixels,
         font_runs: &[FontRun],
-    ) -> Result<LineLayout> {
+        text_wide: &mut Vec<u16>,
+    ) -> Result<LineLayout, ShapeError> {
         if font_runs.is_empty() {
-            return Ok(LineLayout {
-                font_size,
-                ..Default::default()
-            });
+            return Ok(glyphless_layout(text, font_size));
         }
         unsafe {
-            self.layout_line_scratch.clear();
-            self.layout_line_scratch.extend(text.encode_utf16());
-            let text_wide = &*self.layout_line_scratch;
+            text_wide.clear();
+            text_wide.extend(text.encode_utf16());
 
             let mut utf8_offset = 0usize;
             let mut utf16_offset = 0u32;
             let text_layout = {
                 let first_run = &font_runs[0];
-                let font_info = &self.fonts[first_run.font_id.0];
-                let collection = &font_info.font_collection;
-                let format: IDWriteTextFormat1 = components
-                    .factory
-                    .CreateTextFormat(
-                        &font_info.font_family_h,
-                        collection,
-                        font_info.font_face.GetWeight(),
-                        font_info.font_face.GetStyle(),
-                        DWRITE_FONT_STRETCH_NORMAL,
-                        font_size.as_f32(),
-                        &components.locale,
-                    )?
-                    .cast()?;
-                if let Some(ref fallbacks) = font_info.fallbacks {
-                    format.SetFontFallback(fallbacks)?;
-                }
+                let format =
+                    text_format_cache::format(shaper, components, first_run.font_id, font_size)?;
 
                 let layout = components.factory.CreateTextLayout(
                     text_wide,
-                    &format,
+                    format,
                     f32::INFINITY,
                     f32::INFINITY,
                 )?;
+                let font_info = &shaper.fonts[first_run.font_id.0];
                 let current_text = &text[utf8_offset..(utf8_offset + first_run.len)];
                 utf8_offset += first_run.len;
                 let current_text_utf16_length = current_text.encode_utf16().count() as u32;
@@ -549,7 +533,7 @@ impl DirectWriteState {
             };
             let mut break_ligatures = true;
             for run in &font_runs[1..] {
-                let font_info = &self.fonts[run.font_id.0];
+                let font_info = &shaper.fonts[run.font_id.0];
                 let current_text = &text[utf8_offset..(utf8_offset + run.len)];
                 utf8_offset += run.len;
                 let current_text_utf16_length = current_text.encode_utf16().count() as u32;
@@ -577,7 +561,8 @@ impl DirectWriteState {
 
             let mut runs = Vec::new();
             let mut renderer_context = RendererContext {
-                text_system: self,
+                text_system: shaper,
+                needs_write: false,
                 components,
                 index_converter: StringIndexConverter::new(text),
                 runs: &mut runs,
@@ -590,6 +575,9 @@ impl DirectWriteState {
                 0.0,
                 0.0,
             )?;
+            if renderer_context.needs_write {
+                return Err(ShapeError::NeedsWrite);
+            }
             let width = px(renderer_context.width);
 
             Ok(LineLayout {
@@ -1189,15 +1177,44 @@ impl TextRenderer {
 }
 
 struct RendererContext<'t, 'a, 'b> {
-    text_system: &'t mut DirectWriteState,
-    components: &'a DirectWriteComponents,
-    index_converter: StringIndexConverter<'a>,
+    text_system: &'t mut Shaper<'a>,
+    needs_write: bool,
+    components: &'b DirectWriteComponents,
+    index_converter: StringIndexConverter<'b>,
     runs: &'b mut Vec<ShapedRun>,
     layout: &'b IDWriteTextLayout,
     width: f32,
 }
 
 #[derive(Debug)]
+struct RunPen {
+    right_to_left: bool,
+    x: f32,
+    end: f32,
+}
+
+impl RunPen {
+    fn new(start: f32, advances: &[f32], right_to_left: bool) -> Self {
+        let end = advances.iter().fold(start, |x, advance| x + advance);
+        Self {
+            right_to_left,
+            x: if right_to_left { end } else { start },
+            end,
+        }
+    }
+
+    fn place(&mut self, advance: f32, advance_offset: f32) -> f32 {
+        if self.right_to_left {
+            self.x -= advance;
+            self.x - advance_offset
+        } else {
+            let x = self.x + advance_offset;
+            self.x += advance;
+            x
+        }
+    }
+}
+
 struct ClusterAnalyzer<'t> {
     utf16_idx: usize,
     glyph_idx: usize,
@@ -1327,32 +1344,31 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
         };
 
         let font_face_key = font_face.cast::<IUnknown>().unwrap().as_raw().addr();
-        let font_id = context
+        let known_font_id = context
             .text_system
             .font_info_cache
             .get(&font_face_key)
-            .copied()
+            .copied();
+        let font_id = if let Some(font_id) = known_font_id {
+            font_id
+        } else {
             // in some circumstances, we might be getting served a FontFace that we did not create ourselves
             // so create a new font from it and cache it accordingly. The usual culprit here seems to be Segoe UI Symbol
-            .map_or_else(
-                || {
-                    let font = font_face_to_font(font_face, &self.locale)
-                        .ok_or_else(|| Error::new(DWRITE_E_NOFONT, "Failed to create font"))?;
-                    let font_id = match context.text_system.font_to_font_id.get(&font) {
-                        Some(&font_id) => font_id,
-                        None => context
-                            .text_system
-                            .select_and_cache_font(context.components, &font)
-                            .ok_or_else(|| Error::new(DWRITE_E_NOFONT, "Failed to create font"))?,
-                    };
-                    context
-                        .text_system
-                        .font_info_cache
-                        .insert(font_face_key, font_id);
-                    windows::core::Result::Ok(font_id)
-                },
-                Ok,
-            )?;
+            let Shaper::Write(state) = context.text_system else {
+                context.needs_write = true;
+                return Ok(());
+            };
+            let font = font_face_to_font(font_face, &self.locale)
+                .ok_or_else(|| Error::new(DWRITE_E_NOFONT, "Failed to create font"))?;
+            let font_id = match state.font_to_font_id.get(&font) {
+                Some(&font_id) => font_id,
+                None => state
+                    .select_and_cache_font(context.components, &font)
+                    .ok_or_else(|| Error::new(DWRITE_E_NOFONT, "Failed to create font"))?,
+            };
+            state.font_info_cache.insert(font_face_key, font_id);
+            font_id
+        };
 
         if let Some(text) = text {
             // Tabs have layout advances but no glyph advances. Keep invisible
@@ -1423,6 +1439,7 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
                 )?
             };
 
+            let mut pen = RunPen::new(context.width, glyph_advances, glyphrun.bidiLevel % 2 == 1);
             let cluster_analyzer = ClusterAnalyzer::new(cluster_map, glyph_count);
             let mut utf16_idx = desc.textPosition as usize;
             let mut glyph_idx = 0;
@@ -1439,19 +1456,23 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
                     let is_emoji =
                         color_font && is_color_glyph(font_face, id, &context.components.factory);
                     let this_glyph_idx = glyph_idx + cluster_glyph_idx;
+                    let offset = &glyph_offsets[this_glyph_idx];
                     glyphs.push(ShapedGlyph {
                         id,
                         position: point(
-                            px(context.width + glyph_offsets[this_glyph_idx].advanceOffset),
-                            px(-glyph_offsets[this_glyph_idx].ascenderOffset),
+                            px(pen.place(glyph_advances[this_glyph_idx], offset.advanceOffset)),
+                            px(-offset.ascenderOffset),
                         ),
                         index: context.index_converter.utf8_ix,
                         is_emoji,
                     });
-                    context.width += glyph_advances[this_glyph_idx];
                 }
                 glyph_idx += cluster_glyph_count;
             }
+            if pen.right_to_left {
+                glyphs.reverse();
+            }
+            context.width = pen.end;
             context.runs.push(ShapedRun { font_id, glyphs });
         }
         Ok(())
@@ -1573,10 +1594,10 @@ pub(crate) fn font_style_to_dwrite(style: FontStyle) -> DWRITE_FONT_STYLE {
 }
 
 fn font_style_from_dwrite(value: DWRITE_FONT_STYLE) -> FontStyle {
-    match value.0 {
-        0 => FontStyle::Normal,
-        1 => FontStyle::Italic,
-        2 => FontStyle::Oblique,
+    match value {
+        DWRITE_FONT_STYLE_NORMAL => FontStyle::Normal,
+        DWRITE_FONT_STYLE_ITALIC => FontStyle::Italic,
+        DWRITE_FONT_STYLE_OBLIQUE => FontStyle::Oblique,
         _ => unreachable!(),
     }
 }
@@ -1794,6 +1815,14 @@ fn is_color_glyph(
 
 const DEFAULT_LOCALE_NAME: PCWSTR = windows::core::w!("en-US");
 
+pub(crate) fn glyphless_layout(text: &str, font_size: Pixels) -> LineLayout {
+    LineLayout {
+        font_size,
+        len: text.len(),
+        ..Default::default()
+    }
+}
+
 fn is_line_separator(character: char) -> bool {
     matches!(character, '\u{2028}' | '\u{2029}')
 }
@@ -1806,6 +1835,49 @@ mod tests {
     use gpui::{Font, FontWeight, PlatformTextSystem, TextRun, TextSystem, WindowTextSystem, px};
     use std::sync::Arc;
     use windows::Win32::Graphics::DirectWrite::{DWRITE_FONT_STRETCH_NORMAL, DWRITE_TEXT_METRICS};
+
+    #[test]
+    fn font_styles_survive_a_round_trip_through_directwrite() {
+        use super::{font_style_from_dwrite, font_style_to_dwrite};
+        use gpui::FontStyle;
+        use windows::Win32::Graphics::DirectWrite::{
+            DWRITE_FONT_STYLE_ITALIC, DWRITE_FONT_STYLE_OBLIQUE,
+        };
+
+        assert_eq!(
+            font_style_from_dwrite(DWRITE_FONT_STYLE_ITALIC),
+            FontStyle::Italic
+        );
+        assert_eq!(
+            font_style_from_dwrite(DWRITE_FONT_STYLE_OBLIQUE),
+            FontStyle::Oblique
+        );
+        for style in [FontStyle::Normal, FontStyle::Italic, FontStyle::Oblique] {
+            assert_eq!(font_style_from_dwrite(font_style_to_dwrite(style)), style);
+        }
+    }
+
+    #[test]
+    fn unshaped_lines_preserve_cursor_boundaries() -> Result<()> {
+        let system = Arc::new(DirectWriteTextSystem::new()?);
+        let window = WindowTextSystem::new(Arc::new(TextSystem::new(system)));
+        let text = "éabc";
+        let runs = [TextRun {
+            len: text.len(),
+            font: gpui::font("Segoe UI"),
+            ..Default::default()
+        }];
+        for (size, runs) in [(px(0.), &runs[..]), (px(14.), &[][..])] {
+            let line = window.shape_line(text.into(), size, runs, None);
+            assert!(line.runs.is_empty());
+            let mut cursor = line.cursor();
+            assert_eq!(cursor.take_until(2).text.as_ref(), "é");
+            assert_eq!(cursor.take_until(text.len()).text.as_ref(), "abc");
+            assert_eq!(line.x_for_index(2), px(0.));
+            assert_eq!(line.closest_index_for_x(px(1.)), text.len());
+        }
+        Ok(())
+    }
 
     #[test]
     fn tabs_preserve_native_advances_and_cursor() -> Result<()> {
@@ -1847,9 +1919,6 @@ mod tests {
                     "a\tb\tc",
                     "é\t𐐀\tz",
                     "a \tb  ",
-                    "אב",
-                    "aאבb",
-                    "a\tאב\tb",
                 ] {
                     let mut native_metrics = DWRITE_TEXT_METRICS::default();
                     unsafe {
@@ -2035,6 +2104,116 @@ mod tests {
                         assert_eq!(piece.width, px(0.0));
                     }
                 }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_right_to_left_run_is_placed_from_its_end() {
+        use super::RunPen;
+        let mut pen = RunPen::new(10.0, &[3.0, 4.0, 5.0], true);
+        let placed: Vec<f32> = [(3.0, 0.0), (4.0, 1.0), (5.0, 0.0)]
+            .into_iter()
+            .map(|(advance, offset)| pen.place(advance, offset))
+            .collect();
+        assert_eq!(placed, vec![19.0, 14.0, 10.0]);
+        assert_eq!(pen.end, 22.0);
+        let mut pen = RunPen::new(10.0, &[3.0, 4.0], false);
+        assert_eq!(pen.place(3.0, 1.0), 11.0);
+        assert_eq!(pen.place(4.0, 0.0), 13.0);
+        assert_eq!(pen.end, 17.0);
+    }
+
+    #[test]
+    fn right_to_left_titles_land_where_directwrite_draws_them() -> Result<()> {
+        use gpui::FontRun;
+        use windows::Win32::Graphics::DirectWrite::DWRITE_HIT_TEST_METRICS;
+        let system = Arc::new(DirectWriteTextSystem::new()?);
+        let font_id = system.font_id(&gpui::font("Segoe UI"))?;
+        let font_size = px(14.0);
+        let format = {
+            let state = system.state.read();
+            let font = &state.fonts[font_id.0];
+            unsafe {
+                system.components.factory.CreateTextFormat(
+                    &font.font_family_h,
+                    &font.font_collection,
+                    font.font_face.GetWeight(),
+                    font.font_face.GetStyle(),
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    font_size.as_f32(),
+                    &system.components.locale,
+                )?
+            }
+        };
+        for (text, right_to_left) in [
+            ("سلام", true),
+            ("دیجی‌کالا", true),
+            ("گوشی موبایل سامسونگ", true),
+            ("שלום", true),
+            ("a سلام b", false),
+            ("دیجی‌کالا | Digikala", false),
+            ("a\tאב\tb", false),
+        ] {
+            let layout = system.layout_line(
+                text,
+                font_size,
+                &[FontRun {
+                    len: text.len(),
+                    font_id,
+                }],
+            );
+            let native = unsafe {
+                system.components.factory.CreateTextLayout(
+                    &text.encode_utf16().collect::<Vec<_>>(),
+                    &format,
+                    f32::INFINITY,
+                    f32::INFINITY,
+                )?
+            };
+            let mut native_metrics = DWRITE_TEXT_METRICS::default();
+            unsafe { native.GetMetrics(&mut native_metrics)? };
+            assert!(
+                (layout.width - px(native_metrics.widthIncludingTrailingWhitespace)).abs()
+                    < px(0.001),
+                "{text:?}"
+            );
+            let mut boxes = Vec::new();
+            for glyph in layout.runs.iter().flat_map(|run| &run.glyphs) {
+                let position = text[..glyph.index].encode_utf16().count() as u32;
+                let (mut x, mut y) = (0.0, 0.0);
+                let mut metrics = DWRITE_HIT_TEST_METRICS::default();
+                unsafe {
+                    native.HitTestTextPosition(position, false, &mut x, &mut y, &mut metrics)?
+                };
+                boxes.push((
+                    glyph.index,
+                    f32::from(glyph.position.x),
+                    metrics.left,
+                    metrics.width,
+                ));
+            }
+            let report =
+                format!("{text:?} (byte, drawn x, cluster left, cluster width): {boxes:?}");
+            assert!(
+                boxes.windows(2).all(|pair| pair[0].2 <= pair[1].2 + 0.01),
+                "clusters come out in visual order: {report}"
+            );
+            assert!(
+                boxes
+                    .iter()
+                    .filter(|&&(_, _, _, width)| width > 0.0)
+                    .all(|&(_, x, left, _)| (x - left).abs() < 0.001),
+                "each visible glyph starts where DirectWrite puts its cluster: {report}"
+            );
+            if right_to_left {
+                let rightmost = boxes.iter().map(|entry| entry.2).fold(f32::MIN, f32::max);
+                assert_eq!(
+                    boxes.iter().find(|entry| entry.0 == 0).map(|entry| entry.2),
+                    Some(rightmost),
+                    "the first letter is the rightmost cluster: {report}"
+                );
             }
         }
         Ok(())

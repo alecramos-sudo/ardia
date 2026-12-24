@@ -1,7 +1,7 @@
 import { covered } from "./applied.ts";
 import { own, type ScopeOptions, type ScopeState, type Transport } from "./scopeState.ts";
 
-export const DEFAULTS: Required<Omit<ScopeOptions, "persist" | "holdApply" | "persistApplying" | "launch" | "nativeSaveMs" | "monotonic" | "maxPayloadBytes" | "checkpointOutgoing" | "countOversized">> = {
+export const DEFAULTS: Required<Omit<ScopeOptions, "persist" | "holdApply" | "persistApplying" | "launch" | "nativeSaveMs" | "monotonic" | "maxPayloadBytes" | "checkpointOutgoing" | "onOutgoingRecovery" | "countOversized" | "writeDeadline">> = {
   expired: () => false,
   tombstoneTTL: 45 * 86_400_000,
   compactAfterFiles: 40,

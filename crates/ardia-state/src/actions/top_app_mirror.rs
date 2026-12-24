@@ -5,6 +5,12 @@ use super::pin_mirror::{
 use super::*;
 use crate::closed::{ParkedPins, ParkedTab};
 
+#[derive(Clone, Copy)]
+pub(super) enum WindowRestore {
+    Session,
+    History,
+}
+
 #[derive(Clone)]
 struct Member {
     window: Option<WindowId>,
@@ -52,7 +58,7 @@ fn top_app_sig(x: &Section) -> String {
     tiles_sig(&top_app_items(x))
 }
 
-fn is_parked_tile(p: &ParkedTab) -> bool {
+pub(super) fn is_parked_tile(p: &ParkedTab) -> bool {
     p.group_id.is_none() && p.snapshot.pin != Some(TabPin::Row)
 }
 
@@ -67,17 +73,13 @@ fn parked_tile_tab(p: &ParkedTab, profile: &ProfileId) -> Tab {
     );
     tab.title = snap.title.clone();
     tab.favicon = snap.favicon.clone();
+    tab.pinned_favicon = snap.pinned_favicon.clone();
     tab.pin = Some(snap.pin.clone().unwrap_or(TabPin::TILE));
     tab.custom_title = snap.custom_title.clone();
     tab.custom_icon = snap.custom_icon.clone();
     tab.tile_letters = snap.tile_letters.clone();
     tab.reopen_at_pinned_url = snap.reopen_at_pinned_url;
-    tab.pinned_url = Some(
-        snap.pinned_url
-            .clone()
-            .filter(|u| !u.is_empty())
-            .unwrap_or_else(|| snap.url.clone()),
-    );
+    tab.pinned_url = crate::tabs::pins::pin_home_address(snap.pinned_url.as_deref(), &snap.url);
     tab.pin_key = Some(p.id.clone());
     tab
 }
@@ -133,12 +135,11 @@ fn parked_entries(old: &[ParkedTab], tiles: &[Item], profile: &ProfileId) -> Vec
             let was = old.iter().find(|p| p.id == id && is_parked_tile(p));
             match was {
                 Some(was)
-                    if was
-                        .snapshot
-                        .pinned_url
-                        .clone()
-                        .filter(|u| !u.is_empty())
-                        .unwrap_or_else(|| was.snapshot.url.clone())
+                    if crate::tabs::pins::pin_home_address(
+                        was.snapshot.pinned_url.as_deref(),
+                        &was.snapshot.url,
+                    )
+                    .unwrap_or_default()
                         == home =>
                 {
                     let mut kept = was.clone();
@@ -148,6 +149,7 @@ fn parked_entries(old: &[ParkedTab], tiles: &[Item], profile: &ProfileId) -> Vec
                     kept.snapshot.tile_letters = tab.tile_letters.clone();
                     kept.snapshot.reopen_at_pinned_url = tab.reopen_at_pinned_url;
                     kept.snapshot.pinned_url = tab.pinned_url.clone();
+                    kept.snapshot.pinned_favicon = tab.pinned_favicon.clone();
                     kept
                 }
                 _ => {
@@ -167,6 +169,65 @@ fn parked_entries(old: &[ParkedTab], tiles: &[Item], profile: &ProfileId) -> Vec
 }
 
 impl Tx<'_> {
+    pub(super) fn settle_pins(&mut self, prev: &BrowserState, moved: &HashSet<TabId>) {
+        let restored = self.restore_shared_top_apps(prev);
+        self.settle_pin_homes(prev);
+        let authored = self.s.clone();
+        self.mirror_pins(prev, moved);
+        self.mirror_top_apps(prev, &authored, &restored);
+        self.record_dropped_copies(prev, &authored);
+    }
+
+    fn restore_shared_top_apps(&mut self, prev: &BrowserState) -> Vec<ProfileId> {
+        if self.window_restore.is_none() || self.s.persisted.parked_pins.is_empty() {
+            return Vec::new();
+        }
+        let mut restored = Vec::new();
+        let sharing = top_app_circles(self.s);
+        let order = Arc::clone(&self.s.window_order);
+        for window in order.iter().filter(|id| !prev.windows.contains_key(*id)) {
+            let Some(w) = regular(self.s.windows.get(window)).cloned() else {
+                continue;
+            };
+            let represented = profiles_of(self.s, &w);
+            for profile in sharing
+                .iter()
+                .flatten()
+                .filter(|p| represented.contains(*p))
+            {
+                let Some(pins) = self.s.persisted.parked_pins.get(profile) else {
+                    continue;
+                };
+                if !pins.tabs.iter().any(is_parked_tile) {
+                    continue;
+                }
+                if order.len() > 1 {
+                    let live: HashSet<_> = self
+                        .s
+                        .windows
+                        .values()
+                        .filter(|other| other.kind == WindowKind::Main && &other.id != window)
+                        .flat_map(|other| other.tab_ids.iter())
+                        .filter_map(|id| self.s.tabs.get(id))
+                        .filter(|tab| &tab.profile_id == profile && tab.is_pinned())
+                        .map(|tab| tab.pin_key())
+                        .collect();
+                    Arc::make_mut(&mut self.s.persisted).parked_pins[profile]
+                        .tabs
+                        .retain(|tab| !is_parked_tile(tab) || !live.contains(tab.id.as_str()));
+                }
+                self.adopt_parked_pins(window, profile);
+                if !w.active_tab_ids.contains_key(profile)
+                    && let Some(restored_window) = self.window_mut(window)
+                {
+                    restored_window.active_tab_ids.shift_remove(profile);
+                }
+                restored.push(profile.clone());
+            }
+        }
+        restored
+    }
+
     fn park_tiles(&mut self, profile: &ProfileId, tiles: &[Item]) {
         let park = self
             .s
@@ -204,7 +265,12 @@ impl Tx<'_> {
         }
     }
 
-    pub(crate) fn mirror_top_apps(&mut self, prev: &BrowserState, authored: &BrowserState) {
+    fn mirror_top_apps(
+        &mut self,
+        prev: &BrowserState,
+        authored: &BrowserState,
+        restored: &[ProfileId],
+    ) {
         let key = circles_key(self.s);
         let merged_before = self.s.persisted.top_apps_merged.clone();
         let recorded = key != merged_before;
@@ -337,8 +403,27 @@ impl Tx<'_> {
                     .or_else(|| edits.next())
             };
             let source = edit.as_ref().map(|(i, _, _)| *i);
-            let receives =
-                |i: usize| source.is_some() || turned_on || (!old.is_empty() && !old.contains(&i));
+            let in_restored_window = |m: &Member| {
+                m.window
+                    .as_ref()
+                    .is_some_and(|w| !prev.windows.contains_key(w))
+            };
+            let restore = self.window_restore.filter(|mode| {
+                circle.iter().any(|p| restored.contains(p))
+                    || (matches!(mode, WindowRestore::History)
+                        && members.iter().any(in_restored_window))
+            });
+            let receives = |i: usize| {
+                source.is_some()
+                    || turned_on
+                    || match restore {
+                        Some(WindowRestore::Session) => {
+                            members[i].window.is_some() && sigs[i].is_empty()
+                        }
+                        Some(WindowRestore::History) => false,
+                        None => !old.is_empty() && !old.contains(&i),
+                    }
+            };
             let merged_items: Vec<Item> = if source.is_some() {
                 Vec::new()
             } else {

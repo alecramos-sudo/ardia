@@ -1,87 +1,20 @@
-use std::sync::Arc;
-
+use ardia_app::ShellEffect;
 use ardia_app::app_commands::is_settings_menu_command;
 use ardia_app::links::{AppLinkAction, admit_incoming_url, app_link_action};
-use ardia_app::{AppCoordinator, CoordinatorConfig, ShellEffect};
-use ardia_engine::{
-    BrowserEngine, HostPolicy, KeyEvent, KeyEventKind, MockBrowserEngine, Modifiers,
-};
-use ardia_state::actions::{Action, NewTab};
+use ardia_engine::{HostPolicy, KeyEvent, KeyEventKind, Modifiers};
+use ardia_state::actions::Action;
 use ardia_state::commands::Command;
-use ardia_state::ids::IdGen;
 use ardia_state::omnibox::url::{AppRoute, app_url_route};
-use ardia_state::persistence::session::{LoadOptions, SessionData};
 use ardia_state::tabs::FindState;
 use ardia_state::windows::{Popover, WindowKind};
-use ardia_state::{BrowserState, BrowserStore, ProfileId, TabId, WindowId};
+use ardia_state::{ProfileId, TabId};
 use ardia_ui::UtilityWindowKind;
 use ardia_ui::settings::SettingsDestination;
 use ardia_ui::settings::rows::Pane;
 use ardia_ui::settings::subpages::Detail;
 use ardia_ui::window::command_home::home;
 
-struct Harness {
-    app: Arc<AppCoordinator>,
-}
-
-impl Harness {
-    fn new() -> Self {
-        let store = Arc::new(BrowserStore::in_memory(
-            BrowserState::from_session(
-                SessionData::fresh(LoadOptions::default()),
-                1_795_000_000_000,
-            ),
-            IdGen::with_launch("parity"),
-        ));
-        let shared: Arc<dyn BrowserEngine> = Arc::new(MockBrowserEngine::started());
-        let app = AppCoordinator::new(store, shared, CoordinatorConfig::default());
-        app.set_waker(|| {});
-        app.start();
-        let harness = Harness { app };
-        harness.pump();
-        harness
-    }
-
-    fn pump(&self) {
-        for _ in 0..12 {
-            self.app.poll_parked();
-            if self.app.pump().rounds == 0 && self.app.poll_parked() == 0 {
-                break;
-            }
-        }
-    }
-
-    fn window(&self) -> WindowId {
-        let state = self.app.store().snapshot();
-        state
-            .window_order
-            .iter()
-            .find(|id| {
-                state
-                    .window(id.as_str())
-                    .is_some_and(|w| w.kind == WindowKind::Main)
-            })
-            .cloned()
-            .expect("main window")
-    }
-
-    fn open(&self, window: &WindowId, url: &str) -> TabId {
-        let tab = self
-            .app
-            .dispatch_action(Action::NewTab {
-                window: window.clone(),
-                tab: NewTab {
-                    url: Some(url.into()),
-                    ..NewTab::default()
-                },
-            })
-            .unwrap()
-            .tab
-            .unwrap();
-        self.pump();
-        tab
-    }
-}
+use crate::common::Harness;
 
 #[test]
 fn every_internal_route_and_settings_section_resolves_and_unsafe_app_urls_are_rejected() {
@@ -149,22 +82,34 @@ fn every_internal_route_and_settings_section_resolves_and_unsafe_app_urls_are_re
         ("cards", Pane::Profiles, Some(Detail::Cards)),
         ("sites", Pane::Profiles, Some(Detail::Sites)),
         ("sitesettings", Pane::Profiles, Some(Detail::Sites)),
-        ("searchengines", Pane::Profiles, Some(Detail::OtherEngines)),
-        ("otherengines", Pane::Profiles, Some(Detail::OtherEngines)),
+        ("searchengines", Pane::General, Some(Detail::OtherEngines)),
+        ("otherengines", Pane::General, Some(Detail::OtherEngines)),
         ("filterlists", Pane::General, Some(Detail::FilterLists)),
-        ("crashdetails", Pane::Advanced, Some(Detail::CrashDetails)),
+        ("crashdetails", Pane::General, Some(Detail::CrashDetails)),
         ("extensions", Pane::Profiles, None),
         ("people", Pane::Profiles, None),
         ("manageprofile", Pane::Profiles, None),
         ("autofill", Pane::Profiles, None),
-        ("search", Pane::Profiles, None),
+        (
+            "search",
+            Pane::General,
+            Some(Detail::Preferences(
+                ardia_ui::settings::subpages::Preferences::Search,
+            )),
+        ),
         ("sync", Pane::General, None),
         ("syncsetup", Pane::General, None),
         ("privacy", Pane::General, None),
         ("airtraffic", Pane::Automations, None),
         ("livefolders", Pane::Automations, None),
         ("calendar", Pane::Automations, None),
-        ("engines", Pane::Advanced, None),
+        (
+            "engines",
+            Pane::Advanced,
+            Some(Detail::Preferences(
+                ardia_ui::settings::subpages::Preferences::WebEngine,
+            )),
+        ),
     ];
 
     for (section, expected_pane, expected_detail) in expected_sections {
@@ -244,7 +189,7 @@ fn every_registered_command_has_a_home_and_round_trips_its_id() {
 
 #[test]
 fn settings_key_menu_commands_route_to_settings_without_touching_browser_window_behind() {
-    let h = Harness::new();
+    let h = Harness::new("parity");
     let window = h.window();
     let tab = h.open(&window, "https://behind-settings.example/");
     h.app.take_effects();
@@ -329,7 +274,7 @@ fn escape_key(modifiers: Modifiers, is_repeat: bool) -> KeyEvent {
 
 #[test]
 fn unclaimed_escape_dismisses_overlays_in_priority_order_and_ignores_modified_escape() {
-    let h = Harness::new();
+    let h = Harness::new("parity");
     let window = h.window();
     let tab = h.open(&window, "https://escape-matrix.example/");
     let engine_window = h.app.engine_window(&window).expect("engine window");
@@ -459,7 +404,7 @@ fn unclaimed_escape_dismisses_overlays_in_priority_order_and_ignores_modified_es
 
 #[test]
 fn the_desktop_undo_and_redo_commands_reopen_and_reclose_tabs_only_when_turned_on() {
-    let h = Harness::new();
+    let h = Harness::new("parity");
     let window = h.window();
     let kept = h.open(&window, "https://kept.example/");
     let closed = h.open(&window, "https://closed.example/");

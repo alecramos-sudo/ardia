@@ -1,12 +1,14 @@
 #!/usr/bin/env node
 import { spawn, spawnSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { hash, randomUUID } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import net from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { START_LIMIT_MS, statusReady } from "./lib/control-start.mjs";
 
 const USAGE = `usage: node scripts/verify-packaged-features.mjs --app PATH --out DIR [options]
 
@@ -23,10 +25,13 @@ features.md and a screenshot of any page check that failed to --out:
   copy.platform      Settings › Sync names no iCloud Drive, "this Mac" or Open iCloud Settings on Windows or Linux
   extensions.listed  extensions.list answers, and the built-in uBlock Origin is a loaded extension
   extensions.page    chrome://extensions finishes loading and renders its extensions manager
-A check named in KNOWN_GAPS for the platform (an open issue) that fails while the probe got an answer is reported
-as XFAIL and doesn't fail the run; a probe that got no answer (a closed socket, a timeout, no DevTools) is a FAIL
-even then. A known gap that passes is XPASS and fails the run until it leaves KNOWN_GAPS, so a fix can't go
-unnoticed. Every probe shares one deadline (--timeout-seconds) and retries transient DevTools errors within it.
+  settings.page      chrome://settings loads its localized JavaScript and renders the main settings view
+A known gap that fails with its expected symptom is reported as XFAIL and doesn't fail the run. The Settings
+crash in #8813 is expected only with the affected Linux and Windows resources.pak files. A probe that got no
+answer (a closed socket, a timeout, no DevTools) is a FAIL. A known gap that passes is XPASS and fails the run
+until the expectation is removed. Every probe shares one deadline (--timeout-seconds) and retries transient
+DevTools and control errors within it. A control error that can't change (unknown_method, bad_request, refused,
+a closed connection) ends the probe at once.
 
 Launch mode starts a hidden scratch instance of --app (ARDIA_BACKGROUND=1, a scratch ARDIA_DATA_DIR, and on Linux a
 scratch HOME and XDG folders so no launcher can open the real profile; the debugging port is ARDIA_REMOTE_DEBUGGING_PORT
@@ -46,6 +51,10 @@ Options:
                          Windows a free control pipe slot from DIR/ardia.pipes)
   --attach-socket PATH   attach to a running instance's control socket (macOS and Linux)
   --cdp-port N           the running instance's remote debugging port (with --attach-*)
+  --check-client         macOS, attached to a scratch instance: build a client that can only reach that instance's
+                         socket and only ask hello, status, features.status and extensions.list, record the approval a
+                         person would give it in the instance's data folder and make every control call through it,
+                         so a build signed for distribution, which never remembers node, lets the check in
   --expect-updates E     auto (default), configured or off: whether this build should carry update config.
                          auto expects it on macOS and Linux, and on Windows only for an installed copy
                          (unins000.exe beside Ardia.exe)
@@ -64,16 +73,13 @@ export const CHECKS = [
   { id: "copy.platform", title: "Settings copy names no other platform" },
   { id: "extensions.listed", title: "Extensions are listed, uBlock Origin among them" },
   { id: "extensions.page", title: "chrome://extensions renders" },
+  { id: "settings.page", title: "chrome://settings renders" },
 ];
 
 export const KNOWN_GAPS = {
   macos: {},
   windows: {},
-  linux: {
-    "adblock.settings": { issue: "#7376", symptom: "blocker-unavailable" },
-    "adblock.blocks": { issue: "#7376", symptom: "ubo-missing" },
-    "extensions.listed": { issue: "#7376", symptom: "ubo-missing" },
-  },
+  linux: {},
 };
 
 export const FORBIDDEN_COPY = ["iCloud Drive", "this Mac", "Open iCloud Settings"];
@@ -83,7 +89,7 @@ export const FIXTURE_TITLE = "Ardia Feature Fixture";
 export const CONTROL_PROTOCOL = 4;
 export const SOCKET_NAME = "ArdiaControl.sock";
 export const WINDOWS_UNINSTALLER = "unins000.exe";
-export const UBO_ID = "fajbdaomknpkicfjcpipdmcpoamdmilh";
+export const UBO_ID = "blockjmkbacgjkknlgpkjjiijinjdanf";
 export const RUN_MARKER = "ARDIA_FEATURES_RUN_ID";
 export const DEFAULT_TIMEOUT_SECONDS = 90;
 const PLATFORMS = ["macos", "windows", "linux"];
@@ -102,6 +108,7 @@ export function parseArgs(argv) {
     attachData: null,
     attachSocket: null,
     cdpPort: null,
+    checkClient: false,
     expectUpdates: "auto",
     expectedVersion: "",
     only: null,
@@ -125,6 +132,7 @@ export function parseArgs(argv) {
     else if (flag === "--attach-data") options.attachData = resolve(value());
     else if (flag === "--attach-socket") options.attachSocket = resolve(value());
     else if (flag === "--cdp-port") options.cdpPort = port(value());
+    else if (flag === "--check-client") options.checkClient = true;
     else if (flag === "--expect-updates") options.expectUpdates = value();
     else if (flag === "--expected-version") options.expectedVersion = value();
     else if (flag === "--only") options.only = value().split(",").map((id) => id.trim()).filter(Boolean);
@@ -146,6 +154,7 @@ export function parseArgs(argv) {
   const attached = Boolean(options.attachData || options.attachSocket);
   if (attached && !options.cdpPort) throw new Error("--cdp-port is required with --attach-data or --attach-socket");
   if (!attached && !options.app) throw new Error("--app is required unless attaching");
+  if (options.checkClient && (!attached || options.platform !== "macos")) throw new Error("--check-client needs --attach-data or --attach-socket on macOS");
   const ids = CHECKS.map((check) => check.id);
   for (const id of [...(options.only ?? []), ...options.known]) {
     if (!ids.includes(id)) throw new Error(`no check ${id} (${ids.join(", ")})`);
@@ -159,8 +168,33 @@ function port(value) {
   return n;
 }
 
-export function knownGaps(platform, { extra = [], enforceAll = false } = {}) {
+const ORPHANED_PIN_RESOURCES_SHA256 = {
+  linux: "f058718fd682121bbe3883800e8d944d58dd655da4cbd1220198642135a4c955",
+  windows: "69e7481eb97a3112d845c1255a78ecf6f34313b0b8a7c35f6c1ccfc92950fd72",
+};
+
+function linuxRuntimeFolders(app) {
+  if (!existsSync(app)) return [];
+  const path = realpathSync(app);
+  if (statSync(path).isDirectory()) return [join(path, "lib/ardia"), join(path, "usr/lib/ardia"), path];
+  const folder = dirname(path);
+  if (basename(folder) === "bin") return [join(folder, "../lib/ardia")];
+  if (basename(path) === "AppRun") return [join(folder, "lib/ardia")];
+  return [folder];
+}
+
+export function packagedResourcesHash(platform, app) {
+  if (!app || !ORPHANED_PIN_RESOURCES_SHA256[platform]) return null;
+  const folders = platform === "windows" ? [windowsFolder(app)] : linuxRuntimeFolders(app);
+  const pack = folders.map((folder) => join(folder, "resources.pak")).find(existsSync);
+  return pack ? hash("sha256", readFileSync(pack)) : null;
+}
+
+export function knownGaps(platform, { extra = [], enforceAll = false, resourcesHash = null } = {}) {
   const gaps = enforceAll ? {} : { ...(KNOWN_GAPS[platform] ?? {}) };
+  if (!enforceAll && resourcesHash && resourcesHash === ORPHANED_PIN_RESOURCES_SHA256[platform]) {
+    gaps["settings.page"] = { issue: "#8813", symptom: "renderer-crashed" };
+  }
   for (const id of extra) gaps[id] ??= "--known";
   return gaps;
 }
@@ -300,8 +334,14 @@ export function fixturePage() {
 
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 
-export async function pollUntil(read, { timeoutMs, everyMs = 250, settled = (value) => Boolean(value) }) {
-  const deadline = Date.now() + timeoutMs;
+const PERMANENT_CONTROL_ERRORS = new Set(["unknown_method", "bad_request", "refused", "closed"]);
+
+export const permanentControlError = (error) => PERMANENT_CONTROL_ERRORS.has(error?.code);
+
+const codedError = (message, code) => Object.assign(new Error(message), { code });
+
+export async function pollUntil(read, { timeoutMs, everyMs = 250, settled = (value) => Boolean(value), fatal = () => false, now = Date.now, wait = sleep }) {
+  const deadline = now() + timeoutMs;
   let last;
   let error;
   for (;;) {
@@ -311,10 +351,11 @@ export async function pollUntil(read, { timeoutMs, everyMs = 250, settled = (val
       if (settled(last)) return { value: last, settled: true };
     } catch (problem) {
       last = undefined;
-      error = problem;
+      if (fatal(problem)) return { value: last, settled: false, error: problem };
+      if (!(error && problem?.code === "timeout")) error = problem;
     }
-    if (Date.now() + everyMs > deadline) return { value: last, settled: false, error };
-    await sleep(everyMs);
+    if (now() + everyMs > deadline) return { value: last, settled: false, error };
+    await wait(everyMs);
   }
 }
 
@@ -347,6 +388,7 @@ export function connectControl(path, { connectTimeoutMs = 10_000 } = {}) {
     }, connectTimeoutMs);
     let buffer = "";
     let nextId = 1;
+    let closed = false;
     const pending = new Map();
     socket.setEncoding("utf8");
     socket.on("data", (chunk) => {
@@ -369,6 +411,7 @@ export function connectControl(path, { connectTimeoutMs = 10_000 } = {}) {
       }
     });
     socket.on("close", () => {
+      closed = true;
       for (const waiter of pending.values()) waiter({ error: { code: "closed", message: "the control connection closed" } });
       pending.clear();
     });
@@ -379,22 +422,29 @@ export function connectControl(path, { connectTimeoutMs = 10_000 } = {}) {
     socket.once("connect", () => {
       clearTimeout(timer);
       const call = (method, params = {}, timeoutMs = 20_000) => {
+        if (closed) return Promise.reject(codedError(`${method}: closed - the control connection closed`, "closed"));
         const id = nextId;
         nextId += 1;
         return new Promise((done, fail) => {
           const expiry = setTimeout(() => {
             pending.delete(id);
-            fail(new Error(`${method} got no answer within ${timeoutMs / 1000} s`));
+            fail(codedError(`${method} got no answer within ${timeoutMs / 1000} s`, "timeout"));
           }, timeoutMs);
           pending.set(id, (reply) => {
             clearTimeout(expiry);
-            if (reply.error) fail(new Error(`${method}: ${reply.error.code} - ${reply.error.message}`));
+            if (reply.error) fail(codedError(`${method}: ${reply.error.code} - ${reply.error.message}`, reply.error.code));
             else done(reply.result);
           });
           socket.write(`${JSON.stringify({ id, method, params })}\n`);
         });
       };
-      resolveClient({ call, close: () => socket.destroy() });
+      resolveClient({
+        call,
+        close: () => {
+          closed = true;
+          socket.destroy();
+        },
+      });
     });
   });
 }
@@ -531,35 +581,65 @@ export function judgeUboMissing(reach, targets, waited) {
   return { ok: false, symptom: "ubo-missing", detail: `${waited}; DevTools answered (${reach.browser}) and listed ${targets.length} targets, none of them uBlock Origin` };
 }
 
-async function checkBlocking({ cdpPort, fixture, out, deadline }) {
-  let ready;
-  try {
-    const { uboReady } = await devtoolsLib();
-    const until = deadline - Math.min(5000, Math.max(0, deadline - Date.now()) / 4);
-    ready = await uboReady(cdpPort, { seconds: left(until) / 1000, until });
-  } catch (error) {
-    const reach = await devtoolsReach(cdpPort, deadline);
-    const targets = reach.ok ? await cdpTargets(cdpPort, deadline).catch((problem) => ({ error: problem.cause?.code ?? problem.message })) : null;
-    return judgeUboMissing(reach, targets, error.message);
-  }
-  return attempt(deadline, 1000, async () => {
-    const page = await openPage(cdpPort, deadline);
+export async function checkBlocking({ cdpPort, fixture, out, deadline, open = openPage, load = devtoolsLib, onStarted, onReady }) {
+  const started = Date.now();
+  const prepare = async () => {
+    const page = await open(cdpPort, deadline);
     try {
       const failures = [];
       page.session.on("Network.loadingFailed", (event) => failures.push(event.errorText));
       await page.session.send("Network.enable", {}, { timeout: left(deadline, 10_000) });
+      return { page, failures };
+    } catch (error) {
+      await page.close();
+      throw error;
+    }
+  };
+  const opening = prepare().catch(() => null);
+  let ready, timing;
+  try {
+    const { uboReady } = await load();
+    const until = deadline - Math.min(5000, Math.max(0, deadline - Date.now()) / 4);
+    ready = await uboReady(cdpPort, { seconds: left(until) / 1000, until, onStarted, onTiming: (value) => { timing = value; } });
+  } catch (error) {
+    await (await opening)?.page.close();
+    const reach = await devtoolsReach(cdpPort, deadline);
+    const targets = reach.ok ? await cdpTargets(cdpPort, deadline).catch((problem) => ({ error: problem.cause?.code ?? problem.message })) : null;
+    return judgeUboMissing(reach, targets, error.message);
+  }
+  const readyAt = Date.now();
+  const clocks = Number.isFinite(timing?.origin) && Number.isFinite(timing?.resolved)
+    ? `, extension start offset ${timing.origin - started} ms, ${readyAt - timing.resolved} ms from promise callback to observation` : "";
+  onReady?.();
+  let first = await opening;
+  return attempt(deadline, 1000, async () => {
+    const { page, failures } = first ?? await prepare();
+    first = null;
+    try {
+      failures.length = 0;
+      const loadEvent = new AbortController();
+      page.session.on("Page.loadEventFired", () => loadEvent.abort());
       await page.navigate(fixture.url);
-      const loaded = await pollUntil(() => page.evaluate("document.readyState === 'complete' && document.title"), { timeoutMs: left(deadline, 15_000), everyMs: 150 });
+      let woke = false;
+      const loaded = await pollUntil(() => page.evaluate("document.readyState === 'complete' && document.title"), {
+        timeoutMs: left(deadline, 15_000), everyMs: 150,
+        async wait(ms) {
+          if (woke) return sleep(ms);
+          if (!loadEvent.signal.aborted) await waitForBlockerStatus(loadEvent.signal, ms);
+          woke = loadEvent.signal.aborted;
+        },
+      });
       if (loaded.value !== FIXTURE_TITLE) return unanswered(`the fixture page never loaded (${loaded.error?.message ?? JSON.stringify(loaded.value)})`);
+      const loadedAt = Date.now();
       const answer = await page.session.eval(
         `Promise.all([fetch("/first-party.json", { cache: "no-store" }).then((r) => r.ok ? "loaded" : "status " + r.status, () => "failed"), fetch(${JSON.stringify(AD_URL)}, { mode: "no-cors", cache: "no-store" }).then(() => "loaded", () => "failed")])`,
         { timeout: left(deadline, 15_000) },
       );
-      await sleep(Math.min(300, left(deadline)));
+      if (!failures.some((text) => /ERR_BLOCKED_BY_CLIENT/.test(text))) await sleep(Math.min(300, left(deadline)));
       const [own, ad] = answer ?? [];
       const blocked = failures.find((text) => /ERR_BLOCKED_BY_CLIENT/.test(text));
       if (own === "loaded" && ad === "failed" && blocked) {
-        return { ok: true, symptom: null, detail: `uBlock Origin ready (${ready}); the fixture's first-party request loaded and its ad request was blocked (${blocked})` };
+        return { ok: true, symptom: null, detail: `uBlock Origin ready (${ready} internal, observed after ${readyAt - started} ms${clocks}); ${Date.now() - readyAt} ms from readiness to proof (${loadedAt - readyAt} ms to fixture, ${Date.now() - loadedAt} ms for requests); the fixture's first-party request loaded and its ad request was blocked (${blocked})` };
       }
       const file = await screenshot(page.session, join(out, "features-adblock.blocks.png"), deadline);
       return { ok: false, symptom: own === "loaded" && ad === "loaded" ? "not-blocked" : null, detail: `the ad request wasn't blocked (first-party ${own}, ad ${ad}, network failures: ${failures.join(", ") || "none"})`, screenshot: file };
@@ -608,21 +688,65 @@ export const EXTENSIONS_PROBE = `(() => {
   };
 })()`;
 
-export async function checkExtensionsPage({ cdpPort, out, deadline, open = openPage }) {
-  return attempt(deadline, 1000, async () => {
+export const SETTINGS_PROBE = `({
+  url: location.href,
+  readyState: document.readyState,
+  main: Boolean(document.querySelector("settings-ui")?.shadowRoot?.querySelector("settings-main")?.shadowRoot?.childElementCount),
+  errorPage: Boolean(document.querySelector("#main-frame-error, .neterror")) || /^chrome-error:/.test(location.href),
+})`;
+
+export function judgeSettingsPage(probe) {
+  if (!probe) return unanswered("chrome://settings never answered DevTools");
+  const { url, readyState, main, errorPage } = probe;
+  const ok = url === "chrome://settings/" && readyState === "complete" && main && !errorPage;
+  return { ok: Boolean(ok), detail: `url ${url}, readyState ${readyState}, settings-main ${main ? "rendered" : "missing"}${errorPage ? ", an error page" : ""}` };
+}
+
+export const WEBUI_ATTEMPT_MS = 45_000;
+
+export function stillLoading(probe) {
+  return Boolean(probe) && probe.readyState !== "complete" && !probe.errorPage;
+}
+
+export function checkExtensionsPage(options) {
+  return checkWebUIPage(options, "extensions", EXTENSIONS_PROBE, judgeExtensionsPage);
+}
+
+export function checkSettingsPage(options) {
+  return checkWebUIPage(options, "settings", SETTINGS_PROBE, judgeSettingsPage);
+}
+
+async function checkWebUIPage({ cdpPort, out, deadline, open = openPage, attemptMs = WEBUI_ATTEMPT_MS, retryMs = 1000 }, host, expression, judge) {
+  const url = `chrome://${host}`;
+  return attempt(deadline, retryMs, async () => {
     const page = await open(cdpPort, deadline);
+    let crash = null;
+    let navigating = false;
     try {
-      await page.navigate("chrome://extensions");
-      const probe = await pollUntil(() => page.evaluate(EXTENSIONS_PROBE), {
-        timeoutMs: left(deadline, 20_000),
-        everyMs: 250,
-        settled: (value) => value?.readyState === "complete" && judgeExtensionsPage(value).ok,
+      page.session.on("Inspector.targetCrashed", () => {
+        crash = { ok: false, final: true, symptom: navigating ? "renderer-crashed" : null, detail: `${url} renderer crashed` };
+        page.session.close();
       });
-      if (probe.value === undefined) return unanswered(`chrome://extensions ${probe.error ? `lost DevTools: ${probe.error.message}` : "never answered DevTools"}`);
-      const verdict = judgeExtensionsPage(probe.value);
+      await page.session.send("Inspector.enable", {}, { timeout: left(deadline, 5000) });
+      if (crash) return crash;
+      navigating = true;
+      await page.navigate(url);
+      if (crash) return crash;
+      const probe = await pollUntil(() => page.evaluate(expression), {
+        timeoutMs: left(deadline, attemptMs),
+        everyMs: 250,
+        settled: (value) => Boolean(value?.errorPage) || (value?.readyState === "complete" && judge(value).ok),
+        fatal: () => Boolean(crash),
+      });
+      if (crash) return crash;
+      if (probe.value === undefined) return unanswered(`${url} ${probe.error ? `lost DevTools: ${probe.error.message}` : "never answered DevTools"}`);
+      const verdict = judge(probe.value);
       if (verdict.ok) return verdict;
-      const file = await screenshot(page.session, join(out, "features-extensions.page.png"), deadline);
-      return { ...verdict, final: true, screenshot: file };
+      const file = await screenshot(page.session, join(out, `features-${host}.page.png`), deadline);
+      return crash ?? { ...verdict, final: !stillLoading(probe.value), screenshot: file };
+    } catch (error) {
+      if (crash) return crash;
+      throw error;
     } finally {
       await page.close();
     }
@@ -631,18 +755,24 @@ export async function checkExtensionsPage({ cdpPort, out, deadline, open = openP
 
 async function checkExtensionsListed({ control, cdpPort, deadline }) {
   const seen = await pollUntil(async () => {
-    const list = await control.call("extensions.list", {}, left(deadline, 30_000));
-    const targets = await cdpTargets(cdpPort, deadline).catch(() => null);
+    const [list, targets] = await Promise.all([
+      control.call("extensions.list", {}, left(deadline, 30_000)),
+      cdpTargets(cdpPort, deadline).catch(() => null),
+    ]);
     return { list, targets };
-  }, { timeoutMs: left(deadline), everyMs: 1000, settled: (value) => value.targets !== null && judgeExtensionsList(value.list, value.targets).ok });
+  }, { timeoutMs: left(deadline), everyMs: 1000, settled: (value) => value.targets !== null && judgeExtensionsList(value.list, value.targets).ok, fatal: permanentControlError });
   if (!seen.value) return unanswered(`extensions.list didn't answer: ${seen.error?.message ?? "no reply"}`);
   if (seen.value.targets === null) return unanswered(`DevTools' target list didn't answer with a list, so the extensions on the instance couldn't be confirmed (${judgeExtensionsList(seen.value.list, []).detail})`);
   return judgeExtensionsList(seen.value.list, seen.value.targets);
 }
 
-function statusSettled(status) {
-  const updates = status?.updates;
-  return judgeBlockerSettings(status?.adBlocker).ok && Boolean(updates && (updates.started || updates.startsOnLaunch === false));
+export async function waitForBlockerStatus(signal, ms, wait = delay) {
+  if (signal.aborted) return wait(Math.min(ms, 100));
+  try {
+    await wait(ms, undefined, { signal });
+  } catch (error) {
+    if (error.name !== "AbortError") throw error;
+  }
 }
 
 export async function runFeatureChecks({ control, cdpPort, platform, out, app = null, expectUpdates = "auto", expectedVersion = "", only = null, known = [], enforceAll = false, timeoutSeconds = DEFAULT_TIMEOUT_SECONDS }) {
@@ -650,33 +780,56 @@ export async function runFeatureChecks({ control, cdpPort, platform, out, app = 
   const started = Date.now();
   const deadline = started + timeoutSeconds * 1000;
   const wanted = (id) => !only || only.includes(id);
-  const gaps = knownGaps(platform, { extra: known, enforceAll });
+  const resourcesHash = wanted("settings.page") && !enforceAll ? packagedResourcesHash(platform, app) : null;
+  const gaps = knownGaps(platform, { extra: known, enforceAll, resourcesHash });
   const verdicts = new Map();
   const settle = (id, run) => (wanted(id)
-    ? Promise.resolve().then(run).catch((error) => unanswered(error.message)).then((verdict) => verdicts.set(id, verdict))
+    ? Promise.resolve().then(run).catch((error) => unanswered(error.message)).then((verdict) => verdicts.set(id, { ...verdict, elapsedMs: Date.now() - started }))
     : null);
   const fixture = await startFixture();
   let reach = null;
   try {
-    const statusIds = ["adblock.settings", "updates.configured", "copy.platform"];
-    const status = statusIds.some(wanted)
-      ? pollUntil(() => control.call("features.status", {}, left(deadline, 20_000)), { timeoutMs: left(deadline), everyMs: 500, settled: statusSettled }).then((settings) => {
-        if (settings.value) writeFileSync(join(out, "features-status.json"), `${JSON.stringify(settings.value, null, 2)}\n`);
-        return settings;
-      })
-      : Promise.resolve({ value: null });
-    const fromStatus = (judge) => async () => {
-      const settings = await status;
-      return settings.value ? judge(settings.value) : unanswered(`features.status didn't answer: ${settings.error?.message ?? "no reply"}`);
+    const checks = [
+      ["adblock.settings", (value) => judgeBlockerSettings(value.adBlocker)],
+      ["updates.configured", (value) => judgeUpdates(value.updates, updatesExpectation({ platform, app, expect: expectUpdates }), expectedVersion)],
+      ["copy.platform", (value) => judgeCopy(value.syncCopy, platform)],
+    ].filter(([id]) => wanted(id));
+    const blockerReady = new AbortController();
+    const checkStatus = async () => {
+      if (!checks.length) return;
+      const record = (value, error) => {
+        for (const [id, judge] of checks) {
+          const verdict = value ? judge(value) : unanswered(`features.status didn't answer: ${error?.message ?? "no reply"}`);
+          const previous = verdicts.get(id);
+          if (previous?.ok && verdict.ok && previous.detail === verdict.detail) continue;
+          verdicts.set(id, { ...verdict, elapsedMs: Date.now() - started });
+        }
+      };
+      const settings = await pollUntil(() => control.call("features.status", {}, left(deadline, 20_000)), {
+        timeoutMs: left(deadline), everyMs: 500, fatal: permanentControlError,
+        wait: (ms) => waitForBlockerStatus(blockerReady.signal, ms),
+        settled(value) {
+          record(value);
+          const updates = value?.updates;
+          return (!wanted("adblock.settings") || verdicts.get("adblock.settings").ok)
+            && (!wanted("updates.configured") || updates?.started || updates?.startsOnLaunch === false)
+            && Boolean(value);
+        },
+      });
+      if (settings.value) writeFileSync(join(out, "features-status.json"), `${JSON.stringify(settings.value, null, 2)}\n`);
+      else record(null, settings.error);
     };
-    reach = await devtoolsReach(cdpPort, Math.min(deadline, Date.now() + 5000));
-    await Promise.all([
-      settle("adblock.settings", fromStatus((value) => judgeBlockerSettings(value.adBlocker))),
-      settle("adblock.blocks", () => checkBlocking({ cdpPort, fixture, out, deadline })),
-      settle("updates.configured", fromStatus((value) => judgeUpdates(value.updates, updatesExpectation({ platform, app, expect: expectUpdates }), expectedVersion))),
-      settle("copy.platform", fromStatus((value) => judgeCopy(value.syncCopy, platform))),
+    const intelLaunch = platform === "macos" && process.env.ARDIA_ARCH === "x86_64" && timeoutSeconds >= 90;
+    const startup = intelLaunch && wanted("adblock.blocks") ? new AbortController() : null;
+    const webUI = startup ? waitForBlockerStatus(startup.signal, 10_000) : Promise.resolve();
+    const onStarted = startup ? () => startup.abort() : undefined;
+    [reach] = await Promise.all([
+      devtoolsReach(cdpPort, Math.min(deadline, Date.now() + 5000)),
+      checkStatus(),
+      settle("adblock.blocks", () => checkBlocking({ cdpPort, fixture, out, deadline, onStarted, onReady: () => blockerReady.abort() }).finally(onStarted)),
       settle("extensions.listed", () => checkExtensionsListed({ control, cdpPort, deadline })),
-      settle("extensions.page", () => checkExtensionsPage({ cdpPort, out, deadline })),
+      settle("extensions.page", () => webUI.then(() => checkExtensionsPage({ cdpPort, out, deadline }))),
+      settle("settings.page", () => webUI.then(() => checkSettingsPage({ cdpPort, out, deadline }))),
     ]);
   } finally {
     await fixture.close();
@@ -688,6 +841,7 @@ export async function runFeatureChecks({ control, cdpPort, platform, out, app = 
       status: verdict.ok ? "PASS" : "FAIL",
       symptom: verdict.symptom ?? null,
       detail: verdict.detail,
+      elapsedMs: verdict.elapsedMs,
       ...(verdict.screenshot ? { screenshot: basename(verdict.screenshot) } : {}),
     };
   });
@@ -703,6 +857,124 @@ export async function runFeatureChecks({ control, cdpPort, platform, out, app = 
   writeFileSync(join(out, "features.json"), `${JSON.stringify(report, null, 2)}\n`);
   writeFileSync(join(out, "features.md"), markdown(report));
   return report;
+}
+
+export const APPROVALS_NAME = "ArdiaControlApprovals.json";
+
+export function controlApprovalKey({ identifier, team, cdhash, path, teamAnchored, appleAnchored }) {
+  if (team && teamAnchored) return identifier ? `team:${team}:${identifier}` : null;
+  if (appleAnchored) return identifier ? `apple:${identifier}` : null;
+  return cdhash && path ? `code:${cdhash.toLowerCase()}:${path}` : null;
+}
+
+export function inspectExecutable(path, run = spawnSync) {
+  const details = run("codesign", ["-dvvv", path], { encoding: "utf8" });
+  const text = `${details.stdout ?? ""}${details.stderr ?? ""}`;
+  const field = (name) => text.match(new RegExp(`^${name}=(.+)$`, "m"))?.[1].trim() ?? null;
+  const teamField = field("TeamIdentifier");
+  const team = teamField && teamField !== "not set" ? teamField : null;
+  const satisfies = (requirement) => run("codesign", ["--verify", `-R=${requirement}`, path], { encoding: "utf8" }).status === 0;
+  return {
+    identifier: field("Identifier"),
+    team,
+    cdhash: field("CDHash"),
+    path,
+    teamAnchored: Boolean(team) && satisfies(`anchor apple generic and certificate leaf[subject.OU] = "${team}"`),
+    appleAnchored: satisfies("anchor apple"),
+  };
+}
+
+export function seedControlApproval(dataDir, executable, { inspect = inspectExecutable, now = Date.now } = {}) {
+  const peer = inspect(executable);
+  const key = controlApprovalKey(peer);
+  if (!key) throw new Error(`can't name ${executable} the way Ardia's control socket does, so it can't be approved`);
+  const approval = { key, name: basename(executable), signedBy: peer.team ?? (peer.appleAnchored ? "Apple" : "not signed by a developer"), path: executable, added: now() / 1000 };
+  const file = join(dataDir, APPROVALS_NAME);
+  writeFileSync(file, `${JSON.stringify([approval])}\n`, { mode: 0o600 });
+  chmodSync(file, 0o600);
+  return approval;
+}
+
+export const CHECK_CLIENT_SOURCE = fileURLToPath(new URL("./verify-packaged-features-client.c", import.meta.url));
+export const CHECK_CLIENT_NAME = "ardia-feature-check";
+export const CHECK_CLIENT_METHODS = ["hello", "status", "features.status", "extensions.list"];
+
+export function buildCheckClient(socketPath, dir, run = spawnSync) {
+  if (!/^[\x20-\x7e]+$/.test(socketPath)) throw new Error(`the check client can't be built for the socket ${JSON.stringify(socketPath)}`);
+  const client = join(dir, CHECK_CLIENT_NAME);
+  const steps = [
+    ["cc", ["-O2", "-Wall", "-Werror", `-DCONTROL_SOCKET=${JSON.stringify(socketPath)}`, `-DCONTROL_PROTOCOL=${CONTROL_PROTOCOL}`, "-o", client, CHECK_CLIENT_SOURCE]],
+    ["codesign", ["--force", "--sign", "-", client]],
+  ];
+  for (const [command, args] of steps) {
+    const done = run(command, args, { encoding: "utf8" });
+    if (done.status !== 0) throw new Error(`${command} couldn't make the check client: ${`${done.stderr ?? ""}${done.error?.message ?? ""}`.trim() || `status ${done.status}`}`);
+  }
+  return client;
+}
+
+export function clientControl(client, { start = (method) => spawn(client, [method], { stdio: ["ignore", "pipe", "ignore"] }) } = {}) {
+  let closed = false;
+  const running = new Set();
+  const call = (method, params = {}, timeoutMs = 20_000) => {
+    if (closed) return Promise.reject(codedError(`${method}: closed - the control connection closed`, "closed"));
+    const fixed = method === "hello" ? { protocol: CONTROL_PROTOCOL } : {};
+    if (!CHECK_CLIENT_METHODS.includes(method) || JSON.stringify(params) !== JSON.stringify(fixed)) {
+      return Promise.reject(codedError(`${method}: bad_request - the check client asks only ${CHECK_CLIENT_METHODS.join(", ")}, with their fixed params`, "bad_request"));
+    }
+    const wanted = method === "hello" ? 1 : 2;
+    return new Promise((done, fail) => {
+      const child = start(method);
+      running.add(child);
+      let settled = false;
+      let buffer = "";
+      const finish = (outcome) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(expiry);
+        running.delete(child);
+        child.kill();
+        outcome();
+      };
+      const expiry = setTimeout(() => finish(() => fail(codedError(`${method} got no answer within ${timeoutMs / 1000} s`, "timeout"))), timeoutMs);
+      child.stdout.setEncoding("utf8");
+      child.stdout.on("data", (chunk) => {
+        buffer += chunk;
+        let at;
+        while ((at = buffer.indexOf("\n")) >= 0) {
+          const line = buffer.slice(0, at).trim();
+          buffer = buffer.slice(at + 1);
+          let reply;
+          try {
+            reply = JSON.parse(line);
+          } catch {
+            continue;
+          }
+          const failing = reply?.id === 1 && reply.error ? reply : null;
+          const answer = failing ?? (reply?.id === wanted ? reply : null);
+          if (!answer) continue;
+          if (answer.error) finish(() => fail(codedError(`${method}: ${answer.error.code} - ${answer.error.message}`, answer.error.code)));
+          else finish(() => done(answer.result));
+          return;
+        }
+      });
+      child.once("error", (error) => finish(() => fail(codedError(`${method}: the check client didn't run (${error.message})`, "closed"))));
+      child.once("close", (code) => finish(() => fail(codedError(`${method}: closed - the control connection closed${code ? ` (check client exit ${code})` : ""}`, "closed"))));
+    });
+  };
+  return {
+    call,
+    close: () => {
+      closed = true;
+      for (const child of running) child.kill();
+      running.clear();
+    },
+  };
+}
+
+export async function waitForSocket(path, { timeoutMs = 90_000, exists = existsSync, wait = sleep, now = Date.now } = {}) {
+  const found = await pollUntil(() => exists(path), { timeoutMs, wait, now });
+  if (!found.settled) throw new Error(`no control socket at ${path} within ${timeoutMs / 1000} s`);
 }
 
 export function seedSession(dataDir) {
@@ -888,18 +1160,21 @@ async function launchScratch(options, scratch) {
     if (exited) throw new Error(`${launcher} exited before opening its control endpoint (${exited.error?.message ?? `code ${exited.code}, signal ${exited.signal}`})`);
     const found = controlEndpoints({ platform: options.platform, attachData: dataDir });
     return options.platform === "windows" ? (found.length ? found : null) : (existsSync(found[0]) ? found : null);
-  }, { timeoutMs: 90_000, everyMs: 250 });
+  }, { timeoutMs: 90_000, everyMs: 250, fatal: () => Boolean(exited) });
   if (!endpoints.settled) throw new Error(endpoints.error?.message ?? `${launcher} opened no control endpoint within 90 s`);
   return endpoints.value;
 }
 
-async function waitStarted(control) {
-  await control.call("hello", { protocol: CONTROL_PROTOCOL });
-  const started = await pollUntil(() => control.call("status", {}), { timeoutMs: 60_000, everyMs: 250, settled: (status) => status?.started && status.windows >= 1 });
-  if (!started.settled) throw new Error(`Ardia never reported a started window: ${JSON.stringify(started.value)}`);
+export async function waitStarted(control, { now = Date.now, wait = sleep } = {}) {
+  const deadline = now() + START_LIMIT_MS;
+  const answered = (method, params, settled) => pollUntil(() => control.call(method, params), { timeoutMs: Math.max(0, deadline - now()), everyMs: 250, settled, fatal: permanentControlError, now, wait });
+  const hello = await answered("hello", { protocol: CONTROL_PROTOCOL }, Boolean);
+  if (!hello.settled) throw new Error(`Ardia never answered hello: ${hello.error?.message ?? "no reply"}`);
+  const started = await answered("status", {}, statusReady);
+  if (!started.settled) throw new Error(`Ardia never reported a started window: ${started.error?.message ?? JSON.stringify(started.value)}`);
 }
 
-export async function main(argv = process.argv.slice(2)) {
+export async function main(argv = process.argv.slice(2), preparedClient = null) {
   let options;
   try {
     options = parseArgs(argv);
@@ -915,19 +1190,31 @@ export async function main(argv = process.argv.slice(2)) {
   const attached = Boolean(options.attachData || options.attachSocket);
   let scratch = null;
   let control = null;
+  let clientDir = null;
+  let client = null;
   let code = 1;
   try {
     let endpoints;
     let cdpPort = options.cdpPort;
     if (attached) {
       endpoints = controlEndpoints(options);
+      if (options.checkClient && preparedClient) {
+        client = preparedClient;
+      } else if (options.checkClient) {
+        clientDir = realpathSync(mkdtempSync(join(tmpdir(), "ardia-check-client-")));
+        client = buildCheckClient(endpoints[0], clientDir);
+        seedControlApproval(options.attachData ?? dirname(options.attachSocket), client);
+      }
+      if (options.attachSocket) await waitForSocket(options.attachSocket);
     } else {
       cdpPort = await freePort();
       scratch = { dataDir: mkdtempSync(join(tmpdir(), "ardia-features-")), marker: randomUUID(), cdpPort };
       endpoints = await launchScratch(options, scratch);
     }
-    control = await connectFirst(endpoints);
+    control = client ? clientControl(client) : await connectFirst(endpoints);
+    const starting = Date.now();
     await waitStarted(control);
+    console.log(`Control handshake and started window: ${Date.now() - starting} ms`);
     const report = await runFeatureChecks({
       control,
       cdpPort,
@@ -941,6 +1228,7 @@ export async function main(argv = process.argv.slice(2)) {
       enforceAll: options.enforceAll,
       timeoutSeconds: options.timeoutSeconds,
     });
+    console.log("Probe completion times (ms)", Object.fromEntries(report.results.map(({ id, elapsedMs }) => [id, elapsedMs])));
     const text = markdown(report);
     process.stdout.write(text);
     if (process.env.GITHUB_STEP_SUMMARY) {
@@ -959,6 +1247,7 @@ export async function main(argv = process.argv.slice(2)) {
       if (scratch.child && scratch.child.exitCode === null && !control) scratch.child.kill();
     }
     control?.close();
+    if (clientDir) rmSync(clientDir, { recursive: true, force: true });
     if (scratch) {
       const child = scratch.child;
       const family = (platform, marker, dataDir) => {

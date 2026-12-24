@@ -1,14 +1,17 @@
+use crate::primitives::tokens::typography::TextRole;
 use crate::scale::px;
 use gpui::{
-    AnyElement, App, ElementId, Entity, FontWeight, IntoElement, ParentElement, SharedString,
-    Styled, Window, div, prelude::*,
+    AnyElement, App, ElementId, Entity, IntoElement, ParentElement, SharedString, Styled, Window,
+    div, prelude::*,
 };
 
 use crate::look::Palette;
-use crate::primitives::icons::{Icon, icon};
+use crate::primitives::controls::{ButtonKind, PushButton};
 use crate::primitives::text_input::{InputStyle, TextInput};
+use crate::primitives::tokens::space;
 
 pub const SEARCH_MAX_WIDTH: f32 = 480.0;
+pub const SEARCH_MIN_WIDTH: f32 = 160.0;
 
 pub fn search_field(
     key: impl Into<SharedString>,
@@ -18,14 +21,7 @@ pub fn search_field(
     window: &mut Window,
     cx: &mut App,
 ) -> Entity<TextInput> {
-    let style = InputStyle {
-        text: p.text,
-        placeholder: p.placeholder,
-        caret: p.caret,
-        selection: p.selection,
-        font_size: crate::primitives::tokens::type_size::body(),
-        weight: FontWeight::NORMAL,
-    };
+    let style = InputStyle::palette(p);
     let initial = initial.to_owned();
     window.use_keyed_state(ElementId::Name(key.into()), cx, move |_, cx| {
         let mut input = TextInput::new(placeholder, cx);
@@ -37,100 +33,98 @@ pub fn search_field(
     })
 }
 
-pub const EMPTY_ICON: f32 = 30.0;
-pub const EMPTY_ICON_BOX: f32 = 40.0;
-pub const EMPTY_LIFT: f32 = 80.0;
+pub const PAGE_WIDTH: f32 = 880.0;
+pub const PAGE_TOOLBAR_HEIGHT: f32 = 64.0;
+pub const PAGE_TOOLBAR_PAD_X: f32 = ardia_theme::tokens::space::XXXL;
+pub const PAGE_TOOLBAR_GAP: f32 = ardia_theme::tokens::space::XL;
+pub const PAGE_SIDE_WIDTH: f32 = 200.0;
+pub const PAGE_TITLE_NUDGE: f32 = -2.0;
 
-pub fn empty_state(glyph: Icon, title: impl Into<SharedString>, p: &Palette) -> AnyElement {
+pub(super) fn selection_actions(
+    count: usize,
+    cancel_id: &'static str,
+    delete_id: &'static str,
+    p: &Palette,
+    cancel: impl Fn(&mut App) + 'static,
+    delete: impl Fn(&mut App) + 'static,
+) -> AnyElement {
     div()
-        .size_full()
+        .flex_none()
         .flex()
-        .flex_col()
         .items_center()
-        .justify_center()
-        .gap(px(8.))
-        .pb(px(EMPTY_LIFT))
+        .gap(px(space::M))
         .child(
             div()
-                .size(px(EMPTY_ICON_BOX))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(icon(glyph, EMPTY_ICON, p.text_tertiary)),
+                .whitespace_nowrap()
+                .text_size(px(crate::primitives::tokens::type_size::small()))
+                .text_color(p.text_secondary)
+                .child(format!("{count} selected")),
         )
         .child(
-            div()
-                .text_size(px(crate::primitives::tokens::type_size::title()))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(p.text_secondary)
-                .child(title.into()),
+            PushButton::new(cancel_id, "Cancel", p)
+                .selector(cancel_id)
+                .on_click(move |_, _, cx| cancel(cx)),
+        )
+        .child(
+            PushButton::new(delete_id, "Delete", p)
+                .selector(delete_id)
+                .kind(ButtonKind::Destructive)
+                .on_click(move |_, _, cx| delete(cx)),
         )
         .into_any_element()
 }
 
-pub const PAGE_WIDTH: f32 = 880.0;
-pub const PAGE_TOOLBAR_HEIGHT: f32 = 64.0;
-pub const PAGE_TOOLBAR_PAD_X: f32 = 24.0;
-pub const PAGE_TOOLBAR_GAP: f32 = 16.0;
-pub const PAGE_SIDE_WIDTH: f32 = 200.0;
-pub const PAGE_TITLE_SIZE: f32 = 22.0;
-pub const PAGE_TITLE_NUDGE: f32 = -2.0;
-
 pub fn page_header(
     title: &'static str,
-    search: Option<AnyElement>,
+    search: Option<gpui::Div>,
     actions: Option<AnyElement>,
     p: &Palette,
 ) -> AnyElement {
     div()
         .flex_none()
-        .h(px(PAGE_TOOLBAR_HEIGHT))
+        .min_h(px(PAGE_TOOLBAR_HEIGHT))
+        .py(px(space::M))
+        .flex_wrap()
+        .content_center()
         .px(px(PAGE_TOOLBAR_PAD_X))
         .flex()
         .items_center()
         .gap(px(PAGE_TOOLBAR_GAP))
         .child(
-            div()
-                .flex_none()
-                .w(px(PAGE_SIDE_WIDTH))
+            TextRole::Display
+                .apply(div())
+                .flex_auto()
+                .max_w(px(PAGE_SIDE_WIDTH))
+                .whitespace_nowrap()
                 .relative()
                 .top(px(PAGE_TITLE_NUDGE))
-                .text_size(px(PAGE_TITLE_SIZE))
-                .font_weight(FontWeight::SEMIBOLD)
                 .text_color(p.text)
-                .child(title),
+                .child(crate::i18n::t(title)),
         )
-        .child(div().flex_1().min_w_0().flex().justify_center().when_some(
-            search,
-            |this, search| {
-                this.child(
-                    div()
-                        .id("page-search")
-                        .debug_selector(|| "page-search".into())
-                        .w_full()
-                        .max_w(px(SEARCH_MAX_WIDTH))
-                        .h(px(28.))
-                        .px(px(8.))
-                        .rounded(px(7.))
-                        .bg(p.field)
-                        .border(px(0.5))
-                        .border_color(p.field_border)
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .child(icon(Icon::Search, 12., p.text_tertiary))
-                        .child(div().flex_1().min_w_0().child(search)),
-                )
-            },
-        ))
         .child(
             div()
+                .flex_1()
+                .min_w(px(SEARCH_MIN_WIDTH))
+                .flex()
+                .justify_center()
+                .when_some(search, |this, search| {
+                    this.child(
+                        search
+                            .debug_selector(|| "page-search".into())
+                            .w_full()
+                            .max_w(px(SEARCH_MAX_WIDTH)),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .ml_auto()
+                .min_w(px(PAGE_SIDE_WIDTH))
                 .flex_none()
-                .w(px(PAGE_SIDE_WIDTH))
                 .flex()
                 .justify_end()
                 .items_center()
-                .gap(px(8.))
+                .gap(px(space::M))
                 .children(actions),
         )
         .into_any_element()

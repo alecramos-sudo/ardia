@@ -10,6 +10,9 @@ import com.ardia.sync.GoogleDriveAuthorization
 import com.ardia.sync.SyncFiles
 import com.ardia.sync.SyncFolderLocation
 import com.ardia.sync.SyncController
+import com.ardia.sync.SyncState
+import com.ardia.sync.SyncSnapshot
+import com.ardia.sync.SyncedDevice
 import com.ardia.sync.SyncFolderPick
 import com.ardia.sync.core.SyncStorageUnavailable
 import com.google.android.gms.auth.api.identity.AuthorizationResult
@@ -56,6 +59,7 @@ class SyncModule : Module() {
         )
     }
 
+    @Volatile private var previousSelectionSequence = 0
     private var watched: SyncController? = null
     private var route: SyncEventRoute? = null
 
@@ -122,7 +126,7 @@ class SyncModule : Module() {
 
         AsyncFunction("view") { ->
             val sync = controller
-            SyncPayloads.view(sync.snapshot.value, sync.state.value.selectedProfileId, sync.receivers.value, PhoneSync.pins.waiting(sync.snapshot.value))
+            viewPayload(sync.snapshot.value, sync.state.value, sync.receivers.value)
         }
 
         AsyncFunction("incoming") { -> controller.incoming.value.map(SyncPayloads::received) }
@@ -179,7 +183,7 @@ class SyncModule : Module() {
 
         AsyncFunction("setDeviceName") { name: String -> controller.setDeviceName(name) }
 
-        AsyncFunction("selectProfile") { profileSyncId: String? -> controller.selectProfile(profileSyncId) }
+        AsyncFunction("selectProfile") { profileSyncId: String?, sequence: Int? -> controller.selectProfile(profileSyncId, sequence) }
 
         AsyncFunction("receivers") { profileSyncId: String? -> controller.receivers(profileSyncId).map(SyncPayloads::device) }
 
@@ -224,8 +228,13 @@ class SyncModule : Module() {
         AsyncFunction("inboxApplied") { ids: List<Double> -> PhoneSync.inbox(context).applied(ids.map { it.toLong() }.toSet()) }
     }
 
+    private fun viewPayload(snapshot: SyncSnapshot, state: SyncState, receivers: List<SyncedDevice>) =
+        SyncPayloads.view(snapshot, state.selectedProfileId, receivers, PhoneSync.pins.waiting(snapshot)) +
+            ("selectionSequence" to maxOf(previousSelectionSequence, state.selectionSequence))
+
     private fun watch(sync: SyncController) {
         scope?.cancel()
+        previousSelectionSequence = maxOf(previousSelectionSequence, watched?.state?.value?.selectionSequence ?: 0)
         watched = sync
         val events = route ?: return
         val inbox = PhoneSync.inbox(context)
@@ -242,7 +251,7 @@ class SyncModule : Module() {
         }
         running.launch {
             combine(sync.snapshot, sync.state, sync.receivers, PhoneSync.pins.pending) { snapshot, state, receivers, _ ->
-                SyncPayloads.view(snapshot, state.selectedProfileId, receivers, PhoneSync.pins.waiting(snapshot))
+                viewPayload(snapshot, state, receivers)
             }.distinctUntilChanged()
                 .collect { events.emit(mapOf("name" to "sync.view", "view" to it)) }
         }

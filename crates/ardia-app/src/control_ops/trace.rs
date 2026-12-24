@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::{Map, Value, json};
 
-use super::source_maps::utf16_slice;
+use super::source_maps::text;
 
 pub const MAX_TRACE_EVENTS: usize = 1_000_000;
 const MAX_URL: usize = 2048;
@@ -58,10 +58,6 @@ fn field<'a>(value: Option<&'a Value>, key: &str) -> Option<&'a Value> {
 
 fn num(value: Option<&Value>) -> Option<f64> {
     value.and_then(Value::as_f64).filter(|v| v.is_finite())
-}
-
-fn text(value: Option<&Value>, max: usize) -> Option<String> {
-    value.and_then(Value::as_str).map(|s| utf16_slice(s, max))
 }
 
 fn truthy(value: &Option<String>) -> bool {
@@ -330,10 +326,7 @@ fn build_model(raw: &[Value]) -> Model {
             continue;
         }
         let url = text(field(ev.data(), "documentLoaderURL"), MAX_URL);
-        if !is_main_navigation(ev, &main_frame)
-            || !truthy(&url)
-            || !url.as_deref().is_some_and(http)
-        {
+        if !is_main_navigation(ev, &main_frame) {
             continue;
         }
         navigation = Some(Navigation {
@@ -353,7 +346,10 @@ fn build_model(raw: &[Value]) -> Model {
         let until = events
             .iter()
             .find(|ev| {
-                ev.name == "navigationStart" && ev.ts > started && in_main_frame(ev, &main_frame)
+                ev.name == "navigationStart"
+                    && ev.ts > started
+                    && in_main_frame(ev, &main_frame)
+                    && truthy(&text(field(ev.data(), "documentLoaderURL"), MAX_URL))
             })
             .map_or(f64::INFINITY, |ev| ev.ts);
         let from = started - NAVIGATION_SLACK_US;
@@ -1240,3 +1236,6 @@ pub fn overall_rating(result: &Value) -> &'static str {
         "good"
     }
 }
+
+#[cfg(test)]
+mod tests;

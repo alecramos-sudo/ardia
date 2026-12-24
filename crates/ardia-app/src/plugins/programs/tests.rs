@@ -2,10 +2,19 @@ use super::*;
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
+#[cfg(unix)]
+pub use super::os::ardia_launcher::fixtures as launcher_fixtures;
+
 pub struct Scratch {
     pub dir: tempfile::TempDir,
     pub root: PathBuf,
     pub places: Places,
+}
+
+impl Scratch {
+    pub fn browser_launcher(&self, name: &str) -> PathBuf {
+        self.places.plugin_store(name).join(launcher::BROWSER)
+    }
 }
 
 pub fn scratch() -> Scratch {
@@ -70,7 +79,7 @@ pub fn programs_of(names: &[&str]) -> Vec<Program> {
         .collect()
 }
 
-fn install_version(
+pub(crate) fn install_version(
     s: &Scratch,
     name: &str,
     version: &str,
@@ -97,12 +106,12 @@ fn bin_target(s: &Scratch, program: &str) -> Option<String> {
         .and_then(|target| String::from_utf8(target).ok())
 }
 
-fn bin_entry(s: &Scratch, program: &str) -> PathBuf {
+pub(crate) fn bin_entry(s: &Scratch, program: &str) -> PathBuf {
     s.places.bin_dir.join(os::launcher_file(program))
 }
 
 #[cfg(unix)]
-fn run_from_path(s: &Scratch, program: &str) -> String {
+pub(crate) fn run_from_path(s: &Scratch, program: &str) -> String {
     std::fs::read_to_string(bin_entry(s, program)).unwrap()
 }
 
@@ -112,7 +121,7 @@ fn runnable_path(path: &Path) -> String {
 }
 
 #[cfg(windows)]
-fn run_from_path(s: &Scratch, program: &str) -> String {
+pub(crate) fn run_from_path(s: &Scratch, program: &str) -> String {
     let ran = std::process::Command::new("cmd")
         .arg("/C")
         .arg(runnable_path(&bin_entry(s, program)))
@@ -248,7 +257,7 @@ fn programs_that_go_away_are_unlinked_and_withdraw_and_remove_clean_up() {
     assert!(bin_target(&s, "kit-helper").is_some());
     install_version(&s, "kit", "1.1.0", &["kit"]).unwrap();
     assert!(bin_target(&s, "kit-helper").is_none());
-    install_version(&s, "tool", "1.0.0", &["tool"]).unwrap();
+    let tool = install_version(&s, "tool", "1.0.0", &["tool"]).unwrap();
     withdraw("kit", &s.places, false);
     assert!(bin_target(&s, "kit").is_none());
     assert!(link_target(&s.places.plugin_store("kit").join(CURRENT)).is_none());
@@ -261,7 +270,14 @@ fn programs_that_go_away_are_unlinked_and_withdraw_and_remove_clean_up() {
         &BTreeSet::from(["tool".to_owned()]),
     );
     assert!(bin_target(&s, "tool").is_none());
-    assert!(link_target(&s.places.plugin_store("tool").join(CURRENT)).is_some());
+    assert!(link_target(&s.places.plugin_store("tool").join(CURRENT)).is_none());
+    assert!(s.places.plugin_store("tool").join(&tool.version).is_dir());
+    let reenabled = install_version(&s, "tool", "1.0.0", &["tool"]).unwrap();
+    assert_eq!(reenabled.version, tool.version);
+    assert_eq!(
+        link_target(&s.places.plugin_store("tool").join(CURRENT)),
+        Some(tool.version)
+    );
 }
 
 #[cfg(unix)]
@@ -389,13 +405,12 @@ fn scratch_instances_only_link_inside_their_data_folder() {
     let home = Path::new("/Users/nobody");
     let real = places_for(&data, false, Some(home), None).unwrap();
     assert_eq!(real.bin_dir, home.join(".local/bin"));
-    #[cfg(target_os = "macos")]
-    assert_eq!(
-        real.store,
+    let expected_store = if ardia_platform::OsKind::current().is_mac() {
         home.join("Library/Application Support/Ardia/Programs")
-    );
-    #[cfg(not(target_os = "macos"))]
-    assert_eq!(real.store, data.join("Programs"));
+    } else {
+        data.join("Programs")
+    };
+    assert_eq!(real.store, expected_store);
     assert_eq!(real.confined, None);
 }
 
@@ -1057,6 +1072,161 @@ fn a_launcher_replaced_between_the_check_and_the_swap_is_never_overwritten() {
         "{:?}",
         hidden_leftovers(&s)
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_pointer_swap_preserves_the_live_link_and_leaves_no_sibling() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path();
+    assert!(pointer::swap(folder, CURRENT, "original"));
+    assert!(!pointer::swap(folder, CURRENT, "invalid\0target"));
+    assert_eq!(pointer::read(folder, CURRENT).as_deref(), Some("original"));
+    assert_eq!(std::fs::read_dir(folder).unwrap().count(), 1);
+}
+
+#[test]
+fn launcher_reads_reopen_after_transient_windows_conflicts_and_collect_short_reads() {
+    use std::io::{self, Read};
+
+    let mut errors = [
+        io::Error::from_raw_os_error(32),
+        io::Error::from_raw_os_error(6800),
+        io::ErrorKind::PermissionDenied.into(),
+    ]
+    .into_iter();
+    let mut pauses = Vec::new();
+    let bytes = os::cmd::read_bytes(
+        || match errors.next() {
+            Some(error) => Err(error),
+            None => Ok((b"first".as_slice().chain(b"second".as_slice()), 11)),
+        },
+        |delay| pauses.push(delay.as_millis()),
+    )
+    .unwrap();
+    assert_eq!(bytes, b"firstsecond");
+    assert_eq!(pauses, [1, 2, 4]);
+    let mut snapshots = [(b"old++".as_slice(), 3), (b"newer".as_slice(), 5)].into_iter();
+    assert_eq!(
+        os::cmd::read_bytes(|| Ok(snapshots.next().unwrap()), |_| {}).unwrap(),
+        b"newer"
+    );
+}
+
+#[test]
+fn launcher_reads_bound_retries_and_reject_oversize_or_permanent_errors() {
+    use os::cmd::{LAUNCHER_LIMIT, read_bytes};
+    use std::io::{self, ErrorKind};
+
+    let mut attempts = 0;
+    let error = read_bytes::<&[u8]>(
+        || {
+            attempts += 1;
+            Err(io::Error::from_raw_os_error(6800))
+        },
+        |_| {},
+    )
+    .unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(6800));
+    assert_eq!(attempts, 7);
+    for kind in [ErrorKind::NotFound, ErrorKind::InvalidData] {
+        let error = read_bytes::<&[u8]>(|| Err(kind.into()), |_| panic!()).unwrap_err();
+        assert_eq!(error.kind(), kind);
+    }
+    let bytes = [0; LAUNCHER_LIMIT + 1];
+    assert_eq!(
+        read_bytes(
+            || Ok((&bytes[..LAUNCHER_LIMIT], LAUNCHER_LIMIT as u64)),
+            |_| panic!()
+        )
+        .unwrap()
+        .len(),
+        LAUNCHER_LIMIT
+    );
+    assert_eq!(
+        read_bytes(
+            || Ok((bytes.as_slice(), LAUNCHER_LIMIT as u64)),
+            |_| panic!()
+        )
+        .unwrap_err()
+        .kind(),
+        ErrorKind::FileTooLarge
+    );
+}
+
+#[test]
+fn concurrent_readers_always_find_the_launcher_and_both_version_pointers() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::{TrySendError, sync_channel};
+
+    let s = scratch();
+    let store = s.places.plugin_store("kit");
+    let programs = ["kit", "other"];
+    let versions = ["1.0.0", "2.0.0"].map(|version| {
+        install_version(&s, "kit", version, &programs)
+            .unwrap()
+            .version
+    });
+    let bin = Bin::open(&s.places, false).unwrap();
+    let targets = programs.map(|name| bin.target_bytes(name).unwrap());
+    let entry = bin.entry("kit");
+    let check = || {
+        #[cfg(unix)]
+        let target = os::path_bytes(&std::fs::read_link(&entry).expect("PATH link vanished"));
+        #[cfg(windows)]
+        let target = os::read_launcher(&entry, &bin.store).expect("missing or partial PATH shim");
+        assert!(targets.contains(&target));
+        for name in [CURRENT, PREVIOUS] {
+            let version = pointer::read(&store, name).expect("version pointer vanished");
+            assert!(versions.contains(&version));
+        }
+        #[cfg(unix)]
+        std::fs::metadata(&entry).expect("PATH link stopped resolving");
+    };
+    struct StopOnDrop<'a>(&'a AtomicBool);
+    impl Drop for StopOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+
+    let swapping = AtomicBool::new(true);
+    std::thread::scope(|scope| {
+        let stop_crowd = StopOnDrop(&swapping);
+        let (ready, reads) = sync_channel(1);
+        let reader = scope.spawn(move || {
+            loop {
+                check();
+                if let Err(TrySendError::Disconnected(())) = ready.try_send(()) {
+                    break;
+                }
+            }
+        });
+        let crowd: Vec<_> = (0..3)
+            .map(|_| {
+                scope.spawn(|| {
+                    while swapping.load(Ordering::Acquire) {
+                        check();
+                    }
+                })
+            })
+            .collect();
+        for i in 0..1024 {
+            let old = i % 2;
+            let new = 1 - old;
+            reads.recv().unwrap();
+            assert!(pointer::swap(&store, PREVIOUS, &versions[new]));
+            assert!(pointer::swap(&store, CURRENT, &versions[old]));
+            assert_eq!(bin.swap("kit", &targets[old], &targets[new]), Swapped::Done);
+        }
+        drop(stop_crowd);
+        drop(reads);
+        reader.join().unwrap();
+        for reader in crowd {
+            reader.join().unwrap();
+        }
+    });
+    assert!(hidden_leftovers(&s).is_empty());
 }
 
 #[test]

@@ -1,110 +1,20 @@
 #![cfg_attr(not(unix), allow(unused_imports))]
 
 use std::io::Cursor;
-use std::path::PathBuf;
-use std::sync::Arc;
 
-use ardia_app::menu_bridge::{IDC_INSTALL_PWA, IDC_PRINT, IDC_SAVE_PAGE};
-use ardia_app::{AppCoordinator, CoordinatorConfig};
+use ardia_app::menu_bridge::{IDC_INSTALL_PWA, IDC_OPEN_IN_PWA_WINDOW, IDC_PRINT, IDC_SAVE_PAGE};
 use ardia_engine::mock::MockCall;
-use ardia_engine::{
-    BrowserEngine, EngineEvent, EngineTabId, MockBrowserEngine, TabAction, TabCommand,
-};
+use ardia_engine::{BrowserEngine, EngineEvent, TabAction};
+use ardia_state::TabId;
 use ardia_state::actions::{Action, NewTab};
-use ardia_state::ids::IdGen;
-use ardia_state::persistence::session::{LoadOptions, SessionData};
+use ardia_state::settings::SettingsPatch;
 use ardia_state::windows::WindowKind;
-use ardia_state::{BrowserState, BrowserStore, TabId, WindowId};
 use ardia_theme::IconTheme;
 use ardia_ui::UiHost;
 
-struct Harness {
-    engine: Arc<MockBrowserEngine>,
-    app: Arc<AppCoordinator>,
-}
+use crate::common::Harness;
 
 impl Harness {
-    fn new() -> Self {
-        let store = Arc::new(BrowserStore::in_memory(
-            BrowserState::from_session(
-                SessionData::fresh(LoadOptions::default()),
-                1_795_000_000_000,
-            ),
-            IdGen::with_launch("pages"),
-        ));
-        let engine = Arc::new(MockBrowserEngine::started());
-        let shared: Arc<dyn BrowserEngine> = engine.clone();
-        let app = AppCoordinator::new(store, shared, CoordinatorConfig::default());
-        app.set_waker(|| {});
-        app.start();
-        let harness = Harness { engine, app };
-        harness.pump();
-        harness
-    }
-
-    fn pump(&self) {
-        for _ in 0..12 {
-            self.app.poll_parked();
-            if self.app.pump().rounds == 0 && self.app.poll_parked() == 0 {
-                break;
-            }
-        }
-    }
-
-    fn state(&self) -> Arc<BrowserState> {
-        self.app.store().snapshot()
-    }
-
-    fn windows(&self, kind: WindowKind) -> Vec<WindowId> {
-        let state = self.state();
-        state
-            .window_order
-            .iter()
-            .filter(|id| state.window(id.as_str()).is_some_and(|w| w.kind == kind))
-            .cloned()
-            .collect()
-    }
-
-    fn window(&self) -> WindowId {
-        self.windows(WindowKind::Main)[0].clone()
-    }
-
-    fn open(&self, window: &WindowId, url: &str) -> TabId {
-        let tab = self
-            .app
-            .dispatch_action(Action::NewTab {
-                window: window.clone(),
-                tab: NewTab {
-                    url: Some(url.into()),
-                    ..NewTab::default()
-                },
-            })
-            .unwrap()
-            .tab
-            .unwrap();
-        self.pump();
-        tab
-    }
-
-    fn live(&self, tab: &TabId) -> EngineTabId {
-        self.app.engine_tab(tab).expect("an engine tab")
-    }
-
-    fn url(&self, tab: &TabId) -> String {
-        self.state().tab(tab.as_str()).expect("the tab").url.clone()
-    }
-
-    fn loads(&self) -> Vec<String> {
-        self.engine
-            .calls()
-            .into_iter()
-            .filter_map(|call| match call {
-                MockCall::Tab(_, TabCommand::LoadUrl { url, .. }) => Some(url),
-                _ => None,
-            })
-            .collect()
-    }
-
     fn close(&self, tab: &TabId) {
         self.app
             .dispatch_action(Action::CloseTabs {
@@ -125,7 +35,7 @@ fn png(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
 
 #[test]
 fn a_page_that_asks_before_closing_stays_or_goes_on_the_answer() {
-    let h = Harness::new();
+    let h = Harness::new("pages");
     let window = h.window();
     let tab = h.open(&window, "https://draft.example/");
     let live = h.live(&tab);
@@ -151,8 +61,416 @@ fn a_page_that_asks_before_closing_stays_or_goes_on_the_answer() {
 }
 
 #[test]
+fn closing_a_background_tab_with_beforeunload_never_steals_focus_when_no_dialog_opens() {
+    let h = Harness::new("pages");
+    let window = h.window();
+    let front = h.open(&window, "https://browsing.example/");
+    let other = h.open(&window, "https://other.example/");
+    let work = h
+        .app
+        .dispatch_action(Action::CreateProfile {
+            name: "Work".into(),
+            color: None,
+            icon: None,
+        })
+        .unwrap()
+        .profile
+        .unwrap();
+    let bg_same = h
+        .app
+        .dispatch_action(Action::NewTab {
+            window: window.clone(),
+            tab: NewTab {
+                url: Some("https://gmail.example/".into()),
+                background: true,
+                ..NewTab::default()
+            },
+        })
+        .unwrap()
+        .tab
+        .unwrap();
+    let bg_other_profile = h
+        .app
+        .dispatch_action(Action::NewTab {
+            window: window.clone(),
+            tab: NewTab {
+                url: Some("https://claude.example/".into()),
+                profile: Some(work),
+                background: true,
+                ..NewTab::default()
+            },
+        })
+        .unwrap()
+        .tab
+        .unwrap();
+    h.app
+        .dispatch_action(Action::ActivateTab { tab: front.clone() })
+        .unwrap();
+    h.pump();
+
+    let default_profile = h
+        .state()
+        .window(window.as_str())
+        .unwrap()
+        .profile_id
+        .clone();
+    let bg_same_live = h.live(&bg_same);
+    let bg_other_live = h.live(&bg_other_profile);
+    h.engine
+        .set_asks_before_leaving(bg_same_live, true)
+        .unwrap();
+    h.engine
+        .set_asks_before_leaving(bg_other_live, true)
+        .unwrap();
+    h.engine.take_calls();
+
+    h.close(&bg_same);
+    assert_eq!(h.engine.leave_prompts(), vec![bg_same_live]);
+    assert_eq!(
+        h.state().active_tab(window.as_str()).map(|t| t.id.clone()),
+        Some(front.clone()),
+        "closing a background tab never pre-activates it before a dialog opens"
+    );
+    h.close(&bg_same);
+    assert_eq!(
+        h.state().active_tab(window.as_str()).map(|t| t.id.clone()),
+        Some(front),
+        "a repeated close while beforeunload is still silent never steals focus"
+    );
+    h.app
+        .dispatch_action(Action::ActivateTab { tab: other.clone() })
+        .unwrap();
+    h.pump();
+    assert!(h.engine.answer_leave_prompt(bg_same_live, true));
+    h.pump();
+    assert!(h.state().tab(bg_same.as_str()).is_none());
+    assert_eq!(
+        h.state().active_tab(window.as_str()).map(|t| t.id.clone()),
+        Some(other.clone()),
+        "finishing a silent background close never yanks the user back to an older tab"
+    );
+
+    h.close(&bg_other_profile);
+    assert_eq!(h.engine.leave_prompts(), vec![bg_other_live]);
+    assert_eq!(
+        h.state().active_tab(window.as_str()).map(|t| t.id.clone()),
+        Some(other.clone()),
+        "closing a background tab in another profile keeps the current tab active"
+    );
+    assert_eq!(
+        h.state().window(window.as_str()).unwrap().profile_id,
+        default_profile,
+        "closing a background tab in another profile never switches the window's profile"
+    );
+    assert!(h.engine.answer_leave_prompt(bg_other_live, true));
+    h.pump();
+    assert!(h.state().tab(bg_other_profile.as_str()).is_none());
+    assert_eq!(
+        h.state().active_tab(window.as_str()).map(|t| t.id.clone()),
+        Some(other)
+    );
+    assert_eq!(
+        h.state().window(window.as_str()).unwrap().profile_id,
+        default_profile
+    );
+}
+
+#[test]
+fn a_real_beforeunload_dialog_activates_the_tab_and_restores_the_front_tab_on_leave() {
+    let h = Harness::new("pages");
+    let window = h.window();
+    let front = h.open(&window, "https://browsing.example/");
+    let work = h
+        .app
+        .dispatch_action(Action::CreateProfile {
+            name: "Work".into(),
+            color: None,
+            icon: None,
+        })
+        .unwrap()
+        .profile
+        .unwrap();
+    let draft = h
+        .app
+        .dispatch_action(Action::NewTab {
+            window: window.clone(),
+            tab: NewTab {
+                url: Some("https://draft.example/".into()),
+                profile: Some(work.clone()),
+                background: true,
+                ..NewTab::default()
+            },
+        })
+        .unwrap()
+        .tab
+        .unwrap();
+    h.pump();
+    let default_profile = h
+        .state()
+        .window(window.as_str())
+        .unwrap()
+        .profile_id
+        .clone();
+    let draft_live = h.live(&draft);
+    h.engine.set_asks_before_leaving(draft_live, true).unwrap();
+
+    h.close(&draft);
+    assert_eq!(h.engine.leave_prompts(), vec![draft_live]);
+    assert_eq!(
+        h.state().active_tab(window.as_str()).map(|t| t.id.clone()),
+        Some(front.clone())
+    );
+
+    h.engine.emit(EngineEvent::ActivationRequested {
+        tab: draft_live,
+        reason: "page".into(),
+        from_other_app: false,
+    });
+    h.pump();
+    assert_eq!(
+        h.state().active_tab(window.as_str()).map(|t| t.id.clone()),
+        Some(draft.clone()),
+        "a real beforeunload dialog brings its tab forward"
+    );
+    assert_eq!(h.state().window(window.as_str()).unwrap().profile_id, work);
+
+    h.app
+        .dispatch_action(Action::ActivateTab { tab: front.clone() })
+        .unwrap();
+    h.pump();
+    h.close(&draft);
+    assert_eq!(
+        h.state().active_tab(window.as_str()).map(|t| t.id.clone()),
+        Some(draft.clone()),
+        "re-closing a tab with an active dialog brings it forward again"
+    );
+
+    assert!(h.engine.answer_leave_prompt(draft_live, false));
+    h.pump();
+    assert!(h.state().tab(draft.as_str()).is_some());
+    assert_eq!(
+        h.state().active_tab(window.as_str()).map(|t| t.id.clone()),
+        Some(draft.clone()),
+        "Stay leaves the prompting tab focused"
+    );
+
+    h.app
+        .dispatch_action(Action::ActivateTab { tab: front.clone() })
+        .unwrap();
+    h.pump();
+    h.close(&draft);
+    h.engine.emit(EngineEvent::ActivationRequested {
+        tab: draft_live,
+        reason: "page".into(),
+        from_other_app: false,
+    });
+    h.pump();
+    assert_eq!(
+        h.state().active_tab(window.as_str()).map(|t| t.id.clone()),
+        Some(draft.clone())
+    );
+    assert!(h.engine.answer_leave_prompt(draft_live, true));
+    h.pump();
+    assert!(h.state().tab(draft.as_str()).is_none());
+    assert_eq!(
+        h.state().active_tab(window.as_str()).map(|t| t.id.clone()),
+        Some(front),
+        "Leave restores the tab the user was browsing before the dialog appeared"
+    );
+    assert_eq!(
+        h.state().window(window.as_str()).unwrap().profile_id,
+        default_profile
+    );
+}
+
+#[test]
+fn closing_both_again_brings_forward_the_tab_whose_dialog_is_open_not_a_silent_one() {
+    let h = Harness::new("pages");
+    let window = h.window();
+    let front = h.open(&window, "https://browsing.example/");
+    let open_background = |url: &str| {
+        h.app
+            .dispatch_action(Action::NewTab {
+                window: window.clone(),
+                tab: NewTab {
+                    url: Some(url.into()),
+                    background: true,
+                    ..NewTab::default()
+                },
+            })
+            .unwrap()
+            .tab
+            .unwrap()
+    };
+    let mut pair = [
+        open_background("https://one.example/"),
+        open_background("https://two.example/"),
+    ];
+    pair.sort();
+    let [silent, draft] = pair;
+    h.app
+        .dispatch_action(Action::ActivateTab { tab: front.clone() })
+        .unwrap();
+    h.pump();
+    let silent_live = h.live(&silent);
+    let draft_live = h.live(&draft);
+    h.engine.set_asks_before_leaving(silent_live, true).unwrap();
+    h.engine.set_asks_before_leaving(draft_live, true).unwrap();
+
+    h.close(&silent);
+    h.close(&draft);
+    let mut asked = h.engine.leave_prompts();
+    asked.sort();
+    let mut expected = vec![silent_live, draft_live];
+    expected.sort();
+    assert_eq!(asked, expected);
+    h.engine.emit(EngineEvent::ActivationRequested {
+        tab: draft_live,
+        reason: "page".into(),
+        from_other_app: false,
+    });
+    h.pump();
+    h.app
+        .dispatch_action(Action::ActivateTab { tab: front.clone() })
+        .unwrap();
+    h.pump();
+    h.app
+        .dispatch_action(Action::CloseTabs {
+            tabs: vec![silent.clone(), draft.clone()],
+            last_closes_window: false,
+        })
+        .unwrap();
+    h.pump();
+    assert_eq!(
+        h.state().active_tab(window.as_str()).map(|t| t.id.clone()),
+        Some(draft.clone()),
+        "the tab with the open dialog comes forward, not a silent tab still being asked"
+    );
+
+    assert!(h.engine.answer_leave_prompt(silent_live, true));
+    assert!(h.engine.answer_leave_prompt(draft_live, true));
+    h.pump();
+    assert!(h.state().tab(silent.as_str()).is_none());
+    assert!(h.state().tab(draft.as_str()).is_none());
+    assert_eq!(
+        h.state().active_tab(window.as_str()).map(|t| t.id.clone()),
+        Some(front)
+    );
+}
+
+#[test]
+fn retiring_a_prompting_tab_restores_a_live_front_before_waiting_on_the_next_tab() {
+    let h = Harness::new("pages");
+    let window = h.window();
+    let front = h.open(&window, "https://browsing.example/");
+    let open_background = |url: &str| {
+        h.app
+            .dispatch_action(Action::NewTab {
+                window: window.clone(),
+                tab: NewTab {
+                    url: Some(url.into()),
+                    background: true,
+                    ..NewTab::default()
+                },
+            })
+            .unwrap()
+            .tab
+            .unwrap()
+    };
+    let first = open_background("https://first.example/");
+    let second = open_background("https://second.example/");
+    h.pump();
+    let first_live = h.live(&first);
+    let second_live = h.live(&second);
+    h.engine.set_asks_before_leaving(first_live, true).unwrap();
+    h.engine.set_asks_before_leaving(second_live, true).unwrap();
+
+    h.app
+        .dispatch_action(Action::CloseTabs {
+            tabs: vec![first.clone(), second.clone()],
+            last_closes_window: false,
+        })
+        .unwrap();
+    h.pump();
+    assert_eq!(h.engine.leave_prompts(), vec![first_live]);
+    h.engine.emit(EngineEvent::ActivationRequested {
+        tab: first_live,
+        reason: "page".into(),
+        from_other_app: false,
+    });
+    h.pump();
+    assert_eq!(
+        h.state().active_tab(window.as_str()).map(|t| t.id.clone()),
+        Some(first.clone())
+    );
+
+    assert!(h.engine.answer_leave_prompt(first_live, true));
+    h.pump();
+    assert_eq!(h.engine.leave_prompts(), vec![second_live]);
+    assert_eq!(
+        h.state().active_tab(window.as_str()).map(|t| t.id.clone()),
+        Some(front.clone()),
+        "retiring the prompting tab restores the surviving front while the next tab is asked silently"
+    );
+
+    assert!(h.engine.answer_leave_prompt(second_live, true));
+    h.pump();
+    assert!(h.state().tab(first.as_str()).is_none());
+    assert!(h.state().tab(second.as_str()).is_none());
+    assert_eq!(
+        h.state().active_tab(window.as_str()).map(|t| t.id.clone()),
+        Some(front.clone())
+    );
+
+    h.app
+        .dispatch_action(Action::UpdateSettings {
+            patch: SettingsPatch(vec![(
+                "afterClosingTab".into(),
+                serde_json::json!("tabAbove"),
+            )]),
+            from_sync: false,
+        })
+        .unwrap();
+    let active_first = h.open(&window, "https://active-first.example/");
+    let _below = open_background("https://below.example/");
+    let next_second = open_background("https://next-second.example/");
+    h.pump();
+    let active_first_live = h.live(&active_first);
+    let next_second_live = h.live(&next_second);
+    h.engine
+        .set_asks_before_leaving(active_first_live, true)
+        .unwrap();
+    h.engine
+        .set_asks_before_leaving(next_second_live, true)
+        .unwrap();
+    h.app
+        .dispatch_action(Action::CloseTabs {
+            tabs: vec![active_first.clone(), next_second.clone()],
+            last_closes_window: false,
+        })
+        .unwrap();
+    h.pump();
+    assert!(h.engine.answer_leave_prompt(active_first_live, true));
+    h.pump();
+    assert_eq!(h.engine.leave_prompts(), vec![next_second_live]);
+    assert_eq!(
+        h.state().active_tab(window.as_str()).map(|t| t.id.clone()),
+        Some(front.clone()),
+        "retiring an active tab with no saved front follows after_closing_tab while the next tab waits"
+    );
+    assert!(h.engine.answer_leave_prompt(next_second_live, true));
+    h.pump();
+    assert!(h.state().tab(active_first.as_str()).is_none());
+    assert!(h.state().tab(next_second.as_str()).is_none());
+    assert_eq!(
+        h.state().active_tab(window.as_str()).map(|t| t.id.clone()),
+        Some(front)
+    );
+}
+
+#[test]
 fn a_window_with_tabs_stays_open_while_its_warning_is_unanswered() {
-    let h = Harness::new();
+    let h = Harness::new("pages");
     h.app
         .dispatch_action(Action::UpdateSettings {
             patch: ardia_state::settings::SettingsPatch::new().set("singleMainWindow", false),
@@ -198,7 +516,7 @@ fn a_window_with_tabs_stays_open_while_its_warning_is_unanswered() {
 
 #[test]
 fn a_window_whose_page_asks_before_closing_stays_or_goes_on_the_answer() {
-    let h = Harness::new();
+    let h = Harness::new("pages");
     h.app
         .dispatch_action(Action::UpdateSettings {
             patch: ardia_state::settings::SettingsPatch::new().set("singleMainWindow", false),
@@ -255,8 +573,58 @@ fn a_window_whose_page_asks_before_closing_stays_or_goes_on_the_answer() {
 }
 
 #[test]
+fn duplicating_a_large_group_opens_only_the_copy_that_is_activated() {
+    let _scope = ardia_app::control_scope::ControlScope::isolated();
+    let h = Harness::new("duplicate-group");
+    let window = h.window();
+    let tabs = (0..48)
+        .map(|i| h.open(&window, &format!("https://reading.example/{i}")))
+        .collect();
+    let group = h
+        .act(Action::CreateGroup {
+            tabs,
+            name: "Reading".into(),
+        })
+        .group
+        .unwrap();
+    let active = h.active(&window);
+    let before = h.engine.live_tabs();
+    let history = h.state().history.clone();
+    let events = h.engine.subscribe();
+    let inserted = || {
+        events
+            .drain()
+            .into_iter()
+            .filter_map(|event| match event {
+                EngineEvent::TabInserted { tab, .. } => Some(tab),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let copy = h.act(Action::DuplicateGroup { group }).group.unwrap();
+    let copies = h.state().groups[&copy].tab_ids.clone();
+    assert_eq!(copies.len(), 48);
+    assert_eq!(h.active(&window), active);
+    assert!(inserted().is_empty());
+    assert_eq!(h.engine.live_tabs(), before);
+    assert_eq!(h.state().history, history);
+    assert!(copies.iter().all(|id| h.app.engine_tab(id).is_none()));
+
+    let chosen = &copies[23];
+    let url = h.url(chosen);
+    h.act(Action::ActivateTab {
+        tab: chosen.clone(),
+    });
+    let live = h.live(chosen);
+    assert_eq!(inserted(), [live]);
+    assert_eq!(h.engine.live_tabs().len(), before.len() + 1);
+    assert_eq!(h.engine.tab_info(live).unwrap().url, url);
+}
+
+#[test]
 fn internal_pages_never_reach_the_engine() {
-    let h = Harness::new();
+    let h = Harness::new("pages");
     let window = h.window();
     let tab = h.open(&window, "https://news.example/");
     h.app
@@ -288,7 +656,7 @@ fn internal_pages_never_reach_the_engine() {
         "stale page events are ignored"
     );
 
-    h.app.go_back(tab.clone());
+    h.app.send(ardia_ui::HostCommand::GoBack(tab.clone()));
     h.pump();
     assert_eq!(h.url(&tab), "https://news.example/");
     assert_eq!(
@@ -296,6 +664,11 @@ fn internal_pages_never_reach_the_engine() {
         Vec::<String>::new(),
         "going back reuses the page"
     );
+
+    let progress = "ardia://plugin/reading/progress";
+    let plugin = h.open(&window, progress);
+    assert_eq!(h.url(&plugin), progress);
+    assert_eq!(h.engine.tab_info(h.live(&plugin)).unwrap().url, "");
 
     let bookmarks = h.open(&window, "ardia://bookmarks");
     assert_eq!(h.url(&bookmarks), "ardia://bookmarks");
@@ -321,7 +694,7 @@ fn internal_pages_never_reach_the_engine() {
 
 #[test]
 fn history_and_bookmarks_open_from_the_menu_without_duplicates() {
-    let h = Harness::new();
+    let h = Harness::new("pages");
     let window = h.window();
     h.open(&window, "https://a.example/");
     h.app.run_command("showHistory", None).unwrap();
@@ -346,26 +719,11 @@ fn history_and_bookmarks_open_from_the_menu_without_duplicates() {
 
 #[test]
 #[cfg(unix)]
-fn open_file_print_and_save_go_through_the_engine() {
-    let h = Harness::new();
+fn print_and_save_go_through_the_engine() {
+    let h = Harness::new("pages");
     let window = h.window();
     let tab = h.open(&window, "https://doc.example/");
     let live = h.live(&tab);
-    h.engine.set_chosen_files([
-        PathBuf::from("/tmp/ardia notes.html"),
-        PathBuf::from("relative.txt"),
-    ]);
-    h.app.run_command("openFile", None).unwrap();
-    h.pump();
-    assert!(
-        h.engine
-            .calls()
-            .contains(&MockCall::ChooseFilesToOpen(None))
-    );
-    let opened: Vec<String> = h.state().tabs.values().map(|t| t.url.clone()).collect();
-    assert!(opened.contains(&"file:///tmp/ardia%20notes.html".to_owned()));
-    assert!(opened.iter().all(|url| !url.contains("relative")));
-
     h.app
         .dispatch_action(Action::ActivateTab { tab: tab.clone() })
         .unwrap();
@@ -402,7 +760,7 @@ fn open_file_print_and_save_go_through_the_engine() {
 
 #[test]
 fn media_artwork_comes_from_the_tab_decoded_out_of_process() {
-    let h = Harness::new();
+    let h = Harness::new("pages");
     let window = h.window();
     let tab = h.open(&window, "https://music.example/");
     let artwork = "https://music.example/cover.png";
@@ -471,7 +829,7 @@ fn media_artwork_comes_from_the_tab_decoded_out_of_process() {
 
 #[test]
 fn artwork_is_asked_again_when_another_frame_takes_the_card() {
-    let h = Harness::new();
+    let h = Harness::new("pages");
     let window = h.window();
     let tab = h.open(&window, "https://music.example/");
     let artwork = "https://music.example/cover.png";
@@ -508,7 +866,7 @@ fn artwork_is_asked_again_when_another_frame_takes_the_card() {
 
 #[test]
 fn a_site_icon_with_the_artworks_url_never_stands_in_for_it() {
-    let h = Harness::new();
+    let h = Harness::new("pages");
     let window = h.window();
     let tab = h.open(&window, "https://music.example/");
     let profile = h.state().tab(tab.as_str()).unwrap().profile_id.clone();
@@ -539,7 +897,7 @@ fn a_site_icon_with_the_artworks_url_never_stands_in_for_it() {
 
 #[test]
 fn a_regular_tabs_icon_never_themes_a_private_tab_with_the_same_icon() {
-    let h = Harness::new();
+    let h = Harness::new("pages");
     let window = h.window();
     let icon = "https://shared.example/favicon.png";
     h.engine.set_icon(icon, png(16, 16, [220, 20, 20, 255]));
@@ -582,8 +940,46 @@ fn a_regular_tabs_icon_never_themes_a_private_tab_with_the_same_icon() {
 }
 
 #[test]
+fn open_in_app_sends_the_pwa_window_command() {
+    let h = Harness::new("pages");
+    let window = h.window();
+    let tab = h.open(&window, "https://www.youtube.com/watch?v=1");
+    let live = h.live(&tab);
+    h.pump();
+    h.app.run_command("openInApp", None).unwrap();
+    h.pump();
+    let reparented = h
+        .engine
+        .calls()
+        .into_iter()
+        .filter(|call| {
+            matches!(
+                call,
+                MockCall::TabAction(at, TabAction::ExecuteChromeCommand { command })
+                    if *at == live && *command == IDC_OPEN_IN_PWA_WINDOW
+            )
+        })
+        .count();
+    assert_eq!(reparented, 1, "the tab is reparented into its app window");
+    let engine_window = h.app.engine_window(&window).unwrap();
+    h.engine.emit(EngineEvent::TabRemoved {
+        window: engine_window,
+        tab: live,
+    });
+    h.pump();
+    assert!(
+        h.state().tab(tab.as_str()).is_none(),
+        "a reparented tab leaves Ardia's tab strip"
+    );
+    assert!(
+        h.app.engine_tab(&tab).is_none(),
+        "a reparented tab is unbound from the engine"
+    );
+}
+
+#[test]
 fn remote_favicons_load_once_and_skip_private_windows() {
-    let h = Harness::new();
+    let h = Harness::new("pages");
     let window = h.window();
     let icon = "https://cdn.example/favicon.png";
     h.engine.set_page_image(

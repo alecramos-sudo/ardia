@@ -1,7 +1,10 @@
 use std::collections::HashMap;
-use std::time::Duration;
+use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
-use ardia_state::actions::{Action, NewTab, Outcome};
+use ardia_state::actions::{Action, Outcome};
 use ardia_state::air_traffic::{LinkSource, OpenAs, matches_url, parse_match_pattern};
 use ardia_state::automation_rules::{Approvals, approval_for, is_inside_downloads};
 use ardia_state::automation_rules::{HookSpec, Rewrite, parse_hooks_document};
@@ -10,11 +13,16 @@ use ardia_state::{BrowserState, ProfileId, TabId, WindowId};
 use futures::channel::oneshot;
 use serde_json::{Map, Value, json};
 
+use crate::clock::Clock;
 use crate::control_methods::{eligible_kind, eligible_tab};
 use crate::control_scope::{ControlScope, PerScope};
 use crate::coordinator::AppCoordinator;
 use crate::ipc::ControlError;
 use crate::links::LinkPlan;
+
+mod home_window;
+mod new_tab;
+mod pending_opening;
 
 pub const MAX_PENDING_DECISIONS: usize = 64;
 pub const MAX_PENDING_PER_CONNECTION: usize = 16;
@@ -355,7 +363,8 @@ struct Pending {
     generation: u64,
     hook: String,
     revision: String,
-    deadline: std::time::Instant,
+    deadline: Instant,
+    clock: Clock,
     reply: Option<oneshot::Sender<Option<Value>>>,
 }
 
@@ -509,11 +518,49 @@ pub fn serving_connection(hook: &HookSpec) -> Option<u64> {
 
 pub struct Asked {
     pub id: String,
-    pub answer: oneshot::Receiver<Option<Value>>,
+    pub answer: DecisionAnswer,
 }
 
-pub fn request(hook: &HookSpec, event: &str, data: Value) -> Option<Asked> {
+type Expiry = Pin<Box<dyn Future<Output = Result<(), oneshot::Canceled>> + Send>>;
+
+pub struct DecisionAnswer {
+    unsettled: Option<String>,
+    scope: ControlScope,
+    expiry: Expiry,
+    receiver: oneshot::Receiver<Option<Value>>,
+}
+
+impl Future for DecisionAnswer {
+    type Output = Result<Option<Value>, oneshot::Canceled>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let answered = Pin::new(&mut this.receiver).poll(cx);
+        if answered.is_ready() || this.unsettled.is_none() {
+            this.unsettled = None;
+            return answered;
+        }
+        if this.expiry.as_mut().poll(cx).is_pending() {
+            return Poll::Pending;
+        }
+        if let Some(id) = this.unsettled.take() {
+            this.scope.run(|| finish(&id, None, true));
+        }
+        Pin::new(&mut this.receiver).poll(cx)
+    }
+}
+
+impl Drop for DecisionAnswer {
+    fn drop(&mut self) {
+        if let Some(id) = self.unsettled.take() {
+            self.scope.run(|| cancel(&id));
+        }
+    }
+}
+
+pub fn request(clock: &Clock, hook: &HookSpec, event: &str, data: Value) -> Option<Asked> {
     let deadline = deadline_of(event);
+    let due = clock.now() + deadline;
     let prepared = with_desk(|desk| {
         let (connection, generation) = desk
             .responders
@@ -559,34 +606,26 @@ pub fn request(hook: &HookSpec, event: &str, data: Value) -> Option<Asked> {
                 generation,
                 hook: hook.name.clone(),
                 revision: hook.revision.clone(),
-                deadline: std::time::Instant::now() + deadline,
+                deadline: due,
+                clock: clock.clone(),
                 reply: Some(sender),
             },
         );
         Some((id, connection, line, receiver))
     });
-    let (id, connection, line, answer) = prepared?;
+    let (id, connection, line, receiver) = prepared?;
     if !crate::control_events::send_line(connection, line) {
         ardia_telemetry::counts::count("cli_decide_requests_unsent");
         finish(&id, None, false);
         return None;
     }
-    let timer = id.clone();
-    let scope = ControlScope::current();
-    let carried = crate::counted::carried();
-    let spawned = std::thread::Builder::new()
-        .name("ardia-decide-deadline".into())
-        .spawn(move || {
-            let _counting = carried.enter();
-            let _scope = scope.enter();
-            std::thread::sleep(deadline);
-            finish(&timer, None, true);
-        });
-    if spawned.is_err() {
-        finish(&id, None, true);
-        return None;
-    }
     ardia_telemetry::counts::count("cli_decide_requests");
+    let answer = DecisionAnswer {
+        unsettled: Some(id.clone()),
+        scope: ControlScope::current(),
+        expiry: Box::pin(clock.sleep_until("decide-deadline", due)),
+        receiver,
+    };
     Some(Asked { id, answer })
 }
 
@@ -610,8 +649,8 @@ pub fn answer(connection: u64, params: &Value) -> Result<Value, ControlError> {
         Some(_) => return Err(bad("answer: decide must be a string.")),
     };
     let taken = with_desk(|desk| {
-        let now = std::time::Instant::now();
         let entry = desk.pending.get(&id)?;
+        let now = entry.clock.now();
         let own = entry.connection == connection;
         let current = own
             && now < entry.deadline
@@ -634,7 +673,7 @@ pub fn answer(connection: u64, params: &Value) -> Result<Value, ControlError> {
             }
             ardia_telemetry::counts::count("cli_decide_answers_refused");
             return Err(bad(format!(
-                "{id} isn't waiting for an answer from this connection (late, answered, cancelled or someone else's)"
+                "{id} isn't waiting for an answer from this connection (late, answered, canceled or someone else's)"
             )));
         }
     };
@@ -1066,7 +1105,12 @@ impl AppCoordinator {
             }
             Some(Found::Program(hook)) => hook,
         };
-        let Some(asked) = request(&hook, "tab.opening", program_data(&hook, data)) else {
+        let Some(asked) = request(
+            &self.clock(),
+            &hook,
+            "tab.opening",
+            program_data(&hook, data),
+        ) else {
             return then(self, None);
         };
         if let Some(key) = &key {
@@ -1114,7 +1158,7 @@ impl AppCoordinator {
             Some(Found::Program(hook)) => hook,
         };
         let data = program_data(&hook, shown);
-        let Some(asked) = request(&hook, "link.opening", data) else {
+        let Some(asked) = request(&self.clock(), &hook, "link.opening", data) else {
             return then(self, None);
         };
         let me = self.weak();
@@ -1169,7 +1213,7 @@ impl AppCoordinator {
             None | Some(Found::Verdict(_)) => return then(self, PermissionVerdict::Ask),
             Some(Found::Program(hook)) => hook,
         };
-        let Some(asked) = request(&hook, "permission.requested", data) else {
+        let Some(asked) = request(&self.clock(), &hook, "permission.requested", data) else {
             return then(self, PermissionVerdict::Ask);
         };
         PERMISSIONS.with(|held| held.insert(request_id.to_owned(), asked.id.clone()));
@@ -1287,7 +1331,7 @@ impl AppCoordinator {
                 "text": utf16_prefix(text, HOOK_QUERY_TEXT_LIMIT),
                 "keyword": keyword,
             });
-            request(&hook, "omnibox.query", data)
+            request(&self.clock(), &hook, "omnibox.query", data)
         });
         let Some(asked) = asked else {
             let _ = reply.send(Vec::new());
@@ -1349,7 +1393,7 @@ impl AppCoordinator {
             Some(Found::Program(hook)) => hook,
         };
         let data = program_data(&hook, download_data(&ask));
-        let Some(asked) = request(&hook, "download.deciding", data) else {
+        let Some(asked) = request(&self.clock(), &hook, "download.deciding", data) else {
             return then(self, None);
         };
         let me = self.weak();
@@ -1378,15 +1422,15 @@ pub fn passing_gate<R>(run: impl FnOnce() -> R) -> R {
 }
 
 pub enum Gated {
-    Proceed(Action),
-    Done(Outcome),
+    Proceed(Box<Action>),
+    Done(Box<Outcome>),
     Fail(ardia_state::ActionError),
 }
 
 type Settled = std::rc::Rc<std::cell::RefCell<Option<Option<Opening>>>>;
 
 impl AppCoordinator {
-    fn decide_now_or_later(
+    pub(crate) fn decide_now_or_later(
         &self,
         ask: OpeningAsk,
         later: impl FnOnce(&AppCoordinator, Option<Opening>) + 'static,
@@ -1407,13 +1451,13 @@ impl AppCoordinator {
 
     pub(crate) fn gate_opening_action(&self, action: Action) -> Gated {
         if PASSED.get() {
-            return Gated::Proceed(action);
+            return Gated::Proceed(Box::new(action));
         }
         match action {
             Action::Navigate { tab, input } => {
                 let state = self.store().snapshot();
                 let Some(listed) = state.tab(tab.as_str()) else {
-                    return Gated::Proceed(Action::Navigate { tab, input });
+                    return Gated::Proceed(Box::new(Action::Navigate { tab, input }));
                 };
                 let url = ardia_state::omnibox::url::resolve_input(
                     &input,
@@ -1444,12 +1488,12 @@ impl AppCoordinator {
                     }
                 });
                 match settled {
-                    None => Gated::Done(Outcome::default()),
-                    Some(Some(Opening::Cancel)) => Gated::Done(Outcome::default()),
+                    None => Gated::Done(Box::default()),
+                    Some(Some(Opening::Cancel)) => Gated::Done(Box::default()),
                     Some(Some(Opening::Url(target))) => {
-                        Gated::Proceed(Action::Navigate { tab, input: target })
+                        Gated::Proceed(Box::new(Action::Navigate { tab, input: target }))
                     }
-                    Some(None) => Gated::Proceed(Action::Navigate { tab, input }),
+                    Some(None) => Gated::Proceed(Box::new(Action::Navigate { tab, input })),
                 }
             }
             Action::NewTab { window, tab }
@@ -1457,145 +1501,40 @@ impl AppCoordinator {
                     && tab.opener.is_none()
                     && tab.url.as_deref().is_some_and(is_gated_url) =>
             {
-                let state = self.store().snapshot();
-                let url = tab.url.clone().unwrap_or_default();
-                let profile = tab
-                    .profile
-                    .clone()
-                    .or_else(|| state.window(window.as_str()).map(|w| w.profile_id.clone()));
-                let ask = OpeningAsk {
-                    url: url.clone(),
-                    via: "newTab",
-                    window: Some(window.clone()),
-                    tab: None,
-                    profile,
-                };
-                let opened: std::rc::Rc<std::cell::RefCell<Option<TabId>>> = std::rc::Rc::default();
-                let later_opened = opened.clone();
-                let settled = self.decide_now_or_later(ask, move |me, verdict| {
-                    let Some(id) = later_opened.borrow_mut().take() else {
-                        return;
-                    };
-                    let state = me.store().snapshot();
-                    let untouched = state
-                        .tab(id.as_str())
-                        .is_some_and(|t| t.url.is_empty() || t.url == "about:blank");
-                    if !untouched {
-                        return;
-                    }
-                    let _ = passing_gate(|| match verdict {
-                        Some(Opening::Cancel) => me.dispatch_action(Action::CloseTabs {
-                            tabs: vec![id],
-                            last_closes_window: false,
-                        }),
-                        Some(Opening::Url(target)) => me.dispatch_action(Action::Navigate {
-                            tab: id,
-                            input: target,
-                        }),
-                        None => me.dispatch_action(Action::Navigate {
-                            tab: id,
-                            input: url,
-                        }),
-                    });
-                });
-                match settled {
-                    Some(Some(Opening::Cancel)) => Gated::Done(Outcome::default()),
-                    Some(Some(Opening::Url(target))) => Gated::Proceed(Action::NewTab {
-                        window,
-                        tab: NewTab {
-                            url: Some(target),
-                            ..tab
-                        },
-                    }),
-                    Some(None) => Gated::Proceed(Action::NewTab { window, tab }),
-                    None => {
-                        let blank = Action::NewTab {
-                            window,
-                            tab: NewTab { url: None, ..tab },
-                        };
-                        match passing_gate(|| self.dispatch_action(blank)) {
-                            Ok(outcome) => {
-                                *opened.borrow_mut() = outcome.tab.clone();
-                                Gated::Done(outcome)
-                            }
-                            Err(err) => Gated::Fail(err),
-                        }
-                    }
-                }
+                self.gate_new_tab(window, tab)
             }
             Action::OpenWindow {
                 kind: ardia_state::windows::WindowKind::Main,
                 profile,
                 url: Some(url),
                 frame,
-            } if is_gated_url(&url)
-                && ardia_state::new_tab_home::home_url(&self.store().snapshot().settings)
-                    .as_deref()
-                    == Some(url.as_str()) =>
-            {
-                self.gate_home_window(profile, url, frame)
+            } if self.opens_home(&url) => {
+                let kind = ardia_state::windows::WindowKind::Main;
+                self.gate_new_page(url, None, profile.clone(), |url| Action::OpenWindow {
+                    kind,
+                    profile,
+                    url,
+                    frame,
+                })
             }
-            other => Gated::Proceed(other),
-        }
-    }
-
-    fn gate_home_window(
-        &self,
-        profile: Option<ProfileId>,
-        url: String,
-        frame: Option<ardia_state::model::Frame>,
-    ) -> Gated {
-        let kind = ardia_state::windows::WindowKind::Main;
-        let ask = OpeningAsk {
-            url: url.clone(),
-            via: "newTab",
-            window: None,
-            tab: None,
-            profile: profile.clone(),
-        };
-        let opened: std::rc::Rc<std::cell::RefCell<Option<TabId>>> = std::rc::Rc::default();
-        let later_opened = opened.clone();
-        let later_url = url.clone();
-        let settled = self.decide_now_or_later(ask, move |me, verdict| {
-            let Some(id) = later_opened.borrow_mut().take() else {
-                return;
-            };
-            let untouched = me
-                .store()
-                .snapshot()
-                .tab(id.as_str())
-                .is_some_and(|t| ardia_state::tabs::is_blank_address(&t.url));
-            let target = match verdict {
-                Some(Opening::Cancel) => return,
-                Some(Opening::Url(target)) => target,
-                None => later_url,
-            };
-            if untouched {
-                let _ = passing_gate(|| {
-                    me.dispatch_action(Action::Navigate {
-                        tab: id,
-                        input: target,
-                    })
-                });
+            Action::OpenInContainer {
+                profile,
+                container,
+                window: None,
+                url: Some(url),
+                new_window: true,
+            } if self.opens_home(&url) => {
+                self.gate_new_page(url, None, Some(profile.clone()), |url| {
+                    Action::OpenInContainer {
+                        profile,
+                        container,
+                        window: None,
+                        url,
+                        new_window: true,
+                    }
+                })
             }
-        });
-        let window = |url: Option<String>| Action::OpenWindow {
-            kind,
-            profile: profile.clone(),
-            url,
-            frame,
-        };
-        match settled {
-            Some(Some(Opening::Cancel)) => Gated::Proceed(window(None)),
-            Some(Some(Opening::Url(target))) => Gated::Proceed(window(Some(target))),
-            Some(None) => Gated::Proceed(window(Some(url))),
-            None => match passing_gate(|| self.dispatch_action(window(None))) {
-                Ok(outcome) => {
-                    *opened.borrow_mut() = outcome.tab.clone();
-                    Gated::Done(outcome)
-                }
-                Err(err) => Gated::Fail(err),
-            },
+            other => Gated::Proceed(Box::new(other)),
         }
     }
 }
@@ -1658,7 +1597,7 @@ pub fn plan_routed(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     struct Sink;
@@ -1679,8 +1618,23 @@ mod tests {
         crate::control_events::connected(connection, writer);
     }
 
+    pub(crate) fn open_decision(connection: u64) -> Asked {
+        listening(connection);
+        let raws = json!([{"name": format!("Ask {connection}"), "on": "tab.opening", "run": ["/bin/cat"]}]);
+        let loaded = hooks(json!({ "hooks": raws }));
+        serve_hooks(connection, Some(&raws), &loaded).expect("served");
+        request(&held_clock().0, &loaded[0], "tab.opening", json!({})).expect("asked")
+    }
+
     fn serial() -> crate::control_scope::Entered {
         crate::control_scope::ControlScope::isolated()
+    }
+
+    fn held_clock() -> (Clock, Instant) {
+        let clock = Clock::default();
+        let now = Instant::now();
+        clock.set(move || now);
+        (clock, now)
     }
 
     #[test]
@@ -1696,7 +1650,8 @@ mod tests {
                     generation: 78,
                     hook: "Mine".into(),
                     revision: "r1".into(),
-                    deadline: std::time::Instant::now() + std::time::Duration::from_secs(60),
+                    deadline: Instant::now() + Duration::from_secs(60),
+                    clock: Clock::default(),
                     reply: Some(sender),
                 },
             );
@@ -1734,6 +1689,7 @@ mod tests {
                     hook: "Late".into(),
                     revision: "r1".into(),
                     deadline: std::time::Instant::now() + std::time::Duration::from_millis(150),
+                    clock: Clock::default(),
                     reply: Some(sender),
                 },
             );
@@ -1972,6 +1928,7 @@ mod tests {
             {"name": "Log", "on": "tab.opened", "run": ["/bin/cat"]}
         ]});
         let _serial = serial();
+        let (clock, _) = held_clock();
         listening(9001);
         let loaded = hooks(file.clone());
         let raws = file["hooks"].clone();
@@ -1988,14 +1945,19 @@ mod tests {
             "hooks must be a list of at most 100 hooks from hooks.json"
         );
         assert_eq!(serving_connection(&loaded[0]), Some(9001));
-        let asked =
-            request(&loaded[0], "tab.opening", json!({"url": "https://a.test/"})).expect("asked");
+        let asked = request(
+            &clock,
+            &loaded[0],
+            "tab.opening",
+            json!({"url": "https://a.test/"}),
+        )
+        .expect("asked");
         let wrong =
             answer(9002, &json!({"decide": asked.id, "answer": {}})).expect_err("not theirs");
         assert!(
             wrong
                 .message
-                .ends_with("(late, answered, cancelled or someone else's)")
+                .ends_with("(late, answered, canceled or someone else's)")
         );
         assert_eq!(
             answer(
@@ -2008,7 +1970,7 @@ mod tests {
         assert_eq!(got, Some(json!({"cancel": true})));
         let late = answer(9001, &json!({"decide": asked.id, "answer": {}})).expect_err("late");
         assert_eq!(late.code, "bad_request");
-        let bad = request(&loaded[0], "tab.opening", json!({})).expect("asked");
+        let bad = request(&clock, &loaded[0], "tab.opening", json!({})).expect("asked");
         assert_eq!(
             answer(9001, &json!({"decide": bad.id, "answer": 3}))
                 .expect_err("bad")
@@ -2023,13 +1985,13 @@ mod tests {
             answer(9001, &json!({})).expect_err("no id").message,
             "answer: Decide is required."
         );
-        let dropped = request(&loaded[0], "tab.opening", json!({})).expect("asked");
+        let dropped = request(&clock, &loaded[0], "tab.opening", json!({})).expect("asked");
         drop_responder(9001);
         assert_eq!(
             futures::executor::block_on(dropped.answer).expect("settled"),
             None
         );
-        assert!(request(&loaded[0], "tab.opening", json!({})).is_none());
+        assert!(request(&clock, &loaded[0], "tab.opening", json!({})).is_none());
         for connection in [9002, 9003] {
             drop_responder(connection);
         }
@@ -2039,15 +2001,16 @@ mod tests {
     #[test]
     fn an_answer_past_its_deadline_is_refused_even_before_the_timer_runs() {
         let _serial = serial();
+        let (clock, now) = held_clock();
         listening(9301);
         let loaded =
             hooks(json!({"hooks": [{"name": "Late", "on": "tab.opening", "run": ["/bin/cat"]}]}));
         let raws = json!([{"name": "Late", "on": "tab.opening", "run": ["/bin/cat"]}]);
         serve_hooks(9301, Some(&raws), &loaded).expect("served");
-        let asked = request(&loaded[0], "tab.opening", json!({})).expect("asked");
+        let asked = request(&clock, &loaded[0], "tab.opening", json!({})).expect("asked");
         with_desk(|desk| {
             if let Some(pending) = desk.pending.get_mut(&asked.id) {
-                pending.deadline = std::time::Instant::now();
+                pending.deadline = now;
             }
         });
         let late = answer(
@@ -2071,7 +2034,8 @@ mod tests {
         let _serial = serial();
         listening(9101);
         serve_hooks(9101, Some(&raws), &loaded).expect("served");
-        let asked = request(&loaded[0], "tab.opening", json!({})).expect("asked");
+        let asked =
+            request(&Clock::default(), &loaded[0], "tab.opening", json!({})).expect("asked");
         assert_eq!(
             futures::executor::block_on(asked.answer).expect("settled"),
             None
@@ -2079,6 +2043,38 @@ mod tests {
         assert!(answer(9101, &json!({"decide": asked.id})).is_err());
         drop_responder(9101);
         crate::control_events::closed(9101);
+    }
+
+    #[test]
+    fn an_injected_clock_expires_a_decision_at_its_deadline() {
+        let _serial = serial();
+        let (clock, now) = held_clock();
+        let connection = 9102;
+        listening(connection);
+        let raws = json!([{"name": "Slow", "on": "tab.opening", "run": ["/bin/cat"]}]);
+        let loaded = hooks(json!({"hooks": raws}));
+        serve_hooks(connection, Some(&raws), &loaded).expect("served");
+        let asked = request(&clock, &loaded[0], "tab.opening", json!({})).expect("asked");
+        let due = now + deadline_of("tab.opening");
+        clock.set(move || due);
+        assert_eq!(futures::executor::block_on(asked.answer), Ok(None));
+        assert!(answer(connection, &json!({"decide": asked.id})).is_err());
+        crate::control_events::closed(connection);
+    }
+
+    #[test]
+    fn dropping_an_unanswered_decision_cancels_it_before_its_deadline() {
+        let _serial = serial();
+        let (clock, _) = held_clock();
+        let connection = 9103;
+        listening(connection);
+        let raws = json!([{"name": "Ask", "on": "tab.opening", "run": ["/bin/cat"]}]);
+        let loaded = hooks(json!({"hooks": raws}));
+        serve_hooks(connection, Some(&raws), &loaded).expect("served");
+        let asked = request(&clock, &loaded[0], "tab.opening", json!({})).expect("asked");
+        drop(asked.answer);
+        assert!(answer(connection, &json!({"decide": asked.id})).is_err());
+        crate::control_events::closed(connection);
     }
 
     fn strict_web_target(target: &str) -> bool {
@@ -2097,6 +2093,7 @@ mod tests {
     #[test]
     fn the_shared_hostile_inputs_never_open_route_or_answer_anything() {
         let _serial = serial();
+        let (clock, _) = held_clock();
         listening(9201);
         let state = BrowserState::default();
         let loaded = hooks(
@@ -2105,8 +2102,13 @@ mod tests {
         let raws = json!([{"name": "Hostile", "on": "tab.opening", "run": ["/bin/cat"]}]);
         serve_hooks(9201, Some(&raws), &loaded).expect("served");
         for raw in crate::control_ops::tests::shared_hostile_raw() {
-            let asked = request(&loaded[0], "tab.opening", json!({"url": "https://a.test/"}))
-                .expect("asked");
+            let asked = request(
+                &clock,
+                &loaded[0],
+                "tab.opening",
+                json!({"url": "https://a.test/"}),
+            )
+            .expect("asked");
             let line = format!(
                 r#"{{"id":1,"method":"answer","params":{{"decide":"{}","answer":{raw}}}}}"#,
                 asked.id

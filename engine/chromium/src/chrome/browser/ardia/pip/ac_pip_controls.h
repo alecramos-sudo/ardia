@@ -4,18 +4,25 @@
 #define CHROME_BROWSER_ARDIA_PIP_AC_PIP_CONTROLS_H_
 
 #include <optional>
+#include <utility>
 #include <vector>
 
 #include "base/functional/callback.h"
 #include "base/memory/raw_ptr.h"
 #include "base/timer/timer.h"
+#include "build/build_config.h"
 #include "chrome/browser/ui/views/overlay/back_to_tab_button.h"
 #include "chrome/browser/ui/views/overlay/close_image_button.h"
 #include "chrome/browser/ui/views/overlay/overlay_controls_fade_animation.h"
 #include "chrome/browser/ui/views/overlay/playback_image_button.h"
+#include "chrome/browser/ui/views/overlay/video_overlay_window_views.h"
 #include "services/media_session/public/cpp/media_position.h"
 #include "ui/base/metadata/metadata_header_macros.h"
 #include "ui/views/view.h"
+
+#if BUILDFLAG(IS_MAC)
+#include "chrome/browser/ui/views/overlay/simple_overlay_window_image_button.h"
+#endif
 
 namespace gfx {
 class Canvas;
@@ -67,10 +74,25 @@ class ArdiaPlaybackButton : public PlaybackImageButton {
   ArdiaPlaybackButton& operator=(const ArdiaPlaybackButton&) = delete;
   ~ArdiaPlaybackButton() override;
 
+  VideoOverlayWindowViews::PlaybackState playback_state() const {
+    return playback_state_;
+  }
+
  protected:
   void OnPaintBackground(gfx::Canvas* canvas) override;
   void PaintButtonContents(gfx::Canvas* canvas) override;
 };
+
+#if BUILDFLAG(IS_MAC)
+class ArdiaSeekButton : public SimpleOverlayWindowImageButton {
+  METADATA_HEADER(ArdiaSeekButton, SimpleOverlayWindowImageButton)
+
+ public:
+  using SimpleOverlayWindowImageButton::SimpleOverlayWindowImageButton;
+
+  bool HandleAccessibleAction(const ui::AXActionData& action_data) override;
+};
+#endif
 
 class ArdiaProgressBar : public views::View {
   METADATA_HEADER(ArdiaProgressBar, views::View)
@@ -86,6 +108,10 @@ class ArdiaProgressBar : public views::View {
   ~ArdiaProgressBar() override;
 
   void SetMediaPosition(const media_session::MediaPosition& position);
+  void SetChangedCallback(base::RepeatingClosure changed);
+  void SetTrack(float left, float right);
+  bool dragging() const { return dragging_; }
+  std::optional<double> drag_fraction() const { return drag_fraction_; }
 
   void Place(const gfx::Size& window_size);
 
@@ -99,8 +125,11 @@ class ArdiaProgressBar : public views::View {
  private:
   double FractionAt(int x) const;
   void RepaintIfDrawn();
+  void Changed();
 
   base::RepeatingCallback<void(double)> seek_;
+  base::RepeatingClosure changed_;
+  std::optional<std::pair<float, float>> track_;
   media_session::MediaPosition position_;
   std::optional<double> drag_fraction_;
   bool dragging_ = false;

@@ -4,15 +4,10 @@ use ardia_state::windows::WindowKind;
 
 use super::{Lab, LabOptions};
 
-fn tab_book_sizes(lab: &Lab) -> [usize; 9] {
+fn tab_book_sizes(lab: &Lab) -> [usize; 4] {
     let bridge = lab.app.bridge.lock();
     [
-        bridge.media_access.len(),
-        bridge.scrolled_down.len(),
-        bridge.back_to_new_tab.len(),
-        bridge.new_tab_shown.len(),
-        bridge.replace_notes.len(),
-        bridge.action_states.len(),
+        bridge.tab_runtime.len(),
         bridge.site.tab_count(),
         bridge.typed_redirects.len(),
         bridge.new_tab_pages.override_tab_count(),
@@ -39,23 +34,17 @@ fn closing_a_hundred_tabs_returns_every_tab_keyed_book_to_its_baseline() {
     {
         let mut bridge = lab.app.bridge.lock();
         for tab in &tabs {
-            bridge
-                .media_access
-                .insert(tab.clone(), ardia_engine::MediaAccess::default());
-            bridge.scrolled_down.insert(tab.clone());
-            bridge.back_to_new_tab.insert(tab.clone());
-            bridge
-                .new_tab_shown
-                .insert(tab.clone(), (String::new(), String::new(), None));
-            bridge.replace_notes.insert(
-                tab.clone(),
-                ardia_ui::host::ReplaceNote {
-                    text: String::new(),
-                    error: false,
-                    at_ms: 0,
-                },
-            );
-            bridge.action_states.insert(tab.clone(), Default::default());
+            let runtime = bridge.runtime_mut(tab);
+            runtime.media_access = Some(Default::default());
+            runtime.scrolled_down = true;
+            runtime.back_to_new_tab = true;
+            runtime.new_tab_shown = Some(Default::default());
+            runtime.replace_note = Some(ardia_ui::host::ReplaceNote {
+                text: String::new(),
+                error: false,
+                at_ms: 0,
+            });
+            runtime.action_states = Some(Default::default());
             bridge.new_tab_pages.note_opened(
                 tab,
                 &ardia_state::new_tab_extensions::NewTabChoice {

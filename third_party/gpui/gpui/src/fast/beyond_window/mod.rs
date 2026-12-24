@@ -435,7 +435,7 @@ pub(crate) struct WindowPopups {
     pub(crate) shown: present::Shown,
     /// The scene a popup is handed to the platform in, kept from one present
     /// to the next so that presenting allocates nothing.
-    scene: Scene,
+    pub(crate) scene: Scene,
     /// How many frames were drawn, this one included.
     pub(crate) frames: u64,
 }

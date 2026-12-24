@@ -1,0 +1,21 @@
+name: Tune CI runner
+description: Applies ephemeral runner throughput settings across Linux, macOS, and Windows (CPU build saturation env vars, parallel git checkout, Linux nodiscard/dirty-page/VM cache sysctls, and optional eatmydata).
+inputs:
+  eatmydata:
+    description: Preload libeatmydata on Linux to skip fsync on jobs that do not verify disk durability
+    required: false
+    default: "false"
+runs:
+  using: composite
+  steps:
+    - name: Tune runner CPU and I/O
+      shell: bash
+      working-directory: ${{ github.workspace }}
+      env:
+        EATMYDATA: ${{ inputs.eatmydata }}
+      run: |
+        args=()
+        if [ "$EATMYDATA" = true ]; then
+          args+=(--eatmydata)
+        fi
+        "$GITHUB_WORKSPACE/scripts/ci/tune-runner.sh" ${args[@]+"${args[@]}"}

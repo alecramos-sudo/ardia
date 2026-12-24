@@ -2,15 +2,11 @@ use ardia_state::actions::{NewTab, PageUpdate};
 use ardia_state::model::TabLayout;
 use ardia_state::settings::SettingsPatch;
 use ardia_state::{Action, TabId};
-use gpui::{Modifiers, TestAppContext, VisualTestContext, point, px};
+use gpui::{Modifiers, TestAppContext, point, px};
 
-use super::support::Browser;
+use super::support::{Browser, tab_selector as selector};
 use crate::UiHost;
 use crate::msg::{MenuTarget, Msg};
-
-fn selector(prefix: &str, tab: &TabId) -> &'static str {
-    Box::leak(format!("{prefix}:{}", tab.as_str()).into_boxed_str())
-}
 
 fn field(counts: &serde_json::Map<String, serde_json::Value>, name: &str) -> u64 {
     counts
@@ -21,20 +17,8 @@ fn field(counts: &serde_json::Map<String, serde_json::Value>, name: &str) -> u64
 
 fn classic_strip(cx: &mut TestAppContext) -> Browser {
     let browser = Browser::open(cx);
-    browser.act(
-        cx,
-        Action::SetTabLayout {
-            window: Some(browser.window.clone()),
-            layout: TabLayout::Top,
-        },
-    );
-    browser.act(
-        cx,
-        Action::UpdateSettings {
-            patch: SettingsPatch::new().set("tabStripMode", "classic"),
-            from_sync: false,
-        },
-    );
+    browser.set_tab_layout(cx, TabLayout::Top);
+    browser.patch(cx, SettingsPatch::new().set("tabStripMode", "classic"));
     let first = browser.active();
     with_favicon(&browser, cx, &first, "https://first.example/favicon.ico");
     browser.redraw(cx);
@@ -42,14 +26,12 @@ fn classic_strip(cx: &mut TestAppContext) -> Browser {
 }
 
 fn with_favicon(browser: &Browser, cx: &mut TestAppContext, tab: &TabId, favicon: &str) {
-    browser.act(
+    browser.update_page(
         cx,
-        Action::UpdatePage {
-            tab: tab.clone(),
-            update: PageUpdate {
-                favicon: Some(Some(favicon.to_owned())),
-                ..PageUpdate::default()
-            },
+        tab,
+        PageUpdate {
+            favicon: Some(Some(favicon.to_owned())),
+            ..PageUpdate::default()
         },
     );
 }
@@ -131,7 +113,7 @@ fn a_strip_pick_after_a_wheel_scroll_counts_as_a_pick_after_scroll(cx: &mut Test
     }
     browser.redraw(cx);
     let shown = |browser: &Browser, cx: &mut TestAppContext| {
-        let strip = browser.bounds(cx, "tab-strip").expect("the strip");
+        let strip = browser.drawn(cx, "tab-strip");
         let (from, to) = (strip.left() + px(120.), strip.right() - px(240.));
         tabs.iter()
             .filter(|t| **t != browser.active())
@@ -144,7 +126,7 @@ fn a_strip_pick_after_a_wheel_scroll_counts_as_a_pick_after_scroll(cx: &mut Test
             .expect("a chip in view")
     };
     let (first, chip) = shown(&browser, cx);
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+    let mut visual = browser.visual(cx);
     visual.simulate_click(chip.center(), Modifiers::none());
     visual.run_until_parked();
     assert_eq!(browser.active(), first, "the press picked the tab");
@@ -158,7 +140,7 @@ fn a_strip_pick_after_a_wheel_scroll_counts_as_a_pick_after_scroll(cx: &mut Test
     assert_eq!(field(&counts, "tab_strip_scrolls"), 0, "{counts:?}");
     browser.redraw(cx);
     let (_, chip) = shown(&browser, cx);
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+    let mut visual = browser.visual(cx);
     visual.simulate_event(gpui::ScrollEvent {
         position: chip.center(),
         delta: gpui::ScrollDelta::Pixels(point(px(-80.), px(0.))),
@@ -167,7 +149,7 @@ fn a_strip_pick_after_a_wheel_scroll_counts_as_a_pick_after_scroll(cx: &mut Test
     visual.run_until_parked();
     browser.redraw(cx);
     let (second, chip) = shown(&browser, cx);
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+    let mut visual = browser.visual(cx);
     visual.simulate_click(chip.center(), Modifiers::none());
     visual.run_until_parked();
     assert_eq!(browser.active(), second);
@@ -192,16 +174,13 @@ fn only_an_open_tab_picked_from_the_strip_overflow_menu_counts(cx: &mut TestAppC
         browser
             .host
             .set_menu_pick(Some(Some(format!("open:{}", first.as_str()))));
-        browser
-            .handle
-            .update(cx, |view, window, cx| {
-                view.handle(
-                    Msg::Menu(Some((target, point(px(60.), px(80.))))),
-                    window,
-                    cx,
-                )
-            })
-            .expect("open");
+        browser.update(cx, |view, window, cx| {
+            view.handle(
+                Msg::Menu(Some((target, point(px(60.), px(80.))))),
+                window,
+                cx,
+            )
+        });
         browser.redraw(cx);
         cx.run_until_parked();
     };
@@ -218,7 +197,7 @@ fn only_an_open_tab_picked_from_the_strip_overflow_menu_counts(cx: &mut TestAppC
 }
 
 #[gpui::test]
-fn sidebar_rows_that_fade_in_and_out_are_counted(cx: &mut TestAppContext) {
+fn sidebar_rows_that_fade_in_are_counted_and_closed_rows_start_no_motion(cx: &mut TestAppContext) {
     let sharing = crate::tests::sharing::on("strip-telemetry-sidebar");
     let browser = Browser::open(cx);
     browser.redraw(cx);
@@ -228,15 +207,9 @@ fn sidebar_rows_that_fade_in_and_out_are_counted(cx: &mut TestAppContext) {
     browser.redraw(cx);
     let counts = ardia_telemetry::counts::take(sharing.on.as_ref());
     assert_eq!(field(&counts, "sidebar_tab_open_motions"), 1, "{counts:?}");
-    browser.act(
-        cx,
-        Action::CloseTabs {
-            tabs: vec![tab],
-            last_closes_window: false,
-        },
-    );
+    browser.close_tabs(cx, vec![tab]);
     browser.redraw(cx);
     browser.redraw(cx);
     let counts = ardia_telemetry::counts::take(sharing.on.as_ref());
-    assert_eq!(field(&counts, "sidebar_tab_close_motions"), 1, "{counts:?}");
+    assert_eq!(field(&counts, "sidebar_tab_close_motions"), 0, "{counts:?}");
 }

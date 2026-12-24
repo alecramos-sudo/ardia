@@ -1,3 +1,5 @@
+pub(super) mod groups;
+
 use ardia_state::actions::Action;
 use ardia_state::model::Orientation;
 use ardia_state::omnibox::suggest::CommandAction;
@@ -315,6 +317,19 @@ fn move_tab_to_profile(state: &BrowserState, window: &str, target: &str) -> Opti
         .then(|| vec![move_to(&tab.id, &profile)])
 }
 
+pub(super) fn run_command(
+    view: &mut crate::window::browser_window::BrowserWindowView,
+    id: &str,
+    window: &mut gpui::Window,
+    cx: &mut gpui::Context<crate::window::browser_window::BrowserWindowView>,
+) {
+    if let Some(pick) = groups::run(&view.state, view.window_id.as_str(), id) {
+        pick.apply(view, window, cx);
+    } else {
+        view.run_command(id, window, cx);
+    }
+}
+
 pub fn run(state: &BrowserState, window: &str, id: &str) -> Option<Run> {
     if !is_organize_id(id) {
         return None;
@@ -389,12 +404,11 @@ pub fn run(state: &BrowserState, window: &str, id: &str) -> Option<Run> {
             split: split?.id.clone(),
         }),
         "profile:moveTab" => Run::Menu(
-            state
-                .profile_order
-                .iter()
-                .map(|id| {
+            crate::primitives::pop_up_menu::profile_menu_rows(state)
+                .map(|row| {
+                    let id = row.id;
                     let here = *id == c.tab.profile_id;
-                    MenuItem::new(format!("moveTo:{id}"), profile_name(state, id))
+                    MenuItem::profile(format!("moveTo:{id}"), &row)
                         .checked(here)
                         .enabled(!here)
                         .msg(move_to(&c.tab.id, id))

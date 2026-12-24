@@ -93,7 +93,7 @@ pub(super) fn render_scene_to_image(
     scene: &Scene,
     scale: f32,
 ) -> Result<RgbaImage> {
-    let snapshot = render_snapshot(renderer, scene, scale)?;
+    let snapshot = render_snapshot(renderer, scene, scale, Instant::now)?;
     let pixels = renderer::drawable_pixels_to_rgba8(snapshot.format, &snapshot.bytes)?;
     snapshot.fit(RgbaImage::from_raw(snapshot.width, snapshot.height, pixels))
 }
@@ -103,7 +103,7 @@ pub(super) fn render_scene_to_float_image(
     scene: &Scene,
     scale: f32,
 ) -> Result<Rgba32FImage> {
-    let snapshot = render_snapshot(renderer, scene, scale)?;
+    let snapshot = render_snapshot(renderer, scene, scale, Instant::now)?;
     let pixels = renderer::drawable_pixels_to_rgba_f32(snapshot.format, &snapshot.bytes)?;
     snapshot.fit_float(Rgba32FImage::from_raw(
         snapshot.width,
@@ -112,7 +112,12 @@ pub(super) fn render_scene_to_float_image(
     ))
 }
 
-fn render_snapshot(renderer: &mut Renderer, scene: &Scene, scale: f32) -> Result<Snapshot> {
+fn render_snapshot(
+    renderer: &mut Renderer,
+    scene: &Scene,
+    scale: f32,
+    now: impl FnMut() -> Instant,
+) -> Result<Snapshot> {
     ensure!(
         scale.is_finite() && scale > 0. && scale <= 1.,
         "render_to_image scale must be in (0, 1], got {scale}"
@@ -142,7 +147,7 @@ fn render_snapshot(renderer: &mut Renderer, scene: &Scene, scale: f32) -> Result
         rendered.commit();
         Ok((readback, rendered))
     })?;
-    wait_for_gpu(|| rendered.status(), || rendered.error())?;
+    wait_for_gpu(|| rendered.status(), || rendered.error(), now)?;
 
     Ok(Snapshot {
         width: readback.width as u32,
@@ -183,15 +188,16 @@ fn new_render_target(
 fn wait_for_gpu(
     status: impl Fn() -> MTLCommandBufferStatus,
     error: impl FnOnce() -> Option<Retained<NSError>>,
+    mut now: impl FnMut() -> Instant,
 ) -> Result<()> {
-    let deadline = Instant::now() + GPU_DEADLINE;
+    let deadline = now() + GPU_DEADLINE;
     loop {
         match status() {
             MTLCommandBufferStatus::Completed => return Ok(()),
             MTLCommandBufferStatus::Error => {
                 bail!("the GPU failed to render the snapshot: {:?}", error())
             }
-            _ if Instant::now() >= deadline => {
+            _ if now() >= deadline => {
                 bail!("timed out waiting for the GPU to finish the snapshot")
             }
             _ => thread::sleep(GPU_POLL_INTERVAL),
@@ -273,6 +279,7 @@ mod tests {
     use objc2_core_foundation::CFRetained;
     use objc2_core_video::{CVPixelBufferCreate, kCVPixelFormatType_32BGRA, kCVReturnSuccess};
     use std::ptr::{self, NonNull};
+    use std::time::Instant;
 
     fn bounds(width: f32, height: f32) -> Bounds<ScaledPixels> {
         Bounds::new(point(px(0.), px(0.)), size(px(width), px(height))).scale(1.)
@@ -433,18 +440,30 @@ mod tests {
                 MTLCommandBufferStatus::Completed
             }
         };
-        assert!(wait_for_gpu(finishing, || None).is_ok());
+        assert!(wait_for_gpu(finishing, || None, Instant::now).is_ok());
         assert_eq!(polls.get(), 3);
         assert!(
-            wait_for_gpu(|| MTLCommandBufferStatus::Error, || None).is_err(),
+            wait_for_gpu(|| MTLCommandBufferStatus::Error, || None, Instant::now).is_err(),
             "a render the GPU failed is not a snapshot"
         );
-        assert!(wait_for_gpu(|| MTLCommandBufferStatus::Committed, || None).is_err());
+        assert!(
+            wait_for_gpu(
+                || MTLCommandBufferStatus::Committed,
+                || None,
+                deadline_clock()
+            )
+            .is_err()
+        );
+    }
+
+    fn deadline_clock() -> impl FnMut() -> Instant {
+        let start = Instant::now();
+        let mut times = [start, start + super::GPU_DEADLINE].into_iter();
+        move || times.next().expect("no polling past the snapshot deadline")
     }
 
     #[test]
     fn a_snapshot_gives_up_on_a_stalled_gpu_at_its_deadline() {
-        use std::time::{Duration, Instant};
         let mut renderer = renderer_for(16, 16);
         let mut scene = Scene::default();
         scene.insert_primitive(Quad {
@@ -457,18 +476,18 @@ mod tests {
         });
         scene.finish();
         let stall = renderer.stall_gpu_queue().expect("a stalled queue");
-        let releaser = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_secs(4));
-            stall.release();
-        });
-        let started = Instant::now();
-        let snapshot = render_scene_to_image(&mut renderer, &scene, 1.);
-        let waited = started.elapsed();
-        releaser.join().unwrap();
-        assert!(
-            snapshot.is_err() && waited < Duration::from_millis(2600),
-            "a snapshot behind a stalled GPU returned {:?} after {waited:?}",
-            snapshot.map(|image| image.dimensions())
+        let result = super::render_snapshot(&mut renderer, &scene, 1., deadline_clock());
+        drop(stall);
+        let recovered = renderer
+            .render_scene_to_image(&scene, size(DevicePixels(16), DevicePixels(16)))
+            .expect("the released queue finishes the timed-out frame and the offscreen render");
+        assert_eq!(recovered.get_pixel(8, 8).0, [255, 0, 0, 255]);
+        let error = result
+            .err()
+            .expect("a stalled GPU cannot return a snapshot");
+        assert_eq!(
+            error.to_string(),
+            "timed out waiting for the GPU to finish the snapshot"
         );
     }
 

@@ -35,7 +35,7 @@ namespace notifications = ardia::desktop_notifications;
 
 using Done = base::OnceCallback<void(bool, base::Value)>;
 
-constexpr NotificationHandler::Type kArdiaType = NotificationHandler::Type::NEARBY_SHARE;
+constexpr NotificationHandler::Type kArdiaType = NotificationHandler::Type::EXTENSION_REQUEST;
 
 notifications::Ledger& Posted() {
   static base::NoDestructor<notifications::Ledger> ledger;

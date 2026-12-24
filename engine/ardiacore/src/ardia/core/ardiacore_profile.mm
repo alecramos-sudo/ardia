@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <map>
+#include <optional>
 #include <memory>
 #include <string>
 #include <utility>
@@ -18,6 +19,7 @@
 #include "base/task/single_thread_task_runner.h"
 #include "base/time/time.h"
 #include "chrome/browser/ardia/ac_storage_clears.h"
+#include "chrome/browser/ardia/ac_container_partitions.h"
 #include "chrome/browser/browsing_data/chrome_browsing_data_remover_constants.h"
 #include "chrome/browser/extensions/component_loader.h"
 #include "chrome/browser/preloading/preloading_prefs.h"
@@ -80,11 +82,29 @@ void SetBoolPref(Profile* profile, const char* name, bool value) {
 
 class BrowsingDataDone : public content::BrowsingDataRemover::Observer {
  public:
-  BrowsingDataDone(content::BrowsingDataRemover* remover, void (^completion)(void))
-      : completion_(completion) {
+  BrowsingDataDone(content::BrowsingDataRemover* remover,
+                   void (^completion)(void),
+                   base::WeakPtr<Profile> profile,
+                   uint64_t mask,
+                   base::Time begin)
+      : completion_(completion),
+        profile_(std::move(profile)),
+        mask_(mask),
+        begin_(begin) {
     observation_.Observe(remover);
   }
   void OnBrowsingDataRemoverDone(uint64_t failed_data_types) override {
+    observation_.Reset();
+    if (!profile_) {
+      Finish();
+      return;
+    }
+    ardia::ClearContainerPartitions(
+        profile_.get(), mask_, begin_, std::string(),
+        base::BindOnce(&BrowsingDataDone::Finish, base::Unretained(this)));
+  }
+
+  void Finish() {
     if (completion_) {
       completion_();
     }
@@ -93,6 +113,9 @@ class BrowsingDataDone : public content::BrowsingDataRemover::Observer {
 
  private:
   void (^completion_)(void);
+  base::WeakPtr<Profile> profile_;
+  uint64_t mask_;
+  base::Time begin_;
   base::ScopedObservation<content::BrowsingDataRemover,
                           content::BrowsingDataRemover::Observer>
       observation_{this};
@@ -315,7 +338,50 @@ bool IsProfileDeleting(const Profile* profile) {
             : base::Time();
   remover->RemoveAndReply(begin, base::Time::Max(), mask,
                           content::BrowsingDataRemover::ORIGIN_TYPE_UNPROTECTED_WEB,
-                          new BrowsingDataDone(remover, completion));
+                          new BrowsingDataDone(remover, completion, _profile,
+                                               mask, begin));
+}
+
+- (void)clearContainer:(NSString*)container
+                 types:(NSArray<NSString*>*)types
+               sinceMs:(double)sinceMs
+               untilMs:(double)untilMs
+                origin:(nullable NSString*)origin
+            completion:(void (^)(BOOL))completion {
+  base::ListValue kinds;
+  for (NSString* type in types) {
+    kinds.Append(base::SysNSStringToUTF8(type));
+  }
+  const std::optional<ardia::ContainerClearRequest> request =
+      ardia::ContainerClearRequestFrom(
+          kinds, sinceMs, untilMs,
+          origin.length ? base::SysNSStringToUTF8(origin) : std::string());
+  if (!_profile || !request) {
+    if (completion) completion(NO);
+    return;
+  }
+  ardia::ClearContainer(
+      _profile.get(), base::SysNSStringToUTF8(container), *request,
+      base::BindOnce(
+          [](void (^completion)(BOOL), bool cleared) {
+            if (completion) completion(cleared ? YES : NO);
+          },
+          [completion copy]));
+}
+
+- (void)deleteContainer:(NSString*)container
+             completion:(void (^)(BOOL))completion {
+  if (!_profile) {
+    if (completion) completion(NO);
+    return;
+  }
+  ardia::DeleteContainerPartition(
+      _profile.get(), base::SysNSStringToUTF8(container),
+      base::BindOnce(
+          [](void (^completion)(BOOL), bool deleted) {
+            if (completion) completion(deleted ? YES : NO);
+          },
+          [completion copy]));
 }
 
 - (NSString*)loadComponentExtension:(NSString*)path {
@@ -341,15 +407,6 @@ bool IsProfileDeleting(const Profile* profile) {
 - (void)warmSpareRenderer {
   if (_profile) {
     content::SpareRenderProcessHostManager::Get().WarmupSpare(_profile.get());
-  }
-}
-
-- (void)unloadComponentExtension:(NSString*)extensionId {
-  if (!_profile || !extensionId.length) {
-    return;
-  }
-  if (extensions::ComponentLoader* loader = extensions::ComponentLoader::Get(_profile.get())) {
-    loader->Remove(base::SysNSStringToUTF8(extensionId));
   }
 }
 

@@ -34,7 +34,9 @@ class FolderStorage(val root: File) : SyncStorage {
 
     override fun read(path: List<String>): ByteArray = file(path).readBytes()
 
-    override fun write(path: List<String>, bytes: ByteArray) {
+    override fun write(path: List<String>, bytes: ByteArray) = write(path, bytes) {}
+
+    override fun write(path: List<String>, bytes: ByteArray, beforePublish: () -> Unit) {
         val destination = file(path)
         val directory = destination.parentFile ?: throw IOException("no folder for ${destination.name}")
         val staging = File(directory, ".${destination.name}.${System.nanoTime()}.partial")
@@ -44,8 +46,10 @@ class FolderStorage(val root: File) : SyncStorage {
                 stream.fd.sync()
             }
             try {
+                beforePublish()
                 Files.move(staging.toPath(), destination.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
             } catch (error: AtomicMoveNotSupportedException) {
+                beforePublish()
                 Files.move(staging.toPath(), destination.toPath(), StandardCopyOption.REPLACE_EXISTING)
             }
         } finally {

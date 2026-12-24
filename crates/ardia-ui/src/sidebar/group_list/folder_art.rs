@@ -1,22 +1,25 @@
-use std::time::{Duration, Instant};
-
 use ardia_state::groups::GroupColor;
 use ardia_state::settings::FolderStyle;
 use ardia_theme::RgbaColor;
 use ardia_theme::color::{from_oklab, oklab};
+use ardia_theme::motion::{duration, ease::smoothstep};
+use ardia_theme::tokens::SPECULAR;
+use ardia_theme::tokens::group_palette::{
+    self, FOLDER_FACE_DARK, FOLDER_INSIDE_DARK, FOLDER_NEUTRAL_LIGHT,
+};
 use gpui::{
     App, Bounds, Element, ElementId, GlobalElementId, Hsla, InspectorElementId, LayoutId, LineJoin,
     PathBuilder, PathStyle, Pixels, Point, StrokeOptions, Style, Window, linear_color_stop,
     linear_gradient, point, size,
 };
+use std::time::Duration;
 
+use super::folder_motion::FolderState;
 use crate::primitives::theme_bridge::hsla;
 use crate::scale::px;
 
 type Rgb = [f64; 3];
 
-const NEUTRAL_DARK: Rgb = [1.0, 1.0, 1.0];
-const NEUTRAL_LIGHT: Rgb = [110.0 / 255.0, 110.0 / 255.0, 115.0 / 255.0];
 pub const FOLDER_OUTLINE_CONTRAST: f64 = 3.3;
 const OUTLINE_STEP: f64 = 0.01;
 
@@ -81,8 +84,7 @@ fn of(color: RgbaColor) -> Rgb {
 }
 
 fn color(rgb: Rgb) -> RgbaColor {
-    let [r, g, b] = quantize(rgb);
-    RgbaColor::new(r as f32, g as f32, b as f32, 1.0)
+    RgbaColor::from(quantize(rgb).map(|channel| channel as f32))
 }
 
 fn mix(a: Rgb, b: Rgb, t: f64) -> Rgb {
@@ -269,22 +271,22 @@ fn legible_outline(tint: Rgb, dark: bool, backdrops: &[Rgb]) -> Outline {
 }
 
 fn neutral_palette(dark: bool) -> FolderPalette {
-    let hex = |v: u32| of(RgbaColor::hex(v));
+    let white = of(SPECULAR);
     let palette = if dark {
-        let tint = NEUTRAL_DARK;
+        let tint = white;
         [
-            mix(hex(0xFFFFFF), tint, 0.64),
-            mix(hex(0x211E29), tint, 0.12),
-            mix(hex(0x211E29), tint, 0.4),
-            mix(hex(0x15121E), tint, 0.24),
+            mix(white, tint, 0.64),
+            mix(of(FOLDER_FACE_DARK), tint, 0.12),
+            mix(of(FOLDER_FACE_DARK), tint, 0.4),
+            mix(of(FOLDER_INSIDE_DARK), tint, 0.24),
         ]
     } else {
-        let tint = NEUTRAL_LIGHT;
+        let tint = of(FOLDER_NEUTRAL_LIGHT);
         [
             tint,
-            mix(hex(0xFFFFFF), tint, 0.06),
-            mix(hex(0xFFFFFF), tint, 0.34),
-            mix(hex(0xFFFFFF), tint, 0.64),
+            mix(white, tint, 0.06),
+            mix(white, tint, 0.34),
+            mix(white, tint, 0.64),
         ]
     };
     FolderPalette {
@@ -359,18 +361,7 @@ pub fn cached_palette(
 }
 
 pub fn group_tint(color: Option<GroupColor>) -> Option<RgbaColor> {
-    Some(RgbaColor::hex(match color? {
-        GroupColor::Grey => 0x8E8E93,
-        GroupColor::Blue => 0x4C8DF6,
-        GroupColor::Red => 0xE5534B,
-        GroupColor::Yellow => 0xE3B341,
-        GroupColor::Green => 0x3FB06C,
-        GroupColor::Pink => 0xDB61A2,
-        GroupColor::Purple => 0x9B6CF0,
-        GroupColor::Cyan => 0x35B8C6,
-        GroupColor::Orange => 0xEE8434,
-        GroupColor::NoColor => return None,
-    }))
+    group_palette::for_key(color?.key())
 }
 
 type Polygon = [(f32, f32)];
@@ -402,12 +393,8 @@ const FRONT_CORNER_RADIUS: f32 = 9.;
 const STROKE_WIDTH: f32 = 8.;
 const CLOSED_CENTER: (f32, f32) = (61., 53.);
 const UNITS_PER_SIDE: f32 = 81.;
-pub const FOLDER_OPEN_MS: u64 = 200;
-
-pub fn smoothstep(p: f32) -> f32 {
-    let p = p.clamp(0.0, 1.0);
-    p * p * (3.0 - 2.0 * p)
-}
+pub const FOLDER_OPEN: Duration = duration::MEDIUM;
+pub const FOLDER_AJAR: f32 = 0.3;
 
 pub fn blend<const N: usize>(a: &[(f32, f32); N], b: &[(f32, f32); N], u: f32) -> [(f32, f32); N] {
     std::array::from_fn(|i| {
@@ -447,70 +434,16 @@ fn rounded_path(
     builder.close();
 }
 
-#[derive(Clone, Copy)]
-struct FolderMotion {
-    from: f32,
-    to: f32,
-    start: Instant,
-    duration: Duration,
-}
-
-#[derive(Clone, Copy, Default)]
-struct FolderState {
-    progress: f32,
-    wants_open: Option<bool>,
-    motion: Option<FolderMotion>,
-}
-
-impl FolderState {
-    fn now(&self) -> f32 {
-        match self.motion {
-            Some(m) => {
-                let t = (m.start.elapsed().as_secs_f32() / m.duration.as_secs_f32()).clamp(0., 1.);
-                m.from + (m.to - m.from) * t
-            }
-            None => self.progress,
-        }
-    }
-
-    fn step(mut self, open: bool, still: bool) -> Self {
-        let to = if open { 1.0 } else { 0.0 };
-        if still {
-            self.progress = to;
-            self.wants_open = Some(open);
-            self.motion = None;
-            return self;
-        }
-        match self.wants_open {
-            None => {
-                self.progress = to;
-                self.motion = None;
-            }
-            Some(was) if was != open => {
-                let from = self.now();
-                let ms = FOLDER_OPEN_MS as f32 * (to - from).abs();
-                self.progress = to;
-                self.motion = (ms > 0.0).then(|| FolderMotion {
-                    from,
-                    to,
-                    start: Instant::now(),
-                    duration: Duration::from_secs_f32(ms / 1000.0),
-                });
-            }
-            Some(_) => {
-                if self.motion.is_some_and(|m| m.start.elapsed() >= m.duration) {
-                    self.motion = None;
-                }
-            }
-        }
-        self.wants_open = Some(open);
-        self
-    }
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FOLDER_TARGETS: std::cell::RefCell<std::collections::HashMap<String, f32>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
 pub struct FolderArt {
     id: ElementId,
     open: bool,
+    ajar: bool,
     side: f32,
     palette: FolderPalette,
 }
@@ -524,8 +457,26 @@ pub fn folder_art(
     FolderArt {
         id: id.into(),
         open,
+        ajar: false,
         side,
         palette,
+    }
+}
+
+impl FolderArt {
+    pub fn ajar(mut self, ajar: bool) -> Self {
+        self.ajar = ajar;
+        self
+    }
+
+    fn target(&self) -> f32 {
+        if self.open {
+            1.0
+        } else if self.ajar {
+            FOLDER_AJAR
+        } else {
+            0.0
+        }
     }
 }
 
@@ -535,10 +486,6 @@ impl Element for FolderArt {
 
     fn id(&self) -> Option<ElementId> {
         Some(self.id.clone())
-    }
-
-    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
-        None
     }
 
     fn request_layout(
@@ -565,13 +512,15 @@ impl Element for FolderArt {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        let open = self.open;
+        let target = self.target();
+        #[cfg(test)]
+        FOLDER_TARGETS.with(|drawn| drawn.borrow_mut().insert(format!("{:?}", self.id), target));
         let Some(id) = id else {
-            return if open { 1.0 } else { 0.0 };
+            return target;
         };
         let still = cx.reduce_motion();
         let state = window.with_element_state(id, |state: Option<FolderState>, _| {
-            let next = state.unwrap_or_default().step(open, still);
+            let next = state.unwrap_or_default().step(target, still);
             (next, next)
         });
         if state.motion.is_some() {
@@ -697,11 +646,36 @@ mod tests {
 
     #[test]
     fn a_folder_state_snaps_first_then_moves() {
-        let first = FolderState::default().step(true, false);
+        let first = FolderState::default().step(1.0, false);
         assert!(first.motion.is_none());
         assert_eq!(first.now(), 1.0);
-        let closing = first.step(false, false);
+        let closing = first.step(0.0, false);
         assert!(closing.motion.is_some());
         assert_eq!(closing.progress, 0.0);
+    }
+
+    #[test]
+    fn an_ajar_folder_rests_between_closed_and_open() {
+        let closed = folder_art("closed", false, 16.0, palette_for_tests());
+        let ajar = folder_art("ajar", false, 16.0, palette_for_tests()).ajar(true);
+        let open = folder_art("open", true, 16.0, palette_for_tests()).ajar(true);
+        assert_eq!(closed.target(), 0.0);
+        assert_eq!(ajar.target(), FOLDER_AJAR);
+        assert_eq!(open.target(), 1.0);
+        let settling = FolderState::default()
+            .step(1.0, false)
+            .step(FOLDER_AJAR, false);
+        assert!(settling.motion.is_some());
+        assert_eq!(settling.progress, FOLDER_AJAR);
+    }
+
+    fn palette_for_tests() -> FolderPalette {
+        folder_palette(
+            None,
+            false,
+            RgbaColor::hex(0xB5556B),
+            FolderStyle::Neutral,
+            &[],
+        )
     }
 }

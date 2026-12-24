@@ -9,15 +9,28 @@ import com.ardia.browser.BrowserUrl
 object PhoneSystemLinks {
     const val SOURCE_EXTRA = "com.ardia.SOURCE"
     private const val HANDLED_EXTRA = "com.ardia.phone.LINK_HANDLED"
-    private const val HELD_SOURCE = "held"
     private const val INBOX_HOST = "inbox"
     private const val QUEUE_LIMIT = 20
+    const val LONGEST_LINK = 32 * 1024
+    private const val LONGEST_TEXT = 64 * 1024
+    private const val LONGEST_QUERY = 2048
+
+    fun fitsLink(link: String): Boolean = link.length <= LONGEST_LINK && link.toByteArray(Charsets.UTF_8).size <= LONGEST_LINK
+
+    fun sharedSearch(text: String): SystemLink.Search = SystemLink.Search(PagePayloads.clampText(text, LONGEST_QUERY))
 
     private val sharedLink = Regex("(?i)\\bhttps?://[^\\s<>\"]+")
     private const val TRAILING = ".,;:!?)]}'\""
 
     fun interface Listener {
         fun link(payload: Map<String, Any?>)
+    }
+
+    @Volatile
+    private var linkKey: String? = null
+
+    fun trustLinksSignedWith(key: String?) {
+        linkKey = key
     }
 
     private val lock = Any()
@@ -29,7 +42,7 @@ object PhoneSystemLinks {
     fun keepHeldIn(file: java.io.File) = synchronized(lock) {
         heldFile = file
         held.clear()
-        held.addAll(HeldLinks.read(file).takeLast(QUEUE_LIMIT).map { it + ("source" to HELD_SOURCE) })
+        held.addAll(HeldLinks.read(file).takeLast(QUEUE_LIMIT).map { it + ("replayed" to true) })
     }
 
     private fun persistHeld() {
@@ -65,7 +78,7 @@ object PhoneSystemLinks {
     fun link(intent: Intent?): Map<String, Any?>? {
         intent ?: return null
         return when (intent.action) {
-            Intent.ACTION_VIEW -> intent.data?.let { view(it, intent.getStringExtra(SOURCE_EXTRA)) }
+            Intent.ACTION_VIEW -> intent.data?.let { view(it, intent.getStringExtra(SOURCE_EXTRA), LinkKey.matches(intent.getStringExtra(LinkKey.EXTRA), linkKey)) }
             Intent.ACTION_WEB_SEARCH, Intent.ACTION_SEARCH -> words(intent.getStringExtra(SearchManager.QUERY), "intent") ?: payload(SystemLink.Search(null), "intent")
             Intent.ACTION_PROCESS_TEXT -> words(intent.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT)?.toString(), "intent")
             Intent.ACTION_SEND -> shared(intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString())
@@ -109,6 +122,7 @@ object PhoneSystemLinks {
         held.clear()
         heldFile = null
         listener = null
+        linkKey = null
         holding = { false }
     }
 
@@ -117,7 +131,7 @@ object PhoneSystemLinks {
             listener?.takeUnless { holding() } ?: run {
                 if (holding()) {
                     if (held.size >= QUEUE_LIMIT) held.removeFirst()
-                    held.addLast(payload + ("source" to HELD_SOURCE))
+                    held.addLast(payload + ("replayed" to true))
                     persistHeld()
                 } else {
                     if (queued.size >= QUEUE_LIMIT) queued.removeFirst()
@@ -129,23 +143,31 @@ object PhoneSystemLinks {
         current?.let { runCatching { it.link(payload) } }
     }
 
-    private fun view(uri: Uri, declaredSource: String?): Map<String, Any?>? {
+    private fun view(uri: Uri, declaredSource: String?, signed: Boolean): Map<String, Any?>? {
         val scheme = uri.scheme?.lowercase() ?: return null
-        if (scheme == "http" || scheme == "https") return mapOf("kind" to "open", "url" to uri.toString(), "source" to "web")
+        if (!fitsLink(uri.toString())) return null
+        if (scheme == "http" || scheme == "https") {
+            val source = if (signed && declaredSource == "extension") "extension" else "web"
+            return mapOf("kind" to "open", "url" to uri.toString(), "source" to source)
+        }
         if (scheme != SystemLink.SCHEME) return null
-        val source = if (declaredSource == "shortcut") "shortcut" else "system"
+        val source = when {
+            !signed -> "system"
+            declaredSource == "shortcut" -> "shortcut"
+            else -> "extension"
+        }
         if (uri.host?.lowercase() == INBOX_HOST) return mapOf("kind" to "inbox", "source" to source)
         return SystemLink.parse(uri.toString())?.takeIf(SyncOffer::allows)?.let { payload(it, source) }
     }
 
     private fun words(text: String?, source: String): Map<String, Any?>? {
-        val trimmed = text?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val trimmed = text?.take(LONGEST_TEXT)?.trim()?.takeIf { it.isNotEmpty() } ?: return null
         if (!trimmed.contains(' ') && BrowserUrl.isWeb(trimmed)) return mapOf("kind" to "open", "url" to trimmed, "source" to source)
-        return payload(SystemLink.Search(trimmed), source)
+        return payload(sharedSearch(trimmed), source)
     }
 
     private fun shared(text: String?): Map<String, Any?>? {
-        val clean = text?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val clean = text?.take(LONGEST_TEXT)?.trim()?.takeIf { it.isNotEmpty() } ?: return null
         val link = sharedLink.find(clean)?.value?.trimEnd { it in TRAILING }?.takeIf { it.substringAfter("://").isNotEmpty() }
         if (link != null) return mapOf("kind" to "open", "url" to link, "source" to "share")
         return words(clean, "share")

@@ -172,8 +172,9 @@
   const controllable = (element) => !!element && attached(element) && heard.has(element) && longEnough(element);
 
   const pick = () => {
-    let chosen = null;
-    for (let at = recent.length - 1; at >= 0; at -= 1) {
+    let chosen = controls.fullscreen();
+    if (chosen) listen(chosen);
+    for (let at = recent.length - 1; !chosen && at >= 0; at -= 1) {
       if (controllable(recent[at]) && isPlaying(recent[at])) { chosen = recent[at]; break; }
     }
     if (!chosen && current && controllable(current)) chosen = current;
@@ -204,7 +205,7 @@
     }
   };
 
-  const fullscreenHolds = (element) => { try { const shown = document.fullscreenElement; return !!shown && (shown === element || shown.contains(element)); } catch (_) { return false; } }; document.addEventListener("fullscreenchange", () => schedule(), true);
+  const fullscreenHolds = (element) => { try { const shown = document.fullscreenElement; return !!shown && (shown === element || shown.contains(element)); } catch (_) { return false; } }; ["fullscreenchange", "webkitfullscreenchange"].forEach((name) => document.addEventListener(name, () => schedule(), true));
   const inPictureInPicture = (element) => {
     try {
       if (element.webkitPresentationMode === "picture-in-picture") return true;
@@ -348,7 +349,7 @@
     ["play", "playing", "pause", "ended", "emptied", "error", "seeking", "durationchange", "loadedmetadata", "volumechange", "ratechange", "seeked", "resize", "enterpictureinpicture", "leavepictureinpicture", "webkitpresentationmodechanged", "webkitbeginfullscreen", "webkitendfullscreen"].forEach((name) => element.addEventListener(name, changed, { passive: true }));
     return null;
   };
-  ["play", "playing", "volumechange", "loadedmetadata"].forEach((name) => document.addEventListener(name, (event) => {
+  ["play", "playing", "volumechange", "loadedmetadata", "webkitbeginfullscreen", "webkitendfullscreen"].forEach((name) => document.addEventListener(name, (event) => {
     const target = event.target;
     if (!(target instanceof Media) || wired.has(target)) return;
     listen(target);
@@ -437,8 +438,11 @@
   const command = (from, name, seconds, stamp, clock, left, request, deadline, elementId, scope, action) => {
     if (from !== token) return false;
     if (name === "floating") return controls.floatingCommand(elementId, scope, action, seconds);
+    const fullscreenOnly = typeof name === "string" && name.startsWith("fullscreen:");
+    if (fullscreenOnly) name = name.slice(11);
     noteNativeClock(clock);
-    const element = ["play", "pause", "skip"].includes(name) && generationOf(stamp) > 0 ? controls.resolve(stamp, name === "play") : pick();
+    const element = ["play", "pause", "skip", "seek", "rate"].includes(name) && generationOf(stamp) > 0 ? controls.resolve(stamp, name === "play") : pick();
+    if (fullscreenOnly && (!["play", "pause", "skip", "seek", "rate"].includes(name) || !generationOf(stamp) || !(element instanceof HTMLVideoElement) || !controls.attached(element) || element !== controls.fullscreen())) return false;
     if (controls.handles(name)) return controls.command(element, name, stamp, request, deadline);
     switch (name) {
       case "leave": {
@@ -555,6 +559,11 @@
         schedule();
         return true;
       }
+      case "seek":
+      case "rate":
+        if (otherPlayback(element, stamp) || !controls.adjust(element, name, seconds)) return false;
+        schedule();
+        return true;
       case "pictureInPicture": {
         controls.interrupted(element, true);
         const generation = generationOf(stamp);

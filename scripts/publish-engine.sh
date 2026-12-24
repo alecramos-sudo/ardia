@@ -37,6 +37,10 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
+xz_level=6
+[ "$dry" = 0 ] || xz_level=1
+xz_level=${ARDIA_ENGINE_XZ_LEVEL:-$xz_level}
+[[ "$xz_level" =~ ^[0-9]$ ]] || die "ARDIA_ENGINE_XZ_LEVEL must be 0 through 9"
 case "$cpu" in
   arm64) slice=arm64 suffix="" table="$root/packages/ardiacore/prebuilt-engines.tsv" ;;
   x64) slice=x86_64 suffix="-mac-x64" table="$root/packages/ardiacore/prebuilt-engines-mac-x64.tsv" ;;
@@ -59,7 +63,12 @@ commit="$(git -C "$root" rev-parse HEAD)"
 [ -z "$(git -C "$root" status --porcelain -- "${key_paths[@]}")" ] || problem "${key_paths[*]} have uncommitted changes: the engine would be published under a key it wasn't built from"
 "$root/scripts/lib/engine-fresh.sh" "$framework" "$chromium_src" || problem "the framework isn't built from this checkout's engine sources (above)"
 git -C "$root" fetch -q origin main || problem "couldn't fetch origin"
-git -C "$root" merge-base --is-ancestor "$commit" origin/main || problem "HEAD ($commit) isn't on origin/main: push it first, the tag $tag points at it"
+if ! git -C "$root" merge-base --is-ancestor "$commit" origin/main; then
+  if [ "$(git -C "$root" rev-parse --is-shallow-repository)" = true ]; then
+    git -C "$root" fetch -q --unshallow origin main || problem "couldn't unshallow origin"
+  fi
+  git -C "$root" merge-base --is-ancestor "$commit" origin/main || problem "HEAD ($commit) isn't on origin/main: push it first, the tag $tag points at it"
+fi
 existing="$(awk -v t="$tree" '$1 == t { print $2; exit }' "$table")"
 [ -z "$existing" ] || problem "$(basename "$table") already lists this engine key under $existing"
 
@@ -79,17 +88,30 @@ case "$framework" in
   "$chromium_src/"*) "$root/scripts/agent/locked" chromium --wait 500 -- "${copy[@]}" ;;
   *) "${copy[@]}" ;;
 esac
+source_pid=""
+cleanup_source() {
+  if [ -n "$source_pid" ]; then
+    kill -TERM -- "-$source_pid" "$source_pid" 2>/dev/null || true
+    wait "$source_pid" 2>/dev/null || true
+  fi
+}
+trap cleanup_source EXIT
+perl -e 'setpgrp(0, 0); exec @ARGV' -- "$root/scripts/engine-source.sh" "$tag" "$source_archive" >/dev/null &
+source_pid=$!
 echo "==> Symbols"
 "$root/scripts/lib/pack-symbols.sh" "$work/Ardia.app/Contents/Frameworks/Chromium Framework.framework" "$out/dsyms" "$symbols_archive" "$uuids_file"
 echo "==> Strip"
 "$root/packages/ardiacore/scripts/strip-engine.sh" "$work/Ardia.app" "$out/symbols"
 echo "==> Pack"
-tar --no-mac-metadata -cf - -C "$work/Ardia.app/Contents/Frameworks" "Chromium Framework.framework" | xz -T0 -9 >"$archive"
+tar --no-mac-metadata -cf - -C "$work/Ardia.app/Contents/Frameworks" "Chromium Framework.framework" | xz -T0 "-$xz_level" >"$archive"
 packed="$work/Ardia.app/Contents/Frameworks/Chromium Framework.framework"
 sha="$(shasum -a 256 "$archive" | awk '{ print $1 }')"
 echo "$sha  $(basename "$archive")" >"$archive.sha256"
 echo "==> Source"
-"$root/scripts/engine-source.sh" "$tag" "$source_archive" >/dev/null
+source_status=0
+wait "$source_pid" || source_status=$?
+source_pid=""
+[ "$source_status" -eq 0 ] || exit "$source_status"
 assets=("$archive" "$archive.sha256" "$symbols_archive" "$uuids_file" "$source_archive")
 line="$(printf '%s\t%s\t%s' "$tree" "$tag" "$sha")"
 

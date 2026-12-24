@@ -1,19 +1,19 @@
 use std::sync::Arc;
 
-use parking_lot::Mutex;
-use serde_json::{Value, json};
-
 use ardia_app::translate::native::{Answer, Blocks, LanguageStatus, Translator};
 use ardia_app::translate::page::{PageOp, args_of, op_of};
 use ardia_app::{AppCoordinator, CoordinatorConfig};
+use ardia_engine::mock::MockCall;
 use ardia_engine::{BrowserEngine, ContextMenuTarget, EngineEvent, MockBrowserEngine};
+use ardia_state::TabId;
 use ardia_state::actions::{Action, NewTab};
-use ardia_state::ids::IdGen;
-use ardia_state::persistence::session::{LoadOptions, SessionData};
 use ardia_state::windows::WindowKind;
-use ardia_state::{BrowserState, BrowserStore, TabId};
-use ardia_ui::UiHost;
 use ardia_ui::site::SiteAnswer;
+use ardia_ui::{HostCommand, UiHost};
+use parking_lot::Mutex;
+use serde_json::{Value, json};
+
+use crate::common::fresh_store;
 
 #[derive(Default)]
 struct Model {
@@ -110,9 +110,11 @@ impl Translator for FakeTranslator {
 #[derive(Default)]
 struct Page {
     active: bool,
+    next_fails: bool,
     served: bool,
     applied: Vec<(i64, Option<String>)>,
     reverted: usize,
+    asked: Vec<Vec<Value>>,
 }
 
 struct Harness {
@@ -128,13 +130,7 @@ impl Harness {
     }
 
     fn with(broken: bool, slow: bool) -> Self {
-        let store = Arc::new(BrowserStore::in_memory(
-            BrowserState::from_session(
-                SessionData::fresh(LoadOptions::default()),
-                1_795_000_000_000,
-            ),
-            IdGen::with_launch("translate"),
-        ));
+        let store = Arc::new(fresh_store("translate"));
         let engine = Arc::new(MockBrowserEngine::started());
         let shared: Arc<dyn BrowserEngine> = engine.clone();
         let app = AppCoordinator::new(store, shared, CoordinatorConfig::default());
@@ -173,7 +169,9 @@ impl Harness {
                     page.active = true;
                     json!(true)
                 }
+                PageOp::Next if page.next_fails => return Err(ardia_engine::EngineError::Cancelled),
                 PageOp::Next => {
+                    page.asked.push(args);
                     let first = !page.served;
                     page.served = true;
                     json!({
@@ -278,7 +276,8 @@ fn a_foreign_page_is_detected_translated_and_reverted() {
     assert_eq!(view.target_name, "English");
     assert!(!view.translated);
 
-    h.app.site_answer(tab.clone(), SiteAnswer::Translate);
+    h.app
+        .send(HostCommand::SiteAnswer(tab.clone(), SiteAnswer::Translate));
     h.pump();
     let view = h.app.translate_view(&tab);
     assert!(view.translated);
@@ -294,12 +293,44 @@ fn a_foreign_page_is_detected_translated_and_reverted() {
     }
     assert!(h.toasts().iter().any(|t| t == "Translated to English"));
 
-    h.app.site_answer(tab.clone(), SiteAnswer::ShowOriginal);
+    h.app.send(HostCommand::SiteAnswer(
+        tab.clone(),
+        SiteAnswer::ShowOriginal,
+    ));
     h.pump();
     assert!(!h.app.translate_view(&tab).translated);
     assert_eq!(h.page.lock().reverted, 2);
+    let token = h.model.opened.lock()[0].clone();
+    assert!(!token.is_empty());
+    let mut reverts = Vec::new();
+    for call in h.engine.calls() {
+        if let MockCall::DevTools(_, _, Some(params)) = call
+            && let Some(expression) = params["expression"].as_str()
+            && op_of(expression) == Some(PageOp::Revert)
+        {
+            reverts.push(args_of(expression));
+        }
+    }
+    assert_eq!(reverts, [vec![Value::Null], vec![json!(token)]]);
     assert_eq!(h.model.cancelled.lock().len(), 1);
     assert!(h.toasts().iter().any(|t| t == "Translated back to French"));
+}
+
+#[test]
+fn the_first_pass_asks_the_page_only_for_what_is_on_screen() {
+    let h = Harness::new(false);
+    let tab = h.open("https://lemonde.fr/");
+    h.loaded(&tab);
+    h.app
+        .send(HostCommand::SiteAnswer(tab.clone(), SiteAnswer::Translate));
+    h.pump();
+    assert!(h.app.translate_view(&tab).translated);
+    let asked = h.page.lock().asked.clone();
+    assert!(!asked.is_empty());
+    assert!(
+        asked.iter().all(|args| args.get(3) == Some(&json!(true))),
+        "the first pass finishes with the screen, and the follow pass translates the rest of the page: {asked:?}"
+    );
 }
 
 #[test]
@@ -322,7 +353,8 @@ fn a_finished_translation_takes_its_progress_toast_away() {
             *seen.lock() = true;
         }
     });
-    h.app.site_answer(tab.clone(), SiteAnswer::Translate);
+    h.app
+        .send(HostCommand::SiteAnswer(tab.clone(), SiteAnswer::Translate));
     h.pump();
     assert!(h.app.translate_view(&tab).translated);
     assert!(*shown.lock(), "a slow model shows the progress toast");
@@ -330,11 +362,39 @@ fn a_finished_translation_takes_its_progress_toast_away() {
 }
 
 #[test]
+fn a_first_pass_that_loses_the_page_reverts_it_and_can_translate_again() {
+    let h = Harness::new(false);
+    let tab = h.open("https://lemonde.fr/");
+    h.loaded(&tab);
+    h.page.lock().next_fails = true;
+    h.app
+        .send(HostCommand::SiteAnswer(tab.clone(), SiteAnswer::Translate));
+    h.pump();
+    assert!(!h.app.translate_view(&tab).translated);
+    assert!(!h.page.lock().active);
+    assert_eq!(h.page.lock().reverted, 2);
+    let token = h.model.opened.lock()[0].clone();
+    assert!(h.model.cancelled.lock().contains(&token));
+    assert!(
+        !h.toasts()
+            .iter()
+            .any(|t| t.starts_with("Translation error"))
+    );
+
+    h.page.lock().next_fails = false;
+    h.app
+        .send(HostCommand::SiteAnswer(tab.clone(), SiteAnswer::Translate));
+    h.pump();
+    assert!(h.app.translate_view(&tab).translated);
+}
+
+#[test]
 fn a_dead_model_reverts_and_says_why() {
     let h = Harness::new(true);
     let tab = h.open("https://lemonde.fr/");
     h.loaded(&tab);
-    h.app.site_answer(tab.clone(), SiteAnswer::Translate);
+    h.app
+        .send(HostCommand::SiteAnswer(tab.clone(), SiteAnswer::Translate));
     h.pump();
     assert!(!h.app.translate_view(&tab).translated);
     assert!(
@@ -349,8 +409,10 @@ fn never_translating_a_site_hides_the_offer_and_languages_list_loads() {
     let h = Harness::new(false);
     let tab = h.open("https://lemonde.fr/");
     h.loaded(&tab);
-    h.app
-        .site_answer(tab.clone(), SiteAnswer::NeverTranslate(true));
+    h.app.send(HostCommand::SiteAnswer(
+        tab.clone(),
+        SiteAnswer::NeverTranslate(true),
+    ));
     h.pump();
     let view = h.app.translate_view(&tab);
     assert!(view.never);
@@ -439,15 +501,19 @@ fn the_page_menu_offers_translate_then_show_original() {
     h.loaded(&other);
     let other_engine = h.app.engine_tab(&other).expect("an engine tab");
     assert_eq!(titles(other_engine), offer);
-    h.app
-        .site_answer(tab.clone(), SiteAnswer::NeverTranslate(true));
+    h.app.send(HostCommand::SiteAnswer(
+        tab.clone(),
+        SiteAnswer::NeverTranslate(true),
+    ));
     h.pump();
     assert!(
         titles(other_engine).is_empty(),
         "never translating the site reaches its other tabs"
     );
-    h.app
-        .site_answer(tab.clone(), SiteAnswer::NeverTranslate(false));
+    h.app.send(HostCommand::SiteAnswer(
+        tab.clone(),
+        SiteAnswer::NeverTranslate(false),
+    ));
     h.pump();
     assert_eq!(
         titles(other_engine),
@@ -484,15 +550,20 @@ fn never_translate_refresh_waits_for_navigation_to_finish() {
             ContextMenuTarget::Page("https://lemonde.fr/monde/".into()),
         )
     };
-    h.app
-        .site_answer(tab.clone(), SiteAnswer::NeverTranslate(true));
+    h.app.send(HostCommand::SiteAnswer(
+        tab.clone(),
+        SiteAnswer::NeverTranslate(true),
+    ));
     h.pump();
     h.engine.emit(EngineEvent::LoadingChanged {
         tab: engine_tab,
         loading: true,
     });
     h.pump();
-    h.app.site_answer(tab, SiteAnswer::NeverTranslate(false));
+    h.app.send(HostCommand::SiteAnswer(
+        tab,
+        SiteAnswer::NeverTranslate(false),
+    ));
     h.pump();
     assert!(
         menu().is_empty(),

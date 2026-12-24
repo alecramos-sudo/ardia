@@ -1,14 +1,14 @@
 --- a/chrome/browser/ui/views/frame/browser_widget.cc
 +++ b/chrome/browser/ui/views/frame/browser_widget.cc
-@@ -34,6 +34,7 @@
- #include "chrome/browser/ui/views/frame/top_container_view.h"
+@@ -37,6 +37,7 @@
+ #include "chrome/browser/ui/views/helium/native_frame_materials.h"
  #include "chrome/browser/ui/web_applications/app_browser_controller.h"
  #include "chrome/common/chrome_switches.h"
 +#include "ardia/win/hooks.h"  // nogncheck
  #include "ui/base/hit_test.h"
  #include "ui/base/mojom/menu_source_type.mojom-shared.h"
  #include "ui/base/mojom/window_show_state.mojom.h"
-@@ -574,6 +575,13 @@
+@@ -614,6 +615,13 @@
    // always needs to be regenerated on Linux.
    need_regenerate = true;
  #elif BUILDFLAG(IS_WIN)

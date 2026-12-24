@@ -7,7 +7,6 @@
 #include <vector>
 
 #include "ardia/desktop/ac_desktop_glass_geometry.h"
-#include "base/feature_list.h"
 #include "base/functional/bind.h"
 #include "components/viz/common/frame_timing_details.h"
 #include "gpu/config/gpu_info.h"
@@ -19,7 +18,6 @@
 #include "ui/gfx/geometry/rect.h"
 #include "ui/gfx/geometry/rounded_corners_f.h"
 #include "ui/gfx/geometry/transform.h"
-#include "ui/views/views_features.h"
 
 namespace content {
 bool ArdiaLinuxGpuCompositingDisabled();
@@ -48,7 +46,6 @@ ShellGlassView::ShellGlassView(Emit emit) : emit_(std::move(emit)) {
 ShellGlassView::~ShellGlassView() = default;
 
 bool ShellGlassView::Supported() {
-  if (!base::FeatureList::IsEnabled(views::features::kNativeViewHostManagesLayers)) return false;
   if (!content::GpuDataManager::Initialized()) return false;
   content::GpuDataManager* gpu = content::GpuDataManager::GetInstance();
   if (!gpu->HardwareAccelerationEnabled() || !gpu->IsEssentialGpuInfoAvailable()) return false;

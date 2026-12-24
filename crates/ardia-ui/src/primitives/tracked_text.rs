@@ -1,5 +1,7 @@
+use crate::primitives::theme_bridge::hsla;
+use ardia_theme::tokens::system::TEXT_MEASUREMENT;
 use gpui::{
-    App, AvailableSpace, Bounds, Element, ElementId, Font, FontWeight, GlobalElementId, Hsla,
+    App, AvailableSpace, Bounds, Element, Font, FontWeight, GlobalElementId, Hsla,
     InspectorElementId, LayoutId, Pixels, ShapedLine, SharedString, Size, Style, TextRun, Window,
     point, size,
 };
@@ -23,7 +25,7 @@ pub fn tracked_text(
 ) -> TrackedText {
     TrackedText {
         text: text.into(),
-        color: gpui::black(),
+        color: hsla(ardia_theme::tokens::SHADE),
         font_size,
         line_height,
         weight: FontWeight::NORMAL,
@@ -70,7 +72,7 @@ impl Shaper {
 
     fn width(&self, text: &str, window: &Window) -> Pixels {
         tracked_width(
-            self.shape(text, gpui::black(), window).width,
+            self.shape(text, hsla(TEXT_MEASUREMENT), window).width,
             text.chars().count(),
             self.tracking,
         )
@@ -113,14 +115,6 @@ fn lines_for(shaper: &Shaper, text: &str, max: Option<Pixels>, window: &Window) 
 impl Element for TrackedText {
     type RequestLayoutState = Shaper;
     type PrepaintState = ();
-
-    fn id(&self) -> Option<ElementId> {
-        None
-    }
-
-    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
-        None
-    }
 
     fn request_layout(
         &mut self,

@@ -21,7 +21,7 @@ function readDevFiles(): Record<string, string> {
   return values;
 }
 
-export const isDev = import.meta.env.DEV;
+export const isDev = import.meta.env?.DEV === true;
 
 export function serverEnv(name: string): string | undefined {
   const value = process.env[name];
@@ -31,6 +31,6 @@ export function serverEnv(name: string): string | undefined {
 }
 
 export function devAuthBypass(): boolean {
-  if (!import.meta.env.DEV) return false;
+  if (!isDev) return false;
   return process.env.DASHBOARD_DEV_BYPASS_AUTH === "1";
 }

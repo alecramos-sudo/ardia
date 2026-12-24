@@ -6,6 +6,7 @@ import unittest
 
 REPO = Path(__file__).resolve().parents[4]
 CORE = REPO / 'engine/ardiacore/src/ardia/core'
+DESKTOP = REPO / 'engine/ardiacore-desktop/src/ardia/desktop/ac_desktop_profile_ops.cc'
 WINDOWS = REPO / 'scripts/windows/engine/src/ardia/win/private_sessions.cc'
 PATCH = REPO / 'engine/patches/chromium-private-profile-browser-lifetime.patch'
 
@@ -28,6 +29,9 @@ FIXTURE = r"""
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
+#include <string>
+#include <utility>
 #include <vector>
 
 #define BUILDFLAG(x) 0
@@ -41,6 +45,12 @@ template <class T> struct WeakPtr {
   T* operator->() const { return get(); }
 };
 struct SupportsUserData { struct Data {}; };
+using FilePath = std::string;
+template <class T> struct NoDestructor {
+  T value;
+  T& operator*() { return value; }
+  T* operator->() { return &value; }
+};
 struct SingleThreadTaskRunner {
   static SingleThreadTaskRunner* GetCurrentDefault() {
     static SingleThreadTaskRunner runner;
@@ -56,7 +66,14 @@ struct Profile {
   bool otr = true;
   bool alive = true;
   bool dying = false;
+  bool deleting = false;
+  bool waiting_for_first_window = true;
+  int window_keep_alives = 0;
+  base::FilePath folder = "Profile 1";
   std::unique_ptr<base::SupportsUserData::Data> marker;
+  base::FilePath GetPath() const { return folder; }
+  base::FilePath GetBaseName() const { return folder; }
+  bool IsRegularProfile() const { return !otr; }
   bool IsOffTheRecord() const { return otr; }
   bool IsPrimaryOTRProfileWithRegularParent() const { return otr; }
   bool IsSystemProfile() const { return false; }
@@ -66,6 +83,10 @@ struct Profile {
   void SetUserData(const void*, std::unique_ptr<base::SupportsUserData::Data> data) {
     marker = std::move(data);
   }
+};
+
+struct ProfileManager {
+  static base::FilePath GetInitialProfileDir() { return "Default"; }
 };
 
 bool inside_browser_destruction = false;
@@ -78,8 +99,16 @@ struct ProfileDestroyer {
   }
 };
 
+struct LoadedProfiles {
+  std::vector<Profile*> loaded;
+  LoadedProfiles* operator->() { return this; }
+  std::vector<Profile*> GetLoadedProfiles() const { return loaded; }
+};
 struct BrowserProcess {
-  bool IsShuttingDown() const { return false; }
+  bool shutting_down = false;
+  LoadedProfiles profiles;
+  bool IsShuttingDown() const { return shutting_down; }
+  LoadedProfiles* profile_manager() { return &profiles; }
 } process;
 BrowserProcess* g_browser_process = &process;
 
@@ -91,7 +120,29 @@ namespace ardiacore {
 bool IsProfileDying(const Profile* profile) { return profile->dying; }
 }
 using ardiacore::IsProfileDying;
-bool IsProfileDeleting(const Profile*) { return false; }
+bool IsProfileDeleting(const Profile* profile) { return profile->deleting; }
+
+enum class ProfileKeepAliveOrigin { kBrowserWindow };
+struct ScopedProfileKeepAlive {
+  Profile* held;
+  static std::unique_ptr<ScopedProfileKeepAlive> TryAcquire(
+      Profile* profile, ProfileKeepAliveOrigin) {
+    assert(!profile->otr);
+    if (profile->dying ||
+        (!profile->waiting_for_first_window && profile->window_keep_alives == 0)) {
+      return nullptr;
+    }
+    profile->waiting_for_first_window = false;
+    ++profile->window_keep_alives;
+    return std::unique_ptr<ScopedProfileKeepAlive>(new ScopedProfileKeepAlive{profile});
+  }
+  ~ScopedProfileKeepAlive() {
+    if (--held->window_keep_alives == 0 && !held->waiting_for_first_window) {
+      held->dying = true;
+    }
+  }
+  Profile* profile() { return held; }
+};
 
 struct WindowHost;
 struct TabStrip {
@@ -135,6 +186,8 @@ struct WindowHost {
   enum class TabAdmission { kReady, kBusy, kRefused };
   CloseState close_state_ = CloseState::kOpen;
   base::WeakPtr<Profile> active_profile_;
+  std::unique_ptr<ScopedProfileKeepAlive> active_profile_keep_alive_;
+  bool internal_ = false;
   std::map<Profile*, RawPtr<Browser>> browsers_;
   std::map<Browser*, int> close_cancelled_;
   Browser* asking_ = nullptr;
@@ -146,6 +199,12 @@ struct WindowHost {
   static inline std::vector<WindowHost*> all;
   static const auto& All() { return all; }
   static void CloseBrowserlessWindows();
+  static void HoldStartingProfile(Profile* profile);
+  static void ReleaseProfileKeepAlives(const Profile* profile);
+  static void ReleaseAllProfileKeepAlives();
+  void set_internal(bool internal);
+  bool HoldsProfileKeepAlive(const Profile* profile) const;
+  void HoldActiveProfile();
   Profile* active_profile() const { return active_profile_.get(); }
   base::WeakPtr<WindowHost> GetWeakPtr() { return {this}; }
   bool closing() const { return close_state_ == CloseState::kClosing; }
@@ -172,6 +231,38 @@ struct WindowHost {
   Browser browser;
 };
 
+namespace ardiacore {
+using ::WindowHost;
+bool BackgroundInstance() { return false; }
+bool TestInstance() { return false; }
+}
+namespace profiles {
+bool IsProfileLocked(const base::FilePath&) { return false; }
+}
+struct SessionRestore {
+  static constexpr int RESTORE_APPS = 0;
+  static inline std::unique_ptr<ScopedProfileKeepAlive> running;
+  static void RestoreSession(Profile* profile, std::nullptr_t, int, std::vector<int>) {
+    assert(!process.shutting_down);
+    running = ScopedProfileKeepAlive::TryAcquire(profile, ProfileKeepAliveOrigin::kBrowserWindow);
+    assert(running);
+  }
+};
+
+int engine_starts = 0;
+int app_starts = 0;
+void StartApplyingProfilePrefs() { ++engine_starts; }
+void InstallPermissionPrompts() {}
+void StartMediaCaptureObserver() {}
+void InstallExternalAppPrompts() {}
+void StartPictureInPictureObserver() {}
+void StartHostVisibility() {}
+void StartVideoUpscaling() {}
+namespace ardia {
+void StartTabHistoryCleaner() {}
+void InstallCliTabInterceptors() {}
+}
+
 struct BrowserActiveStateManager {
   static BrowserActiveStateManager* From(Browser*) {
     static BrowserActiveStateManager manager;
@@ -184,6 +275,14 @@ struct Host {
   int close_calls = 0;
   void CloseBrowsersOf(Profile*) { ++close_calls; }
 };
+struct DesktopPrivateSessions {
+  struct Hooks {
+    struct Close {
+      explicit operator bool() const { return true; }
+      void Run(Profile* p) const { Host::Get()->CloseBrowsersOf(p); }
+    } close_browsers;
+  } hooks_;
+};
 """
 
 
@@ -193,24 +292,41 @@ class BrowserLifetime(unittest.TestCase):
         host = (CORE / 'ac_window_host.mm').read_text()
         closing = (CORE / 'ac_window_host_close.mm').read_text()
         mac = (CORE / 'ardiacore_engine.mm').read_text()
+        desktop = DESKTOP.read_text()
         windows = WINDOWS.read_text()
         patch = after_patch()
+        self.assertIn('Host::Get()->CloseBrowsersOf(profile)', windows)
         self.assertIn('return admission == TabAdmission::kBusy ||',
                       (CORE / 'ardiacore_window.mm').read_text())
-        self.assertIn('widget_->CloseNow()', section(
-            closing, 'void WindowHost::FinishWidgetClose', 'void WindowHost::CloseBrowserlessWindows'))
+        finish_close = section(
+            closing, 'void WindowHost::FinishWidgetClose', 'void WindowHost::CloseBrowserlessWindows')
+        self.assertIn('widget_->CloseNow()', finish_close)
+        self.assertIn('active_profile_keep_alive_.reset()', finish_close)
+        self.assertIn('WindowHost::ReleaseProfileKeepAlives(profile)', section(
+            mac, 'class MacDeletionHost', 'MacProfileDeletionHost()'))
+        self.assertIn('WindowHost::ReleaseAllProfileKeepAlives()', section(
+            mac, 'void OnEngineShuttingDown()', 'void OnSessionEnding()'))
+        idle = (CORE / 'ardiacore_engine_idle_profiles.mm').read_text()
+        self.assertIn('WindowHost::ReleaseProfileKeepAlives(chrome_profile)', section(
+            idle, '- (NSString*)unloadIdleProfile:', '@end'))
         self.assertIn('PostNonNestableTask', section(
             mac, '- (void)releaseProfile:', '+ (void)allowDesktopCapture:'))
-        windows_end = section(windows, 'void PrivateSessions::End(', 'void PrivateSessions::Resume(')
+        windows_end = section(desktop, 'void DesktopPrivateSessions::End(', 'void DesktopPrivateSessions::Resume(')
         self.assertIn('PostNonNestableTask', windows_end)
         source = FIXTURE + '\n' + '\n'.join([
             section(patch, 'namespace {', 'BrowserManagerService::BrowserManagerService'),
             section(host, 'WindowHost::TabAdmission WindowHost::AdmitTabsFor', 'bool WindowHost::LetsTabsGo'),
-            section(host, 'void WindowHost::SetActiveProfile', 'bool WindowHost::IsActiveBrowser'),
+            section(host, 'void WindowHost::SetActiveProfile', 'void WindowHost::set_internal'),
+            section(host, 'void WindowHost::set_internal', 'bool WindowHost::IsActiveBrowser'),
             section(closing, 'void WindowHost::BrowserWindowDestroyed', 'void ConfirmQuitWithDownloads'),
             section(closing, 'void WindowHost::CloseBrowserlessWindows', 'int WindowHost::DownloadsCancelledByClose'),
             section(mac, 'void ReleaseOffTheRecordProfile', 'void ApplyAutoPictureInPicture'),
-            'auto release_windows = ' + section(windows_end, '[](base::WeakPtr<Profile>', ',\n          weak));') + ';',
+            section(mac, 'void RestoreAppWindows', 'class ProfilePrefsApplier'),
+            section(mac, 'void OnEngineStarted()', 'int OnProfileAcquired()').replace(
+                '[g_delegate engineDidStart];', '++app_starts;'),
+            'auto release_windows_impl = ' + section(windows_end, '[](base::WeakPtr<DesktopPrivateSessions>', ',\n          weak_factory_.GetWeakPtr(), weak));') + ';',
+            'DesktopPrivateSessions desktop_sessions;',
+            'auto release_windows = [](base::WeakPtr<Profile> p) { release_windows_impl(base::WeakPtr<DesktopPrivateSessions>{&desktop_sessions}, p); };',
             'void record_browser(Profile* profile) {\n'
             '  ProfileRef profile_{profile};\n'
             + section(patch, '  if (profile_->IsPrimaryOTRProfileWithRegularParent()', '  BrowserWindowInterface* const browser_ptr')
@@ -287,6 +403,116 @@ int main() {
   WindowHost::all = {&destination, &webkit_only};
   WindowHost::CloseBrowserlessWindows();
   assert(destination.closed_immediately && !webkit_only.closed_immediately);
+
+  Profile with_worker{.otr = false}, other{.otr = false}, hidden{.otr = false},
+      removed{.otr = false};
+  WindowHost window, internal_window, deleting_window;
+  WindowHost::all = {&window, &internal_window, &deleting_window};
+  window.SetActiveProfile(&with_worker);
+  assert(window.HoldsProfileKeepAlive(&with_worker));
+  {
+    auto browser_window = ScopedProfileKeepAlive::TryAcquire(
+        &with_worker, ProfileKeepAliveOrigin::kBrowserWindow);
+    Browser* last_tab_browser = window.BrowserFor(&with_worker);
+    ACBrowserWindow emptied{last_tab_browser};
+    window.BrowserWindowDestroyed(&emptied);
+  }
+  assert(!with_worker.dying);
+  window.SetActiveProfile(&other);
+  assert(with_worker.dying && !window.HoldsProfileKeepAlive(&with_worker));
+  assert(window.HoldsProfileKeepAlive(&other));
+  WindowHost::ReleaseProfileKeepAlives(&other);
+  assert(other.dying && !window.HoldsProfileKeepAlive(&other));
+
+  internal_window.set_internal(true);
+  internal_window.SetActiveProfile(&hidden);
+  assert(!internal_window.HoldsProfileKeepAlive(&hidden));
+  internal_window.set_internal(false);
+  assert(internal_window.HoldsProfileKeepAlive(&hidden));
+  internal_window.set_internal(true);
+  assert(hidden.dying);
+
+  removed.deleting = true;
+  deleting_window.SetActiveProfile(&removed);
+  assert(!deleting_window.HoldsProfileKeepAlive(&removed));
+
+  Profile quitting{.otr = false}, after_quit{.otr = false};
+  window.SetActiveProfile(&quitting);
+  assert(window.HoldsProfileKeepAlive(&quitting));
+  WindowHost::ReleaseAllProfileKeepAlives();
+  assert(!window.HoldsProfileKeepAlive(&quitting));
+  process.shutting_down = true;
+  window.SetActiveProfile(&after_quit);
+  assert(!window.HoldsProfileKeepAlive(&after_quit));
+  process.shutting_down = false;
+
+  WindowHost first_window, second_window;
+  WindowHost::all = {&first_window, &second_window};
+  Profile first{.otr = false, .folder = "Default"};
+  RestoreAppWindows(&first);
+  SessionRestore::running.reset();
+  assert(!first.dying && first.window_keep_alives == 1);
+  first_window.SetActiveProfile(&first);
+  assert(first_window.HoldsProfileKeepAlive(&first));
+  first_window.SetActiveProfile(nullptr);
+  assert(!first.dying && first.window_keep_alives == 1);
+  WindowHost::ReleaseAllProfileKeepAlives();
+  assert(first.dying && first.window_keep_alives == 0);
+
+  Profile second{.otr = false, .folder = "Profile 2"};
+  RestoreAppWindows(&second);
+  SessionRestore::running.reset();
+  assert(!second.dying);
+  second_window.SetActiveProfile(&second);
+  assert(!second.dying && second.window_keep_alives == 1);
+  second_window.SetActiveProfile(nullptr);
+  assert(second.dying);
+
+  Profile slow{.otr = false, .folder = "Profile 3"};
+  RestoreAppWindows(&slow);
+  second_window.SetActiveProfile(&slow);
+  SessionRestore::running.reset();
+  assert(!slow.dying && slow.window_keep_alives == 1);
+  second_window.SetActiveProfile(nullptr);
+  assert(slow.dying);
+
+  Profile unused{.otr = false, .folder = "Profile 4"};
+  RestoreAppWindows(&unused);
+  SessionRestore::running.reset();
+  assert(!unused.dying);
+  WindowHost::ReleaseProfileKeepAlives(&unused);
+  assert(unused.dying && unused.window_keep_alives == 0);
+
+  Profile early_quit{.otr = false, .folder = "Profile 5"};
+  RestoreAppWindows(&early_quit);
+  WindowHost::ReleaseAllProfileKeepAlives();
+  assert(!early_quit.dying);
+  SessionRestore::running.reset();
+  assert(early_quit.dying && early_quit.window_keep_alives == 0);
+
+  Profile incognito, erased{.otr = false, .deleting = true}, late{.otr = false};
+  RestoreAppWindows(&incognito);
+  WindowHost::HoldStartingProfile(&incognito);
+  WindowHost::HoldStartingProfile(&erased);
+  process.shutting_down = true;
+  WindowHost::HoldStartingProfile(&late);
+  process.shutting_down = false;
+  assert(incognito.window_keep_alives == 0 && !SessionRestore::running);
+  assert(erased.window_keep_alives == 0 && late.window_keep_alives == 0);
+
+  Profile quit_first{.otr = false, .folder = "Profile 6"};
+  process.profiles.loaded = {&quit_first};
+  process.shutting_down = true;
+  RestoreAppWindows(&quit_first);
+  OnEngineStarted();
+  assert(engine_starts == 0 && app_starts == 0);
+  assert(quit_first.window_keep_alives == 0 && !SessionRestore::running);
+  process.shutting_down = false;
+  OnEngineStarted();
+  assert(engine_starts == 1 && app_starts == 1);
+  assert(quit_first.window_keep_alives == 2 && SessionRestore::running);
+  SessionRestore::running.reset();
+  WindowHost::ReleaseAllProfileKeepAlives();
 }
 """,
         ])

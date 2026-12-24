@@ -23,7 +23,7 @@ diff --git a/chrome/browser/picture_in_picture/auto_picture_in_picture_tab_helpe
      return false;
    }
  
-@@ -858,6 +861,9 @@ bool AutoPictureInPictureTabHelper::MeetsMediaEngagementConditions() const {
+@@ -859,6 +862,9 @@ bool AutoPictureInPictureTabHelper::MeetsMediaEngagementConditions() const {
  }
  
  ContentSetting AutoPictureInPictureTabHelper::GetCurrentContentSetting() const {

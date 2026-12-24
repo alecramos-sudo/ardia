@@ -70,7 +70,7 @@ struct MessageBoxView : View {
 struct MdTextButton {
   int bg = 0;
   int fg = 0;
-  void SetBgColorIdOverride(int color) { bg = color; }
+  void SetBgColorOverride(int color) { bg = color; }
   void SetEnabledTextColors(int color) { fg = color; }
 };
 class DialogDelegate;

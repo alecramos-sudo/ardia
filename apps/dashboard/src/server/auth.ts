@@ -24,3 +24,16 @@ export async function currentViewer(): Promise<Viewer> {
   const request = getRequest();
   return viewerFor(await serverApp().getUser({ tokenStore: request }));
 }
+
+export const DEV_BYPASS_USER_ID = "dev-bypass";
+
+export async function currentUserId(): Promise<string | null> {
+  if (devAuthBypass()) return DEV_BYPASS_USER_ID;
+  const user = await serverApp().getUser({ tokenStore: getRequest() });
+  return user?.id ?? null;
+}
+
+export async function viewerById(id: string): Promise<Viewer> {
+  if (devAuthBypass()) return id === DEV_BYPASS_USER_ID ? { state: "allowed", email: "dev-bypass@localhost" } : { state: "signed-out" };
+  return viewerFor(await serverApp().getUser(id));
+}

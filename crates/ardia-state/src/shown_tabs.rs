@@ -4,6 +4,27 @@ use crate::groups::{self, Groups, TabGroup};
 use crate::ids::{GroupId, TabId};
 use crate::state::BrowserState;
 
+impl BrowserState {
+    pub fn sidebar_group_of(&self, tab: &str) -> Option<&TabGroup> {
+        let mut current = self.group_of(tab)?.as_ref();
+        let mut visible = current;
+        for _ in 0..self.groups.len() {
+            let Some(parent) = current
+                .parent_id
+                .as_ref()
+                .and_then(|id| self.groups.get(id))
+            else {
+                break;
+            };
+            current = parent;
+            if parent.collapsed {
+                visible = parent;
+            }
+        }
+        Some(visible)
+    }
+}
+
 fn with_shown(group: &TabGroup, ids: Vec<TabId>) -> Arc<TabGroup> {
     let mut next = group.clone();
     next.shown_tab_ids = (!ids.is_empty()).then_some(ids);
@@ -117,9 +138,12 @@ fn newly_shown(next: &BrowserState, prev: &BrowserState) -> Vec<TabId> {
 }
 
 pub fn settle_shown_tabs(next: &BrowserState, prev: &BrowserState) -> Option<Groups> {
+    let windows_changed = !Arc::ptr_eq(&next.windows, &prev.windows);
     if Arc::ptr_eq(&next.groups, &prev.groups)
-        && Arc::ptr_eq(&next.windows, &prev.windows)
-        && !next.groups.values().any(|g| g.shown_tab_ids.is_some())
+        && !next
+            .groups
+            .values()
+            .any(|g| g.shown_tab_ids.is_some() || (windows_changed && g.collapsed))
     {
         return None;
     }
@@ -127,21 +151,23 @@ pub fn settle_shown_tabs(next: &BrowserState, prev: &BrowserState) -> Option<Gro
     for tab in newly_shown(next, prev) {
         with_shown_tab(&mut groups, &tab);
     }
-    let toggled: Vec<Arc<TabGroup>> = next
+    for group in next
         .groups
         .values()
-        .filter(|g| {
-            prev.groups
-                .get(&g.id)
-                .is_some_and(|was| was.collapsed != g.collapsed)
-        })
-        .cloned()
-        .collect();
-    for group in &toggled {
-        let below = groups::descendants(&next.groups, group.id.as_str());
-        without_shown(&mut groups, &below);
-    }
-    for group in toggled.iter().filter(|g| g.collapsed) {
+        .filter(|g| g.collapsed && prev.groups.get(&g.id).is_some_and(|was| !was.collapsed))
+    {
+        for id in groups::descendants(&next.groups, group.id.as_str()) {
+            if let Some(shown) = next.groups[&id].shown_tab_ids.as_ref() {
+                for tab in shown {
+                    if prev
+                        .sidebar_group_of(tab.as_str())
+                        .is_some_and(|owner| owner.id == id)
+                    {
+                        with_shown_tab(&mut groups, tab);
+                    }
+                }
+            }
+        }
         let active = active_of(next, group);
         for tab in &group.tab_ids {
             if Some(tab) == active.as_ref() || open_in_pinned_container(next, &groups, tab) {

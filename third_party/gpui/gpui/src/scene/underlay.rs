@@ -68,8 +68,8 @@ impl Scene {
         if visible.is_empty() {
             return None;
         }
-        let mut fills: Vec<Fill> = Vec::new();
-        for quad in self.quads.iter().filter(|quad| {
+        let mut fills = smallvec::SmallVec::<[Fill; 2]>::new();
+        for quad in self.quads_beneath(Some(below)).iter().filter(|quad| {
             quad.order <= below
                 && !is_invisible(quad)
                 && clipped(quad.bounds, quad.content_mask.bounds).intersects(&visible)
@@ -87,7 +87,7 @@ impl Scene {
                     order: quad.order,
                     quad,
                     radii: quad.corner_radii,
-                    masks: vec![quad.content_mask.bounds],
+                    masks: smallvec::smallvec![quad.content_mask.bounds],
                 }),
             }
         }
@@ -126,6 +126,8 @@ impl Scene {
         Some((color, shown))
     }
 
+    #[cold]
+    #[inline(never)]
     pub(super) fn uniform_paint_beneath(
         &self,
         below: DrawOrder,
@@ -167,6 +169,7 @@ impl Scene {
         };
         let reaches =
             |order: DrawOrder, bounds: Bounds<ScaledPixels>| order >= base && within(order, bounds);
+        let mut owners = None;
         let shadows = self.shadows.iter().any(|shadow| {
             !shadow.color.is_transparent()
                 && shadow.order > base
@@ -175,7 +178,12 @@ impl Scene {
                     clipped(shadow.bounds, shadow.content_mask.bounds),
                 )
                 && !knockout_holds(shadow, glass)
-                && !self.drops_from_its_own_glass(shadow)
+                && !shadow.knocked_out_box().is_some_and(|knockout| {
+                    let owners = owners.get_or_insert_with(|| self.shadow_owners());
+                    owners.get(&shadow_key(shadow)).is_some_and(|owner| {
+                        owner.is_some_and(|glass| drops_from_its_own_glass(shadow, knockout, glass))
+                    })
+                })
         });
         let natives = self
             .natives_beneath(Some(below), visible)
@@ -255,6 +263,19 @@ impl Scene {
             ))
     }
 
+    fn quads_beneath(&self, below: Option<DrawOrder>) -> &[Quad] {
+        if let Some(order) = below
+            && self.quads.len() > 16
+            && self.quads.last().is_some_and(|quad| quad.order > order)
+            && self.quads.is_sorted_by_key(|quad| quad.order)
+        {
+            return &self.quads[..self.quads.partition_point(|quad| quad.order <= order)];
+        }
+        &self.quads
+    }
+
+    #[cold]
+    #[inline(never)]
     pub(super) fn underlay_steps(
         &self,
         below: Option<DrawOrder>,
@@ -267,8 +288,8 @@ impl Scene {
                 layers.push((order, Layer::Paint { covers }));
             }
         };
-        for quad in &self.quads {
-            if !is_invisible(quad) {
+        for quad in self.quads_beneath(below) {
+            if paints_beneath(quad.order) && !is_invisible(quad) {
                 paint(
                     quad.order,
                     clipped(quad.bounds, quad.content_mask.bounds),
@@ -340,6 +361,8 @@ impl Scene {
         layers
     }
 
+    #[cold]
+    #[inline(never)]
     pub(super) fn queued_underlay_steps(&self, visible: Bounds<ScaledPixels>) -> Vec<Layer> {
         let mut steps = Vec::new();
         let beneath_open = self.layer_stack.last().map_or(0, |open| open + 1);
@@ -410,93 +433,135 @@ impl Scene {
     }
 }
 
-impl Scene {
-    fn drops_from_its_own_glass(&self, shadow: &Shadow) -> bool {
-        let Some(knockout) = shadow.knocked_out_box() else {
-            return false;
-        };
-        let same = |painted: &Shadow| {
-            painted.bounds == shadow.bounds
-                && painted.shape_bounds == shadow.shape_bounds
-                && painted.knockout == shadow.knockout
-                && painted.color == shadow.color
-                && painted.blur_radius == shadow.blur_radius
-        };
-        let Some(at) = self.paint_operations.iter().position(|operation| {
-            matches!(operation, PaintOperation::Primitive(Primitive::Shadow(painted)) if same(painted))
-        }) else {
-            return false;
-        };
-        let quantum = knockout_quantum().0;
-        let near = |a: ScaledPixels, b: ScaledPixels| (a.0 - b.0).abs() <= quantum;
-        self.paint_operations[at..]
-            .iter()
-            .find(|operation| !matches!(operation, PaintOperation::Primitive(Primitive::Shadow(_))))
-            .is_some_and(|operation| match operation {
-                PaintOperation::LiquidGlass(owner) => {
-                    owner.triangle.is_none()
-                        && near(owner.bounds.left(), knockout.left())
-                        && near(owner.bounds.top(), knockout.top())
-                        && near(owner.bounds.right(), knockout.right())
-                        && near(owner.bounds.bottom(), knockout.bottom())
-                        && [
-                            shadow.shape_corner_radii.top_left,
-                            shadow.shape_corner_radii.top_right,
-                            shadow.shape_corner_radii.bottom_right,
-                            shadow.shape_corner_radii.bottom_left,
-                        ]
-                        .iter()
-                        .all(|radius| near(*radius, owner.corner_radius))
-                }
-                _ => false,
-            })
-    }
+type ShadowKey = ([u32; 9], u32, crate::Hsla);
 
+fn shadow_key(shadow: &Shadow) -> ShadowKey {
+    let bounds = shadow.bounds;
+    let shape = shadow.shape_bounds;
+    let key = [
+        bounds.origin.x.0,
+        bounds.origin.y.0,
+        bounds.size.width.0,
+        bounds.size.height.0,
+        shape.origin.x.0,
+        shape.origin.y.0,
+        shape.size.width.0,
+        shape.size.height.0,
+        shadow.blur_radius.0,
+    ]
+    .map(|v| if v == 0. { 0 } else { v.to_bits() });
+    (key, shadow.knockout, shadow.color)
+}
+
+impl Scene {
+    fn shadow_owners(&self) -> collections::FxHashMap<ShadowKey, Option<&LiquidGlassRegion>> {
+        let mut owners = collections::FxHashMap::default();
+        let mut owner = None;
+        for op in self.paint_operations.iter().rev() {
+            match op {
+                PaintOperation::Primitive(Primitive::Shadow(shadow)) => {
+                    if shadow.knockout != 0 {
+                        owners.insert(shadow_key(shadow), owner);
+                    }
+                }
+                PaintOperation::LiquidGlass(glass) => owner = Some(glass),
+                _ => owner = None,
+            }
+        }
+        owners
+    }
+}
+
+fn drops_from_its_own_glass(
+    shadow: &Shadow,
+    knockout: Bounds<ScaledPixels>,
+    owner: &LiquidGlassRegion,
+) -> bool {
+    let quantum = knockout_quantum().0;
+    let near = |a: ScaledPixels, b: ScaledPixels| (a.0 - b.0).abs() <= quantum;
+    owner.triangle.is_none()
+        && near(owner.bounds.left(), knockout.left())
+        && near(owner.bounds.top(), knockout.top())
+        && near(owner.bounds.right(), knockout.right())
+        && near(owner.bounds.bottom(), knockout.bottom())
+        && [
+            shadow.shape_corner_radii.top_left,
+            shadow.shape_corner_radii.top_right,
+            shadow.shape_corner_radii.bottom_right,
+            shadow.shape_corner_radii.bottom_left,
+        ]
+        .iter()
+        .all(|radius| near(*radius, owner.corner_radius))
+}
+
+impl Scene {
+    #[cold]
+    #[inline(never)]
     pub(super) fn paints_within(&self, visible: Bounds<ScaledPixels>) -> bool {
-        let shows = |bounds: Bounds<ScaledPixels>, mask: Bounds<ScaledPixels>| {
-            clipped(bounds, mask).intersects(&visible)
-        };
-        self.quads
-            .iter()
-            .any(|quad| !is_invisible(quad) && shows(quad.bounds, quad.content_mask.bounds))
-            || self
-                .shadows
-                .iter()
-                .any(|shadow| shows(shadow.bounds, shadow.content_mask.bounds))
-            || self
-                .paths
-                .iter()
-                .any(|path| shows(path.bounds, path.paint.content_mask.bounds))
-            || self
-                .underlines
-                .iter()
-                .any(|underline| shows(underline.bounds, underline.content_mask.bounds))
-            || self.monochrome_sprites.iter().any(|sprite| {
-                let drawn = if sprite.animation == super::SpriteAnimationId::NONE {
-                    sprite.transformation.transform_bounds(sprite.bounds)
-                } else {
-                    sprite.content_mask.bounds
-                };
-                shows(drawn, sprite.content_mask.bounds)
-            })
-            || self.subpixel_sprites.iter().any(|sprite| {
-                shows(
-                    sprite.transformation.transform_bounds(sprite.bounds),
-                    sprite.content_mask.bounds,
-                )
-            })
-            || self
-                .polychrome_sprites
-                .iter()
-                .any(|sprite| shows(sprite.bounds, sprite.content_mask.bounds))
-            || self
-                .surfaces
-                .iter()
-                .any(|surface| shows(surface.bounds, surface.content_mask.bounds))
+        self.primitive_paint_within(visible, |_| true)
             || self
                 .groups
                 .iter()
                 .any(|group| group.alpha > 0. && group.content.borrow().paints_within(visible))
+    }
+
+    #[allow(missing_docs)]
+    pub fn paints_above(&self, order: DrawOrder, visible: Bounds<ScaledPixels>) -> bool {
+        self.primitive_paint_within(visible, |other| other > order)
+            || self.groups.iter().any(|group| {
+                group.order > order
+                    && group
+                        .bounds
+                        .intersect(&group.content_mask.bounds)
+                        .intersects(&visible)
+            })
+    }
+
+    fn primitive_paint_within(
+        &self,
+        visible: Bounds<ScaledPixels>,
+        accepts: impl Fn(DrawOrder) -> bool,
+    ) -> bool {
+        let shows = |bounds: Bounds<ScaledPixels>, mask: Bounds<ScaledPixels>| {
+            clipped(bounds, mask).intersects(&visible)
+        };
+        self.quads.iter().any(|quad| {
+            accepts(quad.order)
+                && !is_invisible(quad)
+                && shows(quad.bounds, quad.content_mask.bounds)
+        }) || self
+            .shadows
+            .iter()
+            .any(|shadow| accepts(shadow.order) && shows(shadow.bounds, shadow.content_mask.bounds))
+            || self.paths.iter().any(|path| {
+                accepts(path.order) && shows(path.bounds, path.paint.content_mask.bounds)
+            })
+            || self.underlines.iter().any(|underline| {
+                accepts(underline.order) && shows(underline.bounds, underline.content_mask.bounds)
+            })
+            || self.monochrome_sprites.iter().any(|sprite| {
+                accepts(sprite.order) && {
+                    let drawn = if sprite.animation == super::SpriteAnimationId::NONE {
+                        sprite.transformation.transform_bounds(sprite.bounds)
+                    } else {
+                        sprite.content_mask.bounds
+                    };
+                    shows(drawn, sprite.content_mask.bounds)
+                }
+            })
+            || self.subpixel_sprites.iter().any(|sprite| {
+                accepts(sprite.order)
+                    && shows(
+                        sprite.transformation.transform_bounds(sprite.bounds),
+                        sprite.content_mask.bounds,
+                    )
+            })
+            || self.polychrome_sprites.iter().any(|sprite| {
+                accepts(sprite.order) && shows(sprite.bounds, sprite.content_mask.bounds)
+            })
+            || self.surfaces.iter().any(|surface| {
+                accepts(surface.order) && shows(surface.bounds, surface.content_mask.bounds)
+            })
     }
 }
 
@@ -1065,6 +1130,12 @@ fn quad_shows_on(quad: &Quad, glass: &GlassShape) -> bool {
     }
     let mask = quad.content_mask.bounds;
     let background = !quad.background.is_transparent();
+    if background
+        && quad.background.tag == BackgroundTag::Solid
+        && quad.corner_radii == Corners::default()
+    {
+        return glass.touches(quad.bounds.intersect(&mask));
+    }
     let dashes = if background {
         None
     } else {
@@ -1183,8 +1254,51 @@ impl Scene {
                 _ => false,
             })
     }
+
+    pub(super) fn rests_glass_on_its_own_material(&self, region: &LiquidGlassRegion) -> bool {
+        let visible = region.visible_bounds();
+        if visible.is_empty() {
+            return false;
+        }
+        let glass = GlassShape::of(region);
+        for operation in self.paint_operations.iter().rev() {
+            match operation {
+                PaintOperation::VisualEffect(effect)
+                    if effect.visible_bounds().intersects(&visible) =>
+                {
+                    return !(effect.alpha < 1.) && effect.shape_encloses(visible);
+                }
+                PaintOperation::LiquidGlass(other)
+                    if other.visible_bounds().intersects(&visible) =>
+                {
+                    return false;
+                }
+                PaintOperation::Primitive(Primitive::NativeView(view))
+                    if view.id != crate::NativeViewId::LIQUID_GLASS
+                        && clipped(view.bounds, view.content_mask.bounds).intersects(&visible) =>
+                {
+                    return false;
+                }
+                PaintOperation::Primitive(Primitive::Group(group))
+                    if group
+                        .natives
+                        .iter()
+                        .any(|native| native.visible_bounds().intersects(&visible)) =>
+                {
+                    return false;
+                }
+                PaintOperation::Primitive(primitive) if shows_on(primitive, &glass) => {
+                    return false;
+                }
+                _ => {}
+            }
+        }
+        false
+    }
 }
 
+#[cold]
+#[inline(never)]
 fn shows_on(primitive: &Primitive, glass: &GlassShape) -> bool {
     let bounds = primitive.clipped_bounds();
     if !glass.touches(bounds) {
@@ -1303,7 +1417,7 @@ struct Fill<'a> {
     order: DrawOrder,
     quad: &'a Quad,
     radii: Corners<ScaledPixels>,
-    masks: Vec<Bounds<ScaledPixels>>,
+    masks: smallvec::SmallVec<[Bounds<ScaledPixels>; 1]>,
 }
 
 fn widest(a: Corners<ScaledPixels>, b: Corners<ScaledPixels>) -> Corners<ScaledPixels> {
@@ -1316,6 +1430,9 @@ fn widest(a: Corners<ScaledPixels>, b: Corners<ScaledPixels>) -> Corners<ScaledP
 }
 
 fn covered_by(target: Bounds<ScaledPixels>, pieces: &[Bounds<ScaledPixels>]) -> bool {
+    if pieces.iter().any(|piece| encloses(*piece, target)) {
+        return true;
+    }
     let mut left = vec![target];
     for piece in pieces {
         left = left
@@ -1330,7 +1447,10 @@ fn covered_by(target: Bounds<ScaledPixels>, pieces: &[Bounds<ScaledPixels>]) -> 
         .all(|rest| rest.size.width.0 < 0.5 || rest.size.height.0 < 0.5)
 }
 
-fn outside(rest: Bounds<ScaledPixels>, cut: Bounds<ScaledPixels>) -> Vec<Bounds<ScaledPixels>> {
+pub(super) fn outside(
+    rest: Bounds<ScaledPixels>,
+    cut: Bounds<ScaledPixels>,
+) -> Vec<Bounds<ScaledPixels>> {
     let overlap = rest.intersect(&cut);
     if overlap.is_empty() {
         return vec![rest];

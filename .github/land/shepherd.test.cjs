@@ -172,12 +172,14 @@ test("review threads past the first page count as unresolved", () => {
 });
 
 const conventionsNode = { __typename: "CheckRun", databaseId: 1, name: "conventions", status: "COMPLETED", conclusion: "SUCCESS", checkSuite: { databaseId: 10, app: { slug: "github-actions" }, workflowRun: { databaseId: 5, event: "pull_request", workflow: { name: "Conventions" } } } };
+const mergeNode = { __typename: "CheckRun", databaseId: 6, name: gate.MERGE_CHECK.job, status: "COMPLETED", conclusion: "SUCCESS", checkSuite: { databaseId: 60, app: { slug: "github-actions" }, workflowRun: { databaseId: 600, event: "pull_request", workflow: { name: gate.MERGE_CHECK.workflow } } } };
 const greptileNode = { __typename: "CheckRun", databaseId: 2, name: "Greptile Review", status: "COMPLETED", conclusion: "SUCCESS", checkSuite: { databaseId: 20, app: { slug: "greptile-apps" }, workflowRun: null } };
 const failedNode = { __typename: "CheckRun", databaseId: 3, name: "GPUI crates", status: "COMPLETED", conclusion: "FAILURE", checkSuite: { databaseId: 30, app: { slug: "github-actions" }, workflowRun: { databaseId: 77, event: "pull_request", workflow: { name: "GPUI" } } } };
 const gateNode = (status = "COMPLETED", conclusion = "SUCCESS", databaseId = 9) => ({ __typename: "CheckRun", databaseId, name: gate.GATE, status, conclusion, title: "", checkSuite: { databaseId: 90, app: { slug: "github-actions" }, workflowRun: null } });
-const passing = [conventionsNode, greptileNode, gateNode()];
+const passing = [conventionsNode, mergeNode, greptileNode, gateNode()];
+const codexSummary = (head) => ({ author: { __typename: "Bot", login: "chatgpt-codex-connector" }, body: `<!-- codex-review-state:v1 {"code_review":{"commit_sha":"${head}","has_any_findings":false,"has_unresolved_findings":false,"status":"completed"}} -->` });
 
-function node({ number = 1, updatedAt = ago(45), mergeable = "MERGEABLE", base = "main", baseOid = "9".repeat(40), threads = [], totalThreads, labels = ["vouch:trusted", "land"], author = "mantrakp04", autoMerge = true, contexts = passing, hasNextPage = false, state = "OPEN", body = "Closes #12", bodyHTML = `<p>${body}</p>`, closing = [12], files = [], moreFiles = false } = {}) {
+function node({ number = 1, updatedAt = ago(45), mergeable = "MERGEABLE", base = "main", baseOid = "9".repeat(40), threads = [], totalThreads, labels = ["vouch:trusted", "land"], author = "mantrakp04", autoMerge = true, locked = false, contexts = passing, hasNextPage = false, state = "OPEN", body = "Closes #12", bodyHTML = `<p>${body}</p>`, closing = [12], files = [], moreFiles = false } = {}) {
   const head = String(number).repeat(40).slice(0, 40);
   return {
     number,
@@ -186,6 +188,7 @@ function node({ number = 1, updatedAt = ago(45), mergeable = "MERGEABLE", base =
     updatedAt,
     isDraft: false,
     isCrossRepository: false,
+    locked,
     headRefName: `branch-${number}`,
     headRefOid: head,
     baseRefName: base,
@@ -200,16 +203,30 @@ function node({ number = 1, updatedAt = ago(45), mergeable = "MERGEABLE", base =
     author: { __typename: "User", login: author },
     autoMergeRequest: autoMerge ? { enabledAt: ago(60) } : null,
     labels: { totalCount: labels.length, nodes: labels.map((name) => ({ name })) },
+    comments: { totalCount: 1, nodes: [codexSummary(head)] },
     reviewThreads: { totalCount: totalThreads === undefined ? threads.length : totalThreads, nodes: threads.map((isResolved) => ({ isResolved })) },
     commits: { nodes: [{ commit: { oid: head, checkSuites: { totalCount: 0, nodes: [] }, statusCheckRollup: { contexts: { pageInfo: { hasNextPage, endCursor: hasNextPage ? "c" : null }, nodes: contexts } } } }] },
   };
 }
 
-function fakeGithub({ pages, landed = {}, state = null, boardBranch = Boolean(state), stalledSearch = [], singles = {}, comments = {}, pulls = {}, runs = {}, jobs = {}, logs = {}, refs = {}, siblings = {}, contextPages = {}, filePages = {} }) {
+function fakeGithub({ pages, landed = {}, state = null, boardBranch = Boolean(state), stalledSearch = [], singles = {}, comments = {}, pulls = {}, runs = {}, jobs = {}, logs = {}, refs = {}, siblings = {}, contextPages = {}, filePages = {}, prFiles = {}, revisions = {}, cacheUsage = 0, cacheUsageError = null, dispatchError = null, labelMissing = false, landRuns = [], landRunsError = null, createCommentError = null, updateCommentError = null }) {
   const queries = [];
   const refShas = { "pr-board": boardBranch ? "board1" : null, ...Object.fromEntries(Object.keys(landed).map((name) => [name, "tip"])), ...refs };
   const calls = [];
+  const labelCalls = [];
+  const requests = [];
   const queue = [...pages];
+  const knownNodes = new Map();
+  for (const page of pages || []) {
+    const items = Array.isArray(page) ? page : (page && page.nodes) || [];
+    for (const item of items) if (item && item.number) knownNodes.set(item.number, item);
+  }
+  for (const list of Object.values(siblings || {})) {
+    for (const item of list || []) if (item && item.number) knownNodes.set(item.number, item);
+  }
+  for (const [number, item] of Object.entries(singles || {})) {
+    if (item) knownNodes.set(Number(number), item);
+  }
   const rest = {
     repos: {
       getContent: async () => {
@@ -232,23 +249,54 @@ function fakeGithub({ pages, landed = {}, state = null, boardBranch = Boolean(st
     pulls: {
       get: async ({ pull_number }) => ({ data: pulls[pull_number] || { state: "open", draft: false, base: { ref: "stack/a" }, head: { sha: "" }, labels: [] } }),
       update: async (params) => (calls.push({ kind: "retarget", params }), { data: {} }),
+      listFiles: async (params) => (calls.push({ kind: "listFiles", params }), { data: prFiles[params.pull_number] || [] }),
     },
     actions: {
       getWorkflowRun: async ({ run_id }) => ({ data: runs[run_id] }),
       listJobsForWorkflowRun: async ({ run_id }) => ({ data: jobs[run_id] || [] }),
       downloadJobLogsForWorkflowRun: async ({ job_id }) => ({ data: logs[job_id] || "" }),
       reRunWorkflowFailedJobs: async (params) => (calls.push({ kind: "rerun", params }), { data: {} }),
+      listWorkflowRuns: async (params) => {
+        if (landRunsError) throw landRunsError;
+        calls.push({ kind: "listWorkflowRuns", params });
+        const matched = params.status ? landRuns.filter((run) => run.status === params.status) : landRuns;
+        const page = params.per_page ? matched.slice(0, params.per_page) : matched;
+        return { data: { total_count: matched.length, workflow_runs: page } };
+      },
+      createWorkflowDispatch: async (params) => {
+        if (dispatchError) throw dispatchError;
+        calls.push({ kind: "dispatch", params });
+        return { status: 204 };
+      },
     },
     issues: {
-      getLabel: async () => ({ data: {} }),
-      createLabel: async () => ({ data: {} }),
+      getLabel: async (params) => {
+        labelCalls.push({ kind: "getLabel", params });
+        if (labelMissing) throw Object.assign(new Error("missing"), { status: 404 });
+        return { data: {} };
+      },
+      createLabel: async (params) => (labelCalls.push({ kind: "createLabel", params }), { data: {} }),
       getComment: async ({ comment_id }) => {
         if (!comments[comment_id]) throw Object.assign(new Error("missing"), { status: 404 });
         return { data: comments[comment_id] };
       },
       listComments: async () => ({ data: [] }),
-      createComment: async (params) => (calls.push({ kind: "comment", params }), { data: { id: 500 + calls.length } }),
-      updateComment: async (params) => (calls.push({ kind: "editComment", params }), { data: {} }),
+      createComment: async (params) => {
+        if (createCommentError) {
+          const error = typeof createCommentError === "function" ? createCommentError(params) : createCommentError;
+          if (error) throw error;
+        }
+        calls.push({ kind: "comment", params });
+        return { data: { id: 500 + calls.length } };
+      },
+      updateComment: async (params) => {
+        if (updateCommentError) {
+          const error = typeof updateCommentError === "function" ? updateCommentError(params) : updateCommentError;
+          if (error) throw error;
+        }
+        calls.push({ kind: "editComment", params });
+        return { data: {} };
+      },
       deleteComment: async (params) => (calls.push({ kind: "deleteComment", params }), { data: {} }),
       addLabels: async (params) => (calls.push({ kind: "label", params }), { data: {} }),
       removeLabel: async (params) => (calls.push({ kind: "unlabel", params }), { data: {} }),
@@ -256,8 +304,18 @@ function fakeGithub({ pages, landed = {}, state = null, boardBranch = Boolean(st
   };
   return {
     calls,
+    labelCalls,
     queries,
+    requests,
     rest,
+    request: async (route, params) => {
+      requests.push({ route, params });
+      if (route === "GET /repos/{owner}/{repo}/actions/cache/usage") {
+        if (cacheUsageError) throw cacheUsageError;
+        return { data: { active_caches_size_in_bytes: cacheUsage, active_caches_count: cacheUsage ? 1 : 0 } };
+      }
+      throw new Error(`unexpected request: ${route}`);
+    },
     paginate: async (method, params) => (await method(params)).data,
     graphql: async (query, variables) => {
       queries.push({ query, variables });
@@ -280,10 +338,20 @@ function fakeGithub({ pages, landed = {}, state = null, boardBranch = Boolean(st
         return { repository };
       }
       if (query.includes("search(")) return { search: { nodes: stalledSearch.map((number) => ({ number })) } };
+      if (query.includes("headRefOid baseRefOid }")) {
+        const override = revisions[variables.number];
+        const value = typeof override === "function" ? override(variables) : override;
+        const known = value !== undefined ? value : knownNodes.get(variables.number) || null;
+        return { repository: { pullRequest: known ? { headRefOid: known.headRefOid, baseRefOid: known.baseRefOid } : null } };
+      }
       if (query.includes("pullRequest(number")) return { repository: { pullRequest: (variables.after && contextPages[variables.number]) || singles[variables.number] || null } };
       const page = queue.shift();
       if (!page) throw new Error("unexpected query");
-      return { repository: { autoMergeAllowed: true, defaultBranchRef: { name: "main", target: { oid: "mainsha" } }, pullRequests: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: page } } };
+      const hasMore = queue.length > 0;
+      const nodes = Array.isArray(page) ? page : page.nodes;
+      const defaultBranchRef = Array.isArray(page) || !("defaultBranchRef" in page) ? { name: "main", target: { oid: "mainsha" } } : page.defaultBranchRef;
+      const autoMergeAllowed = Array.isArray(page) || !("autoMergeAllowed" in page) ? true : page.autoMergeAllowed;
+      return { repository: { autoMergeAllowed, defaultBranchRef, pullRequests: { pageInfo: { hasNextPage: hasMore, endCursor: hasMore ? `p${queue.length}` : null }, nodes } } };
     },
   };
 }
@@ -544,7 +612,7 @@ test("the board judges the closing issue as the gate does: a PR that closes none
   assert.match(entry.gateReasons.join("\n"), /#78: Closes no issue/);
 });
 
-test("the board judges visual proof as the gate does: a UI PR without screenshots or a video is red, also beside a green head outside the read", async () => {
+test("the board judges visual proof as the gate does: a UI PR without screenshots or a video is red, even with a visual-proof-waived label, also beside a green head outside the read", async () => {
   const ui = ["crates/ardia-ui/src/sidebar/row.rs"];
   const pages = [[node({ number: 1, files: ui }), node({ number: 2, files: ui, bodyHTML: "<p>Closes #12</p><p><a href=\"https://github.com/user-attachments/assets/1f0c2d3e-4a5b-6c7d-8e9f-0a1b2c3d4e5f\">video</a></p>" }), node({ number: 4, files: ui, labels: ["vouch:trusted", "land", "visual-proof-waived"] })]];
   const board = await shepherd.run({ github: fakeGithub({ pages }), context, core, now: NOW, appToken: "", dryRun: true });
@@ -552,27 +620,29 @@ test("the board judges visual proof as the gate does: a UI PR without screenshot
   assert.equal(entry(1).gate, "failure");
   assert.match(entry(1).gateReasons.join("\n"), /Missing before\/after visual proof for UI changes/);
   assert.equal(entry(2).gate, "success");
-  assert.equal(entry(4).gate, "success");
+  assert.equal(entry(4).gate, "failure");
+  assert.match(entry(4).gateReasons.join("\n"), /Missing before\/after visual proof for UI changes/);
   const shown = node({ number: 3 });
   const outside = { ...node({ number: 79, files: ui }), headRefOid: shown.headRefOid };
   const shared = await shepherd.run({ github: fakeGithub({ pages: [[shown]], siblings: { [shown.headRefOid]: [outside] } }), context, core, now: NOW, appToken: "", dryRun: true });
   assert.match(shared.prs.find((item) => item.number === 3).gateReasons.join("\n"), /#79: Missing before\/after visual proof/);
 });
 
-test("a PR whose checks span pages has its changed files paged once per read, and a waived one never", async () => {
+test("a PR whose checks span pages has its changed files paged once per read, and a visual-proof-waived label never skips the paging", async () => {
   const ui = ["crates/ardia-ui/src/sidebar/row.rs"];
   const first = node({ number: 1, hasNextPage: true, files: ["scripts/a.sh"], moreFiles: true });
   const rest = node({ number: 1, files: ["scripts/a.sh"], moreFiles: true });
   const filePage = { headRefOid: first.headRefOid, baseRefOid: first.baseRefOid, files: { totalCount: 2, pageInfo: { hasNextPage: false, endCursor: null }, nodes: ui.map((path) => ({ path })) } };
   const github = fakeGithub({ pages: [[first]], singles: { 1: first }, contextPages: { 1: rest }, filePages: { 1: { f1: filePage } } });
   const board = await shepherd.run({ github, context, core, now: NOW, appToken: "", dryRun: true });
-  assert.deepEqual(github.queries.filter(({ query }) => query.includes("pullRequest(number") && !query.includes("headRefOid baseRefOid files(")).map(({ variables }) => variables.after), [null, "c"]);
+  assert.deepEqual(github.queries.filter(({ query }) => query.includes("pullRequest(number") && !query.includes("headRefOid baseRefOid files(") && !query.includes("headRefOid baseRefOid }")).map(({ variables }) => variables.after), [null, "c"]);
   assert.equal(github.queries.filter(({ query }) => query.includes("headRefOid baseRefOid files(")).length, 1);
   assert.match(board.prs[0].gateReasons.join("\n"), /Missing before\/after visual proof/);
-  const waived = node({ number: 1, hasNextPage: true, files: ["scripts/a.sh"], moreFiles: true, labels: ["vouch:trusted", "land", "visual-proof-waived"] });
-  const quiet = fakeGithub({ pages: [[waived]], singles: { 1: waived }, contextPages: { 1: { ...waived, commits: rest.commits } } });
-  await shepherd.run({ github: quiet, context, core, now: NOW, appToken: "", dryRun: true });
-  assert.equal(quiet.queries.filter(({ query }) => query.includes("headRefOid baseRefOid files(")).length, 0);
+  const labelled = node({ number: 1, hasNextPage: true, files: ["scripts/a.sh"], moreFiles: true, labels: ["vouch:trusted", "land", "visual-proof-waived"] });
+  const paged = fakeGithub({ pages: [[labelled]], singles: { 1: labelled }, contextPages: { 1: { ...labelled, commits: rest.commits } }, filePages: { 1: { f1: filePage } } });
+  const labelledBoard = await shepherd.run({ github: paged, context, core, now: NOW, appToken: "", dryRun: true });
+  assert.equal(paged.queries.filter(({ query }) => query.includes("headRefOid baseRefOid files(")).length, 1);
+  assert.match(labelledBoard.prs[0].gateReasons.join("\n"), /Missing before\/after visual proof/);
   const movedBase = node({ number: 1, hasNextPage: true, files: ["scripts/a.sh"], moreFiles: true });
   const shifted = { ...rest, baseRefOid: "f".repeat(40) };
   const shiftedBoard = await shepherd.run({ github: fakeGithub({ pages: [[movedBase]], singles: { 1: shifted }, contextPages: { 1: shifted } }), context, core, now: NOW, appToken: "", dryRun: true });
@@ -585,7 +655,7 @@ test("a PR whose checks span pages has its changed files paged once per read, an
 });
 
 test("the board never shows a head greener than its Land gate check: one the gate marked unread, or hasn't written yet, reads pending", async () => {
-  const pages = [[node({ number: 1 }), node({ number: 2, contexts: [conventionsNode, greptileNode, gateNode("IN_PROGRESS", null)] }), node({ number: 3, contexts: [conventionsNode, greptileNode] })]];
+  const pages = [[node({ number: 1 }), node({ number: 2, contexts: [conventionsNode, mergeNode, greptileNode, gateNode("IN_PROGRESS", null)] }), node({ number: 3, contexts: [conventionsNode, mergeNode, greptileNode] })]];
   const board = await shepherd.run({ github: fakeGithub({ pages }), context, core, now: NOW, appToken: "", dryRun: true });
   const entry = (number) => board.prs.find((item) => item.number === number);
   assert.equal(entry(1).gate, "success");
@@ -597,7 +667,7 @@ test("the board never shows a head greener than its Land gate check: one the gat
 
 test("PRs sharing a head get one answer: the newest Land gate check any of them was read with decides for all", async () => {
   const first = node({ number: 1 });
-  const second = { ...node({ number: 2, contexts: [conventionsNode, greptileNode, gateNode("COMPLETED", "SUCCESS", 9), gateNode("IN_PROGRESS", null, 12)] }), headRefOid: first.headRefOid };
+  const second = { ...node({ number: 2, contexts: [conventionsNode, mergeNode, greptileNode, gateNode("COMPLETED", "SUCCESS", 9), gateNode("IN_PROGRESS", null, 12)] }), headRefOid: first.headRefOid };
   second.commits.nodes[0].commit.oid = first.headRefOid;
   const board = await shepherd.run({ github: fakeGithub({ pages: [[first, second]] }), context, core, now: NOW, appToken: "", dryRun: true });
   assert.deepEqual(board.prs.map((item) => [item.number, item.gate]), [[1, "pending"], [2, "pending"]]);
@@ -636,4 +706,539 @@ test("the last check before a JSON merge push needs the land label still on", as
   const confirmed = [];
   await shepherd.run({ github, context, core, now: NOW, appToken: "t", mergeCandidates: async ({ candidates, confirm }) => (confirmed.push(await confirm(candidates[0])), []) });
   assert.deepEqual(confirmed, [false]);
+});
+
+const IP_ALLOW_LIST_MESSAGE = "Although you appear to have the correct authorization credentials, the `cursor` organization has an IP allow list enabled, and your IP address is not permitted to access this resource.";
+
+function graphqlResponseError(data, errors) {
+  return Object.assign(new Error(`Request failed due to following response errors:\n${errors.map((item) => ` - ${item.message}`).join("\n")}`), { name: "GraphqlResponseError", data, errors, response: { data, errors } });
+}
+
+function hideAppsBehindIpAllowList(github, extraErrors = () => []) {
+  const answer = github.graphql;
+  github.graphql = async (query, variables) => {
+    const data = await answer(query, variables);
+    const errors = [];
+    const hide = (value, at) => {
+      if (!value || typeof value !== "object") return;
+      if (value.app && value.app.slug === "cursor") {
+        value.app = null;
+        errors.push({ type: "FORBIDDEN", path: [...at, "app"], extensions: { saml_failure: false }, locations: [{ line: 1, column: 1 }], message: IP_ALLOW_LIST_MESSAGE });
+      }
+      for (const [key, child] of Object.entries(value)) hide(child, [...at, Array.isArray(value) ? Number(key) : key]);
+    };
+    hide(data, []);
+    errors.push(...extraErrors(query));
+    if (errors.length) throw graphqlResponseError(data, errors);
+    return data;
+  };
+  return github;
+}
+
+const cursorSuite = { databaseId: 61, status: "COMPLETED", conclusion: "NEUTRAL", app: { slug: "cursor" }, workflowRun: null };
+const cursorRun = { __typename: "CheckRun", databaseId: 6, name: "Cursor Bugbot", status: "COMPLETED", conclusion: "NEUTRAL", title: "", checkSuite: { databaseId: 61, app: { slug: "cursor" }, workflowRun: null } };
+
+function withCursorReview(pull) {
+  pull.commits.nodes[0].commit.checkSuites = { totalCount: 1, nodes: [{ ...cursorSuite }] };
+  pull.commits.nodes[0].commit.statusCheckRollup.contexts.nodes = [...pull.commits.nodes[0].commit.statusCheckRollup.contexts.nodes, { ...cursorRun, checkSuite: { ...cursorRun.checkSuite } }];
+  return pull;
+}
+
+function recordingCore() {
+  const warnings = [];
+  return { warnings, info() {}, warning: (message) => warnings.push(String(message)) };
+}
+
+test("a check suite another organization's IP allow list hides doesn't stop the board, and the rest of the read still lands", async () => {
+  const stalled = withCursorReview(node({ number: 9, updatedAt: ago(10 * 24 * 60), labels: ["vouch:trusted", "land", "stalled"] }));
+  const github = hideAppsBehindIpAllowList(fakeGithub({ pages: [[withCursorReview(node({ number: 1 })), withCursorReview(node({ number: 2, threads: [false] }))]], stalledSearch: [9], singles: { 9: stalled } }));
+  const recorder = recordingCore();
+  const board = await shepherd.run({ github, context, core: recorder, now: NOW, appToken: "" });
+  assert.deepEqual(board.prs.map((entry) => [entry.number, entry.gate]), [[1, "success"], [2, "success"], [9, "success"]]);
+  assert.deepEqual(board.prs.find((entry) => entry.number === 2).stalled, ["1 unresolved review thread"]);
+  assert.deepEqual(github.calls.filter((call) => call.kind === "tree").length, 1);
+  assert.ok(recorder.warnings.length >= 2, recorder.warnings.join("\n"));
+  for (const warning of recorder.warnings) assert.match(warning, /IP allow list/);
+  assert.match(recorder.warnings[0], /repository\.pullRequests\.nodes\.0\.commits\.nodes\.0\.commit\.checkSuites\.nodes\.0\.app/);
+});
+
+test("any GraphQL error other than another organization's IP allow list still stops the shepherd before it writes", async () => {
+  const cases = {
+    "a different FORBIDDEN": () => [{ type: "FORBIDDEN", path: ["repository"], message: "Resource not accessible by integration" }],
+    "an IP allow list error beside a NOT_FOUND": () => [{ type: "NOT_FOUND", path: ["repository", "pullRequests"], message: "Could not resolve to a node" }],
+    "an IP allow list error without a type": () => [{ path: ["repository"], message: IP_ALLOW_LIST_MESSAGE }],
+  };
+  for (const [name, extra] of Object.entries(cases)) {
+    const github = hideAppsBehindIpAllowList(fakeGithub({ pages: [[withCursorReview(node({ number: 1 }))]] }), (query) => (query.includes("pullRequests(states: OPEN") ? extra() : []));
+    await assert.rejects(shepherd.run({ github, context, core: recordingCore(), now: NOW, appToken: "" }), (error) => error.name === "GraphqlResponseError", name);
+    assert.ok(!github.calls.some((call) => call.kind === "tree"), name);
+  }
+  const github = fakeGithub({ pages: [] });
+  github.graphql = async () => {
+    throw graphqlResponseError(undefined, [{ type: "FORBIDDEN", path: ["repository"], message: IP_ALLOW_LIST_MESSAGE }]);
+  };
+  await assert.rejects(shepherd.run({ github, context, core: recordingCore(), now: NOW, appToken: "" }), /IP allow list/);
+});
+
+test("an IP allow list that hides the whole repository is an error, not an empty board", async () => {
+  const github = fakeGithub({ pages: [] });
+  github.graphql = async () => {
+    throw graphqlResponseError({ repository: null }, [{ type: "FORBIDDEN", path: ["repository"], message: IP_ALLOW_LIST_MESSAGE }]);
+  };
+  await assert.rejects(shepherd.run({ github, context, core: recordingCore(), now: NOW, appToken: "" }), /GitHub returned no repository/);
+  assert.ok(!github.calls.some((call) => call.kind === "tree"));
+});
+
+test("pull request, thread and label nodes GitHub nulled are skipped instead of crashing the board", async () => {
+  const pull = node({ number: 1, threads: [false] });
+  pull.reviewThreads.nodes.push(null);
+  pull.labels.nodes.push(null);
+  const github = fakeGithub({ pages: [[null, pull]], stalledSearch: [null, 1] });
+  const board = await shepherd.run({ github, context, core, now: NOW, appToken: "", dryRun: true });
+  assert.deepEqual(board.prs.map((entry) => [entry.number, entry.threads, entry.labels]), [[1, 1, ["vouch:trusted", "land"]]]);
+});
+
+test("a merged base whose pull request GitHub nulled is left for the next run", () => {
+  const data = { repository: { b0: { target: { oid: "tip" }, associatedPullRequests: { nodes: [null, { number: 1, baseRefName: "main", headRefOid: "tip", headRepository: null }] } }, b1: { target: { oid: "tip2" }, associatedPullRequests: null } } };
+  assert.deepEqual([...shepherd.landedBases(["stack/a", "stack/b"], data, "main", "o/r")], []);
+});
+
+test("a check run GitHub nulled keeps the board's verdict pending, never green", async () => {
+  const hidden = node({ number: 1, contexts: [...passing, null] });
+  const board = await shepherd.run({ github: fakeGithub({ pages: [[hidden]] }), context, core, now: NOW, appToken: "", dryRun: true });
+  assert.equal(board.prs[0].gate, "pending");
+});
+
+test("a green head whose sibling read GitHub nulled stays pending on the board instead of passing", async () => {
+  const cases = {
+    repository: (data) => ({ repository: null, ...Object.fromEntries(Object.entries(data).filter(([key]) => key !== "repository")) }),
+    commit: (data) => ({ repository: { ...data.repository, h0: null } }),
+    connection: (data) => ({ repository: { ...data.repository, h0: { associatedPullRequests: null } } }),
+    "pull request": (data) => ({ repository: { ...data.repository, h0: { associatedPullRequests: { nodes: [...data.repository.h0.associatedPullRequests.nodes, null] } } } }),
+  };
+  for (const [name, hide] of Object.entries(cases)) {
+    const github = fakeGithub({ pages: [[node({ number: 1 })]] });
+    const answer = github.graphql;
+    github.graphql = async (query, variables) => {
+      const data = await answer(query, variables);
+      return /h0: object/.test(query) ? hide(data) : data;
+    };
+    const board = await shepherd.run({ github, context, core, now: NOW, appToken: "", dryRun: true });
+    assert.equal(board.prs[0].gate, "pending", name);
+    assert.match(board.prs[0].gateReasons.join("\n"), /hid a pull request that shares this head/, name);
+  }
+  const clean = await shepherd.run({ github: fakeGithub({ pages: [[node({ number: 1 })]] }), context, core, now: NOW, appToken: "", dryRun: true });
+  assert.equal(clean.prs[0].gate, "success");
+});
+
+test("the board judges UI surface sign-off as the gate does, caches it per head+base, and clears once ui-approved is added", async () => {
+  const ui = ["crates/ardia-ui/src/omnibox/view.rs"];
+  const video = "<p>Closes #12</p><p><a href=\"https://github.com/user-attachments/assets/1f0c2d3e-4a5b-6c7d-8e9f-0a1b2c3d4e5f\">video</a></p>";
+  const pill = [{ filename: ui[0], patch: "@@ -1,1 +1,2 @@\n+div().rounded_full()", changes: 1, additions: 1, deletions: 0 }];
+  const pull1 = node({ number: 1, files: ui, bodyHTML: video });
+  const pull2 = node({ number: 2, files: ui, bodyHTML: video, labels: ["vouch:trusted", "land", gate.UI_APPROVED] });
+  const firstGithub = fakeGithub({ pages: [[pull1, pull2]], prFiles: { 1: pill, 2: pill } });
+  const board1 = await shepherd.run({ github: firstGithub, context, core, now: NOW, appToken: "", dryRun: true });
+  assert.equal(board1.prs.find((entry) => entry.number === 1).gate, "failure");
+  assert.match(board1.prs.find((entry) => entry.number === 1).gateReasons.join("\n"), /Needs human UI sign-off \(`ui-approved` label\)/);
+  assert.equal(board1.prs.find((entry) => entry.number === 2).gate, "success");
+  assert.deepEqual(firstGithub.calls.filter((call) => call.kind === "listFiles").map((call) => call.params.pull_number), [1]);
+  const cacheKey = `1:${pull1.headRefOid}:${pull1.baseRefOid}`;
+  assert.equal(board1.state.uiSurfaceByHead[cacheKey].state, "needs_approval");
+
+  const secondGithub = fakeGithub({ pages: [[pull1]], state: boardState(board1.state) });
+  const board2 = await shepherd.run({ github: secondGithub, context, core, now: NOW, appToken: "", dryRun: true });
+  assert.equal(board2.prs[0].gate, "failure");
+  assert.equal(secondGithub.calls.filter((call) => call.kind === "listFiles").length, 0);
+
+  const shown = node({ number: 3 });
+  const outside = { ...node({ number: 79, files: ui, bodyHTML: video }), headRefOid: shown.headRefOid };
+  const shared = await shepherd.run({ github: fakeGithub({ pages: [[shown]], siblings: { [shown.headRefOid]: [outside] }, prFiles: { 79: pill } }), context, core, now: NOW, appToken: "", dryRun: true });
+  assert.equal(shared.prs.find((entry) => entry.number === 3).gate, "failure");
+  assert.match(shared.prs.find((entry) => entry.number === 3).gateReasons.join("\n"), /#79: Needs human UI sign-off/);
+
+  const movedMain = await shepherd.run({
+    github: fakeGithub({ pages: [[pull1]], prFiles: { 1: pill }, revisions: { 1: { headRefOid: "b".repeat(40), baseRefOid: pull1.baseRefOid } } }),
+    context,
+    core,
+    now: NOW,
+    appToken: "",
+    dryRun: true,
+  });
+  assert.equal(movedMain.prs[0].gate, "pending");
+  assert.deepEqual(movedMain.state.uiSurfaceByHead, {});
+
+  const movedSibling = await shepherd.run({
+    github: fakeGithub({
+      pages: [[shown]],
+      siblings: { [shown.headRefOid]: [outside] },
+      prFiles: { 79: pill },
+      revisions: { 79: { headRefOid: "c".repeat(40), baseRefOid: outside.baseRefOid } },
+    }),
+    context,
+    core,
+    now: NOW,
+    appToken: "",
+    dryRun: true,
+  });
+  assert.equal(movedSibling.prs.find((entry) => entry.number === 3).gate, "pending");
+  assert.deepEqual(movedSibling.state.uiSurfaceByHead, {});
+});
+
+test("ensureLabel runs lazily only when at least one PR needs the stalled label added, and at most once per run", async () => {
+  const quiet = fakeGithub({ pages: [[node({ number: 1 })]] });
+  await shepherd.run({ github: quiet, context, core, now: NOW, appToken: "" });
+  assert.deepEqual(quiet.labelCalls, []);
+
+  const alreadyLabeled = fakeGithub({
+    pages: [[node({ number: 1, labels: ["vouch:trusted", "land", "stalled"], threads: [false] })]],
+    state: boardState({ stalled: { 1: { key: "old", commentId: 42 } } }),
+  });
+  await shepherd.run({ github: alreadyLabeled, context, core, now: NOW, appToken: "" });
+  assert.deepEqual(alreadyLabeled.labelCalls, []);
+
+  const clearing = fakeGithub({
+    pages: [[node({ number: 1, labels: ["vouch:trusted", "stalled"], updatedAt: ago(2) })]],
+    state: boardState({ stalled: { 1: { key: "old", commentId: 42 } } }),
+  });
+  await shepherd.run({ github: clearing, context, core, now: NOW, appToken: "" });
+  assert.deepEqual(clearing.labelCalls, []);
+
+  const flaggingTwo = fakeGithub({
+    pages: [[node({ number: 1, threads: [false] }), node({ number: 2, threads: [false] })]],
+    labelMissing: true,
+  });
+  await shepherd.run({ github: flaggingTwo, context, core, now: NOW, appToken: "" });
+  assert.deepEqual(flaggingTwo.labelCalls.map((call) => call.kind), ["getLabel", "createLabel"]);
+});
+
+test("the cache-usage guard dispatches caches.yml above 7.5 GB, respects dryRun, and never breaks the shepherd on error", async () => {
+  const expectedRequest = [{ route: "GET /repos/{owner}/{repo}/actions/cache/usage", params: { owner: "o", repo: "r" } }];
+
+  const under = fakeGithub({ pages: [[node({ number: 1 })]], cacheUsage: 7.5e9 });
+  const underBoard = await shepherd.run({ github: under, context, core, now: NOW, appToken: "" });
+  assert.deepEqual(under.requests, expectedRequest);
+  assert.deepEqual(under.calls.filter((call) => call.kind === "dispatch"), []);
+  assert.deepEqual(underBoard.actions, []);
+
+  const over = fakeGithub({ pages: [[node({ number: 1 })]], cacheUsage: 10.83e9 });
+  const overBoard = await shepherd.run({ github: over, context, core, now: NOW, appToken: "" });
+  assert.deepEqual(over.requests, expectedRequest);
+  assert.deepEqual(
+    over.calls.filter((call) => call.kind === "dispatch").map((call) => call.params),
+    [{ owner: "o", repo: "r", workflow_id: "caches.yml", ref: "main" }],
+  );
+  assert.deepEqual(overBoard.actions, [{ action: "prune-caches", bytes: 10.83e9 }]);
+
+  const dry = fakeGithub({ pages: [[node({ number: 1 })]], cacheUsage: 9.2e9 });
+  const dryBoard = await shepherd.run({ github: dry, context, core, now: NOW, appToken: "", dryRun: true });
+  assert.deepEqual(dry.requests, expectedRequest);
+  assert.deepEqual(dry.calls, []);
+  assert.deepEqual(dryBoard.actions, [{ action: "would-prune-caches", bytes: 9.2e9 }]);
+
+  const warnings = [];
+  const recorder = { info() {}, warning(message) { warnings.push(message); } };
+  const usageFailed = fakeGithub({ pages: [[node({ number: 1 })]], cacheUsageError: new Error("API down") });
+  await shepherd.run({ github: usageFailed, context, core: recorder, now: NOW, appToken: "" });
+  assert.match(warnings.join("\n"), /cache usage guard: API down/);
+
+  warnings.length = 0;
+  const dispatchFailed = fakeGithub({ pages: [[node({ number: 1 })]], cacheUsage: 8.1e9, dispatchError: new Error("dispatch 502") });
+  await shepherd.run({ github: dispatchFailed, context, core: recorder, now: NOW, appToken: "" });
+  assert.match(warnings.join("\n"), /cache usage guard: dispatch 502/);
+});
+
+test("the cache-usage guard uses the real REST route, falls back to getActionsCacheUsage, and warns when unavailable", async () => {
+  const source = fs.readFileSync(path.join(__dirname, "shepherd.cjs"), "utf8");
+  assert.ok(source.includes("GET /repos/{owner}/{repo}/actions/cache/usage"));
+  assert.doesNotMatch(source, /getActionsCacheUsageForRepo/);
+
+  const fallbackCalls = [];
+  const fallbackGithub = {
+    rest: {
+      actions: {
+        getActionsCacheUsage: async (params) => {
+          fallbackCalls.push({ kind: "usage", params });
+          return { data: { active_caches_size_in_bytes: 8.4e9, active_caches_count: 5 } };
+        },
+        listWorkflowRuns: async (params) => {
+        if (landRunsError) throw landRunsError;
+        calls.push({ kind: "listWorkflowRuns", params });
+        const matched = params.status ? landRuns.filter((run) => run.status === params.status) : landRuns;
+        const page = params.per_page ? matched.slice(0, params.per_page) : matched;
+        return { data: { total_count: matched.length, workflow_runs: page } };
+      },
+      createWorkflowDispatch: async (params) => {
+          fallbackCalls.push({ kind: "dispatch", params });
+          return { status: 204 };
+        },
+      },
+    },
+  };
+  const fallbackResult = await shepherd.guardCacheUsage(fallbackGithub, context.repo, "main", core, false);
+  assert.deepEqual(fallbackResult, { action: "prune-caches", bytes: 8.4e9 });
+  assert.deepEqual(fallbackCalls, [
+    { kind: "usage", params: { owner: "o", repo: "r" } },
+    { kind: "dispatch", params: { owner: "o", repo: "r", workflow_id: "caches.yml", ref: "main" } },
+  ]);
+
+  const warnings = [];
+  const recorder = { info() {}, warning(message) { warnings.push(message); } };
+  const missingResult = await shepherd.guardCacheUsage({ rest: { actions: {} } }, context.repo, "main", recorder, false);
+  assert.equal(missingResult, null);
+  assert.match(warnings.join("\n"), /cache usage guard: github\.request is unavailable/);
+});
+
+test("the shepherd wakes Land when a PR verdict drifted or waits with no active Land run, and stays quiet otherwise", async () => {
+  const steady = fakeGithub({ pages: [[node({ number: 1 })]] });
+  const steadyBoard = await shepherd.run({ github: steady, context, core, now: NOW, appToken: "" });
+  assert.deepEqual(steady.calls.filter((call) => call.kind === "listWorkflowRuns" || call.kind === "dispatch"), []);
+  assert.deepEqual(steadyBoard.actions, []);
+
+  const driftedPr = node({ number: 7, updatedAt: ago(5), contexts: [conventionsNode, mergeNode, greptileNode, gateNode("COMPLETED", "FAILURE")] });
+  const drifted = fakeGithub({ pages: [[driftedPr]] });
+  const driftedBoard = await shepherd.run({ github: drifted, context, core, now: NOW, appToken: "" });
+  assert.deepEqual(
+    drifted.calls.filter((call) => call.kind === "dispatch").map((call) => call.params),
+    [{ owner: "o", repo: "r", workflow_id: "land.yml", ref: "main", inputs: { sha: driftedPr.headRefOid, numbers: "7" } }],
+  );
+  assert.deepEqual(driftedBoard.actions, [{ action: "wake-land", head: driftedPr.headRefOid, numbers: [7], reason: "drifted" }]);
+
+  const busy = fakeGithub({ pages: [[driftedPr]], landRuns: [...Array.from({ length: 6 }, (_, i) => ({ id: 800 + i, status: "completed" })), { id: 901, status: "in_progress" }] });
+  const busyBoard = await shepherd.run({ github: busy, context, core, now: NOW, appToken: "" });
+  assert.deepEqual(busy.calls.filter((call) => call.kind === "dispatch"), []);
+  assert.deepEqual(busy.calls.filter((call) => call.kind === "listWorkflowRuns").map((call) => call.params.status), ["in_progress"]);
+  assert.deepEqual(busyBoard.actions, []);
+
+  const runningNode = { ...failedNode, status: "IN_PROGRESS", conclusion: null };
+  const waitingPr = node({ number: 8, updatedAt: ago(5), contexts: [conventionsNode, mergeNode, runningNode, gateNode("IN_PROGRESS", null)] });
+  const waitingDry = fakeGithub({ pages: [[waitingPr]] });
+  const waitingDryBoard = await shepherd.run({ github: waitingDry, context, core, now: NOW, appToken: "", dryRun: true });
+  assert.deepEqual(waitingDry.calls.filter((call) => call.kind === "dispatch"), []);
+  assert.deepEqual(waitingDryBoard.actions, [{ action: "would-wake-land", head: waitingPr.headRefOid, numbers: [8], reason: "pending" }]);
+
+  const warnings = [];
+  const recorder = { info() {}, warning(message) { warnings.push(message); } };
+  const failed = fakeGithub({ pages: [[driftedPr]], landRunsError: new Error("actions 502") });
+  await shepherd.run({ github: failed, context, core: recorder, now: NOW, appToken: "" });
+  assert.match(warnings.join("\n"), /land wake: actions 502/);
+});
+
+test("the shepherd wakes Land for a fork PR whose approved checks finished after serve() exited, naming the PR number", async () => {
+  const forkPr = node({ number: 42, updatedAt: ago(5), contexts: [conventionsNode, mergeNode, greptileNode, gateNode("IN_PROGRESS", null)] });
+  forkPr.isCrossRepository = true;
+  const github = fakeGithub({ pages: [[forkPr]] });
+  const board = await shepherd.run({ github, context, core, now: NOW, appToken: "" });
+  assert.deepEqual(
+    github.calls.filter((call) => call.kind === "dispatch").map((call) => call.params),
+    [{ owner: "o", repo: "r", workflow_id: "land.yml", ref: "main", inputs: { sha: forkPr.headRefOid, numbers: "42" } }],
+  );
+  assert.deepEqual(board.actions, [{ action: "wake-land", head: forkPr.headRefOid, numbers: [42], reason: "drifted" }]);
+});
+
+test("the shepherd wakes Land when a failed job is re-run (running or passed) or a Codex failure resolves while Land is idle", async () => {
+  const rerunPassed = { ...failedNode, databaseId: 40, checkSuite: { ...failedNode.checkSuite, databaseId: 40 }, conclusion: "SUCCESS" };
+  const passedPr = node({ number: 51, updatedAt: ago(5), contexts: [conventionsNode, mergeNode, failedNode, rerunPassed, gateNode("COMPLETED", "FAILURE")] });
+  const passedGh = fakeGithub({ pages: [[passedPr]] });
+  const passedBoard = await shepherd.run({ github: passedGh, context, core, now: NOW, appToken: "" });
+  assert.deepEqual(
+    passedGh.calls.filter((call) => call.kind === "dispatch").map((call) => call.params),
+    [{ owner: "o", repo: "r", workflow_id: "land.yml", ref: "main", inputs: { sha: passedPr.headRefOid, numbers: "51" } }],
+  );
+  assert.deepEqual(passedBoard.actions, [{ action: "wake-land", head: passedPr.headRefOid, numbers: [51], reason: "drifted" }]);
+
+  const rerunRunning = { ...failedNode, databaseId: 41, checkSuite: { ...failedNode.checkSuite, databaseId: 41 }, status: "IN_PROGRESS", conclusion: null };
+  const runningPr = node({ number: 52, updatedAt: ago(5), contexts: [conventionsNode, mergeNode, failedNode, rerunRunning, gateNode("COMPLETED", "FAILURE")] });
+  const runningGh = fakeGithub({ pages: [[runningPr]] });
+  await shepherd.run({ github: runningGh, context, core, now: NOW, appToken: "" });
+  assert.deepEqual(
+    runningGh.calls.filter((call) => call.kind === "dispatch").map((call) => call.params),
+    [{ owner: "o", repo: "r", workflow_id: "land.yml", ref: "main", inputs: { sha: runningPr.headRefOid, numbers: "52" } }],
+  );
+
+  const codexResolved = node({ number: 53, updatedAt: ago(5), contexts: [conventionsNode, mergeNode, greptileNode, gateNode("COMPLETED", "FAILURE")] });
+  codexResolved.comments = {
+    totalCount: 1,
+    nodes: [{ author: { __typename: "Bot", login: "chatgpt-codex-connector" }, body: `<!-- codex-review-state:v1 {"code_review":{"commit_sha":"${codexResolved.headRefOid}","has_any_findings":true,"has_unresolved_findings":false,"status":"completed"}} -->` }],
+  };
+  const codexGh = fakeGithub({ pages: [[codexResolved]] });
+  await shepherd.run({ github: codexGh, context, core, now: NOW, appToken: "" });
+  assert.deepEqual(
+    codexGh.calls.filter((call) => call.kind === "dispatch").map((call) => call.params),
+    [{ owner: "o", repo: "r", workflow_id: "land.yml", ref: "main", inputs: { sha: codexResolved.headRefOid, numbers: "53" } }],
+  );
+});
+
+test("wakeLand ignores zombie in_progress runs older than 90 minutes, omits created filter for re-runs, and yields to fresh runs", async () => {
+  const driftedPr = node({ number: 7, updatedAt: ago(5), contexts: [conventionsNode, mergeNode, greptileNode, gateNode("COMPLETED", "FAILURE")] });
+
+  const zombieOnly = fakeGithub({
+    pages: [[driftedPr]],
+    landRuns: [
+      { id: 47900348708, status: "in_progress", created_at: "2026-11-15T19:23:46Z", run_started_at: "2026-11-15T19:23:46Z" },
+      { id: 47900348709, status: "queued", created_at: ago(91), run_started_at: null },
+    ],
+  });
+  const wokenBoard = await shepherd.run({ github: zombieOnly, context, core, now: NOW, appToken: "" });
+  const listCalls = zombieOnly.calls.filter((call) => call.kind === "listWorkflowRuns");
+  assert.deepEqual(listCalls.map((call) => call.params.status), ["in_progress", "queued", "pending"]);
+  for (const call of listCalls) {
+    assert.equal(call.params.created, undefined);
+    assert.equal(call.params.per_page, 10);
+  }
+  assert.deepEqual(
+    zombieOnly.calls.filter((call) => call.kind === "dispatch").map((call) => call.params),
+    [{ owner: "o", repo: "r", workflow_id: "land.yml", ref: "main", inputs: { sha: driftedPr.headRefOid, numbers: "7" } }],
+  );
+  assert.deepEqual(wokenBoard.actions, [{ action: "wake-land", head: driftedPr.headRefOid, numbers: [7], reason: "drifted" }]);
+
+  const zombiePlusFresh = fakeGithub({
+    pages: [[driftedPr]],
+    landRuns: [
+      { id: 47900348708, status: "in_progress", created_at: "2026-11-15T19:23:46Z", run_started_at: "2026-11-15T19:23:46Z" },
+      { id: 51154949835, status: "in_progress", created_at: ago(12), run_started_at: ago(12) },
+    ],
+  });
+  const quietBoard = await shepherd.run({ github: zombiePlusFresh, context, core, now: NOW, appToken: "" });
+  assert.deepEqual(zombiePlusFresh.calls.filter((call) => call.kind === "dispatch"), []);
+  assert.deepEqual(quietBoard.actions, []);
+
+  const freshRerunOfOldRun = fakeGithub({
+    pages: [[driftedPr]],
+    landRuns: [
+      { id: 51154949899, status: "in_progress", created_at: ago(240), run_started_at: ago(5) },
+    ],
+  });
+  const rerunBoard = await shepherd.run({ github: freshRerunOfOldRun, context, core, now: NOW, appToken: "" });
+  assert.deepEqual(freshRerunOfOldRun.calls.filter((call) => call.kind === "dispatch"), []);
+  assert.deepEqual(rerunBoard.actions, []);
+
+  assert.equal(shepherd.isFreshActiveRun({ id: 1, created_at: ago(89), run_started_at: ago(89) }, NOW), true);
+  assert.equal(shepherd.isFreshActiveRun({ id: 2, created_at: ago(90), run_started_at: ago(90) }, NOW), true);
+  assert.equal(shepherd.isFreshActiveRun({ id: 3, created_at: ago(91), run_started_at: ago(91) }, NOW), false);
+  assert.equal(shepherd.isFreshActiveRun({ id: 4, created_at: ago(240), run_started_at: ago(5) }, NOW), true);
+});
+
+test("locked PRs skip stalled notes and 403 issue is locked errors never crash applyStalled or a shepherd run", async () => {
+  const lockedPr = node({ number: 13972, threads: [false], locked: true });
+  const unlockedPr = node({ number: 13971, threads: [false], locked: false });
+  const queriedLocked = fakeGithub({ pages: [[lockedPr, unlockedPr]] });
+  const queriedBoard = await shepherd.run({ github: queriedLocked, context, core, now: NOW, appToken: "" });
+  assert.deepEqual(queriedLocked.calls.filter((call) => call.kind === "comment").map((call) => call.params.issue_number), [13971]);
+  assert.deepEqual(queriedLocked.calls.filter((call) => call.kind === "label").map((call) => call.params.issue_number), [13971]);
+  assert.ok(queriedLocked.queries.some(({ query }) => /\blocked\b/.test(query)));
+  assert.deepEqual(queriedBoard.prs.find((entry) => entry.number === 13972).stalled, []);
+
+  const directLockedGh = fakeGithub({ pages: [[]] });
+  const directSkipped = await shepherd.applyStalled(directLockedGh, context.repo, pr({ number: 13972, locked: true }), { action: "flag", key: "k", body: "b" }, { key: "prev", commentId: 9 }, core);
+  assert.deepEqual(directSkipped, { key: "prev", commentId: 9 });
+  assert.deepEqual(directLockedGh.calls, []);
+
+  const locked403 = Object.assign(new Error("Unable to create comment because issue is locked. - https://docs.github.com/articles/locking-conversations/"), { status: 403 });
+  const racedGh = fakeGithub({
+    pages: [[node({ number: 13972, threads: [false] }), node({ number: 13971, threads: [false] })]],
+    createCommentError: (params) => (params.issue_number === 13972 ? locked403 : null),
+  });
+  const racedBoard = await shepherd.run({ github: racedGh, context, core, now: NOW, appToken: "" });
+  assert.deepEqual(racedGh.calls.filter((call) => call.kind === "label").map((call) => call.params.issue_number), [13971]);
+  assert.equal(racedBoard.state.stalled["13972"], undefined);
+  assert.deepEqual(racedBoard.prs.find((entry) => entry.number === 13972).stalled, []);
+  assert.deepEqual(racedBoard.actions.filter((item) => item.action === "stalled").map((item) => item.number), [13971]);
+  assert.ok(racedBoard.state.stalled["13971"].commentId);
+
+  const other403 = Object.assign(new Error("API rate limit exceeded"), { status: 403 });
+  const forbiddenGh = fakeGithub({ pages: [[]], createCommentError: other403 });
+  await assert.rejects(
+    shepherd.applyStalled(forbiddenGh, context.repo, pr({ number: 77 }), { action: "flag", key: "k", body: "b" }, null, core),
+    /API rate limit exceeded/,
+  );
+
+  const clearingLocked = fakeGithub({
+    pages: [[node({ number: 88, locked: true, labels: ["vouch:trusted", "stalled"], updatedAt: ago(2) })]],
+    state: boardState({ stalled: { 88: { key: "old", commentId: 42 } } }),
+  });
+  const clearedLockedBoard = await shepherd.run({ github: clearingLocked, context, core, now: NOW, appToken: "" });
+  assert.deepEqual(clearingLocked.calls.filter((call) => ["unlabel", "deleteComment"].includes(call.kind)).map((call) => call.kind), ["unlabel"]);
+  assert.deepEqual(clearedLockedBoard.state.stalled["88"], { key: "old", commentId: 42 });
+  assert.deepEqual(clearedLockedBoard.prs.find((entry) => entry.number === 88).stalled, []);
+});
+
+test("board pagination keeps page-0 defaultBranchRef when a later page transiently returns null, and still rejects missing page-0 defaultBranchRef", async () => {
+  const github = fakeGithub({
+    pages: [
+      { nodes: [node({ number: 1 })], defaultBranchRef: { name: "main", target: { oid: "mainsha0" } }, autoMergeAllowed: true },
+      { nodes: [node({ number: 2 })], defaultBranchRef: null, autoMergeAllowed: null },
+    ],
+  });
+  const result = await shepherd.readPrs(github, context.repo, NOW, {}, {});
+  assert.equal(result.defaultBranch, "main");
+  assert.equal(result.mainSha, "mainsha0");
+  assert.equal(result.autoMergeAllowed, true);
+  assert.deepEqual(result.prs.map((entry) => entry.number), [1, 2]);
+
+  const brokenPage0 = fakeGithub({
+    pages: [{ nodes: [node({ number: 1 })], defaultBranchRef: null }],
+  });
+  await assert.rejects(shepherd.readPrs(brokenPage0, context.repo, NOW, {}, {}), /GitHub returned no repository default branch/);
+});
+
+test("readPrs reads multi-page PR contexts with bounded concurrency while preserving exact PR order and results", async () => {
+  const count = 12;
+  const nodes = Array.from({ length: count }, (_, index) => {
+    const number = index + 1;
+    return node({ number, hasNextPage: true, contexts: [conventionsNode] });
+  });
+  const singles = Object.fromEntries(nodes.map((item) => [item.number, item]));
+  const contextPages = Object.fromEntries(
+    nodes.map((item) => {
+      const uniqueCheck = { ...mergeNode, databaseId: 1000 + item.number, name: `check-${item.number}` };
+      return [item.number, node({ number: item.number, hasNextPage: false, contexts: [uniqueCheck, greptileNode, gateNode()] })];
+    }),
+  );
+  const github = fakeGithub({ pages: [nodes], singles, contextPages });
+  const baseGraphql = github.graphql;
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const gates = [];
+  github.graphql = async (query, variables) => {
+    if (query.includes("pullRequest(number")) {
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise((resolve) => {
+        gates.push(resolve);
+      });
+      try {
+        return await baseGraphql(query, variables);
+      } finally {
+        inFlight -= 1;
+      }
+    }
+    return baseGraphql(query, variables);
+  };
+  let done = false;
+  const pending = shepherd.readPrs(github, context.repo, NOW, {}, {}).finally(() => {
+    done = true;
+  });
+  let idleTicks = 0;
+  for (let tick = 0; !done && tick < 5000; tick += 1) {
+    await Promise.resolve();
+    if (gates.length >= shepherd.CONTEXT_CONCURRENCY) {
+      idleTicks = 0;
+      gates.pop()();
+    } else if (gates.length > 0) {
+      idleTicks += 1;
+      if (idleTicks >= 5) {
+        idleTicks = 0;
+        gates.pop()();
+      }
+    }
+  }
+  while (gates.length) gates.pop()();
+  const result = await pending;
+  assert.equal(maxInFlight, shepherd.CONTEXT_CONCURRENCY);
+  assert.deepEqual(result.prs.map((entry) => entry.number), Array.from({ length: count }, (_, index) => index + 1));
+  for (const entry of result.prs) {
+    assert.equal(entry.complete, true);
+    assert.ok(entry.contexts.some((item) => item.name === `check-${entry.number}`), `PR #${entry.number} contexts mismatch`);
+  }
 });

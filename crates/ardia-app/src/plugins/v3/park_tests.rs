@@ -282,10 +282,13 @@ fn a_reload_that_cannot_start_removes_the_parked_extensions() {
     assert!(manager.settle_extensions(WAIT));
     assert_eq!(engine.total(), 1);
 
-    plugin(data.path(), json!({ "tabs": true }));
+    assert_eq!(
+        manager.set_grant(PLUGIN, AccessToggle::Enabled, false),
+        Ok(true)
+    );
     assert!(
         manager.reload(PLUGIN).is_err(),
-        "new access needs a fresh review"
+        "a disabled plugin cannot restart"
     );
     assert!(manager.settle_extensions(WAIT));
     assert_eq!(

@@ -3,13 +3,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
-
-ROOT = Path(__file__).resolve().parents[1]
-SOURCE = ROOT / 'src'
-DESKTOP_SOURCE = SOURCE.parents[1] / 'ardiacore-desktop' / 'src'
-LINUX = SOURCE / 'ardia/linux'
-DESKTOP = LINUX.parents[3] / 'ardiacore-desktop' / 'src' / 'ardia' / 'desktop'
-REPO = ROOT.parents[1]
+from support import ROOT, REPO, SOURCE, LINUX, DESKTOP_SOURCE, DESKTOP
 
 
 class NotificationTests(unittest.TestCase):
@@ -42,7 +36,11 @@ class NotificationTests(unittest.TestCase):
         self.run_case('limit')
 
     def test_the_reply_and_event_shapes_are_the_macs(self):
-        notifications = (REPO / 'crates/ardia-app/src/notifications.rs').read_text()
+        notifications = (
+            (REPO / 'crates/ardia-app/src/notifications/mod.rs').read_text()
+            + '\n'
+            + (REPO / 'crates/ardia-webkit/src/notification.rs').read_text()
+        )
         for field in ('pub id: String,', 'pub title: String,', 'pub body: String,', 'pub subtitle: Option<String>,', 'pub silent: bool,', 'pub dismissible: bool,', 'pub action: String,'):
             self.assertIn(field, notifications)
         freedesktop = (REPO / 'crates/ardia-app/src/notifications_freedesktop.rs').read_text()
@@ -60,7 +58,7 @@ class NotificationTests(unittest.TestCase):
 
     def test_notifications_go_through_chromiums_system_bridge_and_come_back_through_ardias_handler(self):
         glue = (LINUX / 'ac_linux_notifications.cc').read_text()
-        self.assertIn('constexpr NotificationHandler::Type kArdiaType = NotificationHandler::Type::NEARBY_SHARE;', glue)
+        self.assertIn('constexpr NotificationHandler::Type kArdiaType = NotificationHandler::Type::EXTENSION_REQUEST;', glue)
         self.assertNotIn('Type::TRANSIENT', glue)
         service = glue[glue.index('NotificationDisplayServiceImpl* Service('):glue.index('std::optional<std::string> Text(')]
         self.assertIn('profile->GetOriginalProfile()', service)

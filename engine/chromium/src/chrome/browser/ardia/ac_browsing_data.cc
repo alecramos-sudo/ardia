@@ -1,6 +1,7 @@
 // Copyright 2026 Ardia. Apache-2.0.
 
 #include "chrome/browser/ardia/ac_engine.h"
+#include "chrome/browser/ardia/ac_container_partitions.h"
 #include "chrome/browser/ardia/ac_storage_clears.h"
 
 #include <cmath>
@@ -75,8 +76,15 @@ class Done : public content::BrowsingDataRemover::Observer {
  public:
   Done(content::BrowsingDataRemover* remover,
        Reply reply,
-       AllClearFence fence)
-      : reply_(std::move(reply)), fence_(std::move(fence)) {
+       AllClearFence fence,
+       base::WeakPtr<Profile> profile,
+       uint64_t mask,
+       base::Time begin)
+      : reply_(std::move(reply)),
+        fence_(std::move(fence)),
+        profile_(std::move(profile)),
+        mask_(mask),
+        begin_(begin) {
     observation_.Observe(remover);
   }
 
@@ -84,19 +92,37 @@ class Done : public content::BrowsingDataRemover::Observer {
 
   void OnBrowsingDataRemoverDone(uint64_t failed_data_types) override {
     observation_.Reset();
+    const bool ok = failed_data_types == 0 && profile_;
+    if (!profile_) {
+      return Finish(ok);
+    }
+    ardia::ClearContainerPartitionsWithOutcome(
+        profile_.get(), mask_, begin_, std::string(),
+        base::BindOnce(&Done::FinishAfterContainers, base::Unretained(this),
+                       ok));
+  }
+
+  void FinishAfterContainers(bool ok, bool containers_ok) {
+    Finish(ok && containers_ok);
+  }
+
+  void Finish(bool ok) {
     fence_.End();
     base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
         FROM_HERE, base::BindOnce(
                        [](Reply reply, bool ok) {
                          reply.Send(base::DictValue().Set("ok", ok));
                        },
-                       std::move(reply_), failed_data_types == 0));
+                       std::move(reply_), ok));
     delete this;
   }
 
  private:
   Reply reply_;
   AllClearFence fence_;
+  base::WeakPtr<Profile> profile_;
+  uint64_t mask_;
+  base::Time begin_;
   base::ScopedObservation<content::BrowsingDataRemover,
                           content::BrowsingDataRemover::Observer>
       observation_{this};
@@ -121,7 +147,7 @@ AC_PROFILE_CALL(ac_browsing_data_clear) {
     return call.TakeReply().Error("types required");
   }
   base::Time begin;
-  const double since = call.Double("since");
+  const double since = call.Double("since", call.Double("sinceMs"));
   if (std::isfinite(since) && since > 0) {
     begin = base::Time::FromMillisecondsSinceUnixEpoch(since);
   }
@@ -139,7 +165,8 @@ AC_PROFILE_CALL(ac_browsing_data_clear) {
         remover->RemoveAndReply(
             begin, base::Time::Max(), mask,
             content::BrowsingDataRemover::ORIGIN_TYPE_UNPROTECTED_WEB,
-            new ardia::Done(remover, std::move(reply), std::move(fence)));
+            new ardia::Done(remover, std::move(reply), std::move(fence),
+                            profile, mask, begin));
       },
       call.profile()->GetWeakPtr(), begin, mask, call.TakeReply(),
       std::move(fence));

@@ -31,6 +31,20 @@ impl AsyncApp {
             .upgrade()
             .expect("app was released before async operation completed")
     }
+
+    pub(crate) fn peek_window<R>(
+        &self,
+        window: AnyWindowHandle,
+        read: impl FnOnce(&Window) -> R,
+    ) -> Option<R> {
+        let app = self.app.upgrade()?;
+        let lock = app.app.try_borrow().ok()?;
+        if lock.quitting {
+            return None;
+        }
+        let window = lock.windows.get(window.id)?.as_deref()?;
+        Some(read(window))
+    }
 }
 
 impl AppContext for AsyncApp {
@@ -221,7 +235,7 @@ impl AsyncApp {
         R: 'static,
     {
         let mut cx = self.clone();
-        self.foreground_executor.spawn(
+        self.foreground_executor.spawn_boxed(
             poll_while_app_unborrowed(self.app.clone(), async move { f(&mut cx).await })
                 .boxed_local(),
         )
@@ -307,6 +321,12 @@ impl AsyncWindowContext {
         Self { app, window }
     }
 
+    fn update_for_entity_creation<R>(&self, create: impl FnOnce(&mut App) -> R) -> R {
+        let app = self.app.app();
+        let mut app = app.borrow_mut();
+        app.with_creation_window(Some(self.window.window_id()), |_, cx| create(cx))
+    }
+
     /// Get the handle of the window this context is associated with.
     pub fn window_handle(&self) -> AnyWindowHandle {
         self.window
@@ -370,7 +390,7 @@ impl AsyncWindowContext {
         R: 'static,
     {
         let mut cx = self.clone();
-        self.foreground_executor.spawn(
+        self.foreground_executor.spawn_boxed(
             poll_while_app_unborrowed(self.app.app.clone(), async move { f(&mut cx).await })
                 .boxed_local(),
         )
@@ -402,21 +422,7 @@ impl AppContext for AsyncWindowContext {
     where
         T: 'static,
     {
-        let mut build_entity = Some(build_entity);
-        match self.app.update_window(self.window, |_, _, cx| {
-            cx.new(
-                build_entity
-                    .take()
-                    .expect("build_entity is taken exactly once"),
-            )
-        }) {
-            Ok(entity) => entity,
-            Err(_) => self.app.new(
-                build_entity
-                    .take()
-                    .expect("update_window returned Err without invoking the closure"),
-            ),
-        }
+        self.update_for_entity_creation(|cx| cx.new(build_entity))
     }
 
     fn reserve_entity<T: 'static>(&mut self) -> Reservation<T> {
@@ -428,19 +434,7 @@ impl AppContext for AsyncWindowContext {
         reservation: Reservation<T>,
         build_entity: impl FnOnce(&mut Context<T>) -> T,
     ) -> Entity<T> {
-        let mut args = Some((reservation, build_entity));
-        match self.app.update_window(self.window, |_, _, cx| {
-            let (reservation, build_entity) = args.take().expect("args are taken exactly once");
-            cx.insert_entity(reservation, build_entity)
-        }) {
-            Ok(entity) => entity,
-            Err(_) => {
-                let (reservation, build_entity) = args
-                    .take()
-                    .expect("update_window returned Err without invoking the closure");
-                self.app.insert_entity(reservation, build_entity)
-            }
-        }
+        self.update_for_entity_creation(|cx| cx.insert_entity(reservation, build_entity))
     }
 
     #[inline(always)]

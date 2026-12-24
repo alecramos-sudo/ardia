@@ -2,10 +2,10 @@ use std::collections::HashSet;
 
 use ardia_state::Action;
 use ardia_state::settings::SettingsPatch;
-use gpui::{AppContext as _, Bounds, Pixels, TestAppContext, VisualTestContext};
+use gpui::{Bounds, Pixels, TestAppContext};
 
-use super::support::Browser;
 use super::support::MacGlass;
+use super::support::{Browser, InWindow, near};
 
 #[derive(Debug)]
 struct Material {
@@ -16,10 +16,6 @@ struct Material {
     composited: Vec<f32>,
 }
 
-fn near(a: f32, b: f32) -> bool {
-    (a - b).abs() <= 1.0
-}
-
 fn same_frame(scaled: Bounds<gpui::ScaledPixels>, scale: f32, panel: Bounds<Pixels>) -> bool {
     near(scaled.origin.x.0 / scale, f32::from(panel.origin.x))
         && near(scaled.origin.y.0 / scale, f32::from(panel.origin.y))
@@ -28,19 +24,14 @@ fn same_frame(scaled: Bounds<gpui::ScaledPixels>, scale: f32, panel: Bounds<Pixe
 }
 
 fn peek_at(browser: &Browser, cx: &mut TestAppContext, shown: f32) -> Material {
-    browser
-        .handle
-        .update(cx, |view, window, cx| {
-            view.handle(crate::msg::Msg::EdgeHover(true), window, cx);
-            view.peek.snap(shown);
-        })
-        .expect("open");
+    browser.update(cx, |view, window, cx| {
+        view.handle(crate::msg::Msg::EdgeHover(true), window, cx);
+        view.peek.snap(shown);
+    });
     browser.redraw(cx);
-    let panel = browser
-        .bounds(cx, "peek-sidebar")
-        .expect("the hover sidebar");
+    let panel = browser.drawn(cx, "peek-sidebar");
     let fill = browser.bounds(cx, "peek-sidebar-fill").is_some();
-    cx.update_window(browser.handle.into(), |_, window, cx| {
+    cx.in_window(browser.handle.into(), |_, window, cx| {
         window.refresh();
         window.draw(cx).clear(cx);
         let scale = window.scale_factor();
@@ -102,27 +93,17 @@ fn peek_at(browser: &Browser, cx: &mut TestAppContext, shown: f32) -> Material {
             composited: composited.iter().map(|group| group.alpha).collect(),
         }
     })
-    .expect("the window is open")
 }
 
 #[gpui::test]
 fn the_hover_sidebar_fades_as_native_glass_and_rests_on_it(cx: &mut TestAppContext) {
     let browser = Browser::open(cx);
-    VisualTestContext::from_window(browser.handle.into(), cx).set_composites_visual_effects(true);
-    VisualTestContext::from_window(browser.handle.into(), cx).composite_mac_glass(true);
+    browser.visual(cx).set_composites_visual_effects(true);
+    browser.visual(cx).composite_mac_glass(true);
     crate::look::note_liquid_glass_available(true);
-    browser.act(
-        cx,
-        Action::UpdateSettings {
-            patch: SettingsPatch::new().set("glassTintAmount", 0.5),
-            from_sync: false,
-        },
-    );
+    browser.patch(cx, SettingsPatch::new().set("glassTintAmount", 0.5));
     browser.keys(cx, "cmd-s");
-    browser
-        .handle
-        .update(cx, |view, _, _| view.dock.snap(0.0))
-        .expect("open");
+    browser.update(cx, |view, _, _| view.snap_dock(0.0));
     browser.redraw(cx);
 
     let rest = peek_at(&browser, cx, 1.0);
@@ -169,6 +150,78 @@ fn the_hover_sidebar_fades_as_native_glass_and_rests_on_it(cx: &mut TestAppConte
         assert!(
             frame.paths <= rest.paths,
             "no frost is painted over the panel at {shown}: {frame:?}"
+        );
+    }
+}
+
+fn pinned_glass_at(browser: &Browser, cx: &mut TestAppContext, shown: f32) -> Vec<f32> {
+    browser.update(cx, |view, window, cx| {
+        view.handle(crate::msg::Msg::EdgeHover(true), window, cx);
+        view.peek.snap(shown);
+    });
+    browser.redraw(cx);
+    let panel = browser.drawn(cx, "peek-sidebar");
+    cx.in_window(browser.handle.into(), |_, window, cx| {
+        window.refresh();
+        window.draw(cx).clear(cx);
+        let scale = window.scale_factor();
+        let scene = window.rendered_scene();
+        let panel = panel.scale(scale);
+        let mut alphas = scene
+            .liquid_glass_regions
+            .iter()
+            .filter(|region| {
+                region.bounds.left() >= panel.left()
+                    && region.bounds.right() <= panel.right()
+                    && region.bounds.top() >= panel.top()
+                    && region.bounds.bottom() <= panel.bottom()
+            })
+            .map(|region| region.alpha)
+            .collect::<Vec<_>>();
+        alphas.sort_by(f32::total_cmp);
+        alphas
+    })
+}
+
+#[gpui::test]
+fn the_hover_sidebars_pinned_tiles_stay_native_glass_while_it_fades(cx: &mut TestAppContext) {
+    let browser = Browser::open(cx);
+    browser.visual(cx).composite_mac_glass(true);
+    crate::look::note_liquid_glass_available(true);
+    browser.patch(cx, SettingsPatch::new().set("glassTintAmount", 0.5));
+    for url in ["https://example.org/", "https://example.net/"] {
+        let tab = browser.new_tab(cx, url);
+        browser.act(
+            cx,
+            Action::SetPin {
+                tab,
+                pin: Some(ardia_state::model::TabPin::Tile { folder: None }),
+            },
+        );
+    }
+    browser.settle_rows(cx);
+    browser.keys(cx, "cmd-s");
+    browser.update(cx, |view, _, _| view.snap_dock(0.0));
+    browser.redraw(cx);
+
+    let rest = pinned_glass_at(&browser, cx, 1.0);
+    assert!(
+        rest.len() >= 2,
+        "each pinned tile on the resting panel is native glass: {rest:?}"
+    );
+    for shown in [0.95, 0.998] {
+        let frame = pinned_glass_at(&browser, cx, shown);
+        assert_eq!(
+            frame.len(),
+            rest.len(),
+            "every pinned tile stays native glass while the panel fades at {shown}: {frame:?}"
+        );
+        assert!(
+            frame
+                .iter()
+                .zip(&rest)
+                .all(|(fading, resting)| *fading > 0.0 && fading < resting),
+            "the pinned tiles fade with the panel at {shown}: {frame:?} from {rest:?}"
         );
     }
 }

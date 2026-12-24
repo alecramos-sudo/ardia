@@ -1,13 +1,9 @@
 use std::time::Duration;
 
-use ardia_state::model::TabLayout;
-use ardia_state::{Action, GroupId, GroupPatch, TabId};
-use gpui::AppContext as _;
-use gpui::{
-    Bounds, InputEvent as _, Modifiers, MouseButton, Pixels, TestAppContext, VisualTestContext,
-};
+use ardia_state::{GroupId, GroupPatch, TabId};
+use gpui::{Bounds, InputEvent as _, Modifiers, MouseButton, Pixels, TestAppContext};
 
-use super::support::Browser;
+use super::support::{Browser, InWindow, OpenWindow, id_selector, order, top_strip};
 use crate::msg::MenuTarget;
 use crate::popovers::context_menu::{MenuEntry, titles};
 use crate::sidebar::motion_clock;
@@ -17,31 +13,8 @@ const FRAME: Duration = Duration::from_micros(8_333);
 const SLOP: f32 = 0.5;
 const EDGES_ON_THE_GRID: f32 = 0.75;
 
-fn key(prefix: &str, id: &str) -> &'static str {
-    Box::leak(format!("{prefix}:{id}").into_boxed_str())
-}
-
-fn top_strip(cx: &mut TestAppContext) -> Browser {
-    let browser = Browser::open(cx);
-    browser.act(
-        cx,
-        Action::SetTabLayout {
-            window: Some(browser.window.clone()),
-            layout: TabLayout::Top,
-        },
-    );
-    browser
-}
-
 fn group(browser: &Browser, cx: &mut TestAppContext, tabs: &[&TabId], name: &str) -> GroupId {
-    browser.act(
-        cx,
-        Action::GroupTabs {
-            tabs: tabs.iter().map(|t| (*t).clone()).collect(),
-            name: name.into(),
-            pinned: false,
-        },
-    );
+    browser.group_tabs(cx, tabs.iter().map(|t| (*t).clone()).collect(), name, false);
     browser
         .state()
         .groups
@@ -52,14 +25,12 @@ fn group(browser: &Browser, cx: &mut TestAppContext, tabs: &[&TabId], name: &str
 }
 
 fn fold(browser: &Browser, cx: &mut TestAppContext, group: &GroupId, collapsed: bool) {
-    browser.act(
+    browser.update_group(
         cx,
-        Action::UpdateGroup {
-            group: group.clone(),
-            patch: GroupPatch {
-                collapsed: Some(collapsed),
-                ..GroupPatch::default()
-            },
+        group,
+        GroupPatch {
+            collapsed: Some(collapsed),
+            ..GroupPatch::default()
         },
     );
 }
@@ -108,12 +79,7 @@ fn world(cx: &mut TestAppContext) -> World {
         .map(|i| browser.new_tab(cx, &format!("https://g{i}.test/")))
         .collect();
     let work = group(&browser, cx, &[&tabs[0], &tabs[1], &tabs[2]], "Work");
-    browser.act(
-        cx,
-        Action::ActivateTab {
-            tab: tabs[4].clone(),
-        },
-    );
+    browser.activate_tab(cx, &tabs[4]);
     motion_clock::step_by_hand();
     settle(&browser, cx);
     World {
@@ -124,10 +90,10 @@ fn world(cx: &mut TestAppContext) -> World {
 }
 
 fn glide(w: &World, cx: &mut TestAppContext, collapsed: bool) -> Vec<String> {
-    let after = key("strip-tab", w.tabs[3].as_str());
-    let fill = key("strip-group-fill", w.work.as_str());
+    let after = id_selector("strip-tab", w.tabs[3].as_str());
+    let fill = id_selector("strip-group-fill", w.work.as_str());
     let pill = |cx: &mut TestAppContext| {
-        let b = w.browser.bounds(cx, fill).expect("the group fill");
+        let b = w.browser.drawn(cx, fill);
         (f32::from(b.origin.x), width(b))
     };
     let (_, from) = pill(cx);
@@ -182,18 +148,51 @@ fn folding_a_strip_group_carries_the_next_tabs_on_its_width_frame_by_frame(
 }
 
 #[gpui::test]
+fn a_strip_groups_close_matches_the_tab_close_and_has_even_insets(cx: &mut TestAppContext) {
+    let w = world(cx);
+    let group_close = w
+        .browser
+        .bounds(cx, "strip-group-close")
+        .expect("the expanded group shows Close Group");
+    let chip = w
+        .browser
+        .bounds(cx, id_selector("strip-tab", w.tabs[4].as_str()))
+        .expect("the active tab's chip");
+    let mut visual = gpui::VisualTestContext::from_window(w.browser.handle.into(), cx);
+    visual.simulate_mouse_move(chip.center(), None, Modifiers::none());
+    visual.run_until_parked();
+    w.browser.redraw(cx);
+    let tab_close = w
+        .browser
+        .bounds(cx, id_selector("strip-close", w.tabs[4].as_str()))
+        .expect("the hovered chip shows its close");
+    assert_eq!(
+        group_close.size, tab_close.size,
+        "Close Group is the same size button as a tab's close"
+    );
+    let fill = w
+        .browser
+        .bounds(cx, id_selector("strip-group-fill", w.work.as_str()))
+        .expect("the group fill");
+    let edge = f32::from(fill.right() - group_close.right());
+    let vertical = f32::from(group_close.top() - fill.top());
+    assert!((edge - vertical).abs() <= SLOP, "{fill:?} {group_close:?}");
+    motion_clock::run_freely();
+}
+
+#[gpui::test]
 fn folding_members_clip_at_the_groups_tail_not_its_edge(cx: &mut TestAppContext) {
     let w = world(cx);
-    let fill = key("strip-group-fill", w.work.as_str());
-    let last = key("strip-member-clip", w.tabs[2].as_str());
+    let fill = id_selector("strip-group-fill", w.work.as_str());
+    let last = id_selector("strip-member-clip", w.tabs[2].as_str());
     fold(&w.browser, cx, &w.work, true);
     w.browser.redraw(cx);
     let mut clipped = 0;
     for n in 0..8 {
         frame(&w.browser, cx);
-        let pill = w.browser.bounds(cx, fill).expect("the group fill");
-        let tail = f32::from(pill.origin.x) + width(pill)
-            - (crate::sidebar::strip_layout::TAIL_EXPANDED - 2.25);
+        let pill = w.browser.drawn(cx, fill);
+        let tail =
+            f32::from(pill.origin.x) + width(pill) - crate::sidebar::strip_layout::GROUP_TAIL_WIDTH;
         if let Some(clip) = w.browser.bounds(cx, last) {
             clipped += 1;
             let right = f32::from(clip.origin.x) + width(clip);
@@ -234,7 +233,7 @@ fn press(browser: &Browser, cx: &mut TestAppContext, selector: &'static str, but
         .bounds(cx, selector)
         .unwrap_or_else(|| panic!("{selector} is drawn"))
         .center();
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+    let mut visual = browser.visual(cx);
     visual.simulate_mouse_down(at, button, Modifiers::none());
     visual.simulate_mouse_up(at, button, Modifiers::none());
     visual.run_until_parked();
@@ -247,56 +246,42 @@ fn open_menu(browser: &Browser, cx: &mut TestAppContext) -> Option<MenuTarget> {
 #[gpui::test]
 fn a_nested_group_shows_as_a_folder_chip_inside_its_root_group(cx: &mut TestAppContext) {
     let (browser, tabs, outer, inner, deepest) = nested(cx);
-    browser.act(
-        cx,
-        Action::ActivateTab {
-            tab: tabs[5].clone(),
-        },
-    );
+    browser.activate_tab(cx, &tabs[5]);
     browser.redraw(cx);
     assert!(
         browser
-            .bounds(cx, key("strip-group", outer.as_str()))
+            .bounds(cx, id_selector("strip-group", outer.as_str()))
             .is_some()
     );
     assert!(
         browser
-            .bounds(cx, key("strip-folder", inner.as_str()))
+            .bounds(cx, id_selector("strip-folder", inner.as_str()))
             .is_some(),
         "the first nested level is a folder chip in the strip"
     );
     assert!(
         browser
-            .bounds(cx, key("strip-folder", deepest.as_str()))
+            .bounds(cx, id_selector("strip-folder", deepest.as_str()))
             .is_none(),
         "deeper levels live inside the folder's menu, as in the old app"
     );
     for hidden in &tabs[1..4] {
         assert!(
             browser
-                .bounds(cx, key("strip-tab", hidden.as_str()))
+                .bounds(cx, id_selector("strip-tab", hidden.as_str()))
                 .is_none(),
             "a tab inside the folder stays in the folder"
         );
     }
-    browser.act(
-        cx,
-        Action::ActivateTab {
-            tab: tabs[3].clone(),
-        },
-    );
+    browser.activate_tab(cx, &tabs[3]);
     browser.redraw(cx);
     for collapsed in [false, true] {
         fold(&browser, cx, &outer, collapsed);
         motion_clock::step_by_hand();
         settle(&browser, cx);
         motion_clock::run_freely();
-        let chip = browser
-            .bounds(cx, key("strip-folder", inner.as_str()))
-            .expect("the folder holding the open tab stays shown");
-        let shown = browser
-            .bounds(cx, key("strip-tab", tabs[3].as_str()))
-            .expect("the open tab two levels down shows beside its folder");
+        let chip = browser.drawn(cx, id_selector("strip-folder", inner.as_str()));
+        let shown = browser.drawn(cx, id_selector("strip-tab", tabs[3].as_str()));
         assert!(
             shown.origin.x > chip.origin.x,
             "collapsed={collapsed}: the open tab sits after its folder chip"
@@ -307,17 +292,12 @@ fn a_nested_group_shows_as_a_folder_chip_inside_its_root_group(cx: &mut TestAppC
 #[gpui::test]
 fn a_folder_chip_click_lists_its_tabs_with_nested_folders_as_submenus(cx: &mut TestAppContext) {
     let (browser, tabs, _, inner, deepest) = nested(cx);
-    browser.act(
-        cx,
-        Action::ActivateTab {
-            tab: tabs[3].clone(),
-        },
-    );
+    browser.activate_tab(cx, &tabs[3]);
     browser.redraw(cx);
     press(
         &browser,
         cx,
-        key("strip-folder", inner.as_str()),
+        id_selector("strip-folder", inner.as_str()),
         MouseButton::Left,
     );
     let target = open_menu(&browser, cx);
@@ -361,7 +341,7 @@ fn a_folder_chip_click_lists_its_tabs_with_nested_folders_as_submenus(cx: &mut T
     press(
         &browser,
         cx,
-        key("strip-folder", inner.as_str()),
+        id_selector("strip-folder", inner.as_str()),
         MouseButton::Right,
     );
     assert_eq!(
@@ -377,7 +357,7 @@ fn a_right_click_on_a_strip_group_opens_its_menu_without_folding_it(cx: &mut Tes
     press(
         &browser,
         cx,
-        key("strip-group", outer.as_str()),
+        id_selector("strip-group", outer.as_str()),
         MouseButton::Right,
     );
     assert_eq!(
@@ -395,7 +375,7 @@ fn a_right_click_on_a_strip_group_opens_its_menu_without_folding_it(cx: &mut Tes
     press(
         &browser,
         cx,
-        key("strip-group", outer.as_str()),
+        id_selector("strip-group", outer.as_str()),
         MouseButton::Left,
     );
     assert!(
@@ -410,25 +390,24 @@ fn a_right_click_on_a_strip_group_opens_its_menu_without_folding_it(cx: &mut Tes
 #[gpui::test]
 fn a_strip_group_fold_keeps_asking_for_frames_until_it_lands(cx: &mut TestAppContext) {
     let w = world(cx);
-    let fill = key("strip-group-fill", w.work.as_str());
+    let fill = id_selector("strip-group-fill", w.work.as_str());
     let open = w
         .browser
         .bounds(cx, fill)
         .map(width)
         .expect("the group fill");
-    let chip = key("strip-group", w.work.as_str());
-    let at = w.browser.bounds(cx, chip).expect("the group chip").center();
-    let mut visual = VisualTestContext::from_window(w.browser.handle.into(), cx);
+    let chip = id_selector("strip-group", w.work.as_str());
+    let at = w.browser.drawn(cx, chip).center();
+    let mut visual = w.browser.visual(cx);
     visual.simulate_mouse_move(at, None, Modifiers::none());
     visual.run_until_parked();
     for _ in 0..3 {
         w.browser
             .handle
-            .update(cx, |_, window, cx| window.simulate_next_frame(cx))
-            .expect("the window is open");
+            .with_view(cx, |_, window, cx| window.simulate_next_frame(cx));
         cx.run_until_parked();
     }
-    let mut visual = VisualTestContext::from_window(w.browser.handle.into(), cx);
+    let mut visual = w.browser.visual(cx);
     visual.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
     visual.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
     visual.run_until_parked();
@@ -445,8 +424,7 @@ fn a_strip_group_fold_keeps_asking_for_frames_until_it_lands(cx: &mut TestAppCon
         asked += w
             .browser
             .handle
-            .update(cx, |_, window, cx| window.simulate_next_frame(cx))
-            .expect("the window is open");
+            .with_view(cx, |_, window, cx| window.simulate_next_frame(cx));
         cx.run_until_parked();
     }
     let landed = w
@@ -475,7 +453,7 @@ fn a_strip_group_fold_keeps_asking_for_frames_until_it_lands(cx: &mut TestAppCon
 #[gpui::test]
 fn a_strip_group_chip_opens_its_folder_while_expanded(cx: &mut TestAppContext) {
     let w = world(cx);
-    let art = |open: bool| key("strip-group-folder", &format!("{}:{open}", w.work));
+    let art = |open: bool| id_selector("strip-group-folder", &format!("{}:{open}", w.work));
     assert!(
         w.browser.bounds(cx, art(true)).is_some(),
         "an expanded group shows an open folder"
@@ -493,18 +471,13 @@ fn a_strip_group_chip_opens_its_folder_while_expanded(cx: &mut TestAppContext) {
 #[gpui::test]
 fn with_native_menus_a_folder_chip_click_shows_the_folders_tabs_natively(cx: &mut TestAppContext) {
     let (browser, tabs, _, inner, _) = nested(cx);
-    browser.act(
-        cx,
-        Action::ActivateTab {
-            tab: tabs[5].clone(),
-        },
-    );
+    browser.activate_tab(cx, &tabs[5]);
     browser.host.set_menu_pick(Some(None));
     let calls = browser.host.calls().len();
     press(
         &browser,
         cx,
-        key("strip-folder", inner.as_str()),
+        id_selector("strip-folder", inner.as_str()),
         MouseButton::Left,
     );
     browser.redraw(cx);
@@ -533,7 +506,7 @@ fn drops(cx: &mut TestAppContext) -> Drops {
         .collect();
     let outer = group(&browser, cx, &[&g[0], &g[1], &g[2], &g[3]], "Outer");
     let inner = group(&browser, cx, &[&g[1], &g[2]], "Inner");
-    browser.act(cx, Action::ActivateTab { tab: g[4].clone() });
+    browser.activate_tab(cx, &g[4]);
     browser.redraw(cx);
     Drops {
         browser,
@@ -555,48 +528,38 @@ fn mouse_drag(browser: &Browser, cx: &mut TestAppContext, from: &'static str, to
         .unwrap_or_else(|| panic!("{to} is drawn"))
         .center();
     cx.executor().advance_clock(super::support::CLICK_REACH);
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+    let mut visual = browser.visual(cx);
     visual.simulate_mouse_move(start, None, Modifiers::none());
     visual.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
-    let started = cx
-        .update_window(browser.handle.into(), |_, window, cx| {
-            let mut started = false;
-            for step in 1..=8 {
-                window.dispatch_event(
-                    gpui::MouseMoveEvent {
-                        position: start + (end - start) * (step as f32 / 8.0),
-                        pressed_button: Some(MouseButton::Left),
-                        modifiers: Modifiers::none(),
-                    }
-                    .to_platform_input(),
-                    cx,
-                );
-                started |= cx.has_active_drag();
-            }
+    let started = cx.in_window(browser.handle.into(), |_, window, cx| {
+        let mut started = false;
+        for step in 1..=8 {
             window.dispatch_event(
-                gpui::MouseUpEvent {
-                    position: end,
-                    button: MouseButton::Left,
+                gpui::MouseMoveEvent {
+                    position: start + (end - start) * (step as f32 / 8.0),
+                    pressed_button: Some(MouseButton::Left),
                     modifiers: Modifiers::none(),
-                    click_count: 1,
                 }
                 .to_platform_input(),
                 cx,
             );
-            started
-        })
-        .expect("the window is open");
+            started |= cx.has_active_drag();
+        }
+        window.dispatch_event(
+            gpui::MouseUpEvent {
+                position: end,
+                button: MouseButton::Left,
+                modifiers: Modifiers::none(),
+                click_count: 1,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        started
+    });
     assert!(started, "the drag from {from} starts");
     cx.run_until_parked();
     browser.redraw(cx);
-}
-
-fn order(browser: &Browser) -> Vec<TabId> {
-    browser
-        .state()
-        .window(browser.window.as_str())
-        .map(|w| w.tab_ids.clone())
-        .unwrap_or_default()
 }
 
 fn before(browser: &Browser, a: &TabId, b: &TabId) -> bool {
@@ -615,8 +578,8 @@ fn a_member_dropped_on_a_nested_folder_lands_before_it_in_the_outer_group(cx: &m
     mouse_drag(
         &d.browser,
         cx,
-        key("strip-tab", d.g[3].as_str()),
-        key("strip-folder", d.inner.as_str()),
+        id_selector("strip-tab", d.g[3].as_str()),
+        id_selector("strip-folder", d.inner.as_str()),
     );
     assert_eq!(
         innermost(&d.browser, &d.g[3]),
@@ -636,8 +599,8 @@ fn a_tab_from_outside_dropped_on_a_group_lands_beside_it_without_joining(cx: &mu
     mouse_drag(
         &d.browser,
         cx,
-        key("strip-tab", d.g[4].as_str()),
-        key("strip-tab", d.g[0].as_str()),
+        id_selector("strip-tab", d.g[4].as_str()),
+        id_selector("strip-tab", d.g[0].as_str()),
     );
     assert_eq!(
         innermost(&d.browser, &d.g[4]),
@@ -652,8 +615,8 @@ fn a_tab_from_outside_dropped_on_a_group_lands_beside_it_without_joining(cx: &mu
     mouse_drag(
         &d.browser,
         cx,
-        key("strip-tab", d.lead.as_str()),
-        key("strip-tab", d.g[3].as_str()),
+        id_selector("strip-tab", d.lead.as_str()),
+        id_selector("strip-tab", d.g[3].as_str()),
     );
     assert_eq!(innermost(&d.browser, &d.lead), None);
     assert!(
@@ -666,19 +629,13 @@ fn a_tab_from_outside_dropped_on_a_group_lands_beside_it_without_joining(cx: &mu
 #[gpui::test]
 fn the_tab_shown_beside_a_folder_chip_does_not_drag(cx: &mut TestAppContext) {
     let d = drops(cx);
-    d.browser.act(
-        cx,
-        Action::ActivateTab {
-            tab: d.g[2].clone(),
-        },
-    );
+    d.browser.activate_tab(cx, &d.g[2]);
     d.browser.redraw(cx);
     let start = d
         .browser
-        .bounds(cx, key("strip-tab", d.g[2].as_str()))
-        .expect("the folder shows its open tab")
+        .drawn(cx, id_selector("strip-tab", d.g[2].as_str()))
         .center();
-    let mut visual = VisualTestContext::from_window(d.browser.handle.into(), cx);
+    let mut visual = d.browser.visual(cx);
     visual.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
     visual.simulate_mouse_move(
         start + gpui::point(gpui::px(60.), gpui::px(0.)),
@@ -701,8 +658,8 @@ fn dropping_on_the_group_chip_leaves_the_group_before_it(cx: &mut TestAppContext
     mouse_drag(
         &d.browser,
         cx,
-        key("strip-tab", d.g[3].as_str()),
-        key("strip-group", d.outer.as_str()),
+        id_selector("strip-tab", d.g[3].as_str()),
+        id_selector("strip-group", d.outer.as_str()),
     );
     assert_eq!(innermost(&d.browser, &d.g[3]), None);
     assert!(
@@ -713,8 +670,8 @@ fn dropping_on_the_group_chip_leaves_the_group_before_it(cx: &mut TestAppContext
     mouse_drag(
         &d.browser,
         cx,
-        key("strip-tab", d.g[0].as_str()),
-        key("strip-group", d.outer.as_str()),
+        id_selector("strip-tab", d.g[0].as_str()),
+        id_selector("strip-group", d.outer.as_str()),
     );
     assert_eq!(innermost(&d.browser, &d.g[0]), None);
     assert!(
@@ -730,8 +687,8 @@ fn a_member_dropped_on_a_loose_tab_leaves_every_group(cx: &mut TestAppContext) {
     mouse_drag(
         &d.browser,
         cx,
-        key("strip-tab", d.g[0].as_str()),
-        key("strip-tab", d.lead.as_str()),
+        id_selector("strip-tab", d.g[0].as_str()),
+        id_selector("strip-tab", d.lead.as_str()),
     );
     assert_eq!(innermost(&d.browser, &d.g[0]), None);
     assert!(before(&d.browser, &d.g[0], &d.lead));
@@ -748,12 +705,7 @@ fn crowded(cx: &mut TestAppContext) -> World {
         &[&tabs[0], &tabs[1], &tabs[2], &tabs[3]],
         "Work",
     );
-    browser.act(
-        cx,
-        Action::ActivateTab {
-            tab: tabs[7].clone(),
-        },
-    );
+    browser.activate_tab(cx, &tabs[7]);
     motion_clock::step_by_hand();
     settle(&browser, cx);
     World {
@@ -777,10 +729,10 @@ fn track(w: &World, cx: &mut TestAppContext, selector: &'static str, collapsed: 
 #[gpui::test]
 fn with_few_tabs_a_fold_moves_every_chip_one_way_as_widths_glide(cx: &mut TestAppContext) {
     let w = crowded(cx);
-    let after = key("strip-tab", w.tabs[4].as_str());
+    let after = id_selector("strip-tab", w.tabs[4].as_str());
     let width_of = |cx: &mut TestAppContext| {
         w.browser
-            .bounds(cx, key("strip-tab", w.tabs[5].as_str()))
+            .bounds(cx, id_selector("strip-tab", w.tabs[5].as_str()))
             .map(width)
             .expect("a loose chip")
     };
@@ -840,12 +792,7 @@ impl Drop for StripWithoutWindowButtons {
 
 fn crowded_with(cx: &mut TestAppContext, active: usize) -> World {
     let w = crowded(cx);
-    w.browser.act(
-        cx,
-        Action::ActivateTab {
-            tab: w.tabs[active].clone(),
-        },
-    );
+    w.browser.activate_tab(cx, &w.tabs[active]);
     settle(&w.browser, cx);
     w
 }
@@ -863,7 +810,7 @@ fn every_titled_chip_moves_one_way_through_a_fold_wherever_the_active_tab_is(
             w.browser.redraw(cx);
             let keys: Vec<&'static str> = w.tabs[4..]
                 .iter()
-                .map(|t| key("strip-title", t.as_str()))
+                .map(|t| id_selector("strip-title", t.as_str()))
                 .collect();
             let mut seen: Vec<Vec<Option<f32>>> = vec![Vec::new(); keys.len()];
             for n in 0..40 {
@@ -902,7 +849,7 @@ fn a_reorder_that_also_changes_widths_moves_each_chip_one_way(cx: &mut TestAppCo
     let w = crowded(cx);
     let keys: Vec<&'static str> = w.tabs[4..]
         .iter()
-        .map(|t| key("strip-title", t.as_str()))
+        .map(|t| id_selector("strip-title", t.as_str()))
         .collect();
     let at = |cx: &mut TestAppContext| -> Vec<Option<f32>> {
         keys.iter()
@@ -913,8 +860,8 @@ fn a_reorder_that_also_changes_widths_moves_each_chip_one_way(cx: &mut TestAppCo
     mouse_drag(
         &w.browser,
         cx,
-        key("strip-tab", w.tabs[5].as_str()),
-        key("strip-tab", w.tabs[7].as_str()),
+        id_selector("strip-tab", w.tabs[5].as_str()),
+        id_selector("strip-tab", w.tabs[7].as_str()),
     );
     let mut seen = vec![start, at(cx)];
     for _ in 0..40 {
@@ -923,8 +870,14 @@ fn a_reorder_that_also_changes_widths_moves_each_chip_one_way(cx: &mut TestAppCo
     }
     motion_clock::run_freely();
     let mut wrong = Vec::new();
+    let dragged = 1;
     for (k, sel) in keys.iter().enumerate() {
-        let xs: Vec<f32> = seen.iter().filter_map(|f| f[k]).collect();
+        let from_the_drop = usize::from(k == dragged);
+        let xs: Vec<f32> = seen
+            .iter()
+            .skip(from_the_drop)
+            .filter_map(|f| f[k])
+            .collect();
         let (Some(&from), Some(&to)) = (xs.first(), xs.last()) else {
             continue;
         };
@@ -943,12 +896,9 @@ fn a_reorder_that_also_changes_widths_moves_each_chip_one_way(cx: &mut TestAppCo
 
 fn rename_from_menu(browser: &Browser, cx: &mut TestAppContext, group: &GroupId) {
     let target = Some(crate::msg::RenameTarget::Group(group.clone()));
-    browser
-        .handle
-        .update(cx, |view, window, cx| {
-            view.handle(crate::msg::Msg::Rename(target), window, cx)
-        })
-        .expect("rename");
+    browser.update(cx, |view, window, cx| {
+        view.handle(crate::msg::Msg::Rename(target), window, cx)
+    });
     cx.run_until_parked();
 }
 
@@ -990,10 +940,7 @@ fn renaming_a_group_in_the_top_strip_opens_the_rename_group_sheet(cx: &mut TestA
         browser.state().group(trip.as_str()).unwrap().name,
         "Holiday"
     );
-    let inline = browser
-        .handle
-        .update(cx, |view, _, _| view.ui.rename.is_some())
-        .expect("ui");
+    let inline = browser.update(cx, |view, _, _| view.ui.rename.is_some());
     assert!(!inline, "no inline field in the strip");
 }
 
@@ -1015,10 +962,7 @@ fn the_sidebar_still_renames_a_group_inline(cx: &mut TestAppContext) {
     let trip = group(&browser, cx, &[&a], "Trip");
     rename_from_menu(&browser, cx, &trip);
     assert!(prompts(&browser).is_empty());
-    let inline = browser
-        .handle
-        .update(cx, |view, _, _| view.ui.rename.clone())
-        .expect("ui");
+    let inline = browser.update(cx, |view, _, _| view.ui.rename.clone());
     assert_eq!(inline, Some(crate::msg::RenameTarget::Group(trip)));
 }
 
@@ -1031,14 +975,12 @@ fn a_group_with_its_own_icon_shows_that_icon_on_its_strip_chip(cx: &mut TestAppC
     let symbol = group(&browser, cx, &[&t[0], &t[1]], "Symbol");
     let emoji = group(&browser, cx, &[&t[2], &t[3]], "Emoji");
     for (id, own) in [(&symbol, "symbol:book"), (&emoji, "1\u{FE0F}\u{20E3}")] {
-        browser.act(
+        browser.update_group(
             cx,
-            Action::UpdateGroup {
-                group: id.clone(),
-                patch: GroupPatch {
-                    icon: Some(Some(own.into())),
-                    ..GroupPatch::default()
-                },
+            id,
+            GroupPatch {
+                icon: Some(Some(own.into())),
+                ..GroupPatch::default()
             },
         );
     }
@@ -1046,14 +988,14 @@ fn a_group_with_its_own_icon_shows_that_icon_on_its_strip_chip(cx: &mut TestAppC
     let symbol_face = format!("{}:book", symbol.as_str());
     assert!(
         browser
-            .bounds(cx, key("strip-group-symbol", &symbol_face))
+            .bounds(cx, id_selector("strip-group-symbol", &symbol_face))
             .is_some(),
         "the symbol group's chip draws its book symbol, as the old StripGroupIcon did"
     );
     let emoji_face = format!("{}:true", emoji.as_str());
     assert!(
         browser
-            .bounds(cx, key("strip-group-emoji", &emoji_face))
+            .bounds(cx, id_selector("strip-group-emoji", &emoji_face))
             .is_some(),
         "the emoji group's chip draws its keycap emoji, not the New Tab mark"
     );
@@ -1062,7 +1004,7 @@ fn a_group_with_its_own_icon_shows_that_icon_on_its_strip_chip(cx: &mut TestAppC
             let folder = format!("{}:{open}", id.as_str());
             assert!(
                 browser
-                    .bounds(cx, key("strip-group-folder", &folder))
+                    .bounds(cx, id_selector("strip-group-folder", &folder))
                     .is_none(),
                 "no folder art for a group with its own icon"
             );

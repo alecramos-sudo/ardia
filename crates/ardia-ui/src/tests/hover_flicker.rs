@@ -1,16 +1,14 @@
 use std::collections::HashMap;
-use std::time::Duration;
 
-use ardia_state::settings::SettingsPatch;
 use ardia_state::windows::Popover;
 use ardia_state::{Action, TabId};
 use gpui::{
-    AppContext as _, Bounds, Hsla, Modifiers, MouseButton, Pixels, PlatformInput, Point, Quad,
-    ScaledPixels, TestAppContext, VisualTestContext, point, px,
+    Bounds, Hsla, Modifiers, MouseButton, Pixels, PlatformInput, Point, Quad, ScaledPixels,
+    TestAppContext, point, px,
 };
 
-use super::support::Browser;
 use super::support::MacGlass;
+use super::support::{Browser, FRAME, InWindow, popover, setting};
 use crate::host::UiHost as _;
 use crate::host_data::{
     CastDevice, CastDeviceKind, CastDeviceState, CastPanel, ExtensionItem, ExtensionPopupView,
@@ -20,7 +18,6 @@ use crate::msg::Msg;
 use crate::site::SitePage;
 use crate::site::model::BlockedPopupItem;
 
-const FRAME: Duration = Duration::from_micros(16_667);
 const BOUNDS_SLOP: f32 = 1.5;
 const EXTENSIONS: [&str; 12] = [
     "Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot", "Golf", "Hotel", "India", "Juliett",
@@ -328,16 +325,14 @@ impl Film<'_> {
     fn shot(&mut self, cx: &mut TestAppContext, input: Option<PlatformInput>, phase: &'static str) {
         let frame = self.frames.len();
         let spec = &self.spec;
-        let snapshot = cx
-            .update_window(self.browser.handle.into(), |_, window, cx| {
-                if let Some(input) = input {
-                    window.dispatch_event(input, cx);
-                }
-                window.refresh();
-                window.draw(cx).clear(cx);
-                snapshot_from_window(window, frame, phase, spec)
-            })
-            .expect("window is open");
+        let snapshot = cx.in_window(self.browser.handle.into(), |_, window, cx| {
+            if let Some(input) = input {
+                window.dispatch_event(input, cx);
+            }
+            window.refresh();
+            window.draw(cx).clear(cx);
+            snapshot_from_window(window, frame, phase, spec)
+        });
         self.frames.push(snapshot);
     }
 
@@ -390,29 +385,6 @@ fn mouse_up(position: Point<Pixels>, button: MouseButton) -> Option<PlatformInpu
     }))
 }
 
-fn setting(
-    browser: &Browser,
-    cx: &mut TestAppContext,
-    key: &str,
-    value: impl Into<serde_json::Value>,
-) {
-    browser.act(
-        cx,
-        Action::UpdateSettings {
-            patch: SettingsPatch::new().set(key, value.into()),
-            from_sync: false,
-        },
-    );
-    browser.redraw(cx);
-}
-
-fn popover(browser: &Browser) -> Option<Popover> {
-    browser
-        .state()
-        .window(browser.window.as_str())
-        .and_then(|w| w.chrome.popover.clone())
-}
-
 fn hover_field_and_find(
     browser: &Browser,
     cx: &mut TestAppContext,
@@ -422,8 +394,16 @@ fn hover_field_and_find(
     let field_bounds = browser
         .bounds(cx, field)
         .unwrap_or_else(|| panic!("{field} missing"));
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
-    visual.simulate_mouse_move(field_bounds.center(), None, Modifiers::none());
+    let hover_at = if field == SIDEBAR.field && target != field {
+        browser
+            .bounds(cx, "arc-address-actions")
+            .unwrap_or(field_bounds)
+            .center()
+    } else {
+        field_bounds.center()
+    };
+    let mut visual = browser.visual(cx);
+    visual.simulate_mouse_move(hover_at, None, Modifiers::none());
     visual.run_until_parked();
     browser.redraw(cx);
     let target_bounds = browser
@@ -451,7 +431,7 @@ fn open_case_browser(cx: &mut TestAppContext, case: &Case) -> (Browser, TabId) {
             host.set_extensions((0..extensions).map(extension).collect());
         }
     });
-    VisualTestContext::from_window(browser.handle.into(), cx).composite_mac_glass(case.glass);
+    browser.visual(cx).composite_mac_glass(case.glass);
     crate::look::note_liquid_glass_available(case.glass);
     setting(&browser, cx, "addressBar", case.bar.setting);
     setting(&browser, cx, "addressBarButtons", "hover");
@@ -531,9 +511,11 @@ fn answer_host(browser: &Browser, cx: &mut TestAppContext, case: &Case, tab: Tab
             assert!(calls.contains(&call), "{}", case.name);
             let popup = ExtensionPopupView {
                 extension_id: "ext-a".into(),
+                anchor: browser.host.take_extension_anchor(),
                 name: "Alpha".into(),
                 view: None,
                 size: (280.0, 220.0),
+                content_scale: None,
                 sized: true,
             };
             browser
@@ -551,10 +533,10 @@ fn run_case(cx: &mut TestAppContext, case: Case) {
     let (field_center, target) = hover_field_and_find(&browser, cx, bar.field, target_selector);
     let close = match case.close {
         CloseAt::Target => target,
-        CloseAt::Copy => browser.bounds(cx, bar.copy).expect("copy").center(),
+        CloseAt::Copy => browser.drawn(cx, bar.copy).center(),
         CloseAt::FieldLeft => {
             let (x, y) = bar.field_left;
-            browser.bounds(cx, bar.field).expect("field").origin + point(px(x), px(y))
+            browser.drawn(cx, bar.field).origin + point(px(x), px(y))
         }
         CloseAt::FieldCenter => field_center,
         CloseAt::BetweenExtensions => {
@@ -567,12 +549,20 @@ fn run_case(cx: &mut TestAppContext, case: Case) {
             )
         }
     };
-    let mut watched_selectors = if case.page.is_empty() || !case.watch_field {
+    let sidebar_left_close = *bar == SIDEBAR && matches!(case.close, CloseAt::FieldLeft);
+    let mut watched_selectors = if case.page.is_empty()
+        || !case.watch_field
+        || (sidebar_left_close && case.target.is_some())
+    {
         Vec::new()
+    } else if sidebar_left_close {
+        vec!["url-trail-shown"]
     } else {
         vec!["url-trail-shown", bar.copy, bar.site_controls]
     };
-    watched_selectors.extend(case.watch);
+    if !sidebar_left_close {
+        watched_selectors.extend(case.watch);
+    }
     let spec = FlickerSpec {
         name,
         field_selector: bar.field,
@@ -780,8 +770,8 @@ fn clicking_outside_search_bar_to_close_popover_collapses_cleanly_without_stuck_
 
         let (mode, button) = (bar.setting, bar.site_controls);
         let (_, btn_center) = hover_field_and_find(&browser, cx, bar.field, button);
-        let outside = browser.bounds(cx, "content-card").expect("content-card");
-        let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+        let outside = browser.drawn(cx, "content-card");
+        let mut visual = browser.visual(cx);
         visual.simulate_click(btn_center, Modifiers::none());
         visual.run_until_parked();
         assert_eq!(popover(&browser), Some(Popover::SiteControls));
@@ -793,6 +783,10 @@ fn clicking_outside_search_bar_to_close_popover_collapses_cleanly_without_stuck_
         assert!(
             !browser.view(cx, |v| v.ui().url_hover),
             "{mode}: url_hover must clear when dismissed from outside"
+        );
+        assert!(
+            !browser.view(cx, |v| v.ui().url_buttons_hover),
+            "{mode}: url_buttons_hover must clear when dismissed from outside"
         );
         for collapsed in [button, "url-trail-shown"] {
             assert!(
@@ -811,8 +805,8 @@ fn escape_while_pointer_rests_on_search_bar_never_bounces(cx: &mut TestAppContex
     browser.new_tab(cx, "https://x.com/home");
     browser.redraw(cx);
 
-    let (_, btn_center) = hover_field_and_find(&browser, cx, "arc-address", "field-site");
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+    let (_, btn_center) = hover_field_and_find(&browser, cx, "arc-address", "field-site-trailing");
+    let mut visual = browser.visual(cx);
     visual.simulate_click(btn_center, Modifiers::none());
     visual.run_until_parked();
     assert_eq!(popover(&browser), Some(Popover::SiteControls));

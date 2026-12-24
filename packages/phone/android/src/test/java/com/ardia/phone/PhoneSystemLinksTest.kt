@@ -3,6 +3,8 @@ package com.ardia.phone
 import android.app.SearchManager
 import android.content.Intent
 import android.net.Uri
+import java.io.File
+import java.nio.file.Files
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -40,10 +42,72 @@ class PhoneSystemLinksTest {
         assertEquals(mapOf("kind" to "inbox", "source" to "system"), PhoneSystemLinks.link(view("ardia://inbox")))
         assertNull(PhoneSystemLinks.link(view("ardia://open?url=javascript%3Aalert(1)")))
         assertNull(PhoneSystemLinks.link(view("ardia://nothing")))
-        val shortcut = view("ardia://incognito").putExtra(PhoneSystemLinks.SOURCE_EXTRA, "shortcut")
-        assertEquals(mapOf("kind" to "incognito", "source" to "shortcut"), PhoneSystemLinks.link(shortcut))
         val spoofed = view("ardia://incognito").putExtra(PhoneSystemLinks.SOURCE_EXTRA, "web")
         assertEquals("system", PhoneSystemLinks.link(spoofed)?.get("source"))
+    }
+
+    @Test
+    fun onlyLinksCarryingThisInstallsKeyCountAsArdiasOwnWidgetsAndShortcuts() {
+        val key = "ab".repeat(32)
+        PhoneSystemLinks.trustLinksSignedWith(key)
+        val shortcut = view("ardia://voice").putExtra(PhoneSystemLinks.SOURCE_EXTRA, "shortcut").putExtra(LinkKey.EXTRA, key)
+        assertEquals(mapOf("kind" to "voiceSearch", "source" to "shortcut"), PhoneSystemLinks.link(shortcut))
+        assertEquals(mapOf("kind" to "voiceSearch", "source" to "extension"), PhoneSystemLinks.link(view("ardia://voice").putExtra(LinkKey.EXTRA, key)))
+        val forged = view("ardia://voice").putExtra(PhoneSystemLinks.SOURCE_EXTRA, "shortcut")
+        assertEquals("system", PhoneSystemLinks.link(forged)?.get("source"))
+        val guessed = view("ardia://voice").putExtra(PhoneSystemLinks.SOURCE_EXTRA, "shortcut").putExtra(LinkKey.EXTRA, "ab".repeat(31) + "ac")
+        assertEquals("system", PhoneSystemLinks.link(guessed)?.get("source"))
+    }
+
+    @Test
+    fun anEndlessLinkFromAnotherAppIsDropped() {
+        assertNull(PhoneSystemLinks.link(view("https://example.com/" + "a".repeat(PhoneSystemLinks.LONGEST_LINK))))
+    }
+
+    @Test
+    fun linksAndSharedTextStayWithinTheUnicodeLimits() {
+        val prefix = "https://example.com/"
+        val address = prefix + "a".repeat(PhoneSystemLinks.LONGEST_LINK - prefix.length - 7) + "界🦦"
+        assertEquals(address, PhoneSystemLinks.link(view(address))?.get("url"))
+        assertNull(PhoneSystemLinks.link(view(address + "a")))
+        assertNull(PhoneSystemLinks.link(view(prefix + "界".repeat(12_000))))
+
+        val title = "界".repeat(1023)
+        assertEquals(title, PagePayloads.pageTitle(title + "🦦"))
+        assertEquals("a".repeat(1024), PagePayloads.pageTitle("a".repeat(1025)))
+        assertEquals(1024, PagePayloads.pageTitle("🦦".repeat(513)).length)
+        val query = "界".repeat(2047)
+        val intent = Intent(Intent.ACTION_SEND).putExtra(Intent.EXTRA_TEXT, query + "🦦".repeat(4000))
+        assertEquals(query, PhoneSystemLinks.link(intent)?.get("query"))
+    }
+
+    @Test
+    fun anUpgradeReplaysSignedAndUnsignedLinksWithTheirOriginalProvenance() {
+        val folder = Files.createTempDirectory("held-links").toFile()
+        try {
+            val file = File(folder, "links.json")
+            val key = "ab".repeat(32)
+            PhoneSystemLinks.keepHeldIn(file)
+            PhoneSystemLinks.trustLinksSignedWith(key)
+            PhoneSystemLinks.holdWhile { true }
+            val signed = view("ardia://incognito").putExtra(PhoneSystemLinks.SOURCE_EXTRA, "shortcut").putExtra(LinkKey.EXTRA, key)
+            PhoneSystemLinks.receive(signed)
+            val unsigned = view("ardia://incognito").putExtra(PhoneSystemLinks.SOURCE_EXTRA, "shortcut")
+            PhoneSystemLinks.receive(unsigned)
+            assertNull(PhoneSystemLinks.takeInitial())
+
+            PhoneSystemLinks.forgetForTests()
+            PhoneSystemLinks.keepHeldIn(file)
+            val signedPayload = mapOf("kind" to "incognito", "source" to "shortcut", "replayed" to true)
+            val unsignedPayload = mapOf("kind" to "incognito", "source" to "system", "replayed" to true)
+            assertEquals(signedPayload, PhoneSystemLinks.takeInitial())
+            val delivered = mutableListOf<Map<String, Any?>>()
+            PhoneSystemLinks.listen { delivered += it }
+            assertEquals(listOf(unsignedPayload), delivered)
+            assertNull(PhoneSystemLinks.takeInitial())
+        } finally {
+            folder.deleteRecursively()
+        }
     }
 
     @Test

@@ -32,7 +32,7 @@
  #include "chrome/browser/extensions/extension_view_host.h"
  #include "chrome/browser/extensions/extension_view_host_factory.h"
  #include "chrome/browser/ui/extensions/accelerator_priority.h"
-@@ -123,6 +124,7 @@
+@@ -125,6 +126,7 @@
  }
  
  void ExtensionActionDelegateDesktop::RegisterCommand() {
@@ -40,7 +40,7 @@
    // If we've already registered, do nothing.
    if (action_keybinding_) {
      return;
-@@ -137,6 +139,7 @@
+@@ -139,6 +141,7 @@
      focus_manager->RegisterAccelerator(*action_keybinding_,
                                         kExtensionAcceleratorPriority, this);
    }

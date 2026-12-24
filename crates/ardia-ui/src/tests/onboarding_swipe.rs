@@ -7,6 +7,7 @@ use gpui::{
     WindowHandle, point, px,
 };
 
+use super::support::OpenWindow;
 use crate::mock::MockUiHost;
 use crate::onboarding::{OnboardingWindowView, Step};
 use crate::{UiHost, bind_global_keybindings, open_onboarding_window};
@@ -44,9 +45,10 @@ impl Onboarding {
             .downcast::<OnboardingWindowView>()
             .expect("an onboarding window");
         cx.run_until_parked();
-        handle
-            .update(cx, |view, _, _| view.flow.go_to(Step::Layout, 0))
-            .expect("open");
+        handle.with_view(cx, |view, _, _| {
+            view.flow.mode = crate::onboarding::flow::SetupMode::Custom;
+            view.flow.go_to(Step::Layout, 0)
+        });
         let mut onboarding = Onboarding {
             handle,
             visual: VisualTestContext::from_window(handle.into(), cx),
@@ -121,6 +123,59 @@ impl Onboarding {
             self.scroll(0.0, *dy, phase);
         }
     }
+}
+
+#[gpui::test]
+fn onboarding_swipe_skips_an_empty_picker_and_keeps_a_chosen_browser(cx: &mut TestAppContext) {
+    use crate::onboarding::flow::{QuestionId, SetupMode, Source};
+
+    let mut onboarding = Onboarding::sized(cx, Some((1360., 860.)));
+    for (mode, source, next) in [
+        (SetupMode::Quick, None, QuestionId::Color),
+        (SetupMode::Custom, None, QuestionId::Tabs),
+        (SetupMode::Quick, Some(Source::Chrome), QuestionId::Color),
+    ] {
+        onboarding
+            .handle
+            .update(&mut onboarding.visual, |view, _, cx| {
+                view.flow.mode = mode;
+                view.flow.go_to(Step::Source, 0);
+                view.flow.choose_source(source);
+                cx.notify();
+            })
+            .unwrap();
+        onboarding.settle();
+        onboarding.swipe(&[-3., -8., -16., -24., -28.]);
+        onboarding.scroll(0., 0., ScrollPhase::Ended);
+        onboarding.settle();
+        onboarding
+            .handle
+            .update(&mut onboarding.visual, |view, _, _| {
+                assert_eq!(view.flow.current(&view.context()), Some(next));
+                assert_eq!(view.flow.source, source);
+                assert_eq!(
+                    view.flow
+                        .picked
+                        .iter()
+                        .any(|(id, _)| *id == QuestionId::Source),
+                    source.is_some()
+                );
+            })
+            .unwrap();
+    }
+    onboarding.visual.simulate_keystrokes("up");
+    onboarding.settle();
+    onboarding
+        .handle
+        .update(&mut onboarding.visual, |view, window, cx| {
+            view.open_setup_code(window, cx);
+        })
+        .unwrap();
+    onboarding.settle();
+    onboarding.swipe(&[-3., -8., -16., -24., -28.]);
+    onboarding.scroll(0., 0., ScrollPhase::Ended);
+    onboarding.settle();
+    assert_eq!(onboarding.index(), 0);
 }
 
 #[gpui::test]
@@ -257,18 +312,11 @@ fn small_and_large_windows_hand_over_from_where_the_section_was(cx: &mut TestApp
 
 #[gpui::test]
 fn a_section_taller_than_a_small_window_scrolls_inside_before_it_turns(cx: &mut TestAppContext) {
-    let mut onboarding = Onboarding::sized(cx, Some((760.0, 480.0)));
+    let mut onboarding = Onboarding::sized(cx, Some((760.0, 360.0)));
     let room = f32::from(onboarding.bounds("onboarding-sections").size.height);
-    let mut tall = false;
-    for _ in 0..12 {
-        if f32::from(onboarding.bounds("onboarding-active").size.height) > room {
-            tall = true;
-            break;
-        }
-        onboarding.visual.simulate_keystrokes("down");
-        onboarding.settle();
-    }
-    assert!(tall, "some question is taller than a 480-point window");
+    onboarding.visual.simulate_keystrokes("down");
+    onboarding.settle();
+    assert!(f32::from(onboarding.bounds("onboarding-active").size.height) > room);
     let index = onboarding.index();
     let rest = onboarding.top("onboarding-active");
     onboarding.swipe(&[-20.0; 5]);
@@ -301,4 +349,151 @@ fn a_swipe_over_a_dimmed_neighbour_still_moves_the_sections(cx: &mut TestAppCont
         onboarding.visual.run_until_parked();
     }
     assert!((rest - onboarding.top("onboarding-active") - 20.0 * PROFILE_RATE).abs() < 0.6);
+}
+
+#[gpui::test]
+fn growing_the_glass_section_keeps_the_gap_on_the_first_frame(cx: &mut TestAppContext) {
+    use crate::onboarding::flow::QuestionId;
+
+    let mut onboarding = Onboarding::on_layout(cx);
+    let previous = crate::look::liquid_glass_available();
+    crate::look::note_liquid_glass_available(true);
+    onboarding
+        .handle
+        .update(&mut onboarding.visual, |view, _, _| {
+            let style = view
+                .flow
+                .questions_for(Step::Layout, &view.context())
+                .iter()
+                .position(|question| question.id == QuestionId::Style)
+                .unwrap();
+            view.flow.go_to(Step::Layout, style);
+            view.flow
+                .draft
+                .insert("interfaceStyle".into(), "classic".into());
+            view.flow
+                .draft
+                .insert("glassTintWithTheme".into(), false.into());
+        })
+        .unwrap();
+    onboarding.settle();
+    let mut height = onboarding.bounds("onboarding-active").size.height;
+    for (key, value) in [
+        ("interfaceStyle", serde_json::json!("glass")),
+        ("glassTintWithTheme", serde_json::json!(true)),
+    ] {
+        onboarding
+            .handle
+            .update(&mut onboarding.visual, |view, _, _| {
+                view.flow.draft.insert(key.into(), value);
+            })
+            .unwrap();
+        onboarding.frame();
+        let active = onboarding.bounds("onboarding-active");
+        assert!(active.size.height > height);
+        height = active.size.height;
+        let gap = onboarding.bounds("onboarding-peek-after").top() - active.bottom();
+        assert!((f32::from(gap) - GAP).abs() < 1.1, "{key}: {gap:?}");
+        onboarding.settle();
+    }
+    crate::look::note_liquid_glass_available(previous);
+}
+
+#[gpui::test]
+fn onboarding_views_leave_native_actions_available(cx: &mut TestAppContext) {
+    use crate::chrome_slots::{self, Composition, Contribution, SlotId};
+    use gpui::{div, prelude::*};
+
+    let mut onboarding = Onboarding::on_layout(cx);
+    let handle = cx.update(|cx| {
+        chrome_slots::register(
+            Contribution::new(
+                "plugin:reading",
+                SlotId::OnboardingRoot,
+                Composition::Replace,
+                |_, _| {
+                    div()
+                        .w_full()
+                        .h(px(60.))
+                        .debug_selector(|| "reading-onboarding".into())
+                        .into_any_element()
+                },
+            ),
+            cx,
+        )
+    });
+    onboarding.settle();
+    onboarding.bounds("reading-onboarding");
+    onboarding.bounds("onboarding-actions");
+    for step in [Step::SearchPrivacy, Step::Layout] {
+        onboarding.handle.with_view(cx, |view, _, cx| {
+            view.flow.go_to(step, 0);
+            cx.notify();
+        });
+        onboarding.settle();
+        assert_eq!(
+            onboarding
+                .visual
+                .debug_bounds("reading-onboarding")
+                .is_some(),
+            step == Step::Layout
+        );
+        onboarding.bounds("onboarding-actions");
+    }
+    cx.update(|cx| handle.dispose(cx));
+    onboarding.settle();
+    assert!(
+        onboarding
+            .visual
+            .debug_bounds("reading-onboarding")
+            .is_none()
+    );
+    onboarding.bounds("onboarding-sections");
+}
+
+#[gpui::test]
+fn moving_forward_from_the_pins_step_pins_the_chosen_apps(cx: &mut TestAppContext) {
+    use crate::onboarding::flow::SetupMode;
+
+    let mut onboarding = Onboarding::on_layout(cx);
+    let pinned = onboarding
+        .handle
+        .update(&mut onboarding.visual, |view, window, cx| {
+            view.flow.mode = SetupMode::Custom;
+            view.flow.go_to(Step::Pins, 0);
+            view.flow.extras.pins = Some(vec!["github".to_owned()]);
+            view.key_forward(window, cx);
+            view.host
+                .store()
+                .snapshot()
+                .tabs
+                .values()
+                .any(|tab| tab.pin.is_some() && tab.url.contains("github.com"))
+        })
+        .unwrap();
+    assert!(pinned);
+}
+
+#[gpui::test]
+fn the_pin_button_pins_the_chosen_apps_in_the_open_window(cx: &mut TestAppContext) {
+    use crate::onboarding::flow::SetupMode;
+
+    let mut onboarding = Onboarding::on_layout(cx);
+    let pinned = onboarding
+        .handle
+        .update(&mut onboarding.visual, |view, window, cx| {
+            view.flow.mode = SetupMode::Quick;
+            view.flow.go_to(Step::Pins, 0);
+            view.flow.extras.pins = Some(vec!["gmail".to_owned()]);
+            view.forward(window, cx);
+            let state = view.host.store().snapshot();
+            state
+                .tabs
+                .values()
+                .filter(|tab| tab.pin.is_some() && tab.url.contains("mail.google.com"))
+                .map(|tab| tab.window_id.clone())
+                .collect::<Vec<_>>()
+        })
+        .unwrap();
+    assert_eq!(pinned.len(), 1);
 }

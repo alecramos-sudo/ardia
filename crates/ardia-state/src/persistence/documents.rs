@@ -1,11 +1,9 @@
 use crate::air_traffic::{self, AirTrafficConfig, SourceApp};
 use crate::bookmarks::{BookmarkNode, BookmarkTree};
 use crate::closed::ParkedPins;
-use crate::downloads::{Download, DownloadList};
 use crate::json::{self, Fields};
 use crate::link_habits::{self, LinkHabits};
 use crate::model::Millis;
-use crate::omnibox::bangs::Bangs;
 use crate::omnibox::typed_redirects::{self, TypedRedirects};
 use crate::persistence::{DataDir, Limits, PersistError, version_field, versioned};
 use crate::settings::SettingsPatch;
@@ -14,6 +12,10 @@ use crate::sync::{self, SyncDoc};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+mod download_history;
+
+pub use download_history::{load_downloads, save_downloads};
 
 pub const DOWNLOADS: &str = "downloads.json";
 pub const DOWNLOADS_VERSION: u64 = 3;
@@ -29,7 +31,6 @@ pub const SHARED_FOLDERS_VERSION: u64 = 1;
 pub const PINS_BACKUP: &str = "pins-backup.json";
 pub const PINS_BACKUP_VERSION: u64 = 1;
 pub const MAX_PIN_BACKUPS: usize = 20;
-pub const BANGS: &str = "bangs.txt";
 pub const CONFIG: &str = "config.json";
 
 #[derive(Clone, Debug, PartialEq)]
@@ -228,36 +229,6 @@ fn write_versioned_serializable<T: Serialize>(
     let bytes = serde_json::to_vec(body).map_err(std::io::Error::other)?;
     dir.write_atomic(name, &bytes)?;
     Ok(Some(bytes.len()))
-}
-
-pub fn load_downloads(dir: &DataDir) -> (DownloadList, bool) {
-    let found = usable(read_versioned(dir, DOWNLOADS, "version", DOWNLOADS_VERSION));
-    let whole = found
-        .as_ref()
-        .is_none_or(|doc| doc.get("downloads").is_some_and(Value::is_array));
-    let rows = found
-        .and_then(|mut doc| doc.shift_remove("downloads"))
-        .map(|rows| json::take_rows(Some(rows)))
-        .unwrap_or_default();
-    let listed = rows.len();
-    let parsed: Vec<Download> = rows
-        .into_iter()
-        .filter(Download::row_is_valid)
-        .filter_map(|row| serde_json::from_value::<Download>(row).ok())
-        .map(|d| d.saved())
-        .collect();
-    let refused = !whole || parsed.len() < listed;
-    (DownloadList::from_saved(parsed), refused)
-}
-
-pub fn save_downloads(dir: &DataDir, list: &DownloadList) -> Result<Option<usize>, PersistError> {
-    write_versioned_sized(
-        dir,
-        DOWNLOADS,
-        "version",
-        DOWNLOADS_VERSION,
-        serde_json::json!({ "downloads": list.saved() }),
-    )
 }
 
 pub fn load_typed_redirects(dir: &DataDir) -> TypedRedirects {
@@ -686,13 +657,6 @@ pub fn append_pin_backup(dir: &DataDir, backup: PinBackup) -> Result<bool, Persi
     )
 }
 
-pub fn load_bangs(dir: &DataDir) -> Option<Bangs> {
-    let bytes = dir
-        .read(BANGS, crate::omnibox::bangs::MAX_BANG_LIST_BYTES + 1024)
-        .ok()??;
-    Bangs::from_document(std::str::from_utf8(&bytes).ok()?).map(|(_, bangs)| bangs)
-}
-
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ConfigFile {
     pub theme: Option<String>,
@@ -799,6 +763,49 @@ mod tests {
             .unwrap();
         assert_eq!(saved["version"], json!(3));
         assert_eq!(load_downloads(&data).0.len(), 1);
+    }
+
+    #[test]
+    fn engine_history_marks_round_trip_and_older_lists_count_as_legacy() {
+        let (_t, data) = dir();
+        assert!(
+            !load_downloads(&data).0.engine_history_legacy(),
+            "no list: the whole history comes"
+        );
+        data.write_atomic(DOWNLOADS, br#"{"version": 3, "downloads": []}"#)
+            .unwrap();
+        let (mut list, _) = load_downloads(&data);
+        assert!(
+            list.engine_history_legacy(),
+            "a list saved before marks existed"
+        );
+        list.note_engine_listed("/p/Chromium/Default", 12.5);
+        save_downloads(&data, &list).unwrap();
+        let saved = data
+            .read_json(DOWNLOADS, Limits::DOCUMENT)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (&saved["engineListed"], &saved["engineHistoryLegacy"]),
+            (&json!({ "Default": 12.5 }), &json!(true))
+        );
+        save_downloads(&data, &crate::downloads::DownloadList::default()).unwrap();
+        let (fresh, _) = load_downloads(&data);
+        assert!(!fresh.engine_history_legacy() && fresh.engine_listed().is_empty());
+        let mut pending = crate::downloads::DownloadList::default();
+        pending
+            .engine_removals
+            .insert("g".into(), "/p/Chromium/Work".into());
+        save_downloads(&data, &pending).unwrap();
+        let saved = data
+            .read_json(DOWNLOADS, Limits::DOCUMENT)
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved["engineRemovals"], json!({ "g": "/p/Chromium/Work" }));
+        assert_eq!(
+            load_downloads(&data).0.engine_removals(),
+            &pending.engine_removals
+        );
     }
 
     #[test]

@@ -1,7 +1,8 @@
 use super::{RECENT_WEBKIT_VISIT, WebKitVisits, retain_unchanged_grants};
 use crate::webkit::site_data::{
-    Base, PageCookie, StorageItems, cookie_fingerprint, cookie_key, cookie_reaches_host,
-    domain_of_key, host_of_origin, merge_site_cookies, merge_site_storage, storage_fingerprint,
+    Base, PageCookie, SourceWins, StorageItems, cookie_fingerprint, cookie_key,
+    cookie_reaches_host, domain_of_key, host_of_origin, merge_site_cookies, merge_site_storage,
+    storage_fingerprint,
 };
 use ardia_state::{TabId, model::PageEngine};
 use std::time::{Duration, Instant};
@@ -156,8 +157,9 @@ fn site_data_carry_transition_matrix() {
                     source_cookies,
                     dest_cookies,
                     &cookie_base,
+                    &mut Default::default(),
                     1.0,
-                    source_wins,
+                    SourceWins::when_one_side_missing(source_wins),
                     to,
                     |key| {
                         grants.keys().any(|origin| {

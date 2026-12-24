@@ -1,9 +1,11 @@
 package com.ardia.phone
 
+import com.ardia.sync.LocalBrowsingNotReady
 import com.ardia.sync.ReceivedTab
 import java.io.File
 import java.nio.file.Files
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -74,11 +76,16 @@ class PhoneBrowsingSourceTest {
     }
 
     @Test
-    fun aPhoneThatHasNotMadeItsDatabaseSyncsNothingAndAnUnreadableOneFailsTheCycle() {
+    fun aMissingOrUninitializedDatabaseDefersSyncAndAnUnreadableOneFailsTheCycle() {
         val missing = File(Files.createTempDirectory("phone-missing").toFile(), "browser.db")
-        assertTrue(PhoneBrowsingSource(JdbcRows(missing), inbox()).syncedTabs().isEmpty())
+        val source = PhoneBrowsingSource(ExpoSqliteBrowserRows(missing), inbox())
+        assertThrows(LocalBrowsingNotReady::class.java) { source.syncedTabs() }
+        assertThrows(LocalBrowsingNotReady::class.java) { source.syncedVisits(0L) }
+        assertThrows(LocalBrowsingNotReady::class.java) { source.readingTogether { error("read started without a database") } }
+        assertTrue(missing.createNewFile())
+        val opening = PhoneBrowsingSource(JdbcRows(missing), inbox())
+        assertThrows(LocalBrowsingNotReady::class.java) { opening.readingTogether { opening.syncedTabs() } }
         val broken = File(Files.createTempDirectory("phone-broken").toFile(), "browser.db").apply { writeText("not a database") }
-        val failed = runCatching { PhoneBrowsingSource(JdbcRows(broken), inbox()).syncedTabs() }
-        assertTrue(failed.isFailure)
+        assertThrows(java.sql.SQLException::class.java) { PhoneBrowsingSource(JdbcRows(broken), inbox()).syncedTabs() }
     }
 }

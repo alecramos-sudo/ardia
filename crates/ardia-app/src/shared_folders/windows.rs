@@ -56,7 +56,7 @@ impl Dir {
             Ok(None) => Kind::Missing,
             Ok(Some(meta)) if meta.is_dir() => Kind::Directory,
             Ok(Some(_)) => Kind::File,
-            Err(e) if e.kind() == ErrorKind::InvalidData => Kind::Symlink,
+            Err(e) if e.kind() == ErrorKind::InvalidData => Kind::Other,
             Err(_) => Kind::Blocked,
         }
     }
@@ -69,15 +69,19 @@ impl Dir {
             .unwrap_or_default() as usize
     }
 
-    pub(super) fn names(&self, budget: Option<&mut Budget>, stop: usize) -> Option<Vec<String>> {
+    pub(super) fn names(
+        &self,
+        budget: Option<&mut Budget>,
+        stop: usize,
+    ) -> io::Result<Vec<String>> {
         let limit = budget.as_ref().map_or(stop, |b| {
             stop.min((MAX_ENTRIES + 1).saturating_sub(b.entries))
         });
-        let names = self.folder.limited_names(limit).ok()?;
+        let names = self.folder.limited_names(limit)?;
         if let Some(budget) = budget {
             budget.entries += names.len();
         }
-        Some(names)
+        Ok(names)
     }
 
     pub(super) fn bounded_read(&self, name: &str, limit: usize) -> Option<Vec<u8>> {
@@ -221,7 +225,7 @@ pub(super) fn parent_of(parts: &[String], root: &Dir) -> Result<Option<Dir>, Str
     }
     if matches!(
         folder.kind(parts.last().map_or("", String::as_str)),
-        Kind::Blocked | Kind::Symlink
+        Kind::Blocked | Kind::Other
     ) {
         return Err(OUTSIDE.to_owned());
     }

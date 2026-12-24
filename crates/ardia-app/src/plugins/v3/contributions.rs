@@ -10,8 +10,7 @@ pub const MAX_THEMES: usize = 16;
 pub const MAX_MATCHES: usize = 32;
 pub const MAX_FILES: usize = 16;
 pub const MAX_SITES: usize = 32;
-pub const MAX_PATTERN_BYTES: usize = 512;
-pub const MAX_MATCH_STARS: usize = 16;
+pub use ardia_webkit::url_match::{MAX_MATCH_STARS, MAX_PATTERN_BYTES, valid_match, valid_site};
 pub const MAX_PATH_BYTES: usize = 256;
 pub const MAX_NAME_BYTES: usize = 40;
 pub const MAX_ITEM_ID_BYTES: usize = 64;
@@ -179,61 +178,6 @@ pub fn valid_item_id(id: &str) -> bool {
         && id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-}
-
-fn valid_label(label: &str) -> bool {
-    !label.is_empty()
-        && label.len() <= 63
-        && label
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
-}
-
-pub fn valid_site(site: &str) -> bool {
-    let bare = site.strip_prefix("*.").unwrap_or(site);
-    !bare.is_empty() && bare.len() <= 253 && bare.split('.').all(valid_label)
-}
-
-fn valid_host_pattern(host: &str) -> bool {
-    if host == "*" {
-        return true;
-    }
-    let host = match host.rsplit_once(':') {
-        Some((name, port)) => {
-            let port_ok = port == "*"
-                || (!port.is_empty()
-                    && port.len() <= 5
-                    && port.chars().all(|c| c.is_ascii_digit()));
-            if !port_ok {
-                return false;
-            }
-            name
-        }
-        None => host,
-    };
-    valid_site(host)
-}
-
-pub fn valid_match(pattern: &str) -> bool {
-    if pattern.is_empty()
-        || pattern.len() > MAX_PATTERN_BYTES
-        || pattern.matches('*').count() > MAX_MATCH_STARS
-        || pattern.chars().any(|c| {
-            c.is_control() || c.is_whitespace() || matches!(c, '\\' | '"' | '\'' | '<' | '>' | '`')
-        })
-    {
-        return false;
-    }
-    let Some((scheme, rest)) = pattern.split_once("://") else {
-        return false;
-    };
-    if !matches!(scheme, "http" | "https" | "*") {
-        return false;
-    }
-    let Some(slash) = rest.find('/') else {
-        return false;
-    };
-    valid_host_pattern(&rest[..slash])
 }
 
 struct ListRule<'a> {
@@ -503,7 +447,7 @@ fn read_themes(contributes: &Map<String, Value>, problems: &mut Vec<String>) -> 
                 problems,
             );
             let mut spec = Map::new();
-            for key in ["mode", "tokens", "glass", "backdrop"] {
+            for key in super::themes::OVERRIDE_KEYS {
                 if let Some(value) = item.get(key) {
                     spec.insert(key.to_owned(), value.clone());
                 }

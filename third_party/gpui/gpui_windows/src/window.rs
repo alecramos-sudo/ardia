@@ -242,13 +242,15 @@ impl WindowsWindowState {
                 .log_err();
             placement
         };
+        let minimized_from_maximized = placement.showCmd == SW_SHOWMINIMIZED.0 as u32
+            && placement.flags.contains(WPF_RESTORETOMAXIMIZED);
         (
             calculate_client_rect(
                 placement.rcNormalPosition,
                 &self.border_offset,
                 self.scale_factor.get(),
             ),
-            placement.showCmd == SW_SHOWMAXIMIZED.0 as u32,
+            placement.showCmd == SW_SHOWMAXIMIZED.0 as u32 || minimized_from_maximized,
         )
     }
 
@@ -303,6 +305,7 @@ impl WindowsWindowInner {
             context.invalidate_devices.clone(),
             context.draw_coordinator.clone(),
         )?;
+        crate::fast::frame_schedule::watch_idle(&context.directx_devices, &context.executor);
 
         Ok(Rc::new(Self {
             hwnd,
@@ -594,7 +597,7 @@ impl WindowsWindow {
 
         register_drag_drop(&this)?;
         set_non_rude_hwnd(hwnd, true);
-        configure_dwm_dark_mode(hwnd, appearance);
+        configure_dwm_dark_mode(hwnd, appearance, crate::window_frame::windows_build());
         if this.extends_frame {
             extend_frame(hwnd);
         }
@@ -640,6 +643,7 @@ impl rwh::HasDisplayHandle for WindowsWindow {
 
 impl Drop for WindowsWindow {
     fn drop(&mut self) {
+        crate::fast::teardown::clear_bounds_callbacks(&self.0.state.callbacks);
         self.0.dialog_owner.close();
         self.0.native_views.detach_all(self.0.hwnd);
         self.0.foreign_shades.clear();
@@ -1103,6 +1107,16 @@ impl PlatformWindow for WindowsWindow {
         self.state.is_fullscreen()
     }
 
+    fn set_keep_on_top(&self, on: bool) -> bool {
+        crate::window_frame::set_kept_on_top(self.0.hwnd, on)
+            .log_err()
+            .is_some()
+    }
+
+    fn is_kept_on_top(&self) -> bool {
+        crate::window_frame::is_kept_on_top(self.0.hwnd)
+    }
+
     fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
         crate::fast::frame_schedule::frame_waker(self)
     }
@@ -1199,7 +1213,7 @@ impl PlatformWindow for WindowsWindow {
                 }
                 presented.is_some_and(|presented| presented.presented)
             }
-            Some(None) => true,
+            Some(None) => false,
             None => {
                 self.state.force_render_pending.set(true);
                 false
@@ -1244,15 +1258,15 @@ impl PlatformWindow for WindowsWindow {
         self.native_views.set_key_down_before_callback(callback);
     }
 
-    fn draw_composed(&self, scene: ComposedScene<'_>) {
+    fn draw_composed(&self, scene: ComposedScene<'_>) -> bool {
         if !crate::fast::composition::composes(self) {
-            PlatformWindow::draw(self, scene.scene());
-            return;
+            return PlatformWindow::draw(self, scene.scene());
         }
         let full_scene = scene.scene();
-        crate::fast::composition::draw_composed(self, scene);
+        let submitted = crate::fast::composition::draw_composed(self, scene);
         self.native_views.scene_drawn(full_scene);
         crate::fast::frame_schedule::schedule_frame(self);
+        submitted
     }
 
     fn enable_window_composition(&self) -> anyhow::Result<()> {
@@ -1362,6 +1376,22 @@ impl PlatformWindow for WindowsWindow {
 pub(crate) struct A11yState {
     pub(crate) adapter: accesskit_windows::Adapter,
     pub(crate) activation_handler: A11yActivationHandler,
+}
+
+pub(crate) fn release_a11y(a11y: &RefCell<Option<A11yState>>, hwnd: HWND) -> bool {
+    let Some(released) = a11y.try_borrow_mut().ok().and_then(|mut slot| slot.take()) else {
+        return false;
+    };
+    drop(released);
+    unsafe {
+        windows::Win32::UI::Accessibility::UiaReturnRawElementProvider(
+            hwnd,
+            WPARAM(0),
+            LPARAM(0),
+            None::<&windows::Win32::UI::Accessibility::IRawElementProviderSimple>,
+        );
+    }
+    true
 }
 
 pub(crate) struct A11yActivationHandler {
@@ -1690,6 +1720,7 @@ unsafe extern "system" fn window_procedure(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    let _turn = gpui::main_loop::main_loop_turn();
     if msg == WM_NCCREATE {
         let window_params = unsafe { &*(lparam.0 as *const CREATESTRUCTW) };
         let window_creation_context = window_params.lpCreateParams as *mut WindowCreateContext;
@@ -1717,7 +1748,10 @@ unsafe extern "system" fn window_procedure(
         if msg == WM_NCDESTROY {
             inner.dialog_owner.close();
         }
-        inner.handle_msg(hwnd, msg, wparam, lparam)
+        match inner.handle_msg(hwnd, msg, wparam, lparam) {
+            Some(result) => LRESULT(result),
+            None => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        }
     } else {
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     };
@@ -1929,7 +1963,11 @@ fn set_non_rude_hwnd(hwnd: HWND, non_rude: bool) {
 /// minimized, and not cloaked by DWM, which hides windows on other virtual
 /// desktops without changing their visible state.
 pub(crate) fn is_window_presentable(hwnd: HWND) -> bool {
-    unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() && !is_cloaked(hwnd) }
+    is_shown_and_not_minimized(hwnd) && !is_cloaked(hwnd)
+}
+
+pub(crate) fn is_shown_and_not_minimized(hwnd: HWND) -> bool {
+    unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() }
 }
 
 fn is_cloaked(hwnd: HWND) -> bool {
@@ -1957,6 +1995,53 @@ mod tests {
     use windows::Win32::UI::WindowsAndMessaging::{
         HTCAPTION, SC_MAXIMIZE, SC_MOVE, SC_RESTORE, SW_MAXIMIZE, SW_NORMAL,
     };
+
+    #[test]
+    fn a_destroyed_window_releases_its_accessibility_tree_exactly_once() {
+        use super::{A11yActionHandler, A11yActivationHandler, A11yState, release_a11y};
+        use std::cell::RefCell;
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, IsWindow, WINDOW_EX_STYLE, WS_OVERLAPPED,
+        };
+        use windows::core::w;
+
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("a11y"),
+                WS_OVERLAPPED,
+                0,
+                0,
+                10,
+                10,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap();
+        let a11y = RefCell::new(Some(A11yState {
+            adapter: accesskit_windows::Adapter::new(
+                accesskit_windows::HWND(hwnd.0),
+                false,
+                A11yActionHandler(Box::new(|_| {})),
+            ),
+            activation_handler: A11yActivationHandler {
+                callback: Box::new(|| None),
+            },
+        }));
+        let held = a11y.borrow_mut();
+        assert!(!release_a11y(&a11y, hwnd));
+        drop(held);
+        unsafe { DestroyWindow(hwnd) }.unwrap();
+        assert!(!unsafe { IsWindow(Some(hwnd)) }.as_bool());
+        assert!(release_a11y(&a11y, hwnd));
+        assert!(a11y.borrow().is_none());
+        assert!(!release_a11y(&a11y, HWND::default()));
+    }
 
     #[test]
     fn test_double_click_interval() {

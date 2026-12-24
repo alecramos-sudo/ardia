@@ -1,8 +1,6 @@
 package com.ardia.blocking
 
 import java.util.Random
-import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withContext
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -56,7 +54,7 @@ class RegexEquivalenceTest {
         val (honoured, refused) = defaultListRules()
         println("ArdiaBlockingRegex default lists: ${honoured.size} regex rules honoured, ${refused.size} refused")
         refused.forEach { println("ArdiaBlockingRegex refused (needs lookaround, backreference or a repeat over 1000): ${it.take(150)}") }
-        assertEquals(emptyList<String>(), refused.filterNot { needsBacktracking(it) || it.contains("\$xhr,script,domain=dogdrip.net,replace=") })
+        assertEquals(emptyList<String>(), refused.filterNot { needsBacktracking(it) })
         assertEquals(emptyList<String>(), lostPatterns.toList())
         assertEquals("no default-list rule is over a budget", emptyList<String>(), overBudget.toList())
         val sizes = honoured.map { MeteredRegex(ListRegex.compile(it.source, it.matchCase)!!).size }.sorted()
@@ -70,7 +68,7 @@ class RegexEquivalenceTest {
     @Test
     fun everyDefaultListRegexRuleIsInBudgetAndCompilesOnTheBlockingWorker() {
         val (honoured, _) = defaultListRules()
-        val outcomes = runBlocking { withContext(BlockingWorker.dispatcher) { honoured.map { it.line to ListRegex.check(it.source, it.matchCase) } } }
+        val outcomes = onBlockingWorker { honoured.map { it.line to ListRegex.check(it.source, it.matchCase) } }
         assertEquals(emptyList<String>(), outcomes.filter { it.second !is ListRegex.Checked.Ready }.map { it.first })
     }
 

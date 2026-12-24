@@ -30,6 +30,7 @@ impl HostTopics {
     pub const MENU_CLOSED: HostTopics = HostTopics(1 << 11);
     pub const MENU_BAR: HostTopics = HostTopics(1 << 12);
     pub const PAGE_PRESSED: HostTopics = HostTopics(1 << 13);
+    pub const APP_ICONS: HostTopics = HostTopics(1 << 14);
     pub const ALL: HostTopics = HostTopics(u16::MAX);
 
     pub fn contains(self, other: HostTopics) -> bool {
@@ -145,10 +146,6 @@ impl HostSignal {
     pub fn revision(&self) -> u64 {
         self.revision.load(Ordering::Acquire)
     }
-
-    pub fn listener_count(&self) -> usize {
-        self.listeners.lock().entries.len()
-    }
 }
 
 pub struct HostLink {
@@ -175,14 +172,14 @@ impl HostLink {
             let _ = sender.unbounded_send(topics);
         });
         let task = cx.spawn_in(window, async move |view, cx| {
+            let mut missed_one = false;
             while let Some(mut topics) = receiver.next().await {
                 while let Ok(more) = receiver.try_recv() {
                     topics |= more;
                 }
-                if view
-                    .update_in(cx, |view, window, cx| on_change(view, topics, window, cx))
-                    .is_err()
-                {
+                if !crate::store_link::deliver(&view, cx, &mut missed_one, |view, window, cx| {
+                    on_change(view, topics, window, cx)
+                }) {
                     break;
                 }
             }
@@ -254,9 +251,11 @@ impl ExtensionList {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ExtensionPopupView {
     pub extension_id: String,
+    pub anchor: Option<crate::window::layout::Rect>,
     pub name: String,
     pub view: Option<NativeViewHandle>,
     pub size: (f32, f32),
+    pub content_scale: Option<f32>,
     pub sized: bool,
 }
 
@@ -461,7 +460,7 @@ pub fn capture_badge(camera: bool, microphone: bool, screen: bool) -> Option<Cap
     }
 }
 
-pub fn crx_paths(paths: &[String]) -> Vec<String> {
+pub fn looks_like_crx_paths(paths: &[String]) -> Vec<String> {
     let every_one_a_crx = !paths.is_empty()
         && paths.iter().all(|path| {
             let path = std::path::Path::new(path);
@@ -469,10 +468,22 @@ pub fn crx_paths(paths: &[String]) -> Vec<String> {
                 && path
                     .extension()
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("crx"))
-                && std::fs::metadata(path).is_ok_and(|meta| meta.is_file())
         });
     if every_one_a_crx {
         paths.to_vec()
+    } else {
+        Vec::new()
+    }
+}
+
+pub fn crx_paths(paths: &[String]) -> Vec<String> {
+    let candidates = looks_like_crx_paths(paths);
+    if !candidates.is_empty()
+        && candidates
+            .iter()
+            .all(|path| std::fs::metadata(path).is_ok_and(|meta| meta.is_file()))
+    {
+        candidates
     } else {
         Vec::new()
     }
@@ -510,13 +521,7 @@ impl ExtensionInstallView {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct SidePanelView {
-    pub extension_id: String,
-    pub title: String,
-    pub icon: Option<Arc<Image>>,
-    pub view: Option<NativeViewHandle>,
-}
+pub use crate::popovers::side_panel::SidePanelView;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CastPanel {
@@ -603,6 +608,10 @@ impl ImportBrowser {
         self.sidebar != ImportSidebar::None
     }
 
+    pub fn picks_spaces(&self) -> bool {
+        self.sidebar == ImportSidebar::Zen || (self.by_spaces() && !self.spaces().is_empty())
+    }
+
     pub fn spaces(&self) -> Vec<(&ImportBrowserProfile, &ImportSpace)> {
         self.profiles
             .iter()
@@ -672,22 +681,7 @@ pub struct ImportPlan {
     pub first_setup: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum EngineChoice {
-    Known(String),
-    Custom {
-        name: String,
-        keyword: String,
-        url: String,
-    },
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EngineNotice {
-    pub name: String,
-    pub offered: bool,
-    pub choice: EngineChoice,
-}
+pub use crate::import::engine_offer::{EngineChoice, EngineNotice};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StageState {
@@ -852,10 +846,6 @@ impl ImportProgress {
         }
     }
 
-    pub fn stage_mut(&mut self, key: &str) -> Option<&mut ImportStage> {
-        self.stages.iter_mut().find(|stage| stage.key == key)
-    }
-
     pub fn stage(&self, key: &str) -> Option<&ImportStage> {
         self.stages.iter().find(|stage| stage.key == key)
     }
@@ -1010,17 +1000,24 @@ pub fn folder_label_on(
     path: &str,
     home: Option<&str>,
 ) -> String {
-    if platform.is_mac()
-        && let Some((_, rest)) = path.split_once("com~apple~CloudDocs")
-    {
-        let parts: Vec<&str> = std::iter::once("iCloud Drive")
-            .chain(rest.split('/').filter(|part| !part.is_empty()))
-            .collect();
-        return parts.join(" › ");
+    if let Some(label) = crate::sync_api::cloud_provider_label(platform, path) {
+        return label;
     }
-    match home.and_then(|home| path.strip_prefix(home)) {
-        Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("~{rest}"),
-        _ => path.to_owned(),
+    let windows = platform == crate::platform_copy::Platform::Windows;
+    let separator = |c: char| c == '/' || (windows && c == '\\');
+    let under_home = home.filter(|home| !home.is_empty()).and_then(|home| {
+        let head = path.get(..home.len())?;
+        let rest = &path[home.len()..];
+        let same = if windows {
+            head.eq_ignore_ascii_case(home)
+        } else {
+            head == home
+        };
+        (same && rest.chars().next().is_none_or(separator)).then_some(rest)
+    });
+    match under_home {
+        Some(rest) => format!("~{rest}"),
+        None => path.to_owned(),
     }
 }
 
@@ -1044,7 +1041,7 @@ mod tests {
         drop(subscription);
         signal.emit(HostTopics::CAST);
         assert_eq!(cast_hits.load(Ordering::SeqCst), 1);
-        assert_eq!(signal.listener_count(), 0);
+        assert!(signal.listeners.lock().entries.is_empty());
     }
 
     #[test]
@@ -1118,7 +1115,7 @@ mod tests {
                 ImportStage::new("history", "History"),
             ],
         );
-        let bookmarks = progress.stage_mut("bookmarks").unwrap();
+        let bookmarks = &mut progress.stages[0];
         bookmarks.state = StageState::Running;
         bookmarks.done = 5;
         bookmarks.total = Some(20);
@@ -1180,9 +1177,36 @@ mod tests {
             );
         }
         assert_eq!(
-            folder_label("/Users/me/Dropbox/Sync", Some("/Users/me")),
+            folder_label_on(mac, "/Users/me/Dropbox/Sync", Some("/Users/me")),
             "~/Dropbox/Sync"
         );
+        assert_eq!(
+            folder_label("/Users/me/Custom/Sync", Some("/Users/me")),
+            "~/Custom/Sync"
+        );
         assert_eq!(folder_label("/Volumes/X", Some("/Users/me")), "/Volumes/X");
+        let windows = crate::platform_copy::Platform::Windows;
+        let home = Some("C:\\Users\\me");
+        for (path, label) in [
+            (
+                "C:\\Users\\me\\OneDrive\\Ardia Sync",
+                "OneDrive › Ardia Sync",
+            ),
+            (
+                "C:\\Users\\me\\OneDrive - Contoso\\Ardia Sync",
+                "OneDrive - Contoso › Ardia Sync",
+            ),
+            ("C:\\Users\\me\\Dropbox\\Sync", "Dropbox › Sync"),
+            ("c:\\users\\ME\\Custom\\Ardia Sync", "~\\Custom\\Ardia Sync"),
+            (
+                "C:\\Users\\me\\iCloudDrive\\Ardia Sync",
+                "iCloud Drive › Ardia Sync",
+            ),
+            ("G:\\My Drive\\Ardia Sync", "Google Drive › Ardia Sync"),
+            ("D:\\Sync\\Ardia Sync", "D:\\Sync\\Ardia Sync"),
+            ("C:\\Users\\meg\\Ardia Sync", "C:\\Users\\meg\\Ardia Sync"),
+        ] {
+            assert_eq!(folder_label_on(windows, path, home), label);
+        }
     }
 }

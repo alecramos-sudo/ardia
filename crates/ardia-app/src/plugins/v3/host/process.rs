@@ -5,75 +5,14 @@ pub mod os;
 #[path = "process_windows.rs"]
 pub mod os;
 #[cfg(not(any(unix, windows)))]
-pub mod os {
-    use std::io::{Read, Write};
-    use std::path::Path;
-
-    pub struct Launch<'a> {
-        pub program: &'a Path,
-        pub args: &'a [String],
-        pub cwd: Option<&'a Path>,
-        pub env: &'a [(String, String)],
-        pub pty: Option<(u16, u16)>,
-    }
-
-    pub struct Tree;
-
-    impl Tree {
-        pub fn terminate(&self) {}
-        pub fn kill(&self) {}
-        pub fn wait(&self) -> (Option<i32>, Option<i32>) {
-            (None, None)
-        }
-        pub fn exited(&self) -> bool {
-            true
-        }
-        pub fn resize(&self, _cols: u16, _rows: u16) -> Result<(), String> {
-            Err("subprocesses aren't supported on this platform".into())
-        }
-    }
-
-    #[derive(Clone, Default)]
-    pub struct StdinWaker;
-
-    impl StdinWaker {
-        pub fn wake(&self) {}
-    }
-
-    pub struct Spawned {
-        pub pid: u32,
-        pub stdin: Option<Box<dyn Write + Send>>,
-        pub stdin_closed: std::sync::Arc<std::sync::atomic::AtomicBool>,
-        pub stdin_waker: StdinWaker,
-        pub stdout: Box<dyn Read + Send>,
-        pub stderr: Option<Box<dyn Read + Send>>,
-        pub tree: Tree,
-    }
-
-    pub fn spawn(_launch: &Launch<'_>) -> Result<Spawned, String> {
-        Err("subprocesses aren't supported on this platform".into())
-    }
-
-    pub fn login_path() -> Option<String> {
-        std::env::var("PATH").ok()
-    }
-
-    pub fn is_executable(_path: &Path) -> bool {
-        false
-    }
-
-    pub const PATH_SEPARATOR: char = ':';
-
-    pub fn extensions(_command: &str) -> Vec<String> {
-        vec![String::new()]
-    }
-}
+#[path = "process/unsupported.rs"]
+pub mod os;
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use ardia_shell::{HostModule, Signature};
@@ -93,8 +32,6 @@ pub const TERMINATE_GRACE: Duration = Duration::from_millis(1500);
 pub const DRAIN_AFTER_EXIT: Duration = Duration::from_secs(2);
 pub const PTY_STDIN: &str =
     "closeStdin isn't supported on PTY processes; write \\u0004 or kill the process";
-pub const SUBPROCESSES_OFF: &str =
-    "Subprocesses are off for this plugin. Turn them on in Settings › Plugins.";
 
 pub fn decode(carry: &mut Vec<u8>, chunk: &[u8]) -> String {
     carry.extend_from_slice(chunk);
@@ -128,7 +65,7 @@ pub fn resolve_program(command: &str, path: &str, cwd: Option<&Path>) -> Option<
     if command.is_empty() || command.contains('\0') {
         return None;
     }
-    let explicit = command.contains('/') || (cfg!(windows) && command.contains('\\'));
+    let explicit = command.contains(std::path::is_separator);
     if explicit {
         let given = PathBuf::from(command);
         let full = match cwd {
@@ -157,6 +94,14 @@ pub fn resolve_program(command: &str, path: &str, cwd: Option<&Path>) -> Option<
 
 type StdinPipe = Option<Box<dyn Write + Send>>;
 
+struct ProcessSlot(Arc<AtomicUsize>);
+
+impl Drop for ProcessSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 struct Proc {
     id: u64,
     pid: u32,
@@ -168,6 +113,7 @@ struct Proc {
     pty: bool,
     ended: Mutex<bool>,
     ending: Condvar,
+    _slot: Option<ProcessSlot>,
 }
 
 impl Proc {
@@ -230,13 +176,27 @@ impl Proc {
 
 #[derive(Default)]
 pub struct Table {
-    next: AtomicU64,
+    next: Arc<AtomicU64>,
+    running: Arc<AtomicUsize>,
     live: Mutex<HashMap<u64, Arc<Proc>>>,
 }
 
 impl Table {
-    fn len(&self) -> usize {
-        self.live.lock().len()
+    fn new(next: Arc<AtomicU64>, running: Arc<AtomicUsize>) -> Self {
+        Self {
+            next,
+            running,
+            live: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn claim_slot(&self) -> Option<ProcessSlot> {
+        self.running
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                (current < MAX_PROCESSES).then_some(current + 1)
+            })
+            .ok()
+            .map(|_| ProcessSlot(Arc::clone(&self.running)))
     }
 
     pub fn stop_all(&self, grace: Duration) -> usize {
@@ -369,14 +329,11 @@ pub fn spawn(ctx: &Arc<PluginCtx>, table: &Arc<Table>, args: &[Value]) -> Result
     if !ctx.alive() {
         return Err(STOPPED.into());
     }
-    if !ctx.effective.subprocesses {
-        return Err(SUBPROCESSES_OFF.into());
-    }
-    if table.len() >= MAX_PROCESSES {
+    let Some(slot) = table.claim_slot() else {
         return Err(format!(
             "a plugin runs at most {MAX_PROCESSES} processes at once"
         ));
-    }
+    };
     let request = request(ctx, args)?;
     let path = search_path();
     let program = resolve_program(&request.command, &path, request.cwd.as_deref())
@@ -396,6 +353,8 @@ pub fn spawn(ctx: &Arc<PluginCtx>, table: &Arc<Table>, args: &[Value]) -> Result
     let argv: Vec<String> = std::iter::once(request.command.clone())
         .chain(request.args.iter().cloned())
         .collect();
+    ctx.audit
+        .record("process", &format!("spawn {}", argv.join(" ")));
     let proc = Arc::new(Proc {
         id,
         pid,
@@ -407,6 +366,7 @@ pub fn spawn(ctx: &Arc<PluginCtx>, table: &Arc<Table>, args: &[Value]) -> Result
         pty: request.pty.is_some(),
         ended: Mutex::new(false),
         ending: Condvar::new(),
+        _slot: Some(slot),
     });
     table.live.lock().insert(id, Arc::clone(&proc));
     let killer = Arc::downgrade(&proc);
@@ -495,7 +455,10 @@ fn find(table: &Table, args: &[Value]) -> Result<Arc<Proc>, String> {
 }
 
 pub fn module(ctx: &Arc<PluginCtx>) -> HostModule {
-    let table = Arc::new(Table::default());
+    let table = Arc::new(Table::new(
+        Arc::clone(&ctx.next_process_id),
+        Arc::clone(&ctx.running_processes),
+    ));
     {
         let table = Arc::clone(&table);
         ctx.teardown.on_close(Box::new(move || {
@@ -604,340 +567,4 @@ pub fn module(ctx: &Arc<PluginCtx>) -> HostModule {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn split_utf8_sequences_are_carried_to_the_next_chunk() {
-        let mut carry = Vec::new();
-        let text = "héllo ✓";
-        let bytes = text.as_bytes();
-        let cut = bytes.len() - 1;
-        let first = decode(&mut carry, &bytes[..cut]);
-        assert_eq!(first, "héllo ");
-        assert!(!carry.is_empty());
-        let second = decode(&mut carry, &bytes[cut..]);
-        assert_eq!(format!("{first}{second}"), text);
-        assert!(carry.is_empty());
-        assert_eq!(decode(&mut carry, &[0xff, b'a']), "\u{fffd}a");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn stopping_never_waits_on_a_writer_stuck_on_a_full_stdin_pipe() {
-        let spawned = os::spawn(&os::Launch {
-            program: Path::new("/bin/sh"),
-            args: &["-c".to_owned(), "sleep 30".to_owned()],
-            cwd: None,
-            env: &[],
-            pty: None,
-        })
-        .expect("sh starts");
-        let proc = Arc::new(Proc {
-            id: 1,
-            pid: spawned.pid,
-            command: "sh".into(),
-            tree: spawned.tree,
-            stdin: Mutex::new(spawned.stdin),
-            stdin_closed: spawned.stdin_closed,
-            stdin_waker: spawned.stdin_waker,
-            pty: false,
-            ended: Mutex::new(false),
-            ending: Condvar::new(),
-        });
-        let table = Table::default();
-        table.live.lock().insert(1, Arc::clone(&proc));
-        let (writing, wrote) = std::sync::mpsc::channel();
-        let writer = Arc::clone(&proc);
-        let blocked = std::thread::spawn(move || {
-            let mut stdin = writer.stdin.lock();
-            let _ = writing.send(());
-            let chunk = vec![b'x'; 1024 * 1024];
-            let outcome = stdin.as_mut().map(|pipe| pipe.write_all(&chunk));
-            matches!(outcome, Some(Err(_)))
-        });
-        wrote.recv().unwrap();
-        let started = Instant::now();
-        assert_eq!(table.stop_all(Duration::from_millis(200)), 1);
-        assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "stopping took {:?}",
-            started.elapsed()
-        );
-        assert!(
-            blocked.join().unwrap(),
-            "the stuck write fails once the tree is gone"
-        );
-        proc.tree.wait();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn close_stdin_never_waits_on_a_write_stuck_on_a_full_pipe() {
-        let spawned = os::spawn(&os::Launch {
-            program: Path::new("/bin/sh"),
-            args: &["-c".to_owned(), "sleep 30".to_owned()],
-            cwd: None,
-            env: &[],
-            pty: None,
-        })
-        .expect("sh starts");
-        let proc = Arc::new(Proc {
-            id: 1,
-            pid: spawned.pid,
-            command: "sh".into(),
-            tree: spawned.tree,
-            stdin: Mutex::new(spawned.stdin),
-            stdin_closed: spawned.stdin_closed,
-            stdin_waker: spawned.stdin_waker,
-            pty: false,
-            ended: Mutex::new(false),
-            ending: Condvar::new(),
-        });
-        let writer = Arc::clone(&proc);
-        let blocked = std::thread::spawn(move || writer.write_stdin(&"x".repeat(4 * 1024 * 1024)));
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while proc.stdin.try_lock().is_some() {
-            assert!(Instant::now() < deadline, "the write never started");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        std::thread::sleep(Duration::from_millis(100));
-        let started = Instant::now();
-        assert!(proc.close_stdin());
-        assert!(
-            started.elapsed() < Duration::from_millis(100),
-            "closeStdin took {:?}",
-            started.elapsed()
-        );
-        assert!(!proc.close_stdin(), "a second close finds it closed");
-        let written = blocked.join().unwrap();
-        assert!(written.is_err(), "{written:?}");
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "the stuck write gave up after {:?}",
-            started.elapsed()
-        );
-        assert!(proc.stdin.lock().is_none(), "the pipe is dropped");
-        assert!(proc.write_stdin("late").is_err());
-        proc.tree.kill();
-        proc.tree.wait();
-    }
-
-    fn adopt(spawned: os::Spawned) -> Arc<Proc> {
-        adopt_as(spawned, false)
-    }
-
-    fn adopt_as(spawned: os::Spawned, pty: bool) -> Arc<Proc> {
-        Arc::new(Proc {
-            id: 1,
-            pid: spawned.pid,
-            command: "test".into(),
-            tree: spawned.tree,
-            stdin: Mutex::new(spawned.stdin),
-            stdin_closed: spawned.stdin_closed,
-            stdin_waker: spawned.stdin_waker,
-            pty,
-            ended: Mutex::new(false),
-            ending: Condvar::new(),
-        })
-    }
-
-    #[cfg(unix)]
-    fn exits_within(proc: &Arc<Proc>, limit: Duration) -> bool {
-        let (exited, exit) = std::sync::mpsc::channel();
-        let waiting = Arc::clone(proc);
-        std::thread::spawn(move || {
-            waiting.tree.wait();
-            let _ = exited.send(());
-        });
-        let ended = exit.recv_timeout(limit).is_ok();
-        if !ended {
-            proc.tree.kill();
-        }
-        ended
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn close_stdin_racing_a_write_never_loses_the_eof() {
-        let proc = adopt(
-            os::spawn(&os::Launch {
-                program: Path::new("/bin/sh"),
-                args: &["-c".to_owned(), "cat > /dev/null".to_owned()],
-                cwd: None,
-                env: &[],
-                pty: None,
-            })
-            .expect("sh starts"),
-        );
-        let writing = proc.stdin.lock();
-        assert!(proc.close_stdin());
-        assert!(
-            writing.is_some(),
-            "a writer that holds the pipe keeps it until it lets go"
-        );
-        proc.release_stdin(writing);
-        assert!(
-            proc.stdin.lock().is_none(),
-            "the writer drops the pipe for the close it lost the race to"
-        );
-        assert!(
-            exits_within(&proc, Duration::from_secs(10)),
-            "cat saw EOF and exited"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn close_stdin_during_a_burst_of_writes_always_delivers_eof() {
-        for _ in 0..8 {
-            let proc = adopt(
-                os::spawn(&os::Launch {
-                    program: Path::new("/bin/sh"),
-                    args: &["-c".to_owned(), "cat > /dev/null".to_owned()],
-                    cwd: None,
-                    env: &[],
-                    pty: None,
-                })
-                .expect("sh starts"),
-            );
-            let writer = Arc::clone(&proc);
-            let writes = std::thread::spawn(move || while writer.write_stdin("chunk\n").is_ok() {});
-            std::thread::sleep(Duration::from_millis(5));
-            assert!(proc.close_stdin());
-            writes.join().unwrap();
-            assert!(proc.stdin.lock().is_none());
-            assert!(exits_within(&proc, Duration::from_secs(10)), "EOF was lost");
-        }
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn close_stdin_cancels_a_windows_write_stuck_on_a_full_pipe() {
-        let comspec =
-            std::env::var("ComSpec").unwrap_or_else(|_| "C:\\Windows\\System32\\cmd.exe".into());
-        let proc = adopt(
-            os::spawn(&os::Launch {
-                program: Path::new(&comspec),
-                args: &["/C".to_owned(), "ping -n 30 127.0.0.1 > NUL".to_owned()],
-                cwd: None,
-                env: &[],
-                pty: None,
-            })
-            .expect("cmd starts"),
-        );
-        let writer = Arc::clone(&proc);
-        let blocked = std::thread::spawn(move || writer.write_stdin(&"x".repeat(4 * 1024 * 1024)));
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while proc.stdin.try_lock().is_some() {
-            assert!(Instant::now() < deadline, "the write never started");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        std::thread::sleep(Duration::from_millis(200));
-        let started = Instant::now();
-        assert!(proc.close_stdin());
-        let written = blocked.join().unwrap();
-        assert!(written.is_err(), "{written:?}");
-        assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "the stuck write gave up after {:?}",
-            started.elapsed()
-        );
-        assert!(proc.stdin.lock().is_none(), "the pipe is dropped");
-        proc.tree.kill();
-        proc.tree.wait();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn close_stdin_on_a_pty_process_says_it_cannot_send_eof() {
-        let proc = adopt_as(
-            os::spawn(&os::Launch {
-                program: Path::new("/bin/sh"),
-                args: &["-c".to_owned(), "sleep 30".to_owned()],
-                cwd: None,
-                env: &[],
-                pty: Some((80, 24)),
-            })
-            .expect("sh starts"),
-            true,
-        );
-        let table = Table::default();
-        table.next.store(1, Ordering::Release);
-        table.live.lock().insert(1, Arc::clone(&proc));
-        let refused = close_stdin_of(&table, &[json!(1)]);
-        assert_eq!(refused, Err(PTY_STDIN.to_owned()));
-        assert!(
-            !proc.stdin_closed.load(Ordering::SeqCst),
-            "the PTY's input stays open for a \\u0004 write"
-        );
-        proc.tree.kill();
-        proc.tree.wait();
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn a_windows_write_that_starts_after_the_close_signal_still_gives_up() {
-        let comspec =
-            std::env::var("ComSpec").unwrap_or_else(|_| "C:\\Windows\\System32\\cmd.exe".into());
-        let proc = adopt(
-            os::spawn(&os::Launch {
-                program: Path::new(&comspec),
-                args: &["/C".to_owned(), "ping -n 30 127.0.0.1 > NUL".to_owned()],
-                cwd: None,
-                env: &[],
-                pty: None,
-            })
-            .expect("cmd starts"),
-        );
-        proc.stdin_waker.wake();
-        let started = Instant::now();
-        let written = {
-            let mut stdin = proc.stdin.lock();
-            let pipe = stdin.as_mut().expect("the pipe is still held");
-            pipe.write_all(&vec![b'x'; 4 * 1024 * 1024])
-        };
-        assert!(written.is_err(), "{written:?}");
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "a write racing past the closed check gave up after {:?}",
-            started.elapsed()
-        );
-        proc.tree.kill();
-        proc.tree.wait();
-    }
-
-    #[test]
-    fn close_stdin_on_a_process_that_already_exited_is_a_quiet_no_op() {
-        let table = Table::default();
-        table.next.store(3, Ordering::Release);
-        assert_eq!(close_stdin_of(&table, &[json!(2)]), Ok(Value::Bool(false)));
-        assert_eq!(close_stdin_of(&table, &[json!(3)]), Ok(Value::Bool(false)));
-        assert!(close_stdin_of(&table, &[json!(0)]).is_err());
-        assert!(close_stdin_of(&table, &[json!(4)]).is_err());
-        assert!(close_stdin_of(&table, &[json!("x")]).is_err());
-    }
-
-    #[test]
-    fn programs_resolve_on_the_search_path_only_when_executable() {
-        let dir = tempfile::tempdir().unwrap();
-        let name = if cfg!(windows) { "tool.exe" } else { "tool" };
-        let tool = dir.path().join(name);
-        std::fs::write(&tool, b"").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(
-                resolve_program("tool", &dir.path().to_string_lossy(), None),
-                None
-            );
-            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        assert_eq!(
-            resolve_program("tool", &dir.path().to_string_lossy(), None),
-            Some(tool)
-        );
-        assert_eq!(resolve_program("missing-tool", "", None), None);
-        assert_eq!(resolve_program("", "/bin", None), None);
-    }
-}
+mod tests;

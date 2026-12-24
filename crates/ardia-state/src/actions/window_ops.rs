@@ -162,9 +162,8 @@ pub(crate) fn parked_tab_snapshot_with(
         snapshot,
         id: tab.pin_key().to_owned(),
         group_id,
-        restore_from: (include_restore_from && home.is_none())
-            .then(|| tab.page.pending_restore().map(str::to_owned))
-            .flatten()
+        restore_from: (include_restore_from && home.is_none() && !tab.url.is_empty())
+            .then(|| tab.history_key().to_string())
             .filter(|_| !tab.profile_id.is_incognito()),
     }
 }
@@ -205,18 +204,6 @@ impl Tx<'_> {
         }
         Arc::make_mut(&mut self.s.settings).little_ardia_size = size;
         self.out.changes.note(Topics::SETTINGS, false);
-    }
-
-    pub(super) fn is_last_main_window(&self, window: &WindowId) -> bool {
-        self.s
-            .windows
-            .get(window)
-            .is_some_and(|w| w.kind == WindowKind::Main)
-            && self
-                .s
-                .windows
-                .values()
-                .all(|o| o.id == *window || o.kind != WindowKind::Main)
     }
 
     pub(super) fn closed_window_entry(
@@ -276,7 +263,7 @@ impl Tx<'_> {
             .map(|(i, t)| (&t.id, i))
             .collect();
         let index_of = |id: &TabId| regular_index.get(id).copied();
-        let groups = self
+        let groups: Vec<_> = self
             .s
             .groups
             .values()
@@ -312,13 +299,6 @@ impl Tx<'_> {
         let active_pin = shown
             .filter(|t| keeps && self.s.in_pinned_container(t.id.as_str()))
             .map(|t| t.pin_key().to_owned());
-        let engine_id = |t: &Tab| {
-            if t.page.has_page() {
-                Some(t.id.clone())
-            } else {
-                t.page.pending_restore().map(TabId::new)
-            }
-        };
         Some(ClosedWindow {
             kind: crate::closed::ClosedKind::Window,
             id: self.ids.entry("cw"),
@@ -338,15 +318,15 @@ impl Tx<'_> {
                 .map(|t| ClosedWindowTab {
                     snapshot: t.snapshot(),
                     active: active.contains(&t.id),
-                    tab_id: engine_id(t),
+                    tab_id: Some(t.history_key()),
                 })
                 .collect(),
+            extra: TabGroup::closed_chromium_ids(&self.s.groups, groups.iter().map(|g| &g.id)),
             groups,
             splits: (!splits.is_empty()).then_some(splits),
             closed_at: self.now,
             last_window: keeps,
             active_pin,
-            extra: Default::default(),
         })
     }
 
@@ -373,6 +353,9 @@ impl Tx<'_> {
                 }
                 if let Some(entry) = entry {
                     self.closed_mut().push_window(entry);
+                }
+                if last {
+                    self.remember_last_window_placement(&w);
                 }
                 self.park_pins(&w);
             }
@@ -522,7 +505,7 @@ impl Tx<'_> {
             .filter(|c| c.last_window)
             .cloned()
         {
-            Some(entry) => self.restore_window(&entry),
+            Some(entry) => self.restore_window(&entry, WindowRestore::Session),
             None => self.open_window(WindowKind::Main, None, None, None),
         }
     }
@@ -808,7 +791,7 @@ impl Tx<'_> {
             tab.apply_snapshot(snapshot, self.now);
             tab.profile_id = profile.clone();
             if tab.pin.is_some() && tab.pinned_url.is_none() {
-                tab.pinned_url = Some(tab.url.clone()).filter(|u| !u.is_empty());
+                tab.pinned_url = crate::tabs::pins::pin_address(&tab.url);
             }
             let wake = parked_tab
                 .restore_from
@@ -1022,12 +1005,13 @@ impl Tx<'_> {
         adopted
     }
 
-    pub(super) fn open_window(
+    pub(super) fn open_window_with_focus(
         &mut self,
         kind: WindowKind,
         profile: Option<ProfileId>,
         url: Option<String>,
         frame: Option<Frame>,
+        focus: bool,
     ) -> Result<WindowId, ActionError> {
         if kind == WindowKind::Main
             && self.s.settings.single_main_window
@@ -1037,7 +1021,7 @@ impl Tx<'_> {
         }
         let blank_little =
             kind == WindowKind::LittleArdia && url.as_deref().is_none_or(str::is_empty);
-        let (id, profile_id) = self.open_bare_window(kind, profile, frame);
+        let (id, profile_id) = self.open_bare_window(kind, profile, frame, focus);
         if kind.has_tabs() {
             let tab = self.new_tab(
                 &id,
@@ -1386,6 +1370,7 @@ impl Tx<'_> {
         window: &WindowId,
         blank: &[TabId],
     ) -> Result<(), ActionError> {
+        let carried = self.groups_held_by(tabs);
         let mut shown: Vec<TabId> = Vec::new();
         for tab in tabs {
             let t = self.require_listed_tab(tab)?;
@@ -1401,6 +1386,7 @@ impl Tx<'_> {
                 }
             }
         }
+        self.land_carried_groups(window, &carried);
         if let Some(first) = shown.first() {
             self.activate(first);
         }
@@ -1416,7 +1402,7 @@ impl Tx<'_> {
         Ok(())
     }
 
-    fn mirrored_copy(&self, window: &WindowId, tab: &Tab) -> Option<TabId> {
+    pub(super) fn mirrored_copy(&self, window: &WindowId, tab: &Tab) -> Option<TabId> {
         self.s
             .windows
             .get(window)?
@@ -1431,11 +1417,12 @@ impl Tx<'_> {
             .cloned()
     }
 
-    fn open_bare_window(
+    pub(super) fn open_bare_window(
         &mut self,
         kind: WindowKind,
         profile: Option<ProfileId>,
         frame: Option<Frame>,
+        focus: bool,
     ) -> (WindowId, ProfileId) {
         let id = self.ids.window();
         let focused = (kind != WindowKind::LittleArdia)
@@ -1453,7 +1440,7 @@ impl Tx<'_> {
             .or(focused)
             .filter(|p| self.s.profiles.contains_key(p))
             .unwrap_or_else(|| self.s.last_active_profile());
-        if kind != WindowKind::LittleArdia {
+        if focus && kind != WindowKind::LittleArdia {
             self.s.last_profile_id = Some(base.clone());
         }
         let profile_id = if kind == WindowKind::Incognito {
@@ -1465,8 +1452,11 @@ impl Tx<'_> {
         w.frame = frame;
         Arc::make_mut(&mut self.s.windows).insert(id.clone(), Arc::new(w));
         Arc::make_mut(&mut self.s.window_order).push(id.clone());
-        Arc::make_mut(&mut self.s.focus_order).insert(0, id.clone());
-        self.note_window(&id, Topics::WINDOWS | Topics::FOCUS);
+        if focus {
+            Arc::make_mut(&mut self.s.focus_order).insert(0, id.clone());
+            self.out.changes.note(Topics::FOCUS, false);
+        }
+        self.note_window(&id, Topics::WINDOWS);
         if kind == WindowKind::Main {
             self.adopt_parked_pins(&id, &profile_id);
         }

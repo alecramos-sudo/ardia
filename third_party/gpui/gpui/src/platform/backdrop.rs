@@ -15,6 +15,18 @@ pub enum BackdropAppearance {
     System,
 }
 
+impl BackdropAppearance {
+    pub fn opaque_material(self) -> Rgba {
+        let grey = if self == Self::Light { 0.92 } else { 0.16 };
+        Rgba {
+            r: grey,
+            g: grey,
+            b: grey,
+            a: 1.,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum GrainTexture {
     #[default]

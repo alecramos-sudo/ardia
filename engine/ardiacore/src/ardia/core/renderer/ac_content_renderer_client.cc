@@ -19,7 +19,6 @@
 #include "content/public/renderer/render_frame.h"
 #include "content/public/renderer/render_frame_observer.h"
 #include "content/public/renderer/render_thread.h"
-#include "content/public/renderer/render_thread_observer.h"
 #include "gin/arguments.h"
 #include "gin/converter.h"
 #include "gin/function_template.h"
@@ -29,6 +28,7 @@
 #include "ardia/core/ac_page_limits.h"
 #include "ardia/core/ac_page_script_report.h"
 #include "ardia/core/ac_prerender_posts.h"
+#include "ardia/core/renderer/ac_render_thread_observer.h"
 #include "ardia/core/mojom/ardiacore.mojom.h"
 #include "third_party/blink/public/common/associated_interfaces/associated_interface_provider.h"
 #include "third_party/blink/public/common/associated_interfaces/associated_interface_registry.h"
@@ -67,11 +67,6 @@ namespace ardiacore {
 
 namespace {
 
-std::string& PageScript() {
-  static base::NoDestructor<std::string> script;
-  return *script;
-}
-
 class ACPageObserver : public content::RenderFrameObserver,
                        public mojom::ACPage {
  public:
@@ -108,7 +103,13 @@ class ACPageObserver : public content::RenderFrameObserver,
       render_frame()->GetWebFrame()->ExecuteScript(
           Source(PageColorScript(), "ardia://page-color"));
     }
-    InstallPageScript(context);
+    if (render_frame()->GetWebFrame()->Parent() || IsWebDocument()) {
+      InstallPageScript(context);
+      return;
+    }
+    receive_.Reset();
+    receive_context_.Reset();
+    installed_for_web_ = false;
   }
 
   static ACPageObserver* For(content::RenderFrame* frame) {
@@ -117,27 +118,31 @@ class ACPageObserver : public content::RenderFrameObserver,
   }
 
   void RunAtDocumentStart() {
-    if (installed_for_web_ || !IsWebDocument()) {
+    if (!CanInstallPageScript() || !IsWebDocument()) {
       return;
     }
     blink::WebLocalFrame* frame = render_frame()->GetWebFrame();
-    v8::Isolate* isolate = frame->GetAgentGroupScheduler()->Isolate();
-    v8::HandleScope handle_scope(isolate);
+    v8::HandleScope handle_scope(frame->GetAgentGroupScheduler()->Isolate());
     base::WeakPtr<ACPageObserver> alive = weak_factory_.GetWeakPtr();
     v8::Local<v8::Context> context = frame->MainWorldScriptContext();
-    if (!alive || installed_for_web_ || context.IsEmpty()) {
-      return;
+    if (alive && !context.IsEmpty()) {
+      InstallPageScript(context);
     }
-    InstallPageScript(context);
   }
 
   bool IsWebDocument() {
-    const GURL url = render_frame()->GetWebFrame()->GetDocument().Url();
-    return url.SchemeIsHTTPOrHTTPS() || url.SchemeIsFile();
+    const blink::WebURL url = render_frame()->GetWebFrame()->GetDocument().Url();
+    return url.ProtocolIs("http") || url.ProtocolIs("https") ||
+           url.ProtocolIs("file");
+  }
+
+  bool CanInstallPageScript() const {
+    return !installing_ && !installed_for_web_ &&
+           !ACRenderThreadObserver::PageScript().code.IsEmpty();
   }
 
   void InstallPageScript(v8::Local<v8::Context> context) {
-    if (PageScript().empty() || installing_ || installed_for_web_) {
+    if (!CanInstallPageScript()) {
       return;
     }
     installing_ = true;
@@ -156,8 +161,8 @@ class ACPageObserver : public content::RenderFrameObserver,
     receive_.Reset();
     installed_for_web_ = IsWebDocument();
     base::WeakPtr<ACPageObserver> alive = weak_factory_.GetWeakPtr();
-    v8::Local<v8::Value> install = frame->ExecuteScriptAndReturnValue(
-        Source(PageScript(), "ardia://page-script"));
+    v8::Local<v8::Value> install =
+        frame->ExecuteScriptAndReturnValue(ACRenderThreadObserver::PageScript());
     if (!alive || install.IsEmpty() || !install->IsFunction()) {
       return;
     }
@@ -526,32 +531,6 @@ class ACPageObserver : public content::RenderFrameObserver,
 };
 
 }
-
-class ACRenderThreadObserver : public content::RenderThreadObserver,
-                               public mojom::ACRendererConfig {
- public:
-  void RegisterMojoInterfaces(
-      blink::AssociatedInterfaceRegistry* associated_interfaces) override {
-    associated_interfaces->AddInterface<mojom::ACRendererConfig>(
-        base::BindRepeating(&ACRenderThreadObserver::Bind,
-                            base::Unretained(this)));
-  }
-  void UnregisterMojoInterfaces(
-      blink::AssociatedInterfaceRegistry* associated_interfaces) override {
-    associated_interfaces->RemoveInterface(mojom::ACRendererConfig::Name_);
-  }
-
-  void SetPageScript(const std::string& script) override {
-    PageScript() = script;
-  }
-
- private:
-  void Bind(mojo::PendingAssociatedReceiver<mojom::ACRendererConfig> receiver) {
-    receivers_.Add(this, std::move(receiver));
-  }
-
-  mojo::AssociatedReceiverSet<mojom::ACRendererConfig> receivers_;
-};
 
 ACContentRendererClient::ACContentRendererClient() = default;
 ACContentRendererClient::~ACContentRendererClient() = default;

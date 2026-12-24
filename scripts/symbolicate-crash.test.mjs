@@ -445,7 +445,7 @@ test("release.sh packs the archive's dSYM from the exported app after verify.sh 
   const release = readFileSync(join(scripts, "release.sh"), "utf8");
   const verify = release.indexOf('"$stages/verify.sh" "$app" "$archive"');
   const pack = release.indexOf('pack-symbols.sh" --app "$app" "$archive/dSYMs" "$dist/$(app_symbols_name "$version")" "$dist/$(app_uuids_name "$version")"');
-  const packaged = release.indexOf('"$stages/package.sh"');
+  const packaged = release.indexOf('"$stages/package.sh"', verify);
   assert.ok(verify > 0 && pack > verify && packaged > pack, "pack-symbols.sh --app runs after verify.sh and before package.sh");
 });
 
@@ -502,31 +502,27 @@ const artifactPaths = (job, verb, artifact) => {
   return [step.match(/\n\s+path: ([^\n]+)/)[1].trim()];
 };
 
-test("the Release workflow carries the app's dSYM from the build job's archive through sign's release artifact to publish", () => {
+test("the Release workflow carries the app's dSYM from the unsigned build through release-symbols to publish", () => {
   const workflow = readFileSync(join(scripts, "../.github/workflows/release.yml"), "utf8");
   const jobs = workflowJobs(workflow);
   assert.match(jobs.build, /--phase build/);
-  assert.match(jobs.build, /tar --no-mac-metadata -cf "\$RUNNER_TEMP\/build\.tar" -C "\$DIST" Ardia\.xcarchive provenance\.txt/);
-  assert.deepEqual(artifactPaths(jobs.build, "upload", "build"), ["${{ runner.temp }}/build.tar"]);
-
-  assert.deepEqual(artifactPaths(jobs.sign, "download", "build"), ["${{ runner.temp }}/build-download"]);
-  assert.match(jobs.sign, /unpack-build\.py "\$RUNNER_TEMP\/build-download\/build\.tar" "\$RUNNER_TEMP\/build-in"/);
-  assert.match(jobs.sign, /RELEASE_BUILD_INPUT="\$RUNNER_TEMP\/build-in"\n\s+args=\("\$VERSION" --phase sign\)/);
-  const release = artifactPaths(jobs.sign, "upload", "release");
+  const signer = jobs["sign-package"];
+  assert.match(signer, /scripts\/lib\/pack-symbols\.sh --app "\$app" "\$archive\/dSYMs" "\$DIST\/\$\(app_symbols_name "\$VERSION"\)" "\$DIST\/\$\(app_uuids_name "\$VERSION"\)"/);
+  const symbols = artifactPaths(signer, "upload", "release-symbols");
   const dist = "${{ steps.paths.outputs.dist }}";
   for (const name of ["Ardia-${{ inputs.version }}-symbols.tar.xz", "Ardia-${{ inputs.version }}-uuids.txt"]) {
-    assert.ok(release.includes(`${dist}/${name}`), `the release artifact doesn't list ${name}:\n${release.join("\n")}`);
+    assert.ok(symbols.includes(`${dist}/${name}`), `the release-symbols artifact doesn't list ${name}:\n${symbols.join("\n")}`);
   }
-  const signSteps = jobs.sign.split(/\n(?=      - )/);
-  const signGate = signSteps.findIndex((step) => step.includes("name: The app's symbols"));
-  const signUpload = signSteps.findIndex((step) => step.includes("actions/upload-artifact@") && /\n\s+name: release\n/.test(`${step}\n`));
-  assert.ok(signGate > 0 && signGate < signUpload, "sign checks the app's symbols before it uploads the release artifact");
-  assert.match(signSteps[signGate], /for file in "\$DIST\/Ardia-\$VERSION-symbols\.tar\.xz" "\$DIST\/Ardia-\$VERSION-uuids\.txt"; do\n\s+\[ -f "\$file" \] && \[ -s "\$file" \] \|\| \{[^\n]*exit 1; \}/);
-  assert.doesNotMatch(signSteps[signGate], /\n\s+if:/);
+  const buildSteps = signer.split(/\n(?=      - )/);
+  const buildGate = buildSteps.findIndex((step) => step.includes("name: The app's symbols"));
+  const symbolsUpload = buildSteps.findIndex((step) => step.includes("actions/upload-artifact@") && /\n\s+name: release-symbols\n/.test(`${step}\n`));
+  assert.ok(buildGate > 0 && buildGate < symbolsUpload, "sign-package checks the app's symbols before it uploads the release-symbols artifact");
+  assert.match(buildSteps[buildGate], /for file in "\$DIST\/Ardia-\$VERSION-symbols\.tar\.xz" "\$DIST\/Ardia-\$VERSION-uuids\.txt"; do\n\s+\[ -f "\$file" \] && \[ -s "\$file" \] \|\| \{[^\n]*exit 1; \}/);
+  assert.doesNotMatch(buildSteps[buildGate], /\n\s+if:/);
 
-  assert.deepEqual(artifactPaths(jobs.publish, "download", "release"), ["dist/${{ inputs.version }}"]);
+  assert.match(jobs.publish, /fetch release-symbols "dist\/\$VERSION" 1/);
   const publishSteps = jobs.publish.split(/\n(?=      - )/);
-  const download = publishSteps.findIndex((step) => step.includes("actions/download-artifact@") && /\n\s+name: release\n/.test(`${step}\n`));
+  const download = publishSteps.findIndex((step) => step.includes("fetch release-symbols"));
   const publishGate = publishSteps.findIndex((step) => step.includes("name: The app's symbols"));
   const tag = publishSteps.findIndex((step) => step.includes("name: Tag"));
   const publishStep = publishSteps.findIndex((step) => step.includes("name: Publish"));
@@ -650,4 +646,17 @@ test("an Intel image's UUID resolves through the mac-x64 engine or x86_64 app si
   const tagged = run(symbolicate, ["--tag", "engine-aaaaaaaaaaaa", "--cache", join(work, "cache-intel-tag"), INTEL_FRAMEWORK_UUID, "0x10"]);
   assert.equal(tagged.status, 0, tagged.stderr);
   assert.match(tagged.stderr, /from engine-aaaaaaaaaaaa/);
+});
+
+test("releases without a -uuids.txt sidecar are skipped before expanding variants while still counting as searched", () => {
+  const emptyReleases = join(work, "releases-empty");
+  mkdirSync(emptyReleases, { recursive: true });
+  const emptyTags = Array.from({ length: 100 }, (_, i) => ({ tag_name: `v0.1.${i}`, assets: [{ name: `Ardia-0.1.${i}.dmg` }] }));
+  writeFileSync(join(emptyReleases, "page-1.json"), JSON.stringify(emptyTags));
+  const result = run(symbolicate, ["--cache", join(work, "cache-empty"), "00000000-0000-0000-0000-000000000000", "0x1"], { STUB_RELEASES: emptyReleases });
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /no engine release lists the image 00000000-0000-0000-0000-000000000000/);
+  assert.doesNotMatch(result.stderr, /has no engine-\* or v\* releases/);
+  const source = readFileSync(symbolicate, "utf8");
+  assert.match(source, /if \[ -n "\$filtered" \] && \[\[ "\$assets" != \*"-uuids\.txt"\* \]\]; then return 2; fi/);
 });

@@ -19,20 +19,24 @@ Logic is written once. Only code that calls the OS is written per platform.
 
 ## Status (#5416)
 
-No Windows app ships until Windows runs on the GPUI app. The WebUI shell this document describes (Chromium's
+Windows ships the GPUI app: `make-installer.ps1` and `smoke-gpui.ps1` refuse a folder without `ArdiaApp.dll`, so no
+installed build opens the WebUI shell on its own. The WebUI shell this document describes (Chromium's
 `chrome.exe` as `Ardia.exe`, serving the shared desktop UI from `apps/desktop` at `chrome://ardia/`) was removed with
 its packaging, installer, `windows-alpha` feed and `windows.yml`; the last tree that had them is `da91d83d26`. The
 Windows engine still builds (x64 on CI's engine workflows, ARM64 on `mini`, `spec/engine/build-windows.md`) from
 `scripts/windows/engine/`, and its native layer, the WebUI host included, stays until the GPUI port decides what it
-keeps. `scripts/windows/engine/inputs` contains the icon and `EngineApi.h` used by the Windows build and engine key.
+keeps (#5077, Stage B1). The GPUI app still calls three functions of that layer from `tab_calls.cc`:
+`ExecuteExtensionAction`, `ExtensionActionStatesOf` and `ExtensionSidePanelUrl` in `webui/webui_extensions.cc`. CI does
+not run the shell's own `tests/webui_*_test.cc`; `scripts/ci/test-files-run.test.mjs` lists them, so take them off that
+list when they go. `scripts/windows/engine/inputs` contains the icon and `EngineApi.h` used by the Windows build and engine key.
 `ardia-sync-vectors` keeps the legacy Windows wordlist as a test fixture.
 
 ## Data from the 0.2.47 app (GPUI)
 
-The GPUI app opens the folder the 0.2.47 app used, `%LOCALAPPDATA%\Ardia` (`cli.rs` `default_data_dir`), with the engine
+The GPUI app opens the folder the 0.2.47 app used, `%LOCALAPPDATA%\Ardia` (`cli/windows.rs` `default_data_dir`), with the engine
 profile in `User Data`, so profiles, tabs and `sync.json` carry over in place. The sync key does not move by itself:
 0.2.47 sealed it with DPAPI as `Sync\sync-key-<device>.dpapi` (a name of 1 to 64 letters, digits, `-` or `_`), and the
-GPUI key store (`sync_engine/keys.rs` `SealedKeyStore`) names the same sealed key `Sync\sync-key-x<hex of device>.dpapi`
+GPUI key store (`sync_engine/keys/windows.rs` `SealedKeyStore`) names the same sealed key `Sync\sync-key-x<hex of device>.dpapi`
 (`os_secrets/sealed_folder.rs`). Both seal with the entropy `ardia-sync-key/v1/<device>` (plus `/test-instance` for a
 scratch folder). When the new name is missing, the key store opens the 0.2.47 name, copies the key to the new name and
 reads it back, and leaves the 0.2.47 file where it is. When the copy or the read-back fails, sync still gets the 0.2.47
@@ -44,7 +48,8 @@ mistaken for another device's file.
 ## Updates (GPUI)
 
 An installed GPUI build (`unins000.exe` beside `Ardia.exe`, and an `Ardia.build.json` naming this CPU's `gpui` shell)
-updates itself (`crates/ardia-app/src/windows_updates.rs`, wired into `updater.rs` as the Windows platform); a folder
+updates itself (`crates/ardia-app/src/windows_updates.rs`, the Windows `UpdateInstaller` adapter of the shared desktop
+lifecycle in `updater/desktop/lifecycle.rs`, wired into `updater/mod.rs` as the Windows platform); a folder
 build or a scratch data folder shows "Updates aren't set up for this build". It checks on the GPUI app's own cadence
 (`update_cadence.rs`) and on Check Now, Update or a channel switch: it reads one signed envelope,
 `windows-update-stable.feed` or `windows-update-nightly.feed`, from `releases/latest/download/`, following redirects only
@@ -63,7 +68,20 @@ engine `prebuilt.json` pins, which sends `quitCancelled`, so the installer never
 quit. An installer Windows refuses to start leaves a note in the update settings, and the next launch says so in a
 toast. It never starts while
 Windows is ending the session (`SM_SHUTTINGDOWN`). `Ardia.iss` waits up to 30 s for Ardia to exit, stops without changing
-anything when it is still running, and otherwise installs and starts it again. The automatic toggle, the channel and
+anything when it is still running or another program keeps its files from being replaced, and otherwise installs and
+starts it again. A program that only reads them and allows a replacement, such as a virus scanner, doesn't stop it: for a file
+somebody has open, it checks that Windows opens it for replacing and would delete a temporary second name for it, which
+Windows refuses for a running program, and it never marks the real file (#11298). Setup closes programs that use its files
+only when one of them blocks a program file. When it stops, it opens Ardia again on the version it had, unless Windows
+is shutting down or Ardia's main process still runs from that folder, which it asks Windows (WMI) (#14181). Before it replaces a file, every install
+unpacks `Ardia.exe`, `ArdiaApp.dll`, `chrome_elf.dll` and `chrome.dll` to its temporary folder and opens each as an image
+section (`CreateFileMappingW` with `SEC_IMAGE`), which runs no code. If that fails with an app-control error (4551 and its
+siblings), nothing is changed, and an update starts the installed Ardia again unless Windows is shutting down. Files setup can't
+unpack stop it the same way; any other error lets the install go on. An app-control block, found by setup or when Windows
+refuses the installer, is noted as `Updates\Ardia-Setup-<build>.exe.blocked` with the Windows error in it (-1 for
+files setup can't unpack), and the next
+launch explains it. An update only installs after the user asks for it, so a blocked one isn't retried on its own. The
+automatic toggle, the channel and
 the check times live in `<data dir>\update-settings.json`, written in order by a writer thread through a uniquely named
 staging file and flushed when Ardia stops. Builds before this one have no updater, so they need one manual install. The installers carry no
 Authenticode signature yet (#7402, #2109): they are trusted through the pinned Ed25519 key and SHA-256 only. The Release
@@ -80,7 +98,8 @@ puts an engine and that UI build together and gives the launcher Ardia's icon an
 upgrading the WebUI shell" below has its switches). A browser process started without `--ardia-shell` or `--headless` opens the
 WebUI shell in the WebUI profile (`%LOCALAPPDATA%\Ardia WebUI\Chromium`), as `--ardia-shell=webui` does, and a child
 process (`--type=` with a value) is no shell ("Selecting the shell and keeping real data out" below). The engine's
-React Native branch, taken only with `--ardia-shell=rnw` or with `ArdiaApp.dll` beside the launcher, is dormant, since no install ships that file.
+app path (named after the React Native app it first loaded), taken with `--ardia-shell=rnw` or with `ArdiaApp.dll` beside
+the launcher, is the one every GPUI install uses.
 The bullets below that name the React Native app describe what it did, for an upgrade from it.
 
 - Features the engine turns off at launch (`AddLaunchSwitches` in `scripts/windows/engine/src/ardia/win/main.cc`,
@@ -89,7 +108,19 @@ The bullets below that name the React Native app describe what it did, for an up
   feeds Chrome's own guided tours, which Ardia never shows, and its chrome://settings handlers CHECK for a tracked
   browser view in the tab's window, which a hidden page window doesn't have. The Mac turns it off too (#2289). The
   `engine settings:` self-checks change a search engine, a site permission, the theme and browsing data through
-  chrome://settings in shown, private, pop-up and hidden pages and ask the engine for the page after each.
+  chrome://settings in shown, private, pop-up and hidden pages and ask the engine for the page after each. Both
+  `AddLaunchSwitches` and `BeforeWebUIChromeMain` also disable `MemoryMeasurementInFreezingPolicy` (`launch_features.h`
+  `kFrozenTabMemoryPoll`, #9871) by default via `AddDefaultDisabledFeatures` to stop Chromium 159's 60 s idle
+  MemoryInfra global dump (matching macOS #9863 and Linux `ac_launch_switches_linux.cc`), while preserving an explicit
+  `--enable-features=MemoryMeasurementInFreezingPolicy` override.
+- Features the engine turns on at launch, in both the GPUI host's `AddLaunchSwitches` and the WebUI shell's
+  `BeforeWebUIChromeMain`: `WebContentsDiscard` (GPUI host only) and V8's concurrent Sparkplug with high-priority
+  Sparkplug, Maglev and marking threads (`launch_features.h` `kV8HighPriorityThreads`, #9679), the same four the Mac
+  (`crates/ardia-engine/src/launch.rs`, #9356) and Linux (`ac_launch_switches_linux.cc`, #9680) turn on for
+  Speedometer 3.1. Each is merged into the launcher's `--enable-features` by name (a `<Trial` or `:param` form the
+  launcher passed stays, and a relaunch never repeats one); a launcher's `--disable-features` still wins.
+  `tests/launch_features.test.mjs` keeps the three platforms' lists in step. Windows compiles no page script, so the
+  stale `page_script.js` Linux carried until #9680 has no Windows twin.
 - A browser-theme change (chrome://settings › Appearance › Reset to default, a theme installed or removed) leaves a
   hosted page window's frame alone (`chromium-win-hosted-theme-change.patch`, engine `windows-engine-20261117-9`,
   #2332). Chromium regenerates the frame on Windows for every theme change, which asks the window for a DWM frame
@@ -224,10 +255,18 @@ The bullets below that name the React Native app describe what it did, for an up
   to `Recovery\<date-time>` in the data folder, deletes Chromium's graphics caches (`GrShaderCache`,
   `GraphiteDawnCache`, `ShaderCache`, `GPUPersistentCache` and the profile's `GPUCache`, `DawnGraphiteCache`,
   `DawnWebGPUCache`: a relaunch differs from a first run in what the first session wrote there), and says so once it
-  has opened, so a profile that crashes Ardia at every start opens again on its own. Chromium's profile (bookmarks,
+  has opened, so a profile that crashes Ardia at every start opens again on its own. The app then copies the newest
+  set-aside `session.json` back and opens it with its tabs unloaded (`crates/ardia-state/src/launch_rescue.rs`), since
+  Task Manager or a power cut counts as an unfinished start too. It notes the folder it tried in `launch-rescue.json`
+  first, and forgets it once a start has settled. If the guard fires again before that, the app opens empty, so a session
+  that crashes Ardia every time gets an empty start after at most four crashes. When Windows asks before a sign-out, the
+  app saves and then renames `launch-starts.txt` to `launch-starts-before-sign-out.txt` (`launch_rescue::SignOut`): the
+  guard reads a missing file as 0, so that start doesn't count. If the sign-out is cancelled, the file gets its name back,
+  unless the guard has written a new one because the start has finished meanwhile (#14549). Nothing in `Recovery` is changed or
+  deleted. The other three files are caches or looks that Ardia rebuilds, so they stay there. Chromium's profile (bookmarks,
   history, passwords, cookies) isn't touched. #2097's recording (the app gone about 4 s after its window appears, at
   every launch after onboarding) is that shape; the launch log now kept in `Logs` says what ended it.
-- **Crash reports.** `ArdiaApp.crashReports(since)` lists the minidumps Chromium's crash handler (Crashpad) wrote after
+- **Crash reports.** The GPUI app reads `<profile>\Crashpad\reports`, where the profile is the one the engine reports (`crates/ardia-telemetry/src/native_crash/dump_folder.rs`), and nothing when `BREAKPAD_DUMP_LOCATION` is set or `host.info` doesn't say `crashesStayInProfile` (#13317). The module and `.ts` files below served the retired shell. `ArdiaApp.crashReports(since)` lists the minidumps Chromium's crash handler (Crashpad) wrote after
   `since` (milliseconds), so the telemetry owner's native-crash report (`reportNativeCrashes`, the same consent as the
   Mac and Linux) can name what ended a run on the next launch. It used to answer an empty list, so a Windows crash left
   no report (#3664). `CrashDumps.h` does the work and uses only the standard library, so a test compiles it on any
@@ -373,18 +412,19 @@ The bullets below that name the React Native app describe what it did, for an up
   Enter in the find field, so the bar ignores a submit within 250 ms of the Enter it came from (`submitRepeatsKey`).
   `find_opens` and `find_steps` in the hourly `usage_counts` count it on every platform. The engine's `find` call still
   ignores `findNext` (#1425), so reopening the bar on the same words moves one match on.
-- Peek opens as on the Mac. The engine host keeps a DevTools session of its own on each page and puts the Peek part of
-  ArdiaCore's page script into an isolated world of every web frame (`page_links.cc`): the page can't see the script
-  or its binding. It is registered for each new document (`Page.addScriptToEvaluateOnNewDocument` in that world, with
-  the binding scoped to it), so it is in place before a page that just woke from sleep or came by a cross-process
-  navigation takes input (engine `windows-engine-20261117-9`, #2198; the `engine links:` self-checks). A click on a link with the Peek key (`webView.setPeekModifier`), the Split key
+- Peek opens as on the Mac. At document start, `WinPageAgent` installs the link script in an isolated world in every
+  HTTP, HTTPS and file frame. Only the outermost main frame runs the theme sampler. The page can't see the script or
+  its binding. Frames sharing the primary main frame's process talk to the watched tab's `PageLinks` over associated
+  Mojo interfaces without opening DevTools; cross-process iframes are not bound to `PageLinksHost` yet, preserving the
+  prior DevTools session's trust boundary. The host sends the current settings when the script is ready and syncs live
+  same-process frames on tab adoption, renderer startup, prerender activation and back/forward cache restore.
+  A click on a link with the Peek key (`webView.setPeekModifier`), the Split key
   (`setSplitLinkModifier`), or a plain click to another site on a tab that peeks those (`setPeekOtherSiteTabs`), is
   cancelled and reported; the host checks it against the last real left mouse-up over that page and sends the Mac's
   `openWindow` (`peek` or `split`), or falls back as the Mac does. A tab the page opens itself carries `fromClick` only
   when the link script saw the user's own plain click on a `target=_blank` link to that address in the last two
   seconds, so a script's `window.open()` or `anchor.click()` never becomes a Peek, even during a user activation
   (ArdiaCore's page script also counts a `window.open()` during an activation; Windows doesn't).
-  Cross-site iframes run in their own process and their own DevTools target, so links in them don't peek yet.
   The Peek card's background is a surface painted beneath the Peek's page, so a Peek's page (`temporary`) keeps a
   cover that encloses it whole; anything over part of it still cuts it. A Peek belongs to its tab (#1361): while
   another tab shows, its card stays mounted and unseen, its page is hidden, and `PageCoverGate` (a plain pass-through
@@ -467,7 +507,9 @@ The bullets below that name the React Native app describe what it did, for an up
   with it, launches it with the self-check (which then loads a page through the engine) and runs the tour's pages
   part. The release is a draft, so only the repository's own runs can fetch it; a fork's pull request skips those
   steps. A new engine build is a new release and a new `prebuilt.json`, whose `source` is the commit it was built from
-  and `key` that commit's Windows engine key (`engine/engine-key.sh --platform win <source>`).
+  and `key` that commit's Windows engine key (`engine/engine-key.sh --platform win <source>`), as keyed with this
+  checkout's `engine/engine-key.test-paths`: a new test path moves `key` and keeps the release, as a prebuilt table's
+  built-key field does.
 - A tab opened with no address shows a committed `about:blank` until its first load, which replaces that entry, so
   the first real page reports `canGoBack: false` and Back never leads to a blank page (the Mac's "ahead blank" rule).
   `downloadNavigation`'s `committedUrl` is the tab's last committed page, empty while it has only that opening page.
@@ -548,7 +590,10 @@ The engine applies the same decision to its own switches (`main.cc` `DecideTestG
   it, so an empty `--type=` can't skip the gate.
 - **Which folder.** The gate judges the profile folder Chromium will really open: `install_static::GetUserDataDirectory()`,
   which `chrome_elf` derives from the raw command line, policy and `ARDIA_DATA_DIR`. It must be `<ARDIA_DATA_DIR>\Chromium`,
-  compared by final path, so a `--user-data-dir` or a policy pointing anywhere else refuses the test instance. The
+  compared by final path. For a launch that runs the GPUI app `ARDIA_DATA_DIR` wins over `--user-data-dir`, so its profile
+  and its crash dumps share one folder; if that folder can't be made or its path is too long,
+  or a policy names another, the launch ends before the crash handler starts. `BREAKPAD_DUMP_LOCATION` is ignored
+  whenever `ArdiaApp.dll` is beside the launcher. The
   path string Chromium will open must also be the held folder's own path (its final path as a drive path), so an alias
   that merely resolves to it (a junction, a short name, a mapped drive) is refused: an alias could be re-pointed after
   the check.
@@ -612,14 +657,13 @@ fuzz, and `chromium-win-ardia-layer-calls-mac-only`, `-external-protocol-dialog`
 `mac` line `chromium-safe-storage-one-key-for-every-data-dir`). The 35 Chromium files they touch pass `clang-cl
 -fsyntax-only` with their targets' flags.
 
-Nothing changes for the React Native Windows shell. A taken hook is a null pointer (or a `false` flag) until the
-desktop host sets it, which only the WebUI shell will. Guards that would change behavior on their own stay
-`IS_LINUX`, so Windows compiles stock code there:
+Shared hooks start as null pointers or `false` flags until a host sets them. The normal Windows host registers
+the page agent's browser interface for watched tabs. Other hooks and guards vary by patch.
 
 | Patch | On Windows |
 | --- | --- |
 | `-private-links`, `-navigation-hold-hook`, `-devtools-open-tab`, `-pip-in-window`, `-web-store-uninstall`, `-media-player-pip`, `-geolocation`, `-document-close` (its GN deps) | guards widened to `IS_LINUX \|\| IS_WIN` (`is_linux \|\| is_win`); null hooks, so stock until set |
-| `-page-agent` | the browser-side binder and `ISOLATED_WORLD_ID_ARDIA_PAGE` widened; the renderer agent (`//ardia/linux:page_agent`) stays Linux until Windows builds it |
+| `-page-agent` | `//ardia/win:page_agent` uses the shared browser-side binder and `ISOLATED_WORLD_ID_ARDIA_PAGE` for links and theme sampling |
 | `-shell-above-input`, `-companion-browsers`, `-window-minimum-size`, `-page-prompts`, `-page-status`, `-wheel-zoom`, `-unhandled-key`, `-action-popup-hook`, `-thin-scroll-bars` | no guards: null hooks |
 | `-background-windows` | taken without its launch-config half, now `chromium-linux-launch-config.patch` (`linux`); its `--ardia-background` check stays Linux |
 | `-auto-pip` | hooks taken; the feature switches it adds in `BasicStartupComplete` stay Linux |

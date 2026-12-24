@@ -15,6 +15,26 @@ own, and makes the methods that window overrides virtual. Windows doesn't build 
  
 --- a/chrome/browser/ui/views/overlay/video_overlay_window_views.cc
 +++ b/chrome/browser/ui/views/overlay/video_overlay_window_views.cc
+@@ -227,7 +227,9 @@
+   }
+   int NonClientHitTest(const gfx::Point& point) override {
+     // Outside of the window bounds, do nothing.
+-    if (!bounds().Contains(point)) {
++    VideoOverlayWindowViews* window =
++        static_cast<VideoOverlayWindowViews*>(widget_);
++    if (!bounds().Contains(point) || !window->CanHandleInput()) {
+       return HTNOWHERE;
+     }
+
+@@ -237,8 +239,6 @@
+         kResizeAreaCornerSize, GetWidget()->widget_delegate()->CanResize());
+
+     // The overlay controls should take and handle user interaction.
+-    VideoOverlayWindowViews* window =
+-        static_cast<VideoOverlayWindowViews*>(widget_);
+     if (window->ControlsHitTestContainsPoint(point)) {
+       return window_component;
+     }
 @@ -317,6 +317,12 @@
      return std::make_unique<OverlayWindowFrameView>(widget);
    }
@@ -42,18 +62,151 @@ own, and makes the methods that window overrides virtual. Windows doesn't build 
  
    overlay_window->SetColorModeOverride(ui::ColorProviderKey::ColorMode::kDark);
  
+@@ -1116,6 +1127,9 @@
+   auto minimize_button = std::make_unique<
+       OverlayWindowMinimizeButton>(base::BindRepeating(
+       [](VideoOverlayWindowViews* overlay) {
++        if (!overlay->CanHandleInput()) {
++          return;
++        }
+         PictureInPictureWindowManager::GetInstance()
+             ->ExitPictureInPictureViaWindowUi(
+                 PictureInPictureWindowManager::UiBehavior::kCloseWindowOnly);
+@@ -1160,6 +1174,9 @@
+       std::make_unique<SimpleOverlayWindowImageButton>(
+           base::BindRepeating(
+               [](VideoOverlayWindowViews* overlay) {
++                if (!overlay->CanHandleInput()) {
++                  return;
++                }
+                 if (overlay->show_previous_track_button_) {
+                   overlay->controller_->PreviousTrack();
+                 } else if (overlay->show_previous_slide_button_) {
+@@ -1178,6 +1195,9 @@
+       std::make_unique<SimpleOverlayWindowImageButton>(
+           base::BindRepeating(
+               [](VideoOverlayWindowViews* overlay) {
++                if (!overlay->CanHandleInput()) {
++                  return;
++                }
+                 if (overlay->show_next_track_button_) {
+                   overlay->controller_->NextTrack();
+                 } else if (overlay->show_next_slide_button_) {
+@@ -1249,6 +1269,9 @@
+   auto toggle_microphone_button =
+       std::make_unique<ToggleMicrophoneButton>(base::BindRepeating(
+           [](VideoOverlayWindowViews* overlay) {
++            if (!overlay->CanHandleInput()) {
++              return;
++            }
+             overlay->controller_->ToggleMicrophone();
+           },
+           base::Unretained(this)));
+@@ -1258,6 +1281,9 @@
+   auto toggle_camera_button =
+       std::make_unique<ToggleCameraButton>(base::BindRepeating(
+           [](VideoOverlayWindowViews* overlay) {
++            if (!overlay->CanHandleInput()) {
++              return;
++            }
+             overlay->controller_->ToggleCamera();
+           },
+           base::Unretained(this)));
+@@ -1265,7 +1291,11 @@
+   toggle_camera_button->SetSize(kActionButtonSize);
+
+   auto hang_up_button = std::make_unique<HangUpButton>(base::BindRepeating(
+-      [](VideoOverlayWindowViews* overlay) { overlay->controller_->HangUp(); },
++      [](VideoOverlayWindowViews* overlay) {
++        if (overlay->CanHandleInput()) {
++          overlay->controller_->HangUp();
++        }
++      },
+       base::Unretained(this)));
+   hang_up_button->SetSize({kCenterButtonSize, kCenterButtonSize});
+   hang_up_button->SetVisible(false);
+@@ -1274,6 +1304,9 @@
+   if (base::FeatureList::IsEnabled(media::kPictureInPictureMuteControl)) {
+     toggle_mute_button = std::make_unique<ToggleMuteButton>(base::BindRepeating(
+         [](VideoOverlayWindowViews* overlay) {
++          if (!overlay->CanHandleInput()) {
++            return;
++          }
+           bool new_mute = !overlay->controller_->GetMuteStatus();
+           overlay->controller_->RequestMute(new_mute);
+         },
+@@ -2184,19 +2217,28 @@
+ #endif
+
+ void VideoOverlayWindowViews::TogglePlayPause() {
++  if (!CanHandleInput()) {
++    return;
++  }
+   // Retrieve expected active state based on what command was sent in
+   // TogglePlayPause() since the IPC message may not have been propagated
+   // the media player yet.
+   bool is_active = controller_->TogglePlayPause();
+   play_pause_controls_view_->SetPlaybackState(is_active ? kPlaying : kPaused);
+ }
+
+ void VideoOverlayWindowViews::Replay10Seconds() {
++  if (!CanHandleInput()) {
++    return;
++  }
+   controller_->SeekTo(
+       std::max(base::Seconds(0), position_.GetPosition() - kSeekTime));
+ }
+
+ void VideoOverlayWindowViews::Forward10Seconds() {
++  if (!CanHandleInput()) {
++    return;
++  }
+   controller_->SeekTo(
+       std::min(position_.GetPosition() + kSeekTime, position_.duration()));
+ }
+@@ -2377,6 +2419,9 @@
+ void VideoOverlayWindowViews::ChangePlaybackStateForProgressDrag(
+     global_media_controls::PlaybackStateChangeForDragging
+         playback_state_change) {
++  if (!CanHandleInput()) {
++    return;
++  }
+   if (playback_state_change ==
+       global_media_controls::PlaybackStateChangeForDragging::
+           kPauseForDraggingStarted) {
+@@ -2388,6 +2433,9 @@
+
+ void VideoOverlayWindowViews::SeekForProgressBarInteraction(
+     double seek_progress) {
++  if (!CanHandleInput()) {
++    return;
++  }
+   controller_->SeekTo(seek_progress * position_.duration());
+ }
+
+@@ -2412,6 +2460,9 @@
+ }
+
+ void VideoOverlayWindowViews::OnLiveCaptionButtonPressed() {
++  if (!CanHandleInput()) {
++    return;
++  }
+   SetLiveCaptionDialogVisibility(!live_caption_dialog_->GetVisible());
+ }
+
 --- a/chrome/browser/ui/views/overlay/video_overlay_window_views.h
 +++ b/chrome/browser/ui/views/overlay/video_overlay_window_views.h
-@@ -160,7 +160,7 @@
+@@ -160,7 +160,8 @@
  #endif
  
    // Called when the bounds of the controls should be updated.
 -  void OnUpdateControlsBounds();
 +  virtual void OnUpdateControlsBounds();
++  virtual bool CanHandleInput() const { return true; }
  
    content::PictureInPictureWindowController* GetController() const;
    views::View* GetWindowBackgroundView() const;
-@@ -187,7 +187,8 @@
+@@ -187,7 +188,8 @@
    // multiple updates are requested, only the last update will be applied.
    // When `should_animate` is true, there will be fade animation to the new
    // state.
@@ -63,7 +216,7 @@ own, and makes the methods that window overrides virtual. Windows doesn't build 
  
    // Gets the bounds of the controls.
    gfx::Rect GetBackToTabControlsBounds();
-@@ -202,7 +203,7 @@
+@@ -202,7 +204,7 @@
    gfx::Rect GetToggleMicrophoneButtonBounds();
    gfx::Rect GetToggleCameraButtonBounds();
    gfx::Rect GetHangUpButtonBounds();
@@ -72,7 +225,7 @@ own, and makes the methods that window overrides virtual. Windows doesn't build 
    gfx::Rect GetLiveCaptionButtonBounds();
    gfx::Rect GetLiveCaptionDialogBounds();
    gfx::Rect GetToggleMuteButtonBounds();
-@@ -283,17 +284,20 @@
+@@ -283,17 +285,20 @@
  
   private:
    friend class VideoPictureInPictureWindowControllerBrowserTest;

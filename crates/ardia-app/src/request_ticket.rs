@@ -61,18 +61,25 @@ thread_local! {
     static CURRENT: RefCell<Vec<Option<Ticket>>> = const { RefCell::new(Vec::new()) };
 }
 
-struct Restore;
+struct Restore {
+    pushed: bool,
+}
 
 impl Drop for Restore {
     fn drop(&mut self) {
-        CURRENT.with(|stack| {
-            stack.borrow_mut().pop();
-        });
+        if self.pushed {
+            let _ = CURRENT.try_with(|stack| {
+                stack.borrow_mut().pop();
+            });
+        }
     }
 }
 
 pub fn current() -> Option<Ticket> {
-    CURRENT.with(|stack| stack.borrow().last().cloned().flatten())
+    CURRENT
+        .try_with(|stack| stack.borrow().last().cloned().flatten())
+        .ok()
+        .flatten()
 }
 
 pub fn live() -> bool {
@@ -80,8 +87,10 @@ pub fn live() -> bool {
 }
 
 pub fn under<R>(ticket: Option<Ticket>, run: impl FnOnce() -> R) -> R {
-    CURRENT.with(|stack| stack.borrow_mut().push(ticket));
-    let _restore = Restore;
+    let pushed = CURRENT
+        .try_with(|stack| stack.borrow_mut().push(ticket))
+        .is_ok();
+    let _restore = Restore { pushed };
     run()
 }
 

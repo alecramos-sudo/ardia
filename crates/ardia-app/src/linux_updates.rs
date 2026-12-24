@@ -11,15 +11,17 @@ use ardia_update_core::{
     Channel, LINUX_UPDATE_PUBLIC_KEY, MAX_MANIFEST_BYTES, PUBLIC_KEY_BYTES, Package, PackageKind,
     SIGNATURE_BYTES, UpdateError, Version, verify_linux_manifest,
 };
-use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 
+use crate::desktop_update_worker::{SignedAsset, download_signed, prune_entries};
+pub use crate::linux_update_kind::manifest_name;
 use crate::linux_update_kind::{
-    self as kind, HELPER_NAME, InstallKind, MARKER_NAME, MAX_MARKER_BYTES, PackageManager,
+    self as kind, CPU, HELPER_NAME, InstallKind, MARKER_NAME, MAX_MARKER_BYTES, PackageManager,
     RpmRepositories,
 };
 use crate::net::Transport;
-use crate::windows_updates::{Failure, RELEASE_FEED, fetch_capped, fetch_signed_file};
+use crate::updater::lifecycle::{self, DesktopBackend, UpdateInstaller};
+use crate::windows_updates::{Failure, RELEASE_FEED, fetch_capped};
 
 pub const APPCAST: &str = "appcast.xml";
 pub const RELEASE_DOWNLOADS: &str = "https://github.com/ardia-browser/ardia/releases/download/";
@@ -98,10 +100,6 @@ impl Feed {
     }
 }
 
-pub fn manifest_name(version: &str) -> String {
-    format!("Ardia-{version}-linux-update.txt")
-}
-
 pub fn signature_name(version: &str) -> String {
     format!("{}.sig", manifest_name(version))
 }
@@ -132,11 +130,9 @@ pub struct Offer {
     pub package: Option<Package>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Checked {
-    UpToDate { newer_than_latest: bool },
-    Offer(Offer),
-}
+pub type Checked = lifecycle::Checked<Offer>;
+pub type Session = lifecycle::Session<Offer, Ready>;
+pub type Backend = DesktopBackend<LinuxInstaller>;
 
 fn channel_names(channel: UpdateChannel) -> &'static [&'static str] {
     match channel {
@@ -230,7 +226,7 @@ pub fn check(
         else {
             continue;
         };
-        let verified = verify_linux_manifest::<RustCrypto>(&feed.key, &manifest, &signature)
+        let verified = verify_linux_manifest::<RustCrypto>(&feed.key, &manifest, &signature, CPU)
             .map_err(Failure::Refused)?;
         if verified.version != version.as_str() {
             return Err(Failure::Refused(UpdateError::Manifest));
@@ -268,22 +264,6 @@ fn holds(path: &Path, package: &Package) -> bool {
     plain
         && std::io::copy(&mut file, &mut hasher).is_ok()
         && hasher.finalize()[..] == package.sha256
-}
-
-fn prune(root: &Path, keep: &str) {
-    let Ok(entries) = std::fs::read_dir(root) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        let ours = Version::parse(name).is_ok() && name != keep;
-        if ours && entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-            std::fs::remove_dir_all(entry.path()).ok();
-        }
-    }
 }
 
 fn write_whole(folder: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
@@ -342,40 +322,35 @@ pub fn download(
     offer: &Offer,
     root: &Path,
 ) -> Result<Ready, Failure> {
+    download_with_progress(transport, feed, offer, root, &mut |_, _| {})
+}
+
+pub fn download_with_progress(
+    transport: &dyn Transport,
+    feed: &Feed,
+    offer: &Offer,
+    root: &Path,
+    progress: &mut dyn FnMut(u64, u64),
+) -> Result<Ready, Failure> {
     let io = |error: std::io::Error| Failure::Download(error.to_string());
     let package = offer.package.ok_or(Failure::Refused(UpdateError::Kind))?;
     let folder = version_folder(root, &offer.version).map_err(io)?;
     write_whole(&folder, &manifest_name(&offer.version), &offer.manifest).map_err(io)?;
     write_whole(&folder, &signature_name(&offer.version), &offer.signature).map_err(io)?;
-    let name = package.kind.package_name(&offer.version);
+    let name = package.kind.package_name_for(&offer.version, CPU);
     let path = folder.join(&name);
     if !holds(&path, &package) {
-        use std::os::unix::fs::OpenOptionsExt;
         let partial = folder.join(format!(
             "{name}.{}{PARTIAL_SUFFIX}",
             uuid::Uuid::new_v4().simple()
         ));
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&partial)
-            .map_err(io)?;
-        let fetched = fetch_signed_file(
-            transport,
-            feed.follows_redirects,
-            &feed.asset_url(&offer.version, &name),
-            package.size,
-            &package.sha256,
-            &mut file,
-        );
-        drop(file);
-        if let Err(failure) = fetched.and_then(|()| std::fs::rename(&partial, &path).map_err(io)) {
-            std::fs::remove_file(&partial).ok();
-            return Err(failure);
-        }
+        let url = feed.asset_url(&offer.version, &name);
+        let asset = SignedAsset::new(&url, package.size, &package.sha256, feed.follows_redirects);
+        download_signed(transport, &asset, &partial, &path, progress)?;
     }
-    prune(root, &offer.version);
+    prune_entries(root, Some(&folder), true, |name| {
+        Version::parse(name).is_ok()
+    });
     Ok(Ready {
         offer: offer.clone(),
         kind: package.kind,
@@ -482,7 +457,7 @@ pub fn helper_env(read: impl Fn(&str) -> Option<String>) -> Vec<(&'static str, S
     env
 }
 
-fn executable(path: &Path) -> bool {
+pub(crate) fn executable(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(path)
         .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
@@ -632,59 +607,84 @@ pub fn relaunch_program(
             .find(|(name, _)| *name == "APPIMAGE")
             .map(|(_, path)| PathBuf::from(path));
     }
-    lib_dir
-        .map(|dir| dir.join(LAUNCHER))
-        .filter(|launcher| executable(launcher))
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Session {
-    UpToDate { newer_than_latest: bool },
-    Found(Offer),
-    Ready(Ready),
-    Failed(Failure),
-}
-
-pub fn run_session(
-    transport: &dyn Transport,
-    feed: &Feed,
-    install: &Install,
-    installed: &str,
-    downloads: &Path,
-    channel: UpdateChannel,
-    fetch_package: bool,
-) -> Session {
-    match check(transport, feed, installed, channel, install.package_kind()) {
-        Err(failure) => Session::Failed(failure),
-        Ok(Checked::UpToDate { newer_than_latest }) => Session::UpToDate { newer_than_latest },
-        Ok(Checked::Offer(offer)) if !fetch_package || offer.package.is_none() => {
-            Session::Found(offer)
-        }
-        Ok(Checked::Offer(offer)) => match download(transport, feed, &offer, downloads) {
-            Ok(ready) => Session::Ready(ready),
-            Err(failure) => Session::Failed(failure),
-        },
-    }
-}
-
-#[derive(Default)]
-struct Shared {
-    running: bool,
-    install: Option<Install>,
-    ready: Option<(UpdateChannel, Ready)>,
+    crate::platform::relaunch::package_launcher(lib_dir?)
 }
 
 #[derive(Clone)]
-pub struct Backend {
+pub struct LinuxInstaller {
     feed: Feed,
+    installed: String,
     lib_dir: Option<PathBuf>,
     env: Vec<(&'static str, String)>,
-    downloads: PathBuf,
-    transport: Arc<dyn Transport>,
-    shared: Arc<Mutex<Shared>>,
+    read: Arc<parking_lot::Mutex<Option<Install>>>,
 }
 
-impl Backend {
+impl UpdateInstaller for LinuxInstaller {
+    type Install = Install;
+    type Offer = Offer;
+    type Ready = Ready;
+
+    const THREAD: &'static str = "linux-update";
+    const START_FAILURE: &'static str = "couldn't start the Linux update check";
+
+    fn feed_url(&self, _channel: UpdateChannel) -> String {
+        self.feed.appcast_url().to_owned()
+    }
+
+    fn install(&self) -> Install {
+        if let Some(known) = self.read.lock().clone() {
+            return known;
+        }
+        let read = read_install(self.lib_dir.as_deref(), &self.env);
+        if read.kind != InstallKind::HelperFailed {
+            *self.read.lock() = Some(read.clone());
+        }
+        read
+    }
+
+    fn check(
+        &self,
+        transport: &dyn Transport,
+        install: &Install,
+        channel: UpdateChannel,
+    ) -> Result<Checked, Failure> {
+        check(
+            transport,
+            &self.feed,
+            &self.installed,
+            channel,
+            install.package_kind(),
+        )
+    }
+
+    fn package_bytes(offer: &Offer) -> Option<u64> {
+        offer.package.map(|package| package.size)
+    }
+
+    fn stage(
+        &self,
+        transport: &dyn Transport,
+        offer: &Offer,
+        downloads: &Path,
+        progress: &mut dyn FnMut(u64, u64),
+    ) -> Result<Ready, Failure> {
+        download_with_progress(transport, &self.feed, offer, downloads, progress)
+    }
+
+    fn version(offer: &Offer) -> &str {
+        &offer.version
+    }
+
+    fn staged_offer(ready: &Ready) -> &Offer {
+        &ready.offer
+    }
+
+    fn same_release(staged: &Offer, offered: &Offer) -> bool {
+        staged.version == offered.version
+    }
+}
+
+impl DesktopBackend<LinuxInstaller> {
     pub fn new(
         feed: Feed,
         lib_dir: Option<PathBuf>,
@@ -692,103 +692,22 @@ impl Backend {
         downloads: PathBuf,
         transport: Arc<dyn Transport>,
     ) -> Backend {
-        Backend {
+        let installer = LinuxInstaller {
             feed,
+            installed: crate::cli::current_app_version(),
             lib_dir,
             env,
-            downloads,
-            transport,
-            shared: Arc::default(),
-        }
-    }
-
-    pub fn busy(&self) -> bool {
-        self.shared.lock().running
-    }
-
-    pub fn ready(&self, channel: UpdateChannel) -> Option<Ready> {
-        self.shared
-            .lock()
-            .ready
-            .as_ref()
-            .filter(|(from, _)| *from == channel)
-            .map(|(_, ready)| ready.clone())
+            read: Arc::default(),
+        };
+        DesktopBackend::with_installer(installer, downloads, transport)
     }
 
     pub fn forget_ready(&self) {
-        self.shared.lock().ready = None;
+        self.worker.forget_ready(|_, _| true);
     }
 
-    pub fn install_read(&self) -> Option<Install> {
-        self.shared.lock().install.clone()
-    }
-
-    pub fn feed_url(&self) -> String {
-        self.feed.appcast_url().to_owned()
-    }
-
-    fn install(&self) -> Install {
-        if let Some(known) = self.install_read() {
-            return known;
-        }
-        let read = read_install(self.lib_dir.as_deref(), &self.env);
-        if read.kind != InstallKind::HelperFailed {
-            self.shared.lock().install = Some(read.clone());
-        }
-        read
-    }
-
-    pub fn begin(
-        &self,
-        channel: UpdateChannel,
-        installed: String,
-        fetch_package: bool,
-        finish: impl FnOnce(Install, Session) + Send + 'static,
-    ) -> bool {
-        {
-            let mut shared = self.shared.lock();
-            if shared.running {
-                return false;
-            }
-            shared.running = true;
-        }
-        let me = self.clone();
-        let started =
-            crate::counted::thread_under("linux-update", crate::counted::token(), move || {
-                let install = me.install();
-                let session = run_session(
-                    &*me.transport,
-                    &me.feed,
-                    &install,
-                    &installed,
-                    &me.downloads,
-                    channel,
-                    fetch_package,
-                );
-                {
-                    let mut shared = me.shared.lock();
-                    shared.running = false;
-                    match &session {
-                        Session::Ready(ready) => shared.ready = Some((channel, ready.clone())),
-                        Session::UpToDate { .. } => shared.ready = None,
-                        Session::Found(offer) => {
-                            if shared.ready.as_ref().is_some_and(|(from, ready)| {
-                                *from != channel || ready.offer.version != offer.version
-                            }) {
-                                shared.ready = None;
-                            }
-                        }
-                        Session::Failed(_) => {}
-                    }
-                }
-                finish(install, session);
-            });
-        if let Err(problem) = started {
-            log::warn!("[updater] couldn't start the Linux update check: {problem}");
-            self.shared.lock().running = false;
-            return false;
-        }
-        true
+    pub fn forget_ready_of(&self, channel: UpdateChannel, version: &str) {
+        self.forget_ready_where(channel, |staged| staged.version == version);
     }
 
     pub fn install_ready(
@@ -796,36 +715,25 @@ impl Backend {
         ready: Ready,
         finish: impl FnOnce(Installed) + Send + 'static,
     ) -> bool {
-        let Some(helper) = self.lib_dir.as_ref().map(|dir| dir.join(HELPER_NAME)) else {
+        let installer = &self.installer;
+        let Some(helper) = installer.lib_dir.as_ref().map(|dir| dir.join(HELPER_NAME)) else {
             return false;
         };
-        {
-            let mut shared = self.shared.lock();
-            if shared.running {
-                return false;
-            }
-            shared.running = true;
-        }
-        let env = self.env.clone();
-        let started = crate::counted::thread_under(
+        let env = installer.env.clone();
+        self.worker.start(
             "linux-update-install",
-            crate::counted::token(),
+            "couldn't start the Linux update install",
             move || finish(install(&helper, &ready, &env)),
-        );
-        if let Err(problem) = started {
-            log::warn!("[updater] couldn't start the Linux update install: {problem}");
-            self.shared.lock().running = false;
-            return false;
-        }
-        true
+        )
     }
 
     pub fn install_handled(&self) {
-        self.shared.lock().running = false;
+        self.worker.finish_install();
     }
 
     pub fn relaunch_program(&self, kind: PackageKind) -> Option<PathBuf> {
-        relaunch_program(self.lib_dir.as_deref(), kind, &self.env)
+        let installer = &self.installer;
+        relaunch_program(installer.lib_dir.as_deref(), kind, &installer.env)
     }
 }
 

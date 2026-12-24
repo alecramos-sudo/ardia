@@ -22,14 +22,14 @@ font, which isn't shipped.
        <part file="media_live_preview_strings.grdp" />
 --- a/chrome/app/generated_resources.grd.gritdeps
 +++ b/chrome/app/generated_resources.grd.gritdeps
-@@ -110,4 +110,3 @@
+@@ -110,4 +110,3 @@ chrome/app/skills_strings.grdp
  chrome/app/support_tool_strings.grdp
  chrome/app/vr_strings.grdp
  chrome/app/whats_new_strings.grdp
 -components/helium_onboarding/helium_onboarding_strings.grdp
 --- a/chrome/browser/BUILD.gn
 +++ b/chrome/browser/BUILD.gn
-@@ -2271,7 +2271,6 @@
+@@ -2272,7 +2272,6 @@ source_set("browser") {
      "//chrome/browser/web_applications/mojom:mojom_web_apps_enum",
      "//chrome/common",
      "//chrome/common/request_header_integrity:buildflags",
@@ -47,11 +47,10 @@ font, which isn't shipped.
  #include "components/prefs/pref_service.h"
  #include "content/public/browser/storage_partition.h"
  #include "content/public/common/content_switches.h"
-@@ -651,15 +650,6 @@
-       provider.GetCommandLineTabs(*command_line_, cur_dir_, profile_);
+@@ -652,15 +651,6 @@ StartupBrowserCreatorImpl::DetermineStartupTabs(
    LaunchResult launch_result =
        tabs.empty() ? LaunchResult::kNormally : LaunchResult::kWithGivenUrls;
--
+ 
 -  bool no_first_run =
 -      base::CommandLine::ForCurrentProcess()->HasSwitch(switches::kNoFirstRun);
 -  if (!is_incognito_or_guest && !no_first_run) {
@@ -60,12 +59,13 @@ font, which isn't shipped.
 -      return {tabs, LaunchResult::kWithGivenUrls};
 -    }
 -  }
- 
+-
    if (whats_new_enabled && (launch_result == LaunchResult::kWithGivenUrls ||
                              is_incognito_or_guest || is_post_crash_launch)) {
+     whats_new::LogStartupType(whats_new::StartupType::kIneligible);
 --- a/chrome/browser/ui/webui/BUILD.gn
 +++ b/chrome/browser/ui/webui/BUILD.gn
-@@ -45,7 +45,6 @@
+@@ -45,7 +45,6 @@ source_set("configs") {
      ":gcm_internals_ui",
      ":net_export_ui",
      ":ntp_tiles_internals_ui",
@@ -73,12 +73,10 @@ font, which isn't shipped.
      ":signin_internals_ui",
      ":webui",
      "//chrome/browser/actor/ui:actor_overlay",
-@@ -707,37 +706,6 @@
-       "//ash/webui/vc_background_ui",
-     ]
+@@ -709,37 +708,6 @@ source_set("chrome_web_ui_controller_factory") {
    }
--}
--
+ }
+ 
 -source_set("onboarding") {
 -  sources = [
 -    "onboarding/onboarding_handler.cc",
@@ -108,9 +106,11 @@ font, which isn't shipped.
 -    "//extensions/common",
 -    "//ui/webui",
 -  ]
- }
- 
+-}
+-
  if (enable_extensions_core) {
+   source_set("managed_ui_handler") {
+     sources = [ "managed_ui_handler.cc" ]
 --- a/chrome/browser/ui/webui/chrome_web_ui_configs.cc
 +++ b/chrome/browser/ui/webui/chrome_web_ui_configs.cc
 @@ -47,7 +47,6 @@
@@ -123,9 +123,9 @@ font, which isn't shipped.
  #include "chrome/browser/ui/webui/regional_capabilities_internals/regional_capabilities_internals_ui.h"
 --- a/chrome/chrome_paks.gni
 +++ b/chrome/chrome_paks.gni
-@@ -498,13 +498,11 @@
+@@ -471,13 +471,11 @@
+     if (!is_android && !is_chromeos) {
        sources += [
-         "$root_gen_dir/chrome/default_browser_modal_resources.pak",
          "$root_gen_dir/chrome/profile_picker_resources.pak",
 -        "$root_gen_dir/components/helium_onboarding/resources/helium_onboarding_generated.pak",
        ]
@@ -139,7 +139,7 @@ font, which isn't shipped.
  
 --- a/chrome/common/webui_url_constants.cc
 +++ b/chrome/common/webui_url_constants.cc
-@@ -136,7 +136,6 @@
+@@ -136,7 +136,6 @@ base::span<const base::cstring_view> ChromeURLHosts() {
        kChromeUIPrefsInternalsHost,
        kChromeUIProfileInternalsHost,
        content::kChromeUIQuotaInternalsHost,
@@ -825,7 +825,7 @@ font, which isn't shipped.
 +<https://www.gnu.org/licenses/why-not-lgpl.html>.
 --- a/third_party/helium/README.chromium
 +++ b/third_party/helium/README.chromium
-@@ -2,13 +2,13 @@
+@@ -2,13 +2,13 @@ Name: Helium
  Short Name: helium
  URL: https://github.com/imputnet/helium
  License: GPL-3.0-only
@@ -844,7 +844,7 @@ font, which isn't shipped.
  None
 --- a/third_party/instrument-sans/README.chromium
 +++ b/third_party/instrument-sans/README.chromium
-@@ -3,7 +3,7 @@
+@@ -3,7 +3,7 @@ Short Name: instrument-sans
  URL: https://www.npmjs.com/package/@fontsource-variable/instrument-sans
  License: OFL-1.1
  License File: ../../components/helium_onboarding/node_modules/@fontsource-variable/instrument-sans/LICENSE

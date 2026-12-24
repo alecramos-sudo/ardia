@@ -1,5 +1,6 @@
 import { capture, type Props } from "./core";
 import { NO_CAPTURE_SELECTOR } from "../../data/telemetry";
+import { targetOf } from "./dom";
 import { elementText, isField, ownText, sensitive, textIsHidden } from "./elementText";
 
 const AUTOCAPTURE = 'a, button, [role="button"], [role="link"], summary, label, select, input[type="button"], input[type="submit"], input[type="checkbox"], input[type="radio"], [data-track]';
@@ -59,12 +60,6 @@ function elementProps(target: Element, text: string): Props {
     $external_click_url: externalUrl(target),
   };
 }
-
-const targetOf = (e: Event): Element | null => {
-  const t = e.target as Node | null;
-  if (!t) return null;
-  return t.nodeType === Node.ELEMENT_NODE ? (t as Element) : t.parentElement;
-};
 
 let series: { x: number; y: number; t: number }[] = [];
 function rage(e: MouseEvent): boolean {

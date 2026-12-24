@@ -1,3 +1,5 @@
+diff --git a/content/browser/devtools/devtools_agent_host_impl.cc b/content/browser/devtools/devtools_agent_host_impl.cc
+index ab7478919c642ea778c76d5ad9b6f206ba159cbc..455353be084cd47efac22d5a9e607f12e51c7fee 100644
 --- a/content/browser/devtools/devtools_agent_host_impl.cc
 +++ b/content/browser/devtools/devtools_agent_host_impl.cc
 @@ -46,6 +46,16 @@
@@ -17,7 +19,7 @@
  namespace content {
  
  namespace {
-@@ -277,6 +287,11 @@
+@@ -277,6 +287,11 @@ scoped_refptr<DevToolsAgentHost> DevToolsAgentHost::GetForId(
    return DevToolsAgentHostImpl::GetForId(id);
  }
  
@@ -29,7 +31,7 @@
  // static
  scoped_refptr<DevToolsAgentHost> DevToolsAgentHost::Forward(
      const std::string& id,
-@@ -319,6 +334,11 @@
+@@ -319,6 +334,11 @@ bool DevToolsAgentHostImpl::AttachInternal(
        !manager->delegate()->AllowInspectingTarget(this)) {
      return false;
    }
@@ -41,7 +43,7 @@
    session->SetAgentHost(this);
    if (!AttachSession(session)) {
      return false;
-@@ -331,6 +351,10 @@
+@@ -331,6 +351,10 @@ bool DevToolsAgentHostImpl::AttachInternal(
      NotifyAttached();
    if (manager->delegate())
      manager->delegate()->ClientAttached(session);
@@ -52,7 +54,7 @@
    return true;
  }
  
-@@ -362,6 +386,9 @@
+@@ -362,6 +386,9 @@ void DevToolsAgentHostImpl::DetachInternal(DevToolsSession* session) {
    std::unique_ptr<DevToolsSession> session_owned =
        std::move(session_by_client_[session->GetClient()]);
    DCHECK_EQ(session, session_owned.get());
@@ -62,6 +64,8 @@
    // Make sure we dispose session prior to reporting it to the host.
    session->Dispose();
    std::erase(sessions_, session);
+diff --git a/content/browser/devtools/devtools_http_handler.cc b/content/browser/devtools/devtools_http_handler.cc
+index 6d8a6dd6dee65961d6f6c1233ceeec347dcf3bd0..7c4c7b57c63ffd0839d99458b89085f62c2178c8 100644
 --- a/content/browser/devtools/devtools_http_handler.cc
 +++ b/content/browser/devtools/devtools_http_handler.cc
 @@ -28,6 +28,7 @@
@@ -102,11 +106,10 @@
  namespace content {
  
  namespace {
-@@ -126,7 +150,40 @@
-         policy_exception_justification:
+@@ -127,6 +151,39 @@ constexpr net::NetworkTrafficAnnotationTag
            "Not implemented, only used in Devtools and is behind a switch."
        })");
-+
+ 
 +void SplitArdiaPath(std::string_view full,
 +                    std::string_view* path,
 +                    std::string_view* token) {
@@ -126,7 +129,7 @@
 +    }
 +  }
 +}
- 
++
 +bool ArdiaRequestIsFromProgram(const net::HttpServerRequestInfo& info,
 +                               const net::IPEndPoint* server) {
 +  if (info.headers.count("origin") || info.headers.count("sec-fetch-site") ||
@@ -143,7 +146,7 @@
  bool RequestIsSafeToServe(const net::HttpServerRequestInfo& info) {
    // For browser-originating requests, serve only those that are coming from
    // pages loaded off localhost or fixed IPs.
-@@ -269,6 +326,10 @@
+@@ -271,6 +328,10 @@ void ServerStartedOnUI(base::WeakPtr<DevToolsHttpHandler> handler,
          std::unique_ptr<DevToolsSocketFactory>(socket_factory),
          std::move(ip_address));
    } else {
@@ -154,7 +157,7 @@
      TerminateOnUI(std::move(thread),
                    std::unique_ptr<ServerWrapper>(server_wrapper),
                    std::unique_ptr<DevToolsSocketFactory>(socket_factory));
-@@ -345,17 +406,56 @@
+@@ -347,15 +408,54 @@ class DevToolsAgentHostClientImpl : public DevToolsAgentHostClient {
        ServerWrapper* server_wrapper,
        int connection_id,
        scoped_refptr<DevToolsAgentHost> agent_host,
@@ -191,8 +194,8 @@
      // TODO(dgozman): handle return value of AttachClient.
 -    agent_host_->AttachClient(this);
 +    attached_ = agent_host_->AttachClient(this);
-   }
- 
++  }
++
 +  bool attached() const { return attached_; }
 +
 +  bool MayAttachToURL(const GURL& url, bool is_webui) override {
@@ -208,12 +211,10 @@
 +                     render_frame_host)
 +               : DevToolsAgentHostClient::MayAttachToRenderFrameHost(
 +                     render_frame_host);
-+  }
-+
+   }
+ 
    ~DevToolsAgentHostClientImpl() override {
-     CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M159);
-     if (agent_host_)
-@@ -389,17 +489,37 @@
+@@ -391,17 +491,37 @@ class DevToolsAgentHostClientImpl : public DevToolsAgentHostClient {
                                 base::span<const uint8_t> message) override {
      CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M159);
      CHECK(agent_host == agent_host_.get(), base::NotFatalUntil::M159);
@@ -258,7 +259,7 @@
    }
  
   private:
-@@ -408,6 +528,16 @@
+@@ -410,6 +530,16 @@ class DevToolsAgentHostClientImpl : public DevToolsAgentHostClient {
    const int connection_id_;
    scoped_refptr<DevToolsAgentHost> agent_host_;
    const net::IPEndPoint peer_address_;
@@ -275,7 +276,7 @@
  };
  
  static bool TimeComparator(scoped_refptr<DevToolsAgentHost> host1,
-@@ -434,6 +564,9 @@
+@@ -436,6 +566,9 @@ DevToolsHttpHandler::~DevToolsHttpHandler() {
    // by the targets. It is essential that this happens before we issue delete
    // soon for the server wrapper.
    connection_to_client_.clear();
@@ -285,7 +286,7 @@
    TerminateOnUI(std::move(thread_), std::move(server_wrapper_),
                  std::move(socket_factory_));
    delegate_ = nullptr;
-@@ -490,6 +623,13 @@
+@@ -492,6 +625,13 @@ void ServerWrapper::OnHttpRequest(int connection_id,
  
    server_->SetSendBufferSize(connection_id, kSendBufferSizeForDevTools);
  
@@ -299,7 +300,7 @@
    if (base::StartsWith(info.path, "/json", base::CompareCase::SENSITIVE)) {
      GetUIThreadTaskRunner({})->PostTask(
          FROM_HERE, base::BindOnce(&DevToolsHttpHandler::OnJsonRequest, handler_,
-@@ -608,7 +748,8 @@
+@@ -618,7 +758,8 @@ void DevToolsHttpHandler::OnJsonRequest(
      int connection_id,
      const net::HttpServerRequestInfo& info) {
    if (mode_ ==
@@ -309,12 +310,10 @@
      Send404(connection_id);
      return;
    }
-@@ -786,11 +927,37 @@
-     }
-   }
+@@ -798,9 +939,35 @@ void DevToolsHttpHandler::RespondToJsonList(int connection_id,
    SendJson(connection_id, net::HTTP_OK, list_value, "");
-+}
-+
+ }
+ 
 +void DevToolsHttpHandler::OnArdiaRequest(
 +    int connection_id,
 +    const net::HttpServerRequestInfo& info) {
@@ -338,8 +337,8 @@
 +    body.Set("targetId", target_id);
 +  }
 +  SendJson(connection_id, net::HTTP_OK, body, "");
- }
- 
++}
++
  void DevToolsHttpHandler::OnDiscoveryPageRequest(int connection_id) {
    if (mode_ ==
 -      DevToolsAgentHost::RemoteDebuggingServerMode::kWithApprovalOnly) {
@@ -348,7 +347,7 @@
      Send404(connection_id);
      return;
    }
-@@ -808,7 +975,8 @@
+@@ -817,7 +984,8 @@ void DevToolsHttpHandler::OnDiscoveryPageRequest(int connection_id) {
  void DevToolsHttpHandler::OnFrontendResourceRequest(int connection_id,
                                                      std::string_view path) {
    if (mode_ ==
@@ -358,7 +357,7 @@
      Send404(connection_id);
      return;
    }
-@@ -847,6 +1015,12 @@
+@@ -856,6 +1024,12 @@ void DevToolsHttpHandler::OnWebSocketRequest(
    if (!thread_)
      return;
  
@@ -371,12 +370,10 @@
    bool is_same_origin =
        server_ip_address_ &&
        url::Origin::Create(
-@@ -866,7 +1040,32 @@
-     Send403(connection_id, message);
-     LOG(ERROR) << message;
+@@ -877,6 +1051,31 @@ void DevToolsHttpHandler::OnWebSocketRequest(
      return;
-+  }
-+
+   }
+ 
 +  net::HttpServerRequestInfo ardia_routed;
 +  std::string ardia_token;
 +  if (ardia_token_mode_) {
@@ -398,13 +395,14 @@
 +    }
 +    ardia_routed = request;
 +    ardia_routed.path = std::string(path);
-   }
++  }
 +  const net::HttpServerRequestInfo& routed =
 +      ardia_token_mode_ ? ardia_routed : request;
- 
++
    // If we require user approval, we do not require guid.
    if (mode_ ==
-@@ -883,28 +1082,33 @@
+       DevToolsAgentHost::RemoteDebuggingServerMode::kWithApprovalOnly) {
+@@ -892,28 +1091,33 @@ void DevToolsHttpHandler::OnWebSocketRequest(
      return;
    }
  
@@ -446,7 +444,7 @@
    scoped_refptr<DevToolsAgentHost> agent =
        DevToolsAgentHost::GetForId(target_id);
    if (!agent) {
-@@ -919,12 +1123,17 @@
+@@ -928,12 +1132,17 @@ void DevToolsHttpHandler::OnWebSocketRequest(
      return;
    }
  
@@ -469,7 +467,7 @@
  }
  
  void DevToolsHttpHandler::OnWebSocketMessage(int connection_id,
-@@ -937,6 +1146,9 @@
+@@ -946,6 +1155,9 @@ void DevToolsHttpHandler::OnWebSocketMessage(int connection_id,
  
  void DevToolsHttpHandler::OnClose(int connection_id) {
    auto removed_count = connection_to_client_.erase(connection_id);
@@ -479,7 +477,7 @@
    if (delegate_ && removed_count > 0 &&
        mode_ ==
            DevToolsAgentHost::RemoteDebuggingServerMode::kWithApprovalOnly) {
-@@ -951,6 +1163,8 @@
+@@ -960,6 +1172,8 @@ DevToolsHttpHandler::DevToolsHttpHandler(
      const base::FilePath& debug_frontend_dir,
      DevToolsAgentHost::RemoteDebuggingServerMode mode)
      : mode_(mode), delegate_(delegate) {
@@ -488,15 +486,15 @@
    browser_guid_ =
        delegate_->IsBrowserTargetDiscoverable()
            ? kBrowserUrlPrefix
-@@ -989,8 +1203,20 @@
+@@ -998,6 +1212,18 @@ void DevToolsHttpHandler::ServerStarted(
    server_wrapper_ = std::move(server_wrapper);
    socket_factory_ = std::move(socket_factory);
    server_ip_address_ = std::move(ip_address);
 +  if (ardia_token_mode_) {
 +    ReportArdiaTokenServer();
 +  }
- }
- 
++}
++
 +void DevToolsHttpHandler::ReportArdiaTokenServer() {
 +  if (g_ardia_devtools_token_server && socket_factory_) {
 +    g_ardia_devtools_token_server(
@@ -504,12 +502,10 @@
 +        server_ip_address_ ? server_ip_address_->port() : 0,
 +        connection_to_client_.size());
 +  }
-+}
-+
+ }
+ 
  void DevToolsHttpHandler::SendJson(int connection_id,
-                                    net::HttpStatusCode status_code,
-                                    std::optional<base::ValueView> value,
-@@ -1069,6 +1295,9 @@
+@@ -1077,6 +1303,9 @@ void DevToolsHttpHandler::AcceptWebSocket(
        DevToolsAgentHost::RemoteDebuggingServerMode::kWithApprovalOnly) {
      delegate_->SetActiveWebSocketConnections(connection_to_client_.size());
    }
@@ -519,9 +515,11 @@
    thread_->task_runner()->PostTask(
        FROM_HERE, base::BindOnce(&ServerWrapper::AcceptWebSocket,
                                  base::Unretained(server_wrapper_.get()),
+diff --git a/content/browser/devtools/devtools_http_handler.h b/content/browser/devtools/devtools_http_handler.h
+index 107e08a782efa89707fedf315ac07ed2a22a88b3..ffad369c875e933a944a8a32dcd8cbdfce1bb100 100644
 --- a/content/browser/devtools/devtools_http_handler.h
 +++ b/content/browser/devtools/devtools_http_handler.h
-@@ -79,6 +79,8 @@
+@@ -79,6 +79,8 @@ class DevToolsHttpHandler {
                           const std::string& host,
                           DevToolsAgentHost::List agent_hosts,
                           bool for_tab);
@@ -530,7 +528,7 @@
    void OnDiscoveryPageRequest(int connection_id);
    void OnFrontendResourceRequest(int connection_id, std::string_view path);
    void OnWebSocketRequest(int connection_id,
-@@ -110,6 +112,7 @@
+@@ -110,6 +112,7 @@ class DevToolsHttpHandler {
        DevToolsManagerDelegate::AcceptConnectionResult result);
  
    void DecompressAndSendJsonProtocol(int connection_id);
@@ -538,7 +536,7 @@
  
    // Returns the front end url without the host at the beginning.
    std::string GetFrontendURLInternal(
-@@ -122,6 +125,7 @@
+@@ -122,6 +125,7 @@ class DevToolsHttpHandler {
        const std::string& host);
  
    DevToolsAgentHost::RemoteDebuggingServerMode mode_;
@@ -546,9 +544,11 @@
    std::set<std::string> remote_allow_origins_;
    // The thread used by the devtools handler to run server socket.
    std::unique_ptr<base::Thread> thread_;
+diff --git a/content/browser/devtools/devtools_instrumentation.cc b/content/browser/devtools/devtools_instrumentation.cc
+index e098b09a70aa9fe8cb1603b6007b00724e04a049..6985fdb93684d2165df46fb988627c3acf5ab0a3 100644
 --- a/content/browser/devtools/devtools_instrumentation.cc
 +++ b/content/browser/devtools/devtools_instrumentation.cc
-@@ -2321,11 +2321,14 @@
+@@ -2321,11 +2321,14 @@ void WillStartDragging(FrameTreeNode* main_frame_tree_node,
                         const DropData& drop_data,
                         const blink::mojom::DragDataPtr drag_data,
                         blink::DragOperationsMask drag_operations_mask,
@@ -564,9 +564,11 @@
  }
  
  void DragEnded(FrameTreeNode& node) {
+diff --git a/content/browser/devtools/devtools_instrumentation.h b/content/browser/devtools/devtools_instrumentation.h
+index 2d540b7ada3e045364ebb3218d059c12bba3a786..85515a0d1c2439dd16e7cbe021786a6b294a8b07 100644
 --- a/content/browser/devtools/devtools_instrumentation.h
 +++ b/content/browser/devtools/devtools_instrumentation.h
-@@ -476,6 +476,8 @@
+@@ -476,6 +476,8 @@ void WillStartDragging(FrameTreeNode* main_frame_tree_node,
                         const DropData& drop_data,
                         const blink::mojom::DragDataPtr drag_data,
                         blink::DragOperationsMask drag_operations_mask,
@@ -575,32 +577,34 @@
                         bool* intercepted);
  
  void DragEnded(FrameTreeNode& node);
+diff --git a/content/browser/devtools/protocol/input_handler.cc b/content/browser/devtools/protocol/input_handler.cc
+index b2e8d01379c654a74d36c193a46114fcb69ef745..0814d5dbbcb9a603f5575360ba25d75101ea0821 100644
 --- a/content/browser/devtools/protocol/input_handler.cc
 +++ b/content/browser/devtools/protocol/input_handler.cc
-@@ -57,6 +57,11 @@
- #include "ui/events/keycodes/dom/keycode_converter.h"
+@@ -58,6 +58,11 @@
  #include "ui/gfx/geometry/point_f.h"
  #include "ui/gfx/range/range.h"
-+
+ 
 +#include "base/trace_event/trace_id_helper.h"
 +#include "content/public/browser/web_contents.h"
 +#include "third_party/blink/public/mojom/drag/drag.mojom.h"
 +#include "ui/latency/latency_info.h"
- 
++
  namespace content::protocol {
  
-@@ -755,6 +760,10 @@
-     if (!widget_host_) {
-       callback->sendFailure(Response::InternalError());
+ namespace {
+@@ -757,6 +762,10 @@ class InputHandler::InputInjector
        return;
-+    }
-+
-+    if (mouse_event.GetType() == blink::WebInputEvent::Type::kMouseUp) {
-+      owner_->ardia_press_.reset();
      }
  
++    if (mouse_event.GetType() == blink::WebInputEvent::Type::kMouseUp) {
++      owner_->ardia_press_.reset();
++    }
++
      if (owner_->drag_controller_.HandleMouseEvent(*widget_host_, mouse_event,
-@@ -768,10 +777,23 @@
+                                                   callback)) {
+       return;
+@@ -768,10 +777,23 @@ class InputHandler::InputInjector
      // This may destroy the injector if the events get discarded.
      base::WeakPtr<InputHandler::InputInjector> weak_this =
          weak_ptr_factory_.GetWeakPtr();
@@ -625,7 +629,7 @@
      if (!input_queued_) {
        pending_mouse_callbacks_.back()->sendSuccess();
        pending_mouse_callbacks_.pop_back();
-@@ -846,6 +868,16 @@
+@@ -846,6 +868,16 @@ class InputHandler::InputInjector
      input_queued_ = true;
    }
  
@@ -642,7 +646,7 @@
    void OnInputEventAck(const RenderWidgetHost& widget,
                         blink::mojom::InputEventResultSource source,
                         blink::mojom::InputEventResultState state,
-@@ -896,6 +928,9 @@
+@@ -896,6 +928,9 @@ class InputHandler::InputInjector
    // Callbacks for calls to Input.dispatchKey/MouseEvent that have been sent to
    // the renderer, but that we haven't yet received an ack for.
    bool input_queued_ = false;
@@ -652,7 +656,7 @@
    base::circular_deque<std::unique_ptr<DispatchKeyEventCallback>>
        pending_key_callbacks_;
    base::circular_deque<std::unique_ptr<DispatchMouseEventCallback>>
-@@ -1587,10 +1622,13 @@
+@@ -1587,10 +1622,13 @@ float InputHandler::ScaleFactor() {
    return scale_factor;
  }
  
@@ -670,7 +674,7 @@
    // Only allow when Input.setInterceptDrags is disabled.
    if (!intercept_drags_) {
      // If `last_mouse_move_` exists, then CDP is the currently handling mouse
-@@ -2321,6 +2359,7 @@
+@@ -2321,6 +2359,7 @@ void InputHandler::SynthesizeTapGesture(
  }
  
  void InputHandler::ClearInputState() {
@@ -678,6 +682,8 @@
    while (!injectors_.empty())
      (*injectors_.begin())->Cleanup();
    // TODO(dgozman): cleanup touch callbacks as well?
+diff --git a/content/browser/devtools/protocol/input_handler.h b/content/browser/devtools/protocol/input_handler.h
+index 4c25a8c1c26c32fdc91915e0395acb26ec597adb..4e7257766b8556c2af459ca35ea59fc2277f3bfd 100644
 --- a/content/browser/devtools/protocol/input_handler.h
 +++ b/content/browser/devtools/protocol/input_handler.h
 @@ -5,9 +5,12 @@
@@ -693,7 +699,7 @@
  #include <vector>
  
  #include "base/containers/flat_map.h"
-@@ -62,6 +65,8 @@
+@@ -62,6 +65,8 @@ class InputHandler : public DevToolsDomainHandler, public Input::Backend {
    void StartDragging(const DropData& drop_data,
                       const blink::mojom::DragData& drag_data,
                       blink::DragOperationsMask drag_operations_mask,
@@ -702,7 +708,7 @@
                       bool* intercepted);
    // DragEnded is used to inform CDP's InputHandler when a drag has ended. This
    // gets called whenever the Drag n' Drop APIs that end dragging get called
-@@ -220,6 +225,8 @@
+@@ -220,6 +225,8 @@ class InputHandler : public DevToolsDomainHandler, public Input::Backend {
          const DropData& drop_data,
          const blink::mojom::DragData& drag_data,
          blink::DragOperationsMask drag_operations_mask,
@@ -711,7 +717,7 @@
          bool* intercepted);
      friend void InputHandler::DragEnded();
  
-@@ -359,6 +366,7 @@
+@@ -359,6 +366,7 @@ class InputHandler : public DevToolsDomainHandler, public Input::Backend {
    std::optional<content::WebContents::ScopedIgnoreInputEvents>
        scoped_ignore_input_events_;
    bool intercept_drags_ = false;
@@ -719,18 +725,20 @@
    DragController drag_controller_;
    const bool allow_file_access_;
    const bool allow_sending_input_to_browser_ = false;
+diff --git a/content/browser/devtools/render_frame_devtools_agent_host.cc b/content/browser/devtools/render_frame_devtools_agent_host.cc
+index 48c14d1d4ae379280d285c635b5d68f34c4d8193..ec5028e097efce638e72784c3646978e6d6c8d3a 100644
 --- a/content/browser/devtools/render_frame_devtools_agent_host.cc
 +++ b/content/browser/devtools/render_frame_devtools_agent_host.cc
-@@ -85,6 +85,8 @@
- #include "third_party/blink/public/common/features.h"
+@@ -86,6 +86,8 @@
  #include "third_party/blink/public/mojom/devtools/devtools_agent.mojom.h"
  #include "third_party/blink/public/public_buildflags.h"
-+
-+#include "ardia/core/ac_content_hooks.h"  // nogncheck
  
++#include "ardia/core/ac_content_hooks.h"  // nogncheck
++
  #if BUILDFLAG(IS_ANDROID)
  #include "content/browser/renderer_host/compositor_impl_android.h"
-@@ -562,6 +564,24 @@
+ #include "content/public/browser/render_widget_host_view.h"
+@@ -562,6 +564,24 @@ void RenderFrameDevToolsAgentHost::ReadyToCommitNavigation(
      return;
    }
    NavigationRequest* request = NavigationRequest::From(navigation_handle);
@@ -755,7 +763,7 @@
    for (auto* tracing : protocol::TracingHandler::ForAgentHost(this)) {
      tracing->ReadyToCommitNavigation(request);
    }
-@@ -1267,4 +1287,25 @@
+@@ -1267,4 +1287,25 @@ bool RenderFrameDevToolsAgentHost::HasSessionsWithoutTabTargetSupport() const {
    });
  }
  
@@ -781,22 +789,24 @@
 +}
 +
  }  // namespace content
+diff --git a/content/browser/renderer_host/render_widget_host_impl.cc b/content/browser/renderer_host/render_widget_host_impl.cc
+index b5e7bcaf53e1835b8a939dbb6113f229de8687a9..2c86419416144e15416bf0aa9a0c57df7de2fbb5 100644
 --- a/content/browser/renderer_host/render_widget_host_impl.cc
 +++ b/content/browser/renderer_host/render_widget_host_impl.cc
-@@ -2982,6 +2982,12 @@
-     observer.OnInputEvent(*this, event, source);
+@@ -2990,6 +2990,12 @@ void RenderWidgetHostImpl::NotifyObserversOfInputEventWithSource(
      if (!weak_this) {
        return;
-+    }
+     }
 +    if (dispatched_to_renderer) {
 +      observer.OnInputEventDispatchedToRenderer(*this, event);
 +      if (!weak_this) {
 +        return;
 +      }
-     }
++    }
    }
  
-@@ -3271,7 +3277,7 @@
+   // This call includes non-dispatched events, see the header file comment.
+@@ -3281,7 +3287,7 @@ void RenderWidgetHostImpl::StartDragging(
      bool intercepted = false;
      devtools_instrumentation::WillStartDragging(
          frame_tree_->root(), filtered_data, std::move(drag_data),
@@ -805,9 +815,11 @@
      if (intercepted) {
        return;
      }
+diff --git a/content/public/browser/render_widget_host.h b/content/public/browser/render_widget_host.h
+index 04aed2df957d422ae6e2368c69e7aa8c97d30bff..33a783656dbb808302d6eaa9443e43bb247f4955 100644
 --- a/content/public/browser/render_widget_host.h
 +++ b/content/public/browser/render_widget_host.h
-@@ -251,6 +251,9 @@
+@@ -251,6 +251,9 @@ class CONTENT_EXPORT RenderWidgetHost {
      virtual void OnInputEvent(const RenderWidgetHost& host,
                                const blink::WebInputEvent& event,
                                InputEventSource source) {}

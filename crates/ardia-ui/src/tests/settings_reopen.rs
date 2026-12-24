@@ -1,38 +1,9 @@
-use std::sync::Arc;
+use gpui::{TestAppContext, VisualTestContext};
 
-use ardia_state::windows::WindowKind;
-use gpui::{Modifiers, TestAppContext, VisualTestContext, WindowHandle};
-
-use crate::mock::MockUiHost;
-use crate::settings::SettingsWindowView;
+use super::support::{OpenWindow, click_selector as click, open_settings as settings};
+use crate::UiHost;
 use crate::settings::rows::Pane;
 use crate::tests::usage_sharing::Sharing;
-use crate::{UiHost, bind_global_keybindings, open_settings_window};
-
-fn settings(cx: &mut TestAppContext) -> (Arc<MockUiHost>, WindowHandle<SettingsWindowView>) {
-    cx.update(bind_global_keybindings);
-    let host = MockUiHost::fresh();
-    host.open_window(WindowKind::Main, Some("https://example.com"))
-        .expect("a main window");
-    let shared: Arc<dyn UiHost> = host.clone();
-    let handle = cx
-        .update(|cx| open_settings_window(shared, cx))
-        .expect("settings open")
-        .downcast::<SettingsWindowView>()
-        .expect("a settings window");
-    cx.run_until_parked();
-    (host, handle)
-}
-
-fn click(cx: &mut TestAppContext, window: gpui::AnyWindowHandle, selector: &'static str) {
-    let mut visual = VisualTestContext::from_window(window, cx);
-    visual.run_until_parked();
-    let bounds = visual
-        .debug_bounds(selector)
-        .unwrap_or_else(|| panic!("{selector} is on screen"));
-    visual.simulate_click(bounds.center(), Modifiers::none());
-    visual.run_until_parked();
-}
 
 fn bounds(
     cx: &mut TestAppContext,
@@ -49,11 +20,8 @@ fn settings_brought_forward_after_being_left_drops_the_old_search(cx: &mut TestA
     use crate::tests::support::{activate, bring_forward, other_window};
     let (_, handle) = settings(cx);
     let browser = other_window(cx);
-    let search = |cx: &mut TestAppContext| {
-        handle
-            .read_with(cx, |view, cx| view.search_text(cx).to_owned())
-            .expect("open")
-    };
+    let search =
+        |cx: &mut TestAppContext| handle.read_view(cx, |view, cx| view.search_text(cx).to_owned());
     let type_search = |cx: &mut TestAppContext, text: &str| {
         click(cx, handle.into(), "settings-search");
         cx.simulate_input(handle.into(), text);
@@ -101,11 +69,7 @@ fn settings_brought_forward_after_being_left_drops_the_old_search(cx: &mut TestA
         "typing after coming back puts it in use"
     );
 
-    cx.update(|cx| {
-        handle
-            .update(cx, |_, window, _| window.remove_window())
-            .expect("open")
-    });
+    cx.update(|cx| handle.with_view(cx, |_, window, _| window.remove_window()));
     cx.run_until_parked();
     assert!(!bring_forward(cx, handle.into()));
 }
@@ -115,11 +79,8 @@ fn settings_used_again_after_coming_back_keeps_its_search(cx: &mut TestAppContex
     use crate::tests::support::{activate, bring_forward, chord, other_window};
     let (_, handle) = settings(cx);
     let browser = other_window(cx);
-    let search = |cx: &mut TestAppContext| {
-        handle
-            .read_with(cx, |view, cx| view.search_text(cx).to_owned())
-            .expect("open")
-    };
+    let search =
+        |cx: &mut TestAppContext| handle.read_view(cx, |view, cx| view.search_text(cx).to_owned());
     let leave_and_return = |cx: &mut TestAppContext| {
         activate(cx, browser);
         activate(cx, handle.into());
@@ -128,9 +89,7 @@ fn settings_used_again_after_coming_back_keeps_its_search(cx: &mut TestAppContex
     click(cx, handle.into(), "settings-search");
     cx.simulate_input(handle.into(), "dark");
     cx.run_until_parked();
-    handle
-        .update(cx, |view, _, cx| view.select(Pane::Profiles, cx))
-        .expect("open");
+    handle.with_view(cx, |view, _, cx| view.select(Pane::Profiles, cx));
     click(cx, handle.into(), "profile-name");
 
     leave_and_return(cx);
@@ -176,14 +135,12 @@ fn undo_cannot_bring_back_a_search_cleared_on_reopen(cx: &mut TestAppContext) {
     let (_, handle) = settings(cx);
     let browser = other_window(cx);
     let texts = |cx: &mut TestAppContext| {
-        handle
-            .read_with(cx, |view, cx| {
-                (
-                    view.search_text(cx).to_owned(),
-                    view.shortcut_search_text(cx).to_owned(),
-                )
-            })
-            .expect("open")
+        handle.read_view(cx, |view, cx| {
+            (
+                view.search_text(cx).to_owned(),
+                view.shortcut_search_text(cx).to_owned(),
+            )
+        })
     };
     activate(cx, handle.into());
     click(cx, handle.into(), "settings-pane:Shortcuts");
@@ -238,14 +195,12 @@ fn a_switch_flipped_mid_search_keeps_the_search_until_settings_is_left_and_reope
     click(cx, handle.into(), "toggle:elementOutlines");
     assert!(!host.store().snapshot().settings.element_outlines);
     let texts = |cx: &mut TestAppContext| {
-        handle
-            .read_with(cx, |view, cx| {
-                (
-                    view.search_text(cx).to_owned(),
-                    view.shortcut_search_text(cx).to_owned(),
-                )
-            })
-            .expect("open")
+        handle.read_view(cx, |view, cx| {
+            (
+                view.search_text(cx).to_owned(),
+                view.shortcut_search_text(cx).to_owned(),
+            )
+        })
     };
     assert_eq!(texts(cx), ("outlines".to_owned(), "tab".to_owned()));
     assert!(bounds(cx, handle.into(), "settings-pane:General").is_none());

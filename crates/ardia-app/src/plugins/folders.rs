@@ -2,27 +2,22 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
+mod platform;
+pub use platform::{PLATFORM_ARTIFACT, account_home, folder_id};
+
 pub const OFFICIAL_FOLDER: &str = "OfficialPlugins";
 pub const OFFICIAL_PREFIX: &str = "official-";
 pub const BUNDLED_FOLDER_ID: &str = "bundled";
 const PIN_TEXT: &str = include_str!("../../../../apps/browser/official-plugins.json");
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub const PLATFORM_ARTIFACT: &str = "macos-arm64";
-#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-pub const PLATFORM_ARTIFACT: &str = "macos-x64";
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub const PLATFORM_ARTIFACT: &str = "linux-x64";
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-pub const PLATFORM_ARTIFACT: &str = "linux-arm64";
-#[cfg(all(windows, target_arch = "x86_64"))]
-pub const PLATFORM_ARTIFACT: &str = "windows-x64";
-#[cfg(all(windows, target_arch = "aarch64"))]
-pub const PLATFORM_ARTIFACT: &str = "windows-arm64";
-const TRUSTED_HISTORY: [&str; 4] = [
+const TRUSTED_HISTORY: [&str; 8] = [
     "076c2139d35b59acc826ea4db8dbce4526f6406bc8e3b2ef5de440d0d28be022",
     "5f6442242c0a7d42d9ec592c599a167faa3675dbbc18999ef2cf34fc2336339e",
     "ca438f2159460804a8e8f1eef50cfb6a3d0149ada247cc463b04586df39feadb",
     "e59c2ac4c30d950cd39fbfe1023921fc12d3ef045b3e53c4c635554db388b9d9",
+    "3d7b5617e192eca50149a556abf106514527e73e53bc870b24ee6df20faf6282",
+    "2b67d8785feb7237a85811007dc511fa5135f24c8eb377c28dad081345ae24c7",
+    "7128c3a0b29a2d4171636ef99dd342a317301b7fd6ad949b7a95b3c02fe3beee",
+    "fafc2f9d3430a539963936c0358e26b03dfdfdbf4442523fa872139d81cdb75d",
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -103,8 +98,9 @@ pub fn parse_coming_soon(text: &str) -> Vec<ComingSoonEntry> {
         .collect()
 }
 
-pub fn bundled_coming_soon() -> Vec<ComingSoonEntry> {
-    parse_coming_soon(PIN_TEXT)
+pub fn bundled_coming_soon() -> &'static [ComingSoonEntry] {
+    static ENTRIES: std::sync::OnceLock<Vec<ComingSoonEntry>> = std::sync::OnceLock::new();
+    ENTRIES.get_or_init(|| parse_coming_soon(PIN_TEXT))
 }
 
 impl PinEntry {
@@ -121,6 +117,10 @@ fn is_sha(text: &str) -> bool {
 }
 
 pub fn parse_pin(text: &str) -> Vec<PinEntry> {
+    parse_pin_for(text, PLATFORM_ARTIFACT)
+}
+
+fn parse_pin_for(text: &str, platform: &str) -> Vec<PinEntry> {
     let Ok(doc) = serde_json::from_str::<Value>(text) else {
         return Vec::new();
     };
@@ -131,7 +131,7 @@ pub fn parse_pin(text: &str) -> Vec<PinEntry> {
         .iter()
         .filter_map(|plugin| {
             let name = plugin.get("name")?.as_str().filter(|n| is_name(n))?;
-            let artifact = plugin.get("artifacts")?.get(PLATFORM_ARTIFACT)?;
+            let artifact = plugin.get("artifacts")?.get(platform)?;
             let sha = artifact.get("sha256")?.as_str().filter(|s| is_sha(s))?;
             let file = artifact
                 .get("file")
@@ -234,106 +234,83 @@ pub fn is_name(text: &str) -> bool {
 }
 
 pub fn home_dir() -> Option<PathBuf> {
-    #[cfg(windows)]
-    let named = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
-    #[cfg(not(windows))]
-    let named = std::env::var_os("HOME");
-    named
+    platform::named_home()
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .or_else(account_home)
 }
 
-#[cfg(unix)]
-pub fn account_home() -> Option<PathBuf> {
-    use std::os::unix::ffi::OsStrExt;
-    let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
-    let mut found: *mut libc::passwd = std::ptr::null_mut();
-    let mut buffer = vec![0u8; 16 << 10];
-    let status = unsafe {
-        libc::getpwuid_r(
-            libc::geteuid(),
-            &mut entry,
-            buffer.as_mut_ptr().cast(),
-            buffer.len(),
-            &mut found,
-        )
-    };
-    if status != 0 || found.is_null() || entry.pw_dir.is_null() {
-        return None;
-    }
-    let dir = unsafe { std::ffi::CStr::from_ptr(entry.pw_dir) };
-    let path = PathBuf::from(std::ffi::OsStr::from_bytes(dir.to_bytes()));
-    path.is_absolute().then_some(path)
-}
-
-#[cfg(windows)]
-pub fn account_home() -> Option<PathBuf> {
-    use std::os::windows::ffi::OsStringExt;
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::Security::TOKEN_QUERY;
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-    use windows_sys::Win32::UI::Shell::GetUserProfileDirectoryW;
-    let mut token = std::ptr::null_mut();
-    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
-        return None;
-    }
-    let mut length = 0u32;
-    unsafe { GetUserProfileDirectoryW(token, std::ptr::null_mut(), &mut length) };
-    let mut buffer = vec![0u16; length as usize];
-    let read = length > 0
-        && unsafe { GetUserProfileDirectoryW(token, buffer.as_mut_ptr(), &mut length) } != 0;
-    unsafe { CloseHandle(token) };
-    if !read {
-        return None;
-    }
-    let end = buffer
-        .iter()
-        .position(|&unit| unit == 0)
-        .unwrap_or(buffer.len());
-    let path = PathBuf::from(std::ffi::OsString::from_wide(&buffer[..end]));
-    path.is_absolute().then_some(path)
-}
-
-#[cfg(not(any(unix, windows)))]
-pub fn account_home() -> Option<PathBuf> {
-    None
-}
-
-pub fn config_dir_for(data_dir: &Path, scratch: bool, home: Option<&Path>) -> PathBuf {
+pub fn config_dir_for(data_dir: &Path, scratch: bool) -> PathBuf {
     if scratch {
         return data_dir.join("config");
     }
-    home.map_or_else(
-        || data_dir.join("config"),
-        |home| home.join(".config/ardia"),
+    let config_home = platform::config_home();
+    user_config_dir(config_home.as_deref(), home_dir().as_deref())
+        .unwrap_or_else(|| data_dir.join("config"))
+}
+
+fn user_config_dir(config_home: Option<&std::ffi::OsStr>, home: Option<&Path>) -> Option<PathBuf> {
+    config_home
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .or_else(|| home.map(|home| home.join(".config")))
+        .map(|config| config.join("ardia"))
+}
+
+pub fn command_line_config_dir(config_dir: &Path, data_dir: Option<&Path>) -> Option<PathBuf> {
+    let own_folder = data_dir.is_some_and(|data| config_dir == data.join("config"));
+    (platform::COMMAND_LINE_NESTS_CONFIG && !own_folder)
+        .then(|| nested_config_dir(config_dir, std::env::var_os("ARDIA_CONFIG_HOME").as_deref()))
+}
+
+fn nested_config_dir(config_dir: &Path, config_home: Option<&std::ffi::OsStr>) -> PathBuf {
+    user_config_dir(config_home, None)
+        .unwrap_or_else(|| config_dir.to_owned())
+        .join("config")
+}
+
+pub struct FoundFile {
+    pub path: PathBuf,
+    pub ignored: usize,
+}
+
+pub fn hooks_file(config_dir: &Path, data_dir: &Path) -> FoundFile {
+    let nested = command_line_config_dir(config_dir, Some(data_dir));
+    let home = nested
+        .is_some()
+        .then(|| user_config_dir(None, home_dir().as_deref()))
+        .flatten();
+    first_present(
+        ardia_state::automation_rules::HOOKS_FILE,
+        std::iter::once(config_dir.to_owned())
+            .chain(nested)
+            .chain(home),
     )
+    .unwrap_or_else(|| FoundFile {
+        path: config_dir.join(ardia_state::automation_rules::HOOKS_FILE),
+        ignored: 0,
+    })
 }
 
-#[cfg(unix)]
-pub fn folder_id(path: &Path) -> Option<String> {
-    use std::os::unix::fs::MetadataExt;
-    let meta = std::fs::metadata(path).ok()?;
-    meta.is_dir()
-        .then(|| format!("{}:{}", meta.dev(), meta.ino()))
+fn is_absent(path: &Path) -> bool {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    std::fs::symlink_metadata(path)
+        .is_err_and(|error| matches!(error.kind(), NotFound | NotADirectory))
 }
 
-#[cfg(unix)]
-pub fn folder_identity(path: &Path) -> Option<String> {
-    use std::os::unix::fs::MetadataExt;
-    let meta = std::fs::symlink_metadata(path).ok()?;
-    meta.is_dir()
-        .then(|| format!("{}:{}", meta.dev(), meta.ino()))
-}
-
-#[cfg(windows)]
-pub fn folder_identity(path: &Path) -> Option<String> {
-    super::beneath::Folder::open_read_only(path).ok()?.id().ok()
-}
-
-#[cfg(windows)]
-pub fn folder_id(path: &Path) -> Option<String> {
-    super::beneath::Folder::open_chosen(path).ok()?.id().ok()
+pub(crate) fn first_present(
+    name: &str,
+    folders: impl Iterator<Item = PathBuf>,
+) -> Option<FoundFile> {
+    let mut present: Vec<PathBuf> = Vec::new();
+    for path in folders.map(|folder| folder.join(name)) {
+        if !present.contains(&path) && !is_absent(&path) {
+            present.push(path);
+        }
+    }
+    let ignored = present.len().saturating_sub(1);
+    let path = present.into_iter().next()?;
+    Some(FoundFile { path, ignored })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -371,40 +348,16 @@ pub fn read_regular_capped(path: &Path, limit: u64) -> Result<String, ReadProble
     String::from_utf8(bytes).map_err(|_| ReadProblem::Unreadable)
 }
 
-#[cfg(all(test, unix))]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_account_home_comes_from_the_system_when_home_is_unset() {
-        let home = account_home().expect("the test account has a home folder");
-        assert!(home.is_absolute());
-        assert!(home.is_dir(), "{}", home.display());
-    }
-
-    #[test]
-    fn the_bundled_pin_reads_and_trusts_older_cli_builds() {
-        let pin = bundled_pin();
-        let text: serde_json::Value = serde_json::from_str(PIN_TEXT).unwrap();
-        let built_here = text["plugins"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|plugin| plugin["name"] == "cli")
-            .is_some_and(|plugin| plugin["artifacts"].get(PLATFORM_ARTIFACT).is_some());
-        let Some(cli) = pin.iter().find(|e| e.name == "cli") else {
-            assert!(
-                !built_here,
-                "the CLI has a {PLATFORM_ARTIFACT} build but isn't pinned"
-            );
-            return;
-        };
-        assert!(
-            built_here,
-            "the CLI is pinned without a {PLATFORM_ARTIFACT} build"
-        );
-        assert!(cli.trusts(&cli.sha256));
-        assert!(cli.trusts(TRUSTED_HISTORY[2]));
-        assert!(!cli.trusts(&"0".repeat(64)));
-    }
+pub fn config_file_settings(config_dir: &Path) -> serde_json::Map<String, Value> {
+    read_regular_capped(&config_dir.join(super::defaults::CONFIG_FILE), 1 << 20)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|mut doc| match doc.get_mut("settings")?.take() {
+            Value::Object(settings) => Some(settings),
+            _ => None,
+        })
+        .unwrap_or_default()
 }
+
+#[cfg(all(test, unix))]
+mod tests;

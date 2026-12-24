@@ -6,23 +6,19 @@ use ardia_state::actions::ProfilePatch;
 use ardia_theme::ProfileTheme;
 use ardia_theme::profile_theme::{PAD_LIGHTNESS, ThemeStop, pad_color, pad_position};
 use gpui::{
-    ClipboardItem, Modifiers, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, point,
-    px,
+    Bounds, ClipboardItem, Modifiers, Pixels, ScrollDelta, ScrollEvent, TestAppContext,
+    VisualTestContext, point, px, size,
 };
 
-use crate::settings::SettingsWindowView;
+use super::support::settings_window;
+use crate::UiHost;
 use crate::tests::support::{Browser, chord};
-use crate::{UiHost, open_settings_window};
 
 const SETTINGS_HEX: &str = "settings-theme-hex";
 
 fn open_settings_editor(browser: &Browser, cx: &mut TestAppContext) -> VisualTestContext {
     let shared: Arc<dyn UiHost> = browser.host.clone();
-    let handle = cx
-        .update(|cx| open_settings_window(shared, cx))
-        .expect("settings open")
-        .downcast::<SettingsWindowView>()
-        .expect("a settings window");
+    let handle = settings_window(cx, shared);
     cx.run_until_parked();
     let mut visual = VisualTestContext::from_window(handle.into(), cx);
     visual.update(|window, _| window.activate_window());
@@ -40,6 +36,7 @@ fn open_settings_editor(browser: &Browser, cx: &mut TestAppContext) -> VisualTes
         ..ScrollEvent::default()
     });
     visual.run_until_parked();
+    super::settings_profiles::open_color_controls(&mut visual);
     visual
 }
 
@@ -106,10 +103,7 @@ fn settings_hex_field_shows_the_selected_stop_and_applies_typed_hex(cx: &mut Tes
         .preset()
         .spec()
         .swatch;
-    let preset = ProfileTheme::starting(swatch).look.stops[0]
-        .color
-        .to_rgba()
-        .to_hex_rgb();
+    let preset = swatch.to_hex_rgb();
     let mut visual = open_settings_editor(&browser, cx);
 
     focus(&mut visual, SETTINGS_HEX);
@@ -240,12 +234,13 @@ fn settings_hex_field_follows_the_colour_pad(cx: &mut TestAppContext) {
 fn open_personalize(browser: &Browser, cx: &mut TestAppContext) -> VisualTestContext {
     browser.keys(cx, "cmd-t");
     browser.redraw(cx);
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+    let mut visual = browser.visual(cx);
     let button = visual
         .debug_bounds("ntp-customize")
         .expect("Personalize button");
     visual.simulate_click(button.center(), Modifiers::none());
     visual.run_until_parked();
+    super::settings_profiles::open_color_controls(&mut visual);
     visual
 }
 
@@ -297,17 +292,17 @@ fn personalize_clicking_the_panel_commits_the_hex_draft(cx: &mut TestAppContext)
     let panel = visual
         .debug_bounds("personalize-panel")
         .expect("the Personalize panel");
-    let heading = point(
-        panel.left() + px(PANEL_HEADING_INSET),
-        panel.top() + px(PANEL_HEADING_INSET),
+    let padding = point(
+        panel.left() + px(PANEL_INSET),
+        panel.top() + px(PANEL_INSET),
     );
-    visual.simulate_click(heading, Modifiers::none());
+    visual.simulate_click(padding, Modifiers::none());
     visual.run_until_parked();
 
     assert_eq!(
         first_stop_hex(&browser, &profile).as_deref(),
         Some("#00AA77"),
-        "clicking the panel heading blurs the field and commits the draft"
+        "clicking the panel padding blurs the field and commits the draft"
     );
     assert!(
         visual.debug_bounds("personalize-panel").is_some(),
@@ -317,7 +312,7 @@ fn personalize_clicking_the_panel_commits_the_hex_draft(cx: &mut TestAppContext)
     assert_eq!(field_text(&mut visual), "#00AA77");
 }
 
-const PANEL_HEADING_INSET: f32 = 22.0;
+const PANEL_INSET: f32 = 8.0;
 
 fn twin_stop_theme(browser: &Browser) -> (ProfileTheme, String) {
     let profile = browser.state().profile_order[0].clone();
@@ -399,26 +394,13 @@ fn a_hex_draft_never_lands_on_another_profile_with_the_same_colour(cx: &mut Test
         .expect("a profile")
         .color
         .preset();
-    browser.act(
-        cx,
-        Action::CreateProfile {
-            name: "Work".into(),
-            color: Some(colour),
-            icon: None,
-        },
-    );
+    browser.create_profile(cx, "Work", Some(colour));
     let second = browser.state().profile_order[1].clone();
     let mut visual = open_personalize(&browser, cx);
     focus(&mut visual, &personalize_hex(&browser));
     retype(&mut visual, "123");
 
-    browser.act(
-        cx,
-        Action::SwitchProfile {
-            window: browser.window.clone(),
-            profile: second.clone(),
-        },
-    );
+    browser.switch_profile(cx, &second);
     browser.redraw(cx);
     let field = personalize_hex(&browser);
     assert!(
@@ -436,5 +418,98 @@ fn a_hex_draft_never_lands_on_another_profile_with_the_same_colour(cx: &mut Test
     assert!(
         stored(&browser, &first).is_none(),
         "the abandoned draft never writes the profile it was typed for either"
+    );
+}
+
+fn personalize_rects(visual: &mut VisualTestContext) -> [Bounds<Pixels>; 5] {
+    [
+        "personalize-panel",
+        "theme-pad",
+        "personalize-layout-sidebar",
+        "personalize-layout-top",
+        "personalize-side",
+    ]
+    .map(|name| visual.debug_bounds(name).expect(name))
+}
+
+fn assert_same_edge(what: &str, a: Pixels, b: Pixels) {
+    assert!(
+        (f32::from(a) - f32::from(b)).abs() < 1.0,
+        "{what} ({a:?} vs {b:?})"
+    );
+}
+
+#[gpui::test]
+fn personalize_puts_the_layout_beside_the_color_editor(cx: &mut TestAppContext) {
+    let browser = Browser::open(cx);
+    let mut visual = open_personalize(&browser, cx);
+    let [panel, pad, sidebar, top, side] = personalize_rects(&mut visual);
+    let pad_inset = px(crate::theme_editor::KNOB * 1.5);
+    let panel_pad = px(crate::ntp::personalize::PANEL_PAD);
+    assert!(panel.size.width > panel.size.height, "{panel:?}");
+    assert_same_edge(
+        "the color pad starts on the panel's inset",
+        pad.left() - pad_inset,
+        panel.left() + panel_pad,
+    );
+    assert_same_edge(
+        "the cards start one gap after the color pad",
+        sidebar.left(),
+        pad.right() + pad_inset + panel_pad,
+    );
+    assert_same_edge(
+        "the first card starts level with the color pad",
+        sidebar.top(),
+        pad.top() - pad_inset,
+    );
+    assert_same_edge("the cards share a left edge", sidebar.left(), top.left());
+    assert_same_edge("the cards share a right edge", sidebar.right(), top.right());
+    assert_same_edge(
+        "the cards are the same height",
+        sidebar.size.height,
+        top.size.height,
+    );
+    assert!(sidebar.bottom() < top.top() && top.bottom() < side.top());
+    assert_same_edge(
+        "the Left/Right control ends on the cards' right edge",
+        side.right(),
+        top.right(),
+    );
+    for (what, right) in [("cards", top.right()), ("side control", side.right())] {
+        assert_same_edge(what, right, panel.right() - panel_pad);
+    }
+    assert_same_edge(
+        "the side row ends on the panel's inset",
+        side.bottom(),
+        panel.bottom() - panel_pad,
+    );
+}
+
+#[gpui::test]
+fn personalize_stacks_in_one_column_on_a_narrow_page(cx: &mut TestAppContext) {
+    let browser = Browser::open(cx);
+    let mut visual = open_personalize(&browser, cx);
+    visual.simulate_resize(size(px(620.0), px(900.0)));
+    browser.redraw(cx);
+    let page = visual.debug_bounds("new-tab-page").expect("the page");
+    let [panel, pad, sidebar, top, side] = personalize_rects(&mut visual);
+    let pad_inset = px(crate::theme_editor::KNOB * 1.5);
+    assert!(panel.left() >= page.left(), "{panel:?} in {page:?}");
+    assert!(pad.bottom() < sidebar.top());
+    assert_same_edge("the cards share a row", sidebar.top(), top.top());
+    assert_same_edge(
+        "the color pad and the cards share a left edge",
+        pad.left() - pad_inset,
+        sidebar.left(),
+    );
+    assert_same_edge(
+        "the color pad and the cards share a right edge",
+        pad.right() + pad_inset,
+        top.right(),
+    );
+    assert_same_edge(
+        "the Left/Right control ends on the cards' right edge",
+        side.right(),
+        top.right(),
     );
 }

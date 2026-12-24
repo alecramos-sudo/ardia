@@ -39,9 +39,9 @@
                                                          // GUID.
 --- a/chrome/install_static/user_data_dir.cc
 +++ b/chrome/install_static/user_data_dir.cc
-@@ -119,6 +119,22 @@
- 
-   GetUserDataDirFromRegistryPolicyIfSet(mode, &user_data_dir);
+@@ -124,6 +124,22 @@
+   bool set_by_policy =
+       GetUserDataDirFromRegistryPolicyIfSet(mode, &user_data_dir);
  
 +  // Ardia: a launch with its own data directory (ARDIA_DATA_DIR, a test
 +  // instance) keeps Chromium's data inside it, as on the Mac.

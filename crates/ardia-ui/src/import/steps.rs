@@ -1,10 +1,11 @@
-use ardia_theme::tokens::{TypeSize, radius, space};
-use gpui::{FontWeight, IntoElement, ParentElement, SharedString, Styled, div, prelude::*};
+use crate::primitives::tokens::typography::TextRole;
+use ardia_theme::tokens::{TypeSize, space};
+use gpui::{IntoElement, ParentElement, SharedString, Styled, div, prelude::*};
 
 use crate::host_data::{ExtensionListing, source_notes};
 use crate::icon_picker::symbols::{SymbolWeight, symbol};
 use crate::msg::Msg;
-use crate::primitives::controls::{ButtonKind, PushButton};
+use crate::primitives::controls::{Badge, BadgeSize, BadgeTone, ButtonKind, PushButton};
 use crate::scale::px;
 
 use super::{ImportWindowView, title_block};
@@ -12,7 +13,6 @@ use super::{ImportWindowView, title_block};
 pub const APP: &str = "Ardia";
 pub const SAFARI_ICON: f32 = 40.0;
 pub const APP_ICON: f32 = 56.0;
-pub const STEP_BADGE: f32 = 20.0;
 pub const DROP_HEIGHT: f32 = 130.0;
 pub const TEXT_MAX: f32 = 420.0;
 pub const ENCRYPTED_KINDS: [&str; 2] = ["passwords", "cookies"];
@@ -69,29 +69,22 @@ fn button(
 }
 
 fn section(text: &str, p: &crate::look::Palette) -> gpui::AnyElement {
-    div()
+    TextRole::SupportingStrong
+        .apply(div())
         .mt(px(space::XL))
         .mb(px(space::M))
-        .text_size(px(TypeSize::Small.points()))
-        .font_weight(FontWeight::SEMIBOLD)
         .text_color(p.text_secondary)
         .child(SharedString::from(text.to_owned()))
         .into_any_element()
 }
 
 fn step_badge(n: usize, p: &crate::look::Palette) -> gpui::AnyElement {
-    div()
-        .flex_none()
-        .size(px(STEP_BADGE))
-        .rounded_full()
-        .bg(p.row_hover)
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_size(px(TypeSize::Caption.points()))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(p.text_secondary)
-        .child(SharedString::from(n.to_string()))
+    Badge::new(n.to_string(), p)
+        .size(BadgeSize::M)
+        .tone(BadgeTone::Custom {
+            fill: p.row_hover,
+            ink: p.text_secondary,
+        })
         .into_any_element()
 }
 
@@ -158,9 +151,9 @@ fn access_steps(view: &ImportWindowView) -> gpui::AnyElement {
 fn file_drop(view: &ImportWindowView) -> gpui::AnyElement {
     let p = view.look.p;
     let emit = view.emit.clone();
-    let selected = p.form_accent.opacity(0x26 as f32 / 255.0);
+    let selected = PushButton::card_fill(true, &p);
     let accent = p.form_accent;
-    div()
+    PushButton::card_face(div(), false, &p)
         .id("import-drop")
         .debug_selector(|| "import-drop".into())
         .drag_over::<gpui::ExternalPaths>(move |style, _, _, _| {
@@ -179,11 +172,7 @@ fn file_drop(view: &ImportWindowView) -> gpui::AnyElement {
             }
         })
         .h(px(DROP_HEIGHT))
-        .rounded(px(radius::panel()))
-        .border(px(1.))
         .border_dashed()
-        .border_color(p.group_stroke)
-        .bg(p.group_box)
         .flex()
         .flex_col()
         .items_center()
@@ -224,8 +213,12 @@ fn error_text(error: Option<&str>, p: &crate::look::Palette) -> Option<gpui::Any
     })
 }
 
-fn app_icon(view: &ImportWindowView, browser_id: &str, side: f32) -> gpui::AnyElement {
-    match view.host.browser_icon(browser_id, side) {
+pub(super) fn app_icon(view: &ImportWindowView, browser_id: &str, side: f32) -> gpui::AnyElement {
+    match view
+        .host
+        .browser_icon(browser_id, side)
+        .or_else(|| crate::onboarding::source::bundled_browser_icon(browser_id))
+    {
         Some(image) => gpui::img(image)
             .size(px(side))
             .object_fit(gpui::ObjectFit::Contain)
@@ -266,9 +259,8 @@ pub fn safari_body(view: &ImportWindowView, access: bool, error: Option<&str>) -
                         div()
                             .flex_1()
                             .child(
-                                div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_size(px(TypeSize::Body.points()))
+                                TextRole::Label
+                                    .apply(div())
                                     .child(crate::i18n::t("Bookmarks, history, Reading List and tabs")),
                             )
                             .child(
@@ -331,37 +323,16 @@ pub fn safari_body(view: &ImportWindowView, access: bool, error: Option<&str>) -
 }
 
 pub fn unlock_copy(service: &str, browser_name: &str, many: bool) -> (String, String) {
-    if cfg!(target_os = "linux") {
-        (
-            format!(
-                "Some data is encrypted, so your keyring may ask you to unlock it to bring the data securely into {APP}."
-            ),
-            format!(
-                "{APP} reads {browser_name}'s Safe Storage key from your keyring (GNOME Keyring, KWallet or another Secret Service): it's the key {browser_name} encrypts passwords, cookies, cards and open tabs with. Your data stays on this computer."
-            ),
-        )
-    } else if cfg!(windows) {
-        (
-            format!(
-                "Some data is encrypted. Windows opens it for your user account, so {APP} brings it in securely without asking for a password."
-            ),
-            format!(
-                "{APP} reads the key {browser_name} keeps in its Local State, sealed to your Windows account: it's the key {browser_name} encrypts passwords, cookies, cards and open tabs with. Your data stays on this PC."
-            ),
-        )
-    } else {
-        let lead = if many {
-            "Some data is encrypted, so macOS will ask for your computer password once for each selected profile.".to_owned()
-        } else {
-            format!(
-                "Some data is encrypted, so macOS will ask for your computer password to bring it securely into {APP}."
-            )
-        };
-        let detail = format!(
-            "macOS may ask whether {APP} can use “{service}” from your keychain: it's the key {browser_name} encrypts passwords, cookies, cards and open tabs with. Click Allow. Your data stays on this Mac."
-        );
-        (lead, detail)
-    }
+    unlock_copy_on(crate::platform_copy::PLATFORM, service, browser_name, many)
+}
+
+pub fn unlock_copy_on(
+    platform: crate::platform_copy::Platform,
+    service: &str,
+    browser_name: &str,
+    many: bool,
+) -> (String, String) {
+    crate::platform_copy::import_unlock_copy(platform, APP, service, browser_name, many)
 }
 
 pub fn unlock_body(
@@ -403,7 +374,7 @@ pub fn unlock_body(
                         .max_w(px(TEXT_MAX))
                         .text_center()
                         .text_size(px(TypeSize::Body.points()))
-                        .line_height(px(18.))
+                        .line_height(px(crate::primitives::tokens::line_height::PROSE_BODY))
                         .child(SharedString::from(lead)),
                 )
                 .child(
@@ -411,7 +382,7 @@ pub fn unlock_body(
                         .max_w(px(TEXT_MAX))
                         .text_center()
                         .text_size(px(TypeSize::Small.points()))
-                        .line_height(px(17.))
+                        .line_height(px(crate::primitives::tokens::line_height::PROSE_SMALL))
                         .text_color(p.text_secondary)
                         .child(SharedString::from(detail)),
                 ),
@@ -473,9 +444,8 @@ pub fn listing_body(view: &ImportWindowView, listing: &ExtensionListing) -> gpui
                     .flex_col()
                     .gap(px(space::XS))
                     .child(
-                        div()
-                            .text_size(px(TypeSize::Small.points()))
-                            .font_weight(FontWeight::SEMIBOLD)
+                        TextRole::SupportingStrong
+                            .apply(div())
                             .child(SharedString::from(format!(
                                 "For {}:",
                                 if target.profile_name.is_empty() { "this profile" } else { target.profile_name.as_str() }
@@ -508,20 +478,20 @@ pub fn listing_body(view: &ImportWindowView, listing: &ExtensionListing) -> gpui
                                     ),
                             )
                             .child(
-                                div()
-                                    .id(SharedString::from(format!("import-store:{}", extension.id)))
-                                    .text_size(px(TypeSize::Small.points()))
-                                    .text_color(p.accent)
-                                    .cursor_pointer()
-                                    .on_click(move |_, _, _| {
+                                crate::primitives::controls::PushButton::sized_link(
+                                    SharedString::from(format!("import-store:{}", extension.id)),
+                                    crate::i18n::t("Store Page"),
+                                    TypeSize::Small,
+                                    crate::primitives::controls::LinkTone::Accent,
+                                    &p,
+                                    move |_, _, _| {
                                         host.import_command(
                                             crate::host::ImportCommand::OpenExtensionStorePages {
                                                 profile: profile.clone(),
                                                 urls: vec![url.clone()],
                                             },
                                         );
-                                    })
-                                    .child(crate::i18n::t("Store Page")),
+                                    }),
                             )
                     }))
             }))

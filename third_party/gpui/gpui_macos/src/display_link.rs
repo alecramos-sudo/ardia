@@ -1,9 +1,5 @@
 //! Frame pacing for macOS windows.
 //!
-//! On macOS 14 and later a window is paced by a `CAMetalDisplayLink` on its
-//! layer ([`MetalFrameSource`]). Earlier systems use
-//! the shared `CVDisplayLink` registry described below ([`WindowFrameSource`]).
-//!
 //! CVDisplayLink has no safe teardown: `CVDisplayLinkStop` merely flags the
 //! link's io thread to exit "soon" and returns immediately, and there is no
 //! way to learn when (or whether) a final output callback has finished. Two
@@ -55,12 +51,15 @@
 //! is added latency under contention, not incorrectness.)
 
 mod gesture_mode;
+mod gesture_timer;
 mod input_latency;
 mod metal_frame_source;
 mod vsync_clock;
 
 pub use gesture_mode::{GesturePhase, GesturePresenter, GestureTransition};
-pub use input_latency::{FrameTimes, InputKind, InputLatencyLog, LatencySink, PendingInput};
+pub use input_latency::{
+    DeferredInput, FrameTimes, InputKind, InputLatencyLog, LatencySink, PendingInput,
+};
 pub use metal_frame_source::MetalFrameSource;
 
 use crate::main_thread_marker;
@@ -76,7 +75,7 @@ use objc2::{
     msg_send,
     runtime::{AnyObject, ProtocolObject},
 };
-use objc2_quartz_core::{CAMetalDisplayLinkUpdate, CAMetalDrawable};
+use objc2_quartz_core::{CACurrentMediaTime, CAMetalDisplayLinkUpdate, CAMetalDrawable};
 use scheduler::Instant;
 use std::{
     cell::{Cell, RefCell},
@@ -84,7 +83,7 @@ use std::{
     ffi::c_void,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -311,58 +310,66 @@ fn unsubscribe(display_id: CGDirectDisplayID, subscriber_id: SubscriberId) {
     }
 }
 
-/// A window's `CAMetalDisplayLink`, shared with GPUI's frame waker so that a
-/// wake reaches the current link without taking the window's lock.
-///
-/// The link pauses after any update in which GPUI neither drew, presented,
-/// nor asked for another frame, so an idle window acquires no drawables. GPUI
-/// decides when frames are needed (including presenting after high-rate
-/// input); this only stops the link between those decisions.
+mod demand;
+pub(crate) use demand::FrameDemand;
+
 #[derive(Default)]
 pub struct MetalFrames {
     source: RefCell<Option<MetalFrameSource>>,
-    /// Whether GPUI asked for a frame since the current update began.
-    woken: Cell<bool>,
+    pub(crate) demand: std::rc::Rc<FrameDemand>,
     /// Whether the last event dispatch invalidated the window.
     dispatch_invalidated: Cell<bool>,
     latency_log: RefCell<Option<InputLatencyLog>>,
     gesture: Option<GestureFrames>,
 }
 
+pub struct DeferredGesture {
+    started: f64,
+    committed: Arc<AtomicU64>,
+}
+
 const GESTURE_PRESENT_ENV: &str = "ARDIA_GPUI_GESTURE_PRESENT";
 const FALLBACK_REFRESH_INTERVAL: f64 = 1.0 / 60.0;
+const GESTURE_RETRY_DELAY: f64 = 0.001;
 
 fn tick_delay(until: f64, interval: f64) -> f64 {
-    const SHORTEST: f64 = 0.001;
-    if until.is_nan() {
-        return interval.max(SHORTEST);
+    if until < Duration::from_nanos(1).as_secs_f64() {
+        return GESTURE_RETRY_DELAY;
     }
-    until.max(SHORTEST).min(interval.max(SHORTEST))
+    until.min(interval.max(GESTURE_RETRY_DELAY))
 }
 
 /// Synchronous presentation during trackpad gestures. See [`GesturePresenter`].
 #[derive(Default)]
 struct GestureFrames {
     presenter: RefCell<GesturePresenter>,
-    /// Whether GPUI asked for a frame since the last gesture draw.
     wanted: Cell<bool>,
-    tick_scheduled: Cell<bool>,
+    tick_at: Cell<Option<f64>>,
+    timer: RefCell<Option<gpui::Task<()>>>,
+    frame_timer: RefCell<Option<gesture_timer::GestureTimer>>,
     refresh_interval: Cell<f64>,
     frame_started: Cell<f64>,
-    /// When the current frame committed, for its presented handler.
     frame_committed: RefCell<Arc<AtomicU64>>,
-    /// Commit and presentation times reported by presented handlers.
     displayed: Arc<Mutex<Vec<(f64, f64)>>>,
+    has_displayed: Arc<AtomicBool>,
 }
 
 impl GestureFrames {
     fn observe_displayed_frames(&self) {
-        let displayed = std::mem::take(
-            &mut *self
+        if !self.has_displayed.load(Ordering::Acquire) {
+            return;
+        }
+        let displayed = {
+            let mut guard = self
                 .displayed
                 .lock()
-                .unwrap_or_else(PoisonError::into_inner),
-        );
+                .unwrap_or_else(PoisonError::into_inner);
+            self.has_displayed.store(false, Ordering::Release);
+            std::mem::take(&mut *guard)
+        };
+        if displayed.is_empty() {
+            return;
+        }
         let mut presenter = self.presenter.borrow_mut();
         for (committed, presented) in displayed {
             presenter.observe_display(committed, presented);
@@ -370,9 +377,9 @@ impl GestureFrames {
     }
 
     fn watch_display(&self, drawable: &ProtocolObject<dyn CAMetalDrawable>) {
-        let committed = Arc::new(AtomicU64::new(0));
-        self.frame_committed.replace(committed.clone());
+        let committed = self.frame_committed.borrow().clone();
         let displayed = self.displayed.clone();
+        let has_displayed = self.has_displayed.clone();
         let handler = RcBlock::new(move |presented: *mut AnyObject| {
             let committed = f64::from_bits(committed.load(Ordering::Relaxed));
             if presented.is_null() || committed <= 0.0 {
@@ -380,10 +387,9 @@ impl GestureFrames {
             }
             let presented_time: f64 = unsafe { msg_send![presented, presentedTime] };
             if presented_time > 0.0 {
-                displayed
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .push((committed, presented_time));
+                let mut guard = displayed.lock().unwrap_or_else(PoisonError::into_inner);
+                guard.push((committed, presented_time));
+                has_displayed.store(true, Ordering::Release);
             }
         });
         let _: () = unsafe { msg_send![drawable, addPresentedHandler: &*handler] };
@@ -394,6 +400,21 @@ fn gesture_present_enabled(value: Option<&str>) -> bool {
     value.is_none_or(|value| value.trim() != "0")
 }
 
+fn gesture_frames_for(value: Option<&str>) -> Option<GestureFrames> {
+    if !gesture_present_enabled(value) {
+        return None;
+    }
+    let presenter = if value.is_none_or(|value| value.trim() == "eager") {
+        GesturePresenter::default()
+    } else {
+        GesturePresenter::deferring_to_material_motion()
+    };
+    Some(GestureFrames {
+        presenter: RefCell::new(presenter),
+        ..GestureFrames::default()
+    })
+}
+
 impl MetalFrames {
     /// Frames for a new window, logging input latency when the environment
     /// names a log.
@@ -401,8 +422,7 @@ impl MetalFrames {
         let gesture_present = std::env::var(GESTURE_PRESENT_ENV).ok();
         Self {
             latency_log: RefCell::new(InputLatencyLog::from_env()),
-            gesture: gesture_present_enabled(gesture_present.as_deref())
-                .then(GestureFrames::default),
+            gesture: gesture_frames_for(gesture_present.as_deref()),
             ..Self::default()
         }
     }
@@ -424,6 +444,15 @@ impl MetalFrames {
                 .presenter
                 .borrow_mut()
                 .note_material_motion(host_time_seconds());
+        }
+    }
+
+    pub(crate) fn continue_gesture_motion(&self) {
+        if let Some(gesture) = &self.gesture {
+            gesture
+                .presenter
+                .borrow_mut()
+                .continue_motion(host_time_seconds());
         }
     }
 
@@ -457,6 +486,9 @@ impl MetalFrames {
     }
 
     pub fn set_refresh_interval(&self, refresh_interval: f64) {
+        if let Some(source) = self.source.borrow().as_ref() {
+            source.set_refresh_interval(refresh_interval);
+        }
         if let Some(gesture) = &self.gesture {
             let interval = if refresh_interval.is_finite() && refresh_interval > 0.0 {
                 refresh_interval
@@ -471,29 +503,34 @@ impl MetalFrames {
         if let Some(gesture) = &self.gesture {
             gesture.presenter.borrow_mut().abandon();
             gesture.wanted.set(false);
+            gesture.timer.take();
+            gesture.frame_timer.take();
+            gesture.tick_at.set(None);
         }
     }
 
-    pub fn gesture_frame_started(&self) -> Option<f64> {
+    pub fn deferred_gesture(&self) -> Option<DeferredGesture> {
         let gesture = self.gesture.as_ref()?;
         gesture
             .presenter
             .borrow()
             .is_active()
-            .then(|| gesture.frame_started.get())
+            .then(|| DeferredGesture {
+                started: gesture.frame_started.get(),
+                committed: gesture.frame_committed.borrow().clone(),
+            })
     }
 
-    pub fn record_deferred_gesture_present(&self, started: f64) {
+    pub fn record_deferred_gesture_present(&self, frame: DeferredGesture) {
         if let Some(gesture) = &self.gesture {
             let committed = host_time_seconds();
-            gesture
-                .frame_committed
-                .borrow()
+            frame
+                .committed
                 .store(committed.to_bits(), Ordering::Relaxed);
             gesture
                 .presenter
                 .borrow_mut()
-                .presented(started.max(committed), committed);
+                .presented_after_handoff(frame.started, committed);
         }
     }
 
@@ -564,6 +601,10 @@ impl MetalFrames {
     /// Whether a gesture frame may present now: GPUI wants one, the window is
     /// in gesture mode with its link detached, and none presented this refresh.
     pub fn gesture_frame_due(&self) -> bool {
+        self.gesture_frame_due_at(host_time_seconds())
+    }
+
+    fn gesture_frame_due_at(&self, now: f64) -> bool {
         let Some(gesture) = &self.gesture else {
             return false;
         };
@@ -573,23 +614,31 @@ impl MetalFrames {
             && gesture
                 .presenter
                 .borrow()
-                .may_present(host_time_seconds(), gesture.refresh_interval.get())
+                .may_present(now, gesture.refresh_interval.get())
     }
 
-    /// Starts a gesture draw into `drawable`, logging its presentation.
-    pub fn begin_gesture_frame(&self, drawable: &ProtocolObject<dyn CAMetalDrawable>) {
+    pub(crate) fn watch_gesture_display(&self, drawable: &ProtocolObject<dyn CAMetalDrawable>) {
+        if let Some(gesture) = &self.gesture
+            && gesture.presenter.borrow().is_active()
+        {
+            gesture.watch_display(drawable);
+        }
+    }
+
+    pub(crate) fn begin_gesture_frame(&self) {
         let now = host_time_seconds();
+        self.begin_frame();
         if let Some(gesture) = &self.gesture {
             gesture.wanted.set(false);
             gesture.frame_started.set(now);
-            gesture.watch_display(drawable);
+            gesture.frame_committed.replace(Arc::default());
         }
         if let Some(log) = &*self.latency_log.borrow() {
             let frame = FrameTimes {
                 update_start: now,
                 target: None,
             };
-            log.begin_frame(drawable, frame);
+            log.begin_frame(frame);
         }
     }
 
@@ -607,6 +656,11 @@ impl MetalFrames {
                 .presenter
                 .borrow_mut()
                 .presented(gesture.frame_started.get(), committed);
+        } else if deferred {
+            gesture
+                .presenter
+                .borrow_mut()
+                .claimed(gesture.frame_started.get());
         }
         if let Some(log) = &*self.latency_log.borrow() {
             log.end_frame(used_drawable, !used_drawable && !gesture.wanted.get());
@@ -623,32 +677,69 @@ impl MetalFrames {
             gesture.presenter.borrow_mut().abandon();
             return GestureTransition::Stay;
         }
-        gesture.presenter.borrow_mut().tick(host_time_seconds())
+        let transition = gesture.presenter.borrow_mut().tick(host_time_seconds());
+        if transition == GestureTransition::Exit && gesture.wanted.get() {
+            self.demand.request();
+        }
+        transition
     }
 
-    /// Claims the gesture timer, returning how long to wait before the next
-    /// tick, or `None` if one is already scheduled or gesture mode is off.
     pub fn schedule_gesture_tick(&self) -> Option<Duration> {
+        self.schedule_gesture_tick_at(host_time_seconds())
+    }
+
+    fn schedule_gesture_tick_at(&self, now: f64) -> Option<Duration> {
         let gesture = self.gesture.as_ref()?;
         gesture.observe_displayed_frames();
         let presenter = gesture.presenter.borrow();
-        if !presenter.is_active() || gesture.tick_scheduled.replace(true) {
+        if !presenter.is_active() {
             return None;
         }
-        let now = host_time_seconds();
         let interval = gesture.refresh_interval.get();
-        let at = if gesture.wanted.get() {
-            presenter.next_present_at(now, interval)
+        let deadline = presenter.deadline();
+        let (at, delay) = if gesture.wanted.get() {
+            let next = presenter.next_present_at(now, interval).min(deadline);
+            let delay = tick_delay(next - now, interval);
+            (now + delay, delay)
         } else {
-            now + interval
+            (deadline, (deadline - now).max(GESTURE_RETRY_DELAY))
         };
-        Some(Duration::from_secs_f64(tick_delay(at - now, interval)))
+        if gesture
+            .tick_at
+            .get()
+            .is_some_and(|scheduled| scheduled == at || (gesture.wanted.get() && scheduled < at))
+        {
+            return None;
+        }
+        gesture.tick_at.set(Some(at));
+        Some(Duration::from_secs_f64(delay))
     }
 
-    /// Releases the gesture timer when it fires.
+    pub(crate) fn arm_gesture_frame(
+        &self,
+        delay: Duration,
+    ) -> Option<futures::channel::oneshot::Receiver<()>> {
+        let gesture = self.gesture.as_ref()?;
+        if !gesture.wanted.get() {
+            return None;
+        }
+        let mut timer = gesture.frame_timer.borrow_mut();
+        Some(
+            timer
+                .get_or_insert_with(gesture_timer::GestureTimer::new)
+                .arm(delay),
+        )
+    }
+
+    pub fn set_gesture_timer(&self, timer: gpui::Task<()>) {
+        if let Some(gesture) = &self.gesture {
+            gesture.timer.replace(Some(timer));
+        }
+    }
+
     pub fn gesture_tick_fired(&self) {
         if let Some(gesture) = &self.gesture {
-            gesture.tick_scheduled.set(false);
+            gesture.tick_at.set(None);
         }
     }
 
@@ -671,21 +762,48 @@ impl MetalFrames {
         }
     }
 
+    pub(crate) fn has_follow_up(&self) -> bool {
+        self.demand.has_follow_up(
+            self.source
+                .borrow()
+                .as_ref()
+                .is_some_and(MetalFrameSource::is_paused),
+        )
+    }
+
+    pub(crate) fn retry_update(&self) {
+        self.demand.reset_link();
+        self.wake();
+    }
+
     pub fn replace(&self, source: Option<MetalFrameSource>) {
-        *self.source.borrow_mut() = source;
+        self.demand.reset_link();
+        let previous = std::mem::replace(&mut *self.source.borrow_mut(), source);
+        drop(previous);
+        if self.demand.pending()
+            && let Some(source) = self.source.borrow().as_ref()
+        {
+            source.set_paused(false);
+        }
     }
 
     pub fn is_attached(&self) -> bool {
         self.source.borrow().is_some()
     }
 
+    pub fn is_paused(&self) -> bool {
+        self.source
+            .try_borrow()
+            .is_ok_and(|source| source.as_ref().is_some_and(MetalFrameSource::is_paused))
+    }
+
     pub fn wake(&self) {
-        self.woken.set(true);
+        let resume = self.demand.request();
         if let Some(gesture) = &self.gesture {
             gesture.wanted.set(true);
         }
-        // A source being replaced starts unpaused, so skipping it is safe.
-        if let Ok(source) = self.source.try_borrow()
+        if resume
+            && let Ok(source) = self.source.try_borrow()
             && let Some(source) = source.as_ref()
         {
             source.set_paused(false);
@@ -693,7 +811,7 @@ impl MetalFrames {
     }
 
     pub fn begin_frame(&self) {
-        self.woken.set(false);
+        self.demand.take();
     }
 
     /// Logs when this update's drawable presents, if the latency log is open
@@ -704,8 +822,27 @@ impl MetalFrames {
                 update_start: host_time_seconds(),
                 target: Some(update.targetPresentationTimestamp()),
             };
-            log.begin_frame(&update.drawable(), frame);
+            log.begin_frame(frame);
         }
+    }
+
+    pub(crate) fn begin_commit_frame(&self) {
+        if let Some(log) = &*self.latency_log.borrow() {
+            log.begin_frame(FrameTimes {
+                update_start: host_time_seconds(),
+                target: None,
+            });
+        }
+    }
+
+    pub(crate) fn end_commit_frame(&self, drew: bool, idle: bool) {
+        if let Some(log) = &*self.latency_log.borrow() {
+            log.end_frame(drew, idle);
+        }
+    }
+
+    pub(crate) fn latency_log(&self) -> std::cell::Ref<'_, Option<InputLatencyLog>> {
+        self.latency_log.borrow()
     }
 
     pub fn debug_state(&self) -> serde_json::Value {
@@ -730,26 +867,28 @@ impl MetalFrames {
                 .is_ok_and(|log| log.as_ref().is_some_and(InputLatencyLog::writes_file)),
             "gesture_present": self.gesture.is_some(),
             "gesture_mode": self.is_in_gesture_mode(),
-            "woken": self.woken.get(),
+            "woken": self.demand.pending(),
         })
     }
 
-    /// Ends an update, pausing the link if GPUI neither used its drawable nor
-    /// asked for another frame while it ran. Returns whether it paused.
     pub fn end_frame(&self, used_drawable: bool) -> bool {
-        let pause = !used_drawable && !self.woken.get();
+        self.end_update(used_drawable, false)
+    }
+
+    pub fn end_update(&self, used_drawable: bool, retry: bool) -> bool {
+        let pause = self.demand.end_update(used_drawable);
         if pause && let Some(source) = self.source.borrow().as_ref() {
             source.set_paused(true);
         }
         if let Some(log) = &*self.latency_log.borrow() {
-            log.end_frame(used_drawable, pause);
+            log.end_frame(used_drawable, pause && !retry);
         }
         pause
     }
 }
 
 fn host_time_seconds() -> f64 {
-    objc2_foundation::NSProcessInfo::processInfo().systemUptime()
+    CACurrentMediaTime()
 }
 
 /// The host time `seconds`, as from an event timestamp or a display link, as
@@ -768,7 +907,8 @@ pub fn host_time_now() -> (f64, Instant) {
 /// io thread and invokes `callback(data)` on the main queue.
 pub struct WindowFrameSource {
     frame_requests: DispatchRetained<DispatchSource>,
-    registration: Option<(CGDirectDisplayID, SubscriberId)>,
+    display_id: Option<CGDirectDisplayID>,
+    registration: Option<SubscriberId>,
     signal: Arc<PlatformFrameSignal>,
 }
 
@@ -790,25 +930,49 @@ impl WindowFrameSource {
         };
         Self {
             frame_requests,
+            display_id: None,
             registration: None,
             signal: Arc::new(PlatformFrameSignal::new()),
         }
     }
 
-    pub fn start(&mut self, display_id: CGDirectDisplayID) -> Result<()> {
+    pub fn is_attached(&self) -> bool {
+        self.display_id.is_some()
+    }
+
+    pub fn start(&mut self, display_id: CGDirectDisplayID, requested: bool) -> Result<()> {
         self.stop();
-        let subscriber_id =
-            subscribe(display_id, self.frame_requests.clone(), self.signal.clone())?;
-        self.registration = Some((display_id, subscriber_id));
+        self.display_id = Some(display_id);
+        if requested {
+            self.wake()?;
+        }
+        Ok(())
+    }
+
+    pub fn wake(&mut self) -> Result<()> {
+        if self.registration.is_none()
+            && let Some(display_id) = self.display_id
+        {
+            self.registration = Some(subscribe(
+                display_id,
+                self.frame_requests.clone(),
+                self.signal.clone(),
+            )?);
+        }
         Ok(())
     }
 
     pub fn debug_state(&self) -> serde_json::Value {
         serde_json::json!({
             "kind": "CVDisplayLink",
-            "attached": self.registration.is_some(),
-            "display_id": self.registration.map(|(display_id, _)| display_id),
+            "attached": self.is_attached(),
+            "paused": self.registration.is_none(),
+            "display_id": self.display_id,
         })
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.registration.is_some()
     }
 
     pub fn take_signal(&self) -> Option<(Instant, FrameRequestSource)> {
@@ -816,7 +980,13 @@ impl WindowFrameSource {
     }
 
     pub fn stop(&mut self) {
-        if let Some((display_id, subscriber_id)) = self.registration.take() {
+        self.pause();
+        self.display_id = None;
+    }
+
+    pub fn pause(&mut self) {
+        if let (Some(display_id), Some(subscriber_id)) = (self.display_id, self.registration.take())
+        {
             unsubscribe(display_id, subscriber_id);
         }
         self.signal.take();
@@ -1021,14 +1191,15 @@ mod tests {
     use objc2_quartz_core::CAMetalDisplayLink;
 
     #[test]
-    fn metal_frames_pause_only_when_gpui_neither_draws_nor_asks_again() {
+    fn metal_frames_pause_after_the_last_draw_and_keep_animation_and_retry_wakes() {
         let frames = MetalFrames::default();
 
         frames.begin_frame();
-        assert!(
-            !frames.end_frame(true),
-            "a frame that drew keeps the link running"
-        );
+        assert!(frames.end_frame(true));
+
+        frames.begin_frame();
+        frames.wake();
+        assert!(!frames.end_frame(true));
 
         frames.begin_frame();
         frames.wake();
@@ -1052,10 +1223,44 @@ mod tests {
     fn a_gesture_tick_delay_never_panics_on_an_unusable_interval() {
         assert_eq!(tick_delay(0.004, 1.0 / 60.0), 0.004);
         assert_eq!(tick_delay(-1.0, 1.0 / 60.0), 0.001);
+        assert_eq!(tick_delay(0.4e-9, 1.0 / 120.0), 0.001);
+        assert_eq!(tick_delay(0.0003, 1.0 / 120.0), 0.0003);
         assert_eq!(tick_delay(1.0, 1.0 / 60.0), 1.0 / 60.0);
         assert_eq!(tick_delay(0.004, 0.0), 0.001);
         assert_eq!(tick_delay(f64::NAN, 1.0 / 60.0), 1.0 / 60.0);
         assert!(tick_delay(0.004, f64::NAN).is_finite());
+    }
+
+    #[test]
+    fn only_a_successful_link_frame_with_continuing_demand_can_take_a_commit() {
+        let frames = MetalFrames::default();
+        frames.wake();
+        assert!(!frames.has_follow_up());
+        for _ in 0..120 {
+            frames.begin_frame();
+            frames.wake();
+            frames.end_frame(true);
+            assert!(frames.has_follow_up());
+        }
+        frames.retry_update();
+        assert!(!frames.has_follow_up());
+        assert!(frames.demand.pending());
+        frames.begin_frame();
+        frames.wake();
+        frames.end_frame(true);
+        frames.begin_frame();
+        frames.wake();
+        frames.end_update(false, true);
+        assert!(!frames.has_follow_up());
+        frames.begin_frame();
+        frames.end_frame(true);
+        frames.wake();
+        assert!(!frames.has_follow_up());
+        frames.begin_frame();
+        frames.wake();
+        frames.end_frame(true);
+        frames.replace(None);
+        assert!(!frames.has_follow_up());
     }
 
     fn gesture_frames() -> MetalFrames {
@@ -1063,6 +1268,106 @@ mod tests {
             gesture: Some(GestureFrames::default()),
             ..MetalFrames::default()
         }
+    }
+
+    #[test]
+    fn a_submillisecond_gesture_deadline_keeps_the_full_draw_budget_at_120_hz() {
+        let frames = gesture_frames();
+        let gesture = frames.gesture.as_ref().unwrap();
+        let interval = 1.0 / 120.0;
+        let display_latency = 0.003;
+        let now = 1.005;
+        gesture.refresh_interval.set(interval);
+        {
+            let mut presenter = gesture.presenter.borrow_mut();
+            presenter.after_event(0.999, GesturePhase::Moving, true);
+            presenter.observe_display(1.0 - display_latency, 1.0);
+            presenter.presented(0.999, now);
+        }
+        frames.wake();
+        assert!(!frames.gesture_frame_due_at(now));
+        let wait = frames.schedule_gesture_tick_at(now).unwrap();
+        let start = now + wait.as_secs_f64();
+        assert!(frames.gesture_frame_due_at(start));
+        let draw_time = 0.0079;
+        assert!(start + draw_time + display_latency <= 1.0 + 2.0 * interval);
+        frames.gesture_tick_fired();
+        assert_eq!(
+            frames.schedule_gesture_tick_at(start),
+            Some(Duration::from_millis(1))
+        );
+    }
+
+    #[test]
+    fn idle_gesture_sleeps_to_its_deadline_and_a_wake_preempts_it() {
+        let frames = gesture_frames();
+        let gesture = frames.gesture.as_ref().unwrap();
+        gesture.refresh_interval.set(1.0 / 120.);
+        gesture
+            .presenter
+            .borrow_mut()
+            .after_event(1., GesturePhase::Moving, true);
+        assert_eq!(
+            frames.schedule_gesture_tick_at(1.),
+            Some(Duration::from_millis(100))
+        );
+        gesture
+            .presenter
+            .borrow_mut()
+            .after_event(1.01, GesturePhase::Finished, false);
+        assert_eq!(
+            frames.schedule_gesture_tick_at(1.01),
+            Some(Duration::from_millis(50))
+        );
+        assert_eq!(frames.schedule_gesture_tick_at(1.02), None);
+        frames.wake();
+        assert_eq!(
+            frames.schedule_gesture_tick_at(1.02),
+            Some(Duration::from_millis(1))
+        );
+    }
+
+    #[test]
+    fn idle_core_video_source_does_not_subscribe_and_detached_wakes_do_nothing() {
+        extern "C" fn callback(_: *mut c_void) {}
+        let mut source = WindowFrameSource::new(std::ptr::null_mut(), callback);
+        source.start(42, false).unwrap();
+        assert!(!source.is_running());
+        assert_eq!(source.display_id, Some(42));
+        source.stop();
+        source.wake().unwrap();
+        assert!(!source.is_running());
+        assert!(source.display_id.is_none());
+    }
+
+    #[test]
+    fn direct_capture_ticks_continuously_but_a_gpui_window_can_sleep_and_resume() {
+        let demand = FrameDemand::for_capture(true);
+        for _ in 0..30 {
+            assert!(demand.take());
+        }
+        demand.use_frame_waker();
+        assert!(!demand.pending());
+        assert!(demand.request());
+        assert!(demand.take());
+        assert!(!demand.pending());
+        assert!(!FrameDemand::for_capture(false).pending());
+    }
+
+    #[test]
+    fn frame_source_switches_preserve_pending_work_and_coalesce_wakes() {
+        let frames = MetalFrames::default();
+        let demand = frames.demand.clone();
+        frames.wake();
+        frames.replace(None);
+        assert!(demand.take());
+        assert!(!demand.pending());
+        assert!(demand.request());
+        assert!(!demand.request());
+        assert!(!frames.end_frame(true));
+        frames.begin_frame();
+        assert!(frames.end_frame(true));
+        assert!(!demand.take());
     }
 
     #[test]
@@ -1079,6 +1384,87 @@ mod tests {
             GestureTransition::Stay,
             "frames without gesture present never enter"
         );
+    }
+
+    #[test]
+    fn phased_gestures_enter_eagerly_by_default_and_can_defer_to_material_motion() {
+        let dirty_scroll = |value: Option<&str>| {
+            let frames = MetalFrames {
+                gesture: gesture_frames_for(value),
+                ..MetalFrames::default()
+            };
+            frames.begin_dispatch();
+            frames.end_dispatch(true);
+            frames.gesture_after_event(GesturePhase::Moving)
+        };
+        assert_eq!(dirty_scroll(None), GestureTransition::Enter);
+        assert_eq!(dirty_scroll(Some("1")), GestureTransition::Stay);
+        assert_eq!(dirty_scroll(Some(" eager ")), GestureTransition::Enter);
+        assert_eq!(dirty_scroll(Some("0")), GestureTransition::Stay);
+        assert!(gesture_frames_for(Some("0")).is_none());
+    }
+
+    #[test]
+    fn overlapping_gestures_commit_only_the_drawable_that_was_presented() {
+        let frames = gesture_frames();
+        frames.begin_dispatch();
+        frames.end_dispatch(true);
+        frames.gesture_after_event(GesturePhase::Moving);
+        let gesture = frames.gesture.as_ref().unwrap();
+        let first = frames.deferred_gesture().unwrap();
+        let committed = first.committed.clone();
+        gesture.frame_committed.replace(Arc::new(AtomicU64::new(0)));
+        frames.record_deferred_gesture_present(first);
+        assert_ne!(committed.load(Ordering::Relaxed), 0);
+        assert_eq!(gesture.frame_committed.borrow().load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_frame_presented_after_its_gpu_handoff_keeps_its_refresh_slot() {
+        let interval = 1.0 / 120.0;
+        for handoff in [0.0015, 0.004, 0.007] {
+            let frames = gesture_frames();
+            frames.begin_dispatch();
+            frames.end_dispatch(true);
+            frames.gesture_after_event(GesturePhase::Moving);
+            let gesture = frames.gesture.as_ref().unwrap();
+            let started = host_time_seconds() - handoff;
+            gesture.frame_started.set(started);
+            frames.record_deferred_gesture_present(frames.deferred_gesture().unwrap());
+            let presenter = gesture.presenter.borrow();
+            assert!(
+                presenter.may_present(started + interval, interval),
+                "{handoff}"
+            );
+            assert!(!presenter.may_present(started + interval - 0.002, interval));
+            assert!(
+                (presenter.next_present_at(started + 0.0001, interval) - (started + interval))
+                    .abs()
+                    < 1e-9,
+                "a {handoff} s handoff pushed the next refresh slot"
+            );
+        }
+    }
+
+    #[test]
+    fn a_frame_still_with_the_gpu_holds_its_refresh_slot() {
+        let interval = 1.0 / 120.0;
+        let frames = gesture_frames();
+        frames.begin_dispatch();
+        frames.end_dispatch(true);
+        frames.gesture_after_event(GesturePhase::Moving);
+        let gesture = frames.gesture.as_ref().unwrap();
+        frames.begin_gesture_frame();
+        let started = gesture.frame_started.get();
+        frames.end_gesture_frame(false, true);
+        let presenter = gesture.presenter.borrow();
+        for elapsed in [0.0, 0.002, 0.005, interval - 0.0015] {
+            assert!(
+                !presenter.may_present(started + elapsed, interval),
+                "a second frame {elapsed} s into the refresh would replace one the GPU hasn't shown"
+            );
+        }
+        assert!(presenter.may_present(started + interval, interval));
     }
 
     #[test]
@@ -1154,17 +1540,14 @@ mod tests {
         let refresh = 0.004;
         frames.enter_gesture_mode(&mut renderer, refresh);
         let gesture = frames.gesture.as_ref().unwrap();
-        gesture
-            .presenter
-            .borrow_mut()
-            .presented(host_time_seconds(), host_time_seconds());
+        gesture.presenter.borrow_mut().presented(1.0, 1.0);
         gesture.wanted.set(false);
 
         frames.begin_dispatch();
         frames.end_dispatch(true);
         frames.gesture_after_event(GesturePhase::Moving);
         assert!(
-            !frames.gesture_frame_due(),
+            !frames.gesture_frame_due_at(1.0),
             "the frame waits for the next refresh"
         );
 
@@ -1173,9 +1556,8 @@ mod tests {
             frames.gesture_after_event(GesturePhase::Finished),
             GestureTransition::Stay
         );
-        std::thread::sleep(Duration::from_secs_f64(refresh * 2.0));
         assert!(
-            frames.gesture_frame_due(),
+            frames.gesture_frame_due_at(1.0 + refresh),
             "an end event that dirties nothing keeps the frame GPUI still wants"
         );
     }
@@ -1233,11 +1615,17 @@ mod tests {
         // the state under test.
         let link = CAMetalDisplayLink::initWithMetalLayer(CAMetalDisplayLink::alloc(), layer);
         renderer.set_display_link_attached(true);
-        renderer.draw(&gpui::Scene::default());
+        assert!(
+            renderer.draw(&gpui::Scene::default()).is_none(),
+            "an attached renderer waits for the link's drawable"
+        );
 
         link.invalidate();
         renderer.set_display_link_attached(false);
-        renderer.draw(&gpui::Scene::default());
+        let frame = renderer
+            .draw(&gpui::Scene::default())
+            .expect("the detached renderer draws");
+        crate::renderer::wait_until_rendered(&frame).expect("the detached frame renders");
     }
 
     #[test]
@@ -1279,6 +1667,16 @@ mod tests {
                 received_at,
             );
         }
+    }
+
+    #[test]
+    fn host_time_matches_system_uptime() {
+        let media = host_time_seconds();
+        let uptime = objc2_foundation::NSProcessInfo::processInfo().systemUptime();
+        assert!(
+            (media - uptime).abs() < 0.05,
+            "CACurrentMediaTime ({media}) diverged from systemUptime ({uptime})"
+        );
     }
 
     fn timestamp(host_time: u64) -> sys::CVTimeStamp {

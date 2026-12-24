@@ -1,19 +1,27 @@
 use ardia_state::tabs::FindState;
 use ardia_state::{Action, TabId, Topics};
 use ardia_theme::FieldSurface;
-use gpui::{AnyElement, AppContext, Context, Entity, Window};
+use gpui::prelude::FluentBuilder;
+use gpui::{
+    AnyElement, AppContext, Context, Entity, IntoElement, ParentElement, Styled, Window, deferred,
+    div,
+};
 
 use super::LittleArdiaWindowView;
-use crate::content::find_bar::{FindPane, ReplaceRow, find_bar, find_font};
+use crate::HostCommand;
+use crate::content::find_bar::{
+    FindMemory, FindPane, ReplaceRow, find_bar, find_bar_rect, find_font,
+};
 use crate::msg::FindMsg;
 use crate::primitives::text_input::{InputEvent, InputStyle, SubmitKind, TextInput};
-use crate::primitives::theme_bridge::hsla;
+use crate::scale::px;
 use crate::window::chrome::Chrome;
 use crate::window::layout::Rect;
 
 pub struct LittleFind {
     pub input: Entity<TextInput>,
     pub replace: Entity<TextInput>,
+    memory: FindMemory,
 }
 
 impl LittleFind {
@@ -21,6 +29,7 @@ impl LittleFind {
         LittleFind {
             input: cx.new(|cx| TextInput::new(crate::content::find_bar::FIND_PLACEHOLDER, cx)),
             replace: cx.new(|cx| TextInput::new(crate::content::find_bar::REPLACE_PLACEHOLDER, cx)),
+            memory: FindMemory::default(),
         }
     }
 }
@@ -30,36 +39,91 @@ pub fn little_find_bar(
     find: &LittleFind,
     tab: &ardia_state::tabs::Tab,
     page: Rect,
-) -> Option<AnyElement> {
-    (tab.live.find.open && !tab.url.is_empty()).then(|| {
-        find_bar(
-            c,
-            FindPane {
-                tab: &tab.id,
-                rect: page,
-                input: Some(&find.input),
-            },
-            &tab.live.find,
-            Some(ReplaceRow {
-                input: &find.replace,
-                draft: None,
-                note: c.host.replace_note(&tab.id),
-            }),
-        )
-    })
+    toasts: Option<gpui::Stateful<gpui::Div>>,
+) -> AnyElement {
+    let corner_plate = crate::window::caption_buttons::page_corner_plate(c.layout);
+    let bar = find_bar(
+        c,
+        FindPane {
+            in_flow: toasts.is_some(),
+            ..find
+                .memory
+                .pane(&tab.id, page, corner_plate, Some(&find.input))
+        },
+        &tab.live.find,
+        Some(ReplaceRow {
+            input: &find.replace,
+            draft: None,
+            note: c.host.replace_note(&tab.id),
+        }),
+    );
+    let Some(toasts) = toasts else {
+        return bar;
+    };
+    let top = find_bar_rect(page, corner_plate).y;
+    div()
+        .absolute()
+        .left(px(page.x))
+        .top(px(top))
+        .w(px(page.w))
+        .max_h(px((page.bottom() - top).max(0.)))
+        .flex()
+        .flex_col()
+        .gap(px(ardia_theme::layout::panel::POPOVER_MARGIN))
+        .child(bar)
+        .child(deferred(toasts.relative().left_0().top_0().flex_none()).with_priority(2))
+        .into_any_element()
+}
+
+pub fn toasts_under_find(
+    toasts: gpui::Stateful<gpui::Div>,
+    slide: f32,
+    swipe_alpha: f32,
+) -> gpui::Stateful<gpui::Div> {
+    toasts
+        .mb(px(slide))
+        .when(swipe_alpha < 1.0, |toasts| toasts.opacity(swipe_alpha))
 }
 
 impl LittleArdiaWindowView {
-    fn find_style(&self) -> InputStyle {
-        let p = &self.look.p;
-        InputStyle {
-            text: p.command_text,
-            placeholder: p.command_placeholder,
-            caret: hsla(self.look.theme.caret_color(FieldSurface::PopoverField)),
-            selection: p.selection,
-            font_size: find_font(),
-            weight: gpui::FontWeight::NORMAL,
+    pub(super) fn redraw_for_replace_note(&self, cx: &mut Context<Self>) {
+        if self
+            .state
+            .active_tab(self.window_id.as_str())
+            .is_some_and(|tab| tab.live.find.open && tab.live.find.replace)
+        {
+            cx.notify();
         }
+    }
+
+    pub(super) fn sync_find(
+        &mut self,
+        little: &ardia_state::windows::BrowserWindow,
+        cx: &mut Context<Self>,
+    ) {
+        let live = little.active_tab();
+        let Some(draft) = self.find.memory.sync(
+            &self.state,
+            self.find.replace.read(cx).text(),
+            live.cloned(),
+            &little.tab_ids,
+        ) else {
+            return;
+        };
+        let query = live
+            .and_then(|id| self.state.tab(id.as_str()))
+            .map(|tab| tab.live.find.query.clone())
+            .unwrap_or_default();
+        self.find
+            .input
+            .update(cx, |input, cx| input.reset_text(query, cx));
+        self.find
+            .replace
+            .update(cx, |input, cx| input.reset_text(draft, cx));
+    }
+
+    fn find_style(&self) -> InputStyle {
+        InputStyle::command(&self.look, FieldSurface::PopoverField, find_font())
     }
 
     fn active_find(&self) -> Option<(TabId, FindState)> {
@@ -126,9 +190,15 @@ impl LittleArdiaWindowView {
                         query: query.clone(),
                     },
                 });
+                self.find.memory.reveal_query(&tab);
                 if !query.is_empty() {
-                    self.host.find_in_page(tab, query.clone(), true);
+                    self.host.send(HostCommand::FindInPage {
+                        tab,
+                        query: query.clone(),
+                        forward: true,
+                    });
                 }
+                self.sync(Topics::ALL, window, cx);
                 let style = self.find_style();
                 self.find
                     .replace
@@ -137,10 +207,16 @@ impl LittleArdiaWindowView {
                     input.set_style(style, cx);
                     input.set_text(query, true, cx);
                 });
-                crate::primitives::text_input::focus_input(&self.find.input, window, cx);
+                crate::window::keyboard_claim::focus_field(
+                    &self.find.input,
+                    &self.host,
+                    window,
+                    cx,
+                );
+                return;
             }
             FindMsg::Close => {
-                self.host.stop_finding(tab.clone());
+                self.host.send(HostCommand::StopFinding(tab.clone()));
                 self.host.dispatch(Action::SetFind {
                     tab,
                     find: FindState {
@@ -155,8 +231,12 @@ impl LittleArdiaWindowView {
             FindMsg::Replace { all } => {
                 if !state.query.is_empty() {
                     let replacement = self.find.replace.read(cx).text().to_owned();
-                    self.host
-                        .replace_in_page(tab, state.query, replacement, all);
+                    self.host.send(HostCommand::ReplaceInPage {
+                        tab,
+                        query: state.query,
+                        replacement,
+                        all,
+                    });
                 }
             }
             FindMsg::Next | FindMsg::Previous if state.query.is_empty() => {
@@ -165,8 +245,11 @@ impl LittleArdiaWindowView {
             }
             FindMsg::Next | FindMsg::Previous => {
                 ardia_telemetry::counts::count("find_steps");
-                self.host
-                    .find_in_page(tab, state.query, find == FindMsg::Next);
+                self.host.send(HostCommand::FindInPage {
+                    tab,
+                    query: state.query,
+                    forward: find == FindMsg::Next,
+                });
             }
         }
         self.sync(Topics::ALL, window, cx);
@@ -186,7 +269,7 @@ impl LittleArdiaWindowView {
                 };
                 let query = input.read(cx).text().to_owned();
                 if query.is_empty() {
-                    self.host.stop_finding(tab.clone());
+                    self.host.send(HostCommand::StopFinding(tab.clone()));
                 }
                 self.host.dispatch(Action::SetFind {
                     tab: tab.clone(),
@@ -199,7 +282,11 @@ impl LittleArdiaWindowView {
                     },
                 });
                 if !query.is_empty() {
-                    self.host.find_in_page(tab, query, true);
+                    self.host.send(HostCommand::FindInPage {
+                        tab,
+                        query,
+                        forward: true,
+                    });
                 }
                 self.sync(Topics::ALL, window, cx);
             }

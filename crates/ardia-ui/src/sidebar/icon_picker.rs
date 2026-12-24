@@ -1,4 +1,3 @@
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -118,8 +117,8 @@ struct Open {
     _events: Subscription,
 }
 
-thread_local! {
-    static OPEN: RefCell<HashMap<String, Open>> = RefCell::new(HashMap::new());
+crate::window::forget::window_state! {
+    static OPEN: HashMap<String, Open>;
 }
 
 pub fn current_icon(state: &BrowserState, target: &Target) -> Option<String> {
@@ -311,11 +310,6 @@ pub fn is_open(window: &str) -> bool {
 
 pub fn close(window: &str) {
     OPEN.with(|o| o.borrow_mut().remove(window));
-}
-
-#[cfg(test)]
-pub(crate) fn kept_for(window: &str) -> Vec<(&'static str, usize)> {
-    vec![("icon_picker::OPEN", usize::from(is_open(window)))]
 }
 
 pub fn layer(c: &Chrome) -> Option<AnyElement> {

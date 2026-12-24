@@ -1,0 +1,64 @@
+{
+  "id": "fixes-0251n6",
+  "segments": [
+    {
+      "scene": "n6containers",
+      "stillAt": 1.5,
+      "title": "Tab containers keep sites apart",
+      "body": "Work, Banking, Shopping and Personal tabs in one sidebar. nightly.5 had no containers, so every tab shared one set of cookies. Now each container keeps its own cookies and site data, and tints its tabs with its colour.",
+      "cam": [
+        0,
+        60,
+        440,
+        460
+      ],
+      "lead": 0.3,
+      "tail": 4.6,
+      "cursor": false
+    },
+    {
+      "scene": "n6handoff",
+      "stillAt": 2.5,
+      "showAction": true,
+      "title": "A program can hand you a tab",
+      "body": "A program driving Ardia reaches a CAPTCHA. nightly.5 had no way to ask. Now it puts a card over the page saying what's needed, waits for Done or Cancel, and gets the answer back.",
+      "cam": [
+        1080,
+        20,
+        420,
+        220
+      ],
+      "lead": 0.3,
+      "tail": 5.2
+    },
+    {
+      "scene": "n6copyurl",
+      "stillAt": 2.1,
+      "showAction": true,
+      "title": "⌘C now teaches ⇧⌘C",
+      "body": "⌘L, then ⌘C on the page address. nightly.5 copied it and said nothing. Now a toast points at ⇧⌘C, which copies the link without trackers, as in Arc.",
+      "cam": [
+        320,
+        0,
+        1180,
+        260
+      ],
+      "lead": 0.3,
+      "tail": 4.4,
+      "cursor": false
+    },
+    {
+      "scene": "n6rename",
+      "title": "Double-clicks count only on the same tab",
+      "body": "Two quick clicks, the first on Hostel and the second on Eats. nightly.5 counted them as a double-click and opened rename on Eats. Now both clicks have to land on the same tab.",
+      "cam": [
+        0,
+        60,
+        440,
+        360
+      ],
+      "lead": 0.3,
+      "tail": 4.4
+    }
+  ]
+}

@@ -135,6 +135,17 @@ impl AppCoordinator {
         });
     }
 
+    pub(crate) fn ardia_offers_password_saving(&self, tab: &ardia_state::TabId) -> bool {
+        let state = self.store().snapshot();
+        state.tab(tab.as_str()).is_some_and(|listed| {
+            ardia_ui::settings::extras::ardia_offers_password_saving(
+                self,
+                &state,
+                &listed.profile_id,
+            )
+        })
+    }
+
     pub(crate) fn engine_profile_flags(
         &self,
         profile: &ProfileId,

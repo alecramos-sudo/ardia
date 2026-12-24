@@ -1,14 +1,29 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use ardia_engine::{EngineTabId, ExtensionActionStates, ExtensionViewKind, Services, TabCommand};
 use ardia_state::extension_rules::ExtensionInstallSource;
 use ardia_state::{ProfileId, TabId, WindowId};
 use ardia_ui::host_data::{ExtensionItem, ExtensionList, ExtensionPopupView, HostTopics};
-use ardia_ui::primitives::favicon::decode_data_uri;
+use ardia_ui::primitives::favicon::{PreparedImage, encoded_data_uri, prepared_data_uri};
+use ardia_ui::window::layout::Rect;
 use serde_json::{Value, json};
 
 use crate::coordinator::AppCoordinator;
+
+mod actions;
+mod changes;
+mod commands;
+mod icons;
+mod popup_focus;
+
+pub(crate) use icons::TabActions;
+mod staging;
+
+pub(crate) use actions::PendingExtension;
+pub use staging::{
+    DROPPED_CRX_FOLDER, MAX_DROPPED_CRX, StagedCrx, reclaim_dropped_crx_staging, stage_dropped_crx,
+};
 
 #[derive(Default)]
 pub(crate) struct ActionRefresh {
@@ -136,23 +151,8 @@ fn install_notice_window(
     })
 }
 
-pub const MAX_DROPPED_CRX: u64 = 1 << 30;
 const MAX_CRX_INSTALLS: usize = 4;
 const INSTALL_NOTICE_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(200);
-pub const DROPPED_CRX_FOLDER: &str = "DroppedExtensions";
-const STAGED_CRX_NAME: &str = "extension.crx";
-const STAGING_PREFIX: &str = "ardia-crx-";
-const STAGING_MARKER: &str = ".ardia-staged-crx";
-
-#[cfg(all(test, unix))]
-thread_local! {
-    static AFTER_STAGING_LISTED: std::cell::RefCell<Option<Box<dyn Fn()>>> =
-        std::cell::RefCell::new(None);
-}
-
-#[cfg(any(unix, windows))]
-static STAGED_THIS_RUN: parking_lot::Mutex<std::collections::BTreeSet<String>> =
-    parking_lot::Mutex::new(std::collections::BTreeSet::new());
 
 struct CrxInstallSlot(Arc<AtomicUsize>);
 
@@ -173,459 +173,7 @@ impl Drop for CrxInstallSlot {
     }
 }
 
-pub struct StagedCrx {
-    pub folder: std::path::PathBuf,
-    pub file: std::path::PathBuf,
-    #[cfg(unix)]
-    root: std::os::fd::OwnedFd,
-    #[cfg(windows)]
-    root: crate::plugins::beneath::Folder,
-    #[cfg(windows)]
-    holding: Option<crate::plugins::beneath::Folder>,
-    #[cfg(windows)]
-    identity: (u64, u128),
-    name: String,
-}
-
-#[cfg(unix)]
-impl Drop for StagedCrx {
-    fn drop(&mut self) {
-        use std::os::fd::AsFd;
-        if let Ok(name) = std::ffi::CString::new(self.name.as_str()) {
-            match remove_staged_folder(self.root.as_fd(), &name) {
-                Ok(true) => {}
-                Ok(false) => log::warn!("a staged extension's folder changed, so it was left"),
-                Err(problem) => log::warn!("a staged extension wasn't removed: {problem}"),
-            }
-        }
-        STAGED_THIS_RUN.lock().remove(&self.name);
-    }
-}
-
-#[cfg(any(unix, windows))]
-fn refused(why: &str) -> std::io::Error {
-    std::io::Error::new(std::io::ErrorKind::InvalidInput, why.to_owned())
-}
-
-#[cfg(unix)]
-fn owned_fd(fd: libc::c_int) -> std::io::Result<std::os::fd::OwnedFd> {
-    use std::os::fd::FromRawFd;
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
-}
-
-#[cfg(unix)]
-fn open_dir_at(
-    parent: std::os::fd::BorrowedFd<'_>,
-    name: &std::ffi::CStr,
-) -> std::io::Result<std::os::fd::OwnedFd> {
-    use std::os::fd::AsRawFd;
-    owned_fd(unsafe {
-        libc::openat(
-            parent.as_raw_fd(),
-            name.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    })
-}
-
-#[cfg(unix)]
-fn private_staging_folder(owner: u32, mode: u32, me: u32) -> std::io::Result<()> {
-    if owner != me {
-        return Err(refused("the staging folder belongs to someone else"));
-    }
-    if mode & 0o077 != 0 {
-        return Err(refused("the staging folder is open to other users"));
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-fn open_staging_root(
-    root: &std::path::Path,
-    create: bool,
-) -> std::io::Result<Option<std::os::fd::OwnedFd>> {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
-    if create {
-        if let Some(parent) = root.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        match std::fs::DirBuilder::new().mode(0o700).create(root) {
-            Err(problem) if problem.kind() != std::io::ErrorKind::AlreadyExists => {
-                return Err(problem);
-            }
-            _ => {}
-        }
-    }
-    let dir = match std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(root)
-    {
-        Ok(dir) => dir,
-        Err(problem) if !create && problem.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(None);
-        }
-        Err(problem) if problem.raw_os_error() == Some(libc::ELOOP) => {
-            return Err(refused("the staging folder is a link"));
-        }
-        Err(problem) => return Err(problem),
-    };
-    let meta = dir.metadata()?;
-    if !meta.is_dir() {
-        return Err(refused("the staging folder isn't a folder"));
-    }
-    private_staging_folder(meta.uid(), meta.mode(), unsafe { libc::geteuid() })?;
-    Ok(Some(dir.into()))
-}
-
-#[cfg(unix)]
-fn entries_of(dir: std::os::fd::BorrowedFd<'_>) -> std::io::Result<Vec<std::ffi::CString>> {
-    use std::os::fd::{AsRawFd, IntoRawFd};
-    let copy = owned_fd(unsafe { libc::fcntl(dir.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) })?;
-    let stream = unsafe { libc::fdopendir(copy.as_raw_fd()) };
-    if stream.is_null() {
-        return Err(std::io::Error::last_os_error());
-    }
-    let _ = copy.into_raw_fd();
-    unsafe { libc::rewinddir(stream) };
-    let mut names = Vec::new();
-    loop {
-        crate::posix::clear_errno();
-        let entry = unsafe { libc::readdir(stream) };
-        if entry.is_null() {
-            let problem = std::io::Error::last_os_error();
-            if problem.raw_os_error().is_some_and(|code| code != 0) {
-                unsafe { libc::closedir(stream) };
-                return Err(problem);
-            }
-            break;
-        }
-        let name = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) };
-        if name.to_bytes() != b"." && name.to_bytes() != b".." {
-            names.push(name.to_owned());
-        }
-    }
-    unsafe { libc::closedir(stream) };
-    Ok(names)
-}
-
-#[cfg(any(unix, windows))]
-fn is_staging_name(name: &[u8]) -> bool {
-    name.strip_prefix(STAGING_PREFIX.as_bytes())
-        .is_some_and(|id| id.len() == 32 && id.iter().all(u8::is_ascii_hexdigit))
-}
-
-#[cfg(unix)]
-fn entry_info(
-    dir: std::os::fd::BorrowedFd<'_>,
-    name: &std::ffi::CStr,
-) -> std::io::Result<libc::stat> {
-    use std::os::fd::AsRawFd;
-    let mut info: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe {
-        libc::fstatat(
-            dir.as_raw_fd(),
-            name.as_ptr(),
-            &mut info,
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    } != 0
-    {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(info)
-}
-
-#[cfg(unix)]
-fn remove_staged_folder(
-    root: std::os::fd::BorrowedFd<'_>,
-    name: &std::ffi::CStr,
-) -> std::io::Result<bool> {
-    use std::os::fd::{AsFd, AsRawFd};
-    if !is_staging_name(name.to_bytes()) {
-        return Ok(false);
-    }
-    let dir = match open_dir_at(root, name) {
-        Ok(dir) => dir,
-        Err(problem)
-            if matches!(
-                problem.raw_os_error(),
-                Some(libc::ENOENT | libc::ELOOP | libc::ENOTDIR)
-            ) =>
-        {
-            return Ok(false);
-        }
-        Err(problem) => return Err(problem),
-    };
-    let me = unsafe { libc::geteuid() };
-    let mut info: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstat(dir.as_raw_fd(), &mut info) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    if info.st_uid != me {
-        return Ok(false);
-    }
-    let marker = std::ffi::CString::new(STAGING_MARKER).map_err(|_| refused("bad name"))?;
-    let staged = std::ffi::CString::new(STAGED_CRX_NAME).map_err(|_| refused("bad name"))?;
-    let entries = entries_of(dir.as_fd())?;
-    if !entries.contains(&marker) || entries.iter().any(|e| *e != marker && *e != staged) {
-        return Ok(false);
-    }
-    let ours = |name: &std::ffi::CStr| {
-        entry_info(dir.as_fd(), name)
-            .map(|info| info.st_mode & libc::S_IFMT == libc::S_IFREG && info.st_uid == me)
-    };
-    if !ours(&marker)? || (entries.contains(&staged) && !ours(&staged)?) {
-        return Ok(false);
-    }
-    #[cfg(test)]
-    AFTER_STAGING_LISTED.with(|hook| {
-        if let Some(hook) = hook.borrow().as_ref() {
-            hook();
-        }
-    });
-    for file in [&staged, &marker] {
-        if !entries.contains(file) {
-            continue;
-        }
-        if !ours(file)? {
-            return Ok(false);
-        }
-        if unsafe { libc::unlinkat(dir.as_raw_fd(), file.as_ptr(), 0) } != 0 {
-            let problem = std::io::Error::last_os_error();
-            if problem.raw_os_error() != Some(libc::ENOENT) {
-                return Err(problem);
-            }
-        }
-    }
-    drop(dir);
-    if unsafe { libc::unlinkat(root.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
-        let problem = std::io::Error::last_os_error();
-        return match problem.raw_os_error() {
-            Some(libc::ENOENT) => Ok(true),
-            Some(libc::ENOTEMPTY | libc::EEXIST) => Ok(false),
-            _ => Err(problem),
-        };
-    }
-    Ok(true)
-}
-
-#[cfg(unix)]
-pub fn stage_dropped_crx(
-    path: &std::path::Path,
-    root: &std::path::Path,
-    limit: u64,
-) -> std::io::Result<StagedCrx> {
-    use std::io::Read;
-    use std::os::fd::{AsFd, AsRawFd};
-    use std::os::unix::fs::OpenOptionsExt;
-    if !path.is_absolute()
-        || !path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("crx"))
-    {
-        return Err(refused("not an absolute path to a .crx file"));
-    }
-    let source = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
-        .open(path)?;
-    let meta = source.metadata()?;
-    if !meta.is_file() {
-        return Err(refused("not a regular file"));
-    }
-    if meta.len() > limit {
-        return Err(refused("over the size limit"));
-    }
-    let Some(root_fd) = open_staging_root(root, true)? else {
-        return Err(refused("the staging folder is missing"));
-    };
-    let name = format!("{STAGING_PREFIX}{}", uuid::Uuid::new_v4().simple());
-    let folder_name = std::ffi::CString::new(name.as_str()).map_err(|_| refused("bad name"))?;
-    let file_name = std::ffi::CString::new(STAGED_CRX_NAME).map_err(|_| refused("bad name"))?;
-    STAGED_THIS_RUN.lock().insert(name.clone());
-    if unsafe { libc::mkdirat(root_fd.as_raw_fd(), folder_name.as_ptr(), 0o700) } != 0 {
-        let problem = std::io::Error::last_os_error();
-        STAGED_THIS_RUN.lock().remove(&name);
-        return Err(problem);
-    }
-    let folder = root.join(&name);
-    let staged = StagedCrx {
-        file: folder.join(STAGED_CRX_NAME),
-        folder,
-        root: root_fd,
-        name,
-    };
-    let folder_fd = open_dir_at(staged.root.as_fd(), &folder_name)?;
-    let marker = std::ffi::CString::new(STAGING_MARKER).map_err(|_| refused("bad name"))?;
-    drop(owned_fd(unsafe {
-        libc::openat(
-            folder_fd.as_raw_fd(),
-            marker.as_ptr(),
-            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            0o600 as libc::c_uint,
-        )
-    })?);
-    let mut out = std::fs::File::from(owned_fd(unsafe {
-        libc::openat(
-            folder_fd.as_raw_fd(),
-            file_name.as_ptr(),
-            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            0o600 as libc::c_uint,
-        )
-    })?);
-    let copied = std::io::copy(&mut source.take(limit + 1), &mut out)?;
-    if copied > limit {
-        return Err(refused("over the size limit"));
-    }
-    out.sync_all()?;
-    Ok(staged)
-}
-
-#[cfg(unix)]
-pub fn reclaim_dropped_crx_staging(root: &std::path::Path) -> std::io::Result<usize> {
-    use std::os::fd::AsFd;
-    let Some(dir) = open_staging_root(root, false)? else {
-        return Ok(0);
-    };
-    let mut reclaimed = 0;
-    for name in entries_of(dir.as_fd())? {
-        let staged_now = STAGED_THIS_RUN.lock();
-        if name.to_str().is_ok_and(|name| staged_now.contains(name)) {
-            continue;
-        }
-        match remove_staged_folder(dir.as_fd(), &name) {
-            Ok(true) => reclaimed += 1,
-            Ok(false) => {}
-            Err(problem) => log::warn!("an abandoned staged extension wasn't removed: {problem}"),
-        }
-    }
-    Ok(reclaimed)
-}
-
-#[cfg(windows)]
-pub fn stage_dropped_crx(
-    path: &std::path::Path,
-    root: &std::path::Path,
-    limit: u64,
-) -> std::io::Result<StagedCrx> {
-    use crate::opened_file::{Links, Opened, open};
-    use crate::plugins::beneath::Folder;
-    use std::io::Read;
-    if !path.is_absolute()
-        || !path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("crx"))
-    {
-        return Err(refused("not an absolute path to a .crx file"));
-    }
-    let (source, meta) = match open(path, Links::Refuse) {
-        Opened::File(file, meta) => (file, meta),
-        Opened::Failed(error) => return Err(error),
-        Opened::Missing => return Err(refused("not a regular file")),
-    };
-    if !meta.is_file() || meta.len() > limit {
-        return Err(refused("not a regular file within the size limit"));
-    }
-
-    std::fs::create_dir_all(root)?;
-    let root = Folder::open(root)?;
-    let name = format!("{STAGING_PREFIX}{}", uuid::Uuid::new_v4().simple());
-    let mut active = STAGED_THIS_RUN.lock();
-    let held = root.create_folder_new(&name)?;
-    let identity = held.identity()?;
-    let folder = held.path()?;
-    drop(held.create_regular(STAGING_MARKER)?);
-    active.insert(name.clone());
-    drop(active);
-    let staged = StagedCrx {
-        file: folder.join(STAGED_CRX_NAME),
-        folder,
-        root,
-        holding: Some(held),
-        identity,
-        name,
-    };
-    let mut out = staged
-        .holding
-        .as_ref()
-        .ok_or_else(|| refused("the staging folder is missing"))?
-        .create_regular(STAGED_CRX_NAME)?;
-    let copied = std::io::copy(&mut source.take(limit.saturating_add(1)), &mut out)?;
-    if copied > limit {
-        return Err(refused("over the size limit"));
-    }
-    out.sync_all()?;
-    Ok(staged)
-}
-
-#[cfg(windows)]
-fn reclaim_one(
-    root: &crate::plugins::beneath::Folder,
-    name: &str,
-    expected: Option<(u64, u128)>,
-) -> std::io::Result<bool> {
-    use crate::plugins::beneath::file_identity;
-    if !is_staging_name(name.as_bytes()) {
-        return Ok(false);
-    }
-    let dir = root.folder_at(name)?;
-    let id = dir.identity()?;
-    let contents = dir.limited_names(3)?;
-    if expected.is_some_and(|expected| expected != id)
-        || !contents.iter().any(|entry| entry == STAGING_MARKER)
-        || contents
-            .iter()
-            .any(|entry| entry != STAGING_MARKER && entry != STAGED_CRX_NAME)
-        || contents
-            .iter()
-            .any(|name| !dir.regular_size(name).is_ok_and(|size| size.is_some()))
-    {
-        return Ok(false);
-    }
-    dir.delete_regular(STAGED_CRX_NAME)?;
-    dir.delete_regular(STAGING_MARKER)?;
-    drop(dir);
-    root.remove_folder_if(name, |file| file_identity(file).ok() == Some(id))
-}
-
-#[cfg(windows)]
-impl Drop for StagedCrx {
-    fn drop(&mut self) {
-        drop(self.holding.take());
-        if let Err(problem) = reclaim_one(&self.root, &self.name, Some(self.identity)) {
-            log::warn!("a staged extension wasn't removed: {problem}");
-        }
-        STAGED_THIS_RUN.lock().remove(&self.name);
-    }
-}
-
-#[cfg(windows)]
-pub fn reclaim_dropped_crx_staging(root: &std::path::Path) -> std::io::Result<usize> {
-    use crate::plugins::beneath::Folder;
-    let dir = match Folder::open(root) {
-        Ok(dir) => dir,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-        Err(error) => return Err(error),
-    };
-    let active = STAGED_THIS_RUN.lock();
-    let mut reclaimed = 0;
-    for name in dir.limited_names(4096)? {
-        if !active.contains(&name) {
-            match reclaim_one(&dir, &name, None) {
-                Ok(true) => reclaimed += 1,
-                Ok(false) => {}
-                Err(problem) => {
-                    log::warn!("an abandoned staged extension wasn't removed: {problem}")
-                }
-            }
-        }
-    }
-    Ok(reclaimed)
-}
+static SIDE_PANEL_OPENS: AtomicU64 = AtomicU64::new(0);
 
 pub const POPUP_SIZE: (f32, f32) = (25.0, 25.0);
 
@@ -647,15 +195,18 @@ pub struct SidePanelEntry {
     pub cards: Vec<SidePanelCard>,
     pub synced_for: Option<TabId>,
     pub sync_queued: bool,
+    pub opened: u64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PopupEntry {
     pub extension_id: String,
+    pub anchor: Option<Rect>,
     pub name: String,
     pub engine_tab: EngineTabId,
     pub opened_on: TabId,
     pub size: (f32, f32),
+    pub content_scale: Option<f32>,
     pub sized: bool,
 }
 
@@ -673,25 +224,29 @@ fn flag(value: &Value, key: &str) -> bool {
 
 fn image_of(url: &str) -> Option<Arc<gpui::Image>> {
     url.starts_with("data:")
-        .then(|| decode_data_uri(url))
+        .then(|| encoded_data_uri(url))
         .flatten()
 }
 
 pub fn parse_list(reply: &Value, private: bool) -> Vec<ExtensionItem> {
-    let rows = reply
-        .get("extensions")
-        .or(Some(reply))
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    rows.iter()
+    parse_rows(reply, private, |row| {
+        image_of(&text(row, "actionIcon")).or_else(|| image_of(&text(row, "icon")))
+    })
+}
+
+fn parse_rows(
+    reply: &Value,
+    private: bool,
+    icon: impl Fn(&Value) -> Option<Arc<gpui::Image>>,
+) -> Vec<ExtensionItem> {
+    icons::rows(reply)
+        .iter()
         .filter_map(|row| {
             let id = text(row, "id");
             if id.is_empty() || (private && !flag(row, "incognito")) {
                 return None;
             }
-            let action_icon = text(row, "actionIcon");
-            let icon = image_of(&action_icon).or_else(|| image_of(&text(row, "icon")));
+            let icon = icon(row);
             Some(ExtensionItem {
                 name: Some(text(row, "name"))
                     .filter(|name| !name.is_empty())
@@ -727,6 +282,14 @@ pub fn with_action_states(
     items: &[ExtensionItem],
     states: &ExtensionActionStates,
 ) -> Vec<ExtensionItem> {
+    merge_actions(items, states, |_, uri| image_of(uri))
+}
+
+fn merge_actions(
+    items: &[ExtensionItem],
+    states: &ExtensionActionStates,
+    icon: impl Fn(&str, &str) -> Option<Arc<gpui::Image>>,
+) -> Vec<ExtensionItem> {
     items
         .iter()
         .map(|item| {
@@ -735,11 +298,11 @@ pub fn with_action_states(
                 if !state.title.is_empty() {
                     item.action_title = state.title.clone();
                 }
-                item.badge = state.badge_text.chars().take(4).collect();
+                item.badge = ardia_state::extension_rules::badge_text(&state.badge_text);
                 item.badge_color = state.badge_color.clone();
                 item.badge_text_color = state.badge_text_color.clone();
                 item.action_enabled = state.enabled;
-                if let Some(icon) = state.icon.as_deref().and_then(image_of) {
+                if let Some(icon) = state.icon.as_deref().and_then(|uri| icon(&item.id, uri)) {
                     item.icon = Some(icon);
                 }
             }
@@ -769,6 +332,28 @@ enum ExtensionLoadStage {
 }
 
 impl crate::coordinator::Bridge {
+    fn clear_profile_action_states(
+        &mut self,
+        state: &ardia_state::BrowserState,
+        profile: &ProfileId,
+    ) {
+        for (id, runtime) in &mut self.tab_runtime {
+            if let Some(tab) = state.tab(id.as_str())
+                && (tab.profile_id == *profile
+                    || (tab.profile_id.is_incognito()
+                        && tab.profile_id.incognito_original() == *profile))
+            {
+                runtime.action_states = None;
+            }
+        }
+    }
+
+    fn clear_action_states(&mut self) {
+        for runtime in self.tab_runtime.values_mut() {
+            runtime.action_states = None;
+        }
+    }
+
     fn discard_install_notice(&mut self, folder: &str, id: &str) {
         if let Some(notices) = self.extension_install_notices.get_mut(folder) {
             notices.retain(|notice| notice.get().id != id);
@@ -848,7 +433,7 @@ impl crate::coordinator::Bridge {
 }
 
 impl AppCoordinator {
-    fn extension_profile(&self, window: &WindowId) -> Option<(ProfileId, bool)> {
+    pub(crate) fn extension_profile(&self, window: &WindowId) -> Option<(ProfileId, bool)> {
         let state = self.store.snapshot();
         let profile = state.window(window.as_str())?.profile_id.clone();
         if profile.is_incognito() {
@@ -884,32 +469,6 @@ impl AppCoordinator {
                 }
             }
         }
-    }
-
-    #[cfg(target_os = "macos")]
-    pub(crate) fn menu_extensions(
-        &self,
-        state: &ardia_state::BrowserState,
-    ) -> Vec<ardia_engine::macos::menu::MenuEntry> {
-        let Some(window) = crate::menu_bridge::focused_window(state) else {
-            return Vec::new();
-        };
-        let Some((profile, private)) = self.extension_profile(&window) else {
-            return Vec::new();
-        };
-        let bridge = self.bridge.lock();
-        bridge
-            .extension_lists
-            .get(&profile)
-            .into_iter()
-            .flat_map(|items| items.iter())
-            .filter(|(item, incognito)| item.enabled && item.has_action && (!private || *incognito))
-            .map(|(item, _)| ardia_engine::macos::menu::MenuEntry {
-                id: item.id.clone(),
-                title: item.name.clone(),
-                current: false,
-            })
-            .collect()
     }
 
     fn schedule_snapshot(&self, window: &WindowId) {
@@ -983,38 +542,8 @@ impl AppCoordinator {
         ExtensionList {
             profile: Some(profile),
             loaded: true,
-            items: Arc::new(with_action_states(&visible, &states)),
+            items: Arc::new(states.merge(&visible)),
         }
-    }
-
-    fn tab_action_states(&self, tab: &TabId, items: &[ExtensionItem]) -> ExtensionActionStates {
-        if let Some(known) = self.bridge.lock().action_states.get(tab) {
-            return known.clone();
-        }
-        let ids: Vec<String> = items
-            .iter()
-            .filter(|item| item.enabled && item.has_action)
-            .map(|item| item.id.clone())
-            .collect();
-        let (Some(engine_tab), Some(engine)) = (self.engine_tab(tab), self.engine()) else {
-            return ExtensionActionStates::new();
-        };
-        if ids.is_empty() {
-            return ExtensionActionStates::new();
-        }
-        ardia_telemetry::counts::count("extension_action_state_requests");
-        let states = engine
-            .extension_action_states(engine_tab, &ids)
-            .unwrap_or_else(|problem| {
-                ardia_telemetry::counts::count("extension_action_state_failures");
-                log::debug!("{tab} has no extension action states: {problem}");
-                ExtensionActionStates::new()
-            });
-        self.bridge
-            .lock()
-            .action_states
-            .insert(tab.clone(), states.clone());
-        states
     }
 
     pub(crate) fn fetch_extensions(&self, profile: &ProfileId) {
@@ -1045,29 +574,24 @@ impl AppCoordinator {
                 }
             });
         }
-        let first_load = !profile.is_incognito()
-            && EXTENSIONS_LOAD_REPORTED
-                .lock()
-                .insert(profile.as_str().to_owned());
-        let health = first_load.then(|| services.extensions().load_health());
-        let default_profile =
-            self.store().snapshot().settings.default_profile_id == profile.as_str();
-        let consent = crate::counted::token();
         let expected_folder =
             crate::reconcile::canonical_profile_folder(&self.store().snapshot(), profile);
         let expected_gen = self.bridge.lock().profile_generation(profile);
-        let reply = services.extensions().list();
-        let me = self.weak();
-        let profile = profile.clone();
-        let data_dir = self.config.data_dir.clone();
-        let profile_dir = dir.clone();
-        self.spawn(async move {
-            if let Some(health) = health
-                && let Ok(health) = health.await
-            {
-                let valid = ardia_telemetry::consent::still_valid(consent.as_ref());
+        let reply = services.extensions().list_summary();
+        if !profile.is_incognito()
+            && EXTENSIONS_LOAD_REPORTED
+                .lock()
+                .insert(profile.as_str().to_owned())
+        {
+            let default_profile =
+                self.store().snapshot().settings.default_profile_id == profile.as_str();
+            let data_dir = self.config.data_dir.clone();
+            let profile = profile.clone();
+            self.report_in_background(services.extensions().load_health(), move |health| {
+                let consent = crate::counted::token();
                 let change = data_dir.as_deref().map(|dir| {
                     with_load_health(dir, |book| {
+                        let valid = ardia_telemetry::consent::still_valid(consent.as_ref());
                         book.exchange(profile.as_str(), &health, consent.as_ref(), valid)
                     })
                 });
@@ -1077,8 +601,18 @@ impl AppCoordinator {
                     change.unwrap_or_default(),
                     consent.as_ref(),
                 );
-            }
+            });
+        }
+        let me = self.weak();
+        let profile = profile.clone();
+        let profile_dir = dir;
+        let executor = self.background_executor.get().cloned();
+        self.spawn(async move {
             let listed = reply.await;
+            let parsed = match &listed {
+                Ok(value) => icons::parse(executor.as_ref(), value).await,
+                Err(_) => Vec::new(),
+            };
             let Some(me) = me.upgrade() else {
                 return;
             };
@@ -1096,13 +630,10 @@ impl AppCoordinator {
             }
             let items = match &listed {
                 Ok(value) => {
-                    let all = parse_list(value, false);
-                    note_extensions_installed(&profile, &all);
-                    let private: Vec<String> = parse_list(value, true)
+                    note_extensions_installed(&profile, &parsed);
+                    let private = icons::ids_with_flag(value, "incognito");
+                    parsed
                         .into_iter()
-                        .map(|item| item.id)
-                        .collect();
-                    all.into_iter()
                         .map(|item| {
                             let incognito = private.contains(&item.id);
                             (item, incognito)
@@ -1126,39 +657,15 @@ impl AppCoordinator {
                 }
                 bridge.extension_lists.insert(profile.clone(), items);
                 bridge.extension_lists_revision = bridge.extension_lists_revision.wrapping_add(1);
-                bridge.action_states.clear();
+                bridge.clear_profile_action_states(&current_state, &profile);
             }
             me.read_new_tab_list(&profile, listed.ok(), profile_dir, request);
             me.password_app_lists_changed();
             me.refresh_snapshots();
-            #[cfg(target_os = "macos")]
-            me.wake();
-        });
-    }
-
-    pub(crate) fn refresh_toolbar_extensions(&self) {
-        let profiles = {
-            let mut bridge = self.bridge.lock();
-            bridge.action_states.clear();
-            bridge
-                .action_refresh
-                .mark_refreshed(std::time::Instant::now());
-            let profiles: std::collections::HashSet<_> = bridge
-                .extension_loads
-                .keys()
-                .chain(bridge.extension_lists.keys())
-                .cloned()
-                .collect();
-            if !bridge.extension_lists.is_empty() {
-                bridge.extension_lists.clear();
-                bridge.extension_lists_revision = bridge.extension_lists_revision.wrapping_add(1);
+            if Self::PRELOAD_MENU_EXTENSIONS {
+                me.wake();
             }
-            profiles
-        };
-        for profile in profiles {
-            self.reload_extensions(&profile);
-        }
-        self.refresh_snapshots();
+        });
     }
 
     pub(crate) fn extension_installed(&self, service: &ardia_engine::ServiceEvent) {
@@ -1183,6 +690,7 @@ impl AppCoordinator {
         }) {
             return;
         }
+        self.extensions_changed(Some(profile));
         let mut bridge = self.bridge.lock();
         bridge.discard_install_notice(profile, id);
         if let Some((window, _)) = install_notice_window(&state, profile) {
@@ -1273,7 +781,7 @@ impl AppCoordinator {
                 let _ = watching.await;
                 let mut result = Services::new(engine.as_ref(), &dir)
                     .extensions()
-                    .list()
+                    .list_summary()
                     .await;
                 if result.is_err() {
                     let _ = crate::counted::sleep_under(
@@ -1286,18 +794,14 @@ impl AppCoordinator {
                     }
                     result = Services::new(engine.as_ref(), &dir)
                         .extensions()
-                        .list()
+                        .list_summary()
                         .await;
                 }
                 let Some(me) = me.upgrade() else {
                     return;
                 };
                 if let Ok(value) = result {
-                    let enabled = parse_list(&value, false)
-                        .into_iter()
-                        .filter(|item| item.enabled)
-                        .map(|item| item.id)
-                        .collect();
+                    let enabled = icons::ids_with_flag(&value, "enabled");
                     me.post(move |me| {
                         me.finish_extension_install_notices(&folder, &lookup, Some(enabled));
                     });
@@ -1353,11 +857,6 @@ impl AppCoordinator {
         }
     }
 
-    pub(crate) fn extensions_changed(&self) {
-        self.refresh_toolbar_extensions();
-        self.refresh_extension_settings();
-    }
-
     pub(crate) fn extension_actions_changed(&self) {
         self.extension_actions_changed_at(std::time::Instant::now());
     }
@@ -1366,7 +865,7 @@ impl AppCoordinator {
         let coalesce = std::time::Duration::from_millis(150);
         let plan = {
             let mut bridge = self.bridge.lock();
-            bridge.action_states.clear();
+            bridge.clear_action_states();
             if bridge.toolbar_snapshots.is_empty() {
                 return;
             }
@@ -1400,7 +899,7 @@ impl AppCoordinator {
             {
                 return;
             }
-            bridge.action_states.clear();
+            bridge.clear_action_states();
             !bridge.toolbar_snapshots.is_empty()
         };
         if should_refresh {
@@ -1455,38 +954,13 @@ impl AppCoordinator {
         });
     }
 
-    pub(crate) fn run_extension_action(&self, tab: &TabId, extension_id: &str) {
-        let Some(window) = self.window_of(tab) else {
-            return;
-        };
-        let same = self
-            .bridge
-            .lock()
-            .popups
-            .get(&window)
-            .is_some_and(|popup| popup.extension_id == extension_id);
-        self.close_popup(&window);
-        if same {
-            return;
-        }
-        let (Some(engine_tab), Some(engine)) = (self.engine_tab(tab), self.engine()) else {
-            log::debug!("{tab} has no page yet to run {extension_id}");
-            return;
-        };
-        match engine.execute_extension_action(engine_tab, extension_id) {
-            Ok(result) if result == "popup" => {
-                self.open_extension_popup(&window, tab, extension_id)
-            }
-            Ok(result) if result == "sidePanel" => {
-                self.flip_side_panel_on(&window, Some(tab.clone()), extension_id)
-            }
-            Ok(result) if result == "none" => {}
-            Ok(result) => log::debug!("{extension_id} answered its click with {result}"),
-            Err(problem) => log::warn!("{tab} couldn't run {extension_id}: {problem}"),
-        }
-    }
-
-    pub(crate) fn open_extension_popup(&self, window: &WindowId, tab: &TabId, extension_id: &str) {
+    pub(crate) fn open_extension_popup(
+        &self,
+        window: &WindowId,
+        tab: &TabId,
+        extension_id: &str,
+        anchor: Option<Rect>,
+    ) {
         let (Some(engine_tab), Some(engine), Some(engine_window), Some(profile)) = (
             self.engine_tab(tab),
             self.engine(),
@@ -1511,8 +985,12 @@ impl AppCoordinator {
             log::debug!("{extension_id} has no popup on {tab}");
             return;
         };
+        if self.shown_tab(window).as_ref() != Some(tab) {
+            return;
+        }
         let opened = match engine.open_extension_view(
             engine_window,
+            engine_tab,
             &url,
             profile,
             ExtensionViewKind::Popup,
@@ -1535,6 +1013,25 @@ impl AppCoordinator {
                     .map(|(item, _)| item.name.clone())
             })
             .unwrap_or_else(|| extension_id.to_owned());
+        if let Some(chrome) = self
+            .store
+            .snapshot()
+            .window(window.as_str())
+            .map(|w| w.chrome.clone())
+        {
+            if chrome.command_bar.open {
+                self.dispatch_quietly(ardia_state::Action::SetCommandBar {
+                    window: window.clone(),
+                    state: ardia_state::windows::CommandBarState::default(),
+                });
+            }
+            if chrome.popover.is_some() {
+                self.dispatch_quietly(ardia_state::Action::SetPopover {
+                    window: window.clone(),
+                    popover: None,
+                });
+            }
+        }
         {
             let mut bridge = self.bridge.lock();
             bridge.popup_tabs.insert(opened, window.clone());
@@ -1542,18 +1039,21 @@ impl AppCoordinator {
                 window.clone(),
                 PopupEntry {
                     extension_id: extension_id.to_owned(),
+                    anchor,
                     name,
                     engine_tab: opened,
                     opened_on: tab.clone(),
                     size: POPUP_SIZE,
+                    content_scale: None,
                     sized: false,
                 },
             );
+            bridge.mirror_escape_facts(window);
         }
         if self.hands_out_page_views()
-            && let (Some(side), Ok(view)) = (self.side(), engine.native_view_handle(opened))
+            && let Ok(view) = engine.native_view_handle(opened)
         {
-            side.borrow_mut().views.insert(opened, view);
+            self.keep_page_view(opened, view);
         }
         self.signal.emit(HostTopics::EXTENSIONS);
     }
@@ -1561,27 +1061,28 @@ impl AppCoordinator {
     pub(crate) fn popup_view(&self, window: &WindowId) -> Option<ExtensionPopupView> {
         let entry = self.bridge.lock().popups.get(window).cloned()?;
         if self.shown_tab(window).as_ref() != Some(&entry.opened_on) {
-            let window = window.clone();
-            self.post(move |coordinator| coordinator.close_popup(&window));
+            self.defer_popup_close(window, entry.engine_tab);
             return None;
         }
-        let view = self.side().and_then(|side| {
-            side.borrow()
-                .views
-                .get(&entry.engine_tab)
-                .map(ardia_engine::NativeView::handle)
-        });
+        let view = self.held_page_view(entry.engine_tab);
         Some(ExtensionPopupView {
             extension_id: entry.extension_id,
+            anchor: entry.anchor,
             name: entry.name,
             view,
             size: entry.size,
+            content_scale: entry.content_scale,
             sized: entry.sized,
         })
     }
 
     pub(crate) fn close_popup(&self, window: &WindowId) {
-        let Some(entry) = self.bridge.lock().popups.remove(window) else {
+        let Some(entry) = ({
+            let mut bridge = self.bridge.lock();
+            let entry = bridge.popups.remove(window);
+            bridge.mirror_escape_facts(window);
+            entry
+        }) else {
             return;
         };
         self.bridge.lock().popup_tabs.remove(&entry.engine_tab);
@@ -1715,10 +1216,6 @@ impl AppCoordinator {
         });
     }
 
-    pub(crate) fn flip_side_panel(&self, window: &WindowId, extension_id: &str) {
-        self.flip_side_panel_on(window, self.panel_page(window), extension_id);
-    }
-
     fn flip_side_panel_on(&self, window: &WindowId, page: Option<TabId>, extension_id: &str) {
         let stale = self
             .bridge
@@ -1803,10 +1300,11 @@ impl AppCoordinator {
                 },
             );
         }
-        if let Some(tab) = &page
-            && let Some(entry) = self.bridge.lock().side_panels.get_mut(window)
-        {
-            entry.closed_tabs.remove(tab);
+        if let Some(entry) = self.bridge.lock().side_panels.get_mut(window) {
+            if let Some(tab) = &page {
+                entry.closed_tabs.remove(tab);
+            }
+            entry.opened = SIDE_PANEL_OPENS.fetch_add(1, Ordering::Relaxed) + 1;
         }
         self.sync_side_panel_on(window, page);
     }
@@ -1928,16 +1426,16 @@ impl AppCoordinator {
             Some(opened) => opened,
             None => match engine.open_extension_view(
                 engine_window,
+                engine_tab,
                 &url,
                 profile,
                 ExtensionViewKind::SidePanel,
             ) {
                 Ok(Some(opened)) => {
                     if self.hands_out_page_views()
-                        && let (Some(side), Ok(view)) =
-                            (self.side(), engine.native_view_handle(opened))
+                        && let Ok(view) = engine.native_view_handle(opened)
                     {
-                        side.borrow_mut().views.insert(opened, view);
+                        self.keep_page_view(opened, view);
                     }
                     self.bridge.lock().popup_tabs.insert(opened, window.clone());
                     opened
@@ -2081,19 +1579,15 @@ impl AppCoordinator {
             })
             .filter(|title| !title.is_empty())
             .unwrap_or_else(|| "Extension".to_owned());
-        let view = entry.engine_tab.and_then(|engine_tab| {
-            self.side().and_then(|side| {
-                side.borrow()
-                    .views
-                    .get(&engine_tab)
-                    .map(ardia_engine::NativeView::handle)
-            })
-        });
+        let view = entry
+            .engine_tab
+            .and_then(|engine_tab| self.held_page_view(engine_tab));
         Some(ardia_ui::host_data::SidePanelView {
             extension_id: entry.extension_id,
             title,
             icon: item.and_then(|item| item.icon.clone()),
             view,
+            opened: entry.opened,
         })
     }
 
@@ -2101,27 +1595,77 @@ impl AppCoordinator {
         &self,
         window: &WindowId,
     ) -> Option<ardia_ui::host_data::ExtensionInstallView> {
-        let focused = self.store.snapshot().focus_order.first().cloned();
-        self.held_prompts()
-            .into_iter()
-            .find_map(|event| match event {
-                ardia_engine::EngineEvent::ExtensionInstallPrompt { tab, prompt, .. } => {
-                    let owner = match tab {
-                        Some(tab) => self.state_tab(tab).and_then(|tab| self.window_of(&tab)),
-                        None => focused.clone(),
-                    };
-                    (owner.as_ref() == Some(window)).then(|| {
-                        ardia_ui::host_data::ExtensionInstallView {
-                            request_id: prompt.request_id.clone(),
-                            name: prompt.name.clone(),
-                            kind: prompt.kind.clone(),
-                            icon: image_of(&prompt.icon),
-                            permissions: prompt.permissions.clone(),
-                        }
-                    })
-                }
-                _ => None,
-            })
+        let state = self.store.snapshot();
+        let prompt = {
+            let bridge = self.bridge.lock();
+            bridge.prompts.held().find_map(|event| {
+                let ardia_engine::EngineEvent::ExtensionInstallPrompt { tab, prompt, .. } = event
+                else {
+                    return None;
+                };
+                let owner = match tab {
+                    Some(tab) => bridge
+                        .tabs
+                        .by_right(tab)
+                        .and_then(|id| state.tab(id.as_str()))
+                        .map(|tab| &tab.window_id),
+                    None => state.focus_order.first(),
+                };
+                (owner == Some(window)).then(|| prompt.clone())
+            })?
+        };
+        let icon = self.install_icon(&prompt.request_id, &prompt.icon);
+        Some(ardia_ui::host_data::ExtensionInstallView {
+            request_id: prompt.request_id,
+            name: prompt.name,
+            kind: prompt.kind,
+            icon,
+            permissions: prompt.permissions,
+        })
+    }
+
+    pub(crate) fn install_icon(&self, request_id: &str, uri: &str) -> Option<Arc<gpui::Image>> {
+        if !uri.starts_with("data:") {
+            return None;
+        }
+        match prepared_data_uri(uri) {
+            PreparedImage::Ready(image) => return Some(image),
+            PreparedImage::Unreadable => return None,
+            PreparedImage::Pending => {}
+        }
+        if !self
+            .bridge
+            .lock()
+            .install_icons
+            .insert(request_id.to_owned())
+        {
+            return None;
+        }
+        let owned = uri.to_owned();
+        let prepared = crate::counted::prepare_in_background(
+            self.background_executor.get(),
+            "extension-install-icon",
+            move || encoded_data_uri(&owned).is_some(),
+        );
+        let me = self.weak();
+        let request = request_id.to_owned();
+        self.spawn(async move {
+            let _ = prepared.await;
+            let Some(me) = me.upgrade() else {
+                return;
+            };
+            let held = {
+                let mut bridge = me.bridge.lock();
+                bridge.install_icons.remove(&request);
+                bridge
+                    .prompts
+                    .holds(&ardia_engine::PromptKey::ExtensionInstall(request))
+            };
+            if held {
+                me.signal.emit(HostTopics::EXTENSIONS);
+            }
+        });
+        None
     }
 
     pub(crate) fn drop_tab_held_prompts(&self, tab: EngineTabId) {
@@ -2240,10 +1784,29 @@ impl AppCoordinator {
             ardia_telemetry::counts::count("dropped_crx_refused");
             return;
         }
-        for path in ardia_ui::host_data::crx_paths(paths) {
-            ardia_telemetry::counts::count("dropped_crx_from_pages");
-            self.stage_crx_install(&profile, Some(tab), &path);
+        let paths = ardia_ui::host_data::looks_like_crx_paths(paths);
+        if paths.is_empty() {
+            return;
         }
+        let me = self.weak();
+        let carried = crate::counted::carried();
+        let _ = std::thread::Builder::new()
+            .name("ardia-crx-drop-check".into())
+            .spawn(move || {
+                let _counting = carried.enter();
+                let verified = ardia_ui::host_data::crx_paths(&paths);
+                if verified.is_empty() {
+                    return;
+                }
+                if let Some(me) = me.upgrade() {
+                    me.post(move |app| {
+                        for path in verified {
+                            ardia_telemetry::counts::count("dropped_crx_from_pages");
+                            app.stage_crx_install(&profile, Some(tab), &path);
+                        }
+                    });
+                }
+            });
     }
 
     fn install_staged_crx(
@@ -2278,6 +1841,7 @@ impl AppCoordinator {
             None
         };
         let (staged, slot) = staged;
+        let folder = dir.to_owned();
         let reply = Services::new(engine.as_ref(), dir)
             .extensions()
             .install_crx(&staged.file.to_string_lossy(), tab_id);
@@ -2290,7 +1854,7 @@ impl AppCoordinator {
             };
             match installed {
                 Ok(result) if result["canceled"].as_bool() == Some(true) => {}
-                Ok(_) => me.extensions_changed(),
+                Ok(_) => me.extensions_changed(Some(&folder)),
                 Err(problem) => me.notify(
                     ardia_state::windows::ToastKind::Error,
                     format!("Couldn't add the extension: {problem}"),
@@ -2313,7 +1877,7 @@ impl AppCoordinator {
             ));
         self.signal.emit(HostTopics::EXTENSIONS);
         if accepted {
-            self.extensions_changed();
+            self.extensions_changed(None);
         }
     }
 
@@ -2332,6 +1896,7 @@ impl AppCoordinator {
                 Some(entry) if entry.engine_tab == tab => bridge.popups.remove(&window).is_some(),
                 _ => false,
             };
+            bridge.mirror_escape_facts(&window);
             let panel = match bridge.side_panels.get_mut(&window) {
                 Some(entry) if entry.cards.iter().any(|card| card.engine_tab == tab) => {
                     entry.cards.retain(|card| card.engine_tab != tab);
@@ -2357,7 +1922,13 @@ impl AppCoordinator {
         }
     }
 
-    pub(crate) fn popup_resized(&self, tab: EngineTabId, width: f64, height: f64) {
+    pub(crate) fn popup_resized(
+        &self,
+        tab: EngineTabId,
+        width: f64,
+        height: f64,
+        content_scale: Option<f64>,
+    ) {
         let changed = {
             let mut bridge = self.bridge.lock();
             let Some(window) = bridge.popup_tabs.get(&tab).cloned() else {
@@ -2366,6 +1937,7 @@ impl AppCoordinator {
             match bridge.popups.get_mut(&window) {
                 Some(entry) if width.is_finite() && height.is_finite() => {
                     entry.size = (width as f32, height as f32);
+                    entry.content_scale = content_scale.map(|scale| scale as f32);
                     entry.sized = true;
                     true
                 }
@@ -2539,7 +2111,6 @@ impl LoadHealthBook {
         let Some(consent) = consent.filter(|_| valid) else {
             return;
         };
-        let path = self.path.clone();
         let saved = self.saved();
         if saved.consent.as_deref() != Some(consent.epoch()) {
             saved.consent = Some(consent.epoch().to_owned());
@@ -2557,9 +2128,35 @@ impl LoadHealthBook {
             })
             .collect();
         let doc = json!({"consent": consent.epoch(), "profiles": profiles, "version": LOAD_HEALTH_VERSION});
-        if let Err(problem) = std::fs::write(&path, doc.to_string()) {
+        let result = self.save(&doc, consent);
+        if !matches!(result, Ok(true)) {
+            self.saved = None;
+        }
+        if let Err(problem) = result {
             log::debug!("the extensions load health baseline wasn't saved: {problem}");
         }
+    }
+
+    fn save(&self, doc: &Value, consent: &ardia_telemetry::Consent) -> std::io::Result<bool> {
+        use std::io::Write as _;
+
+        let staged = self
+            .path
+            .with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+        let mut file = std::fs::File::create_new(&staged)?;
+        let written = file.write_all(doc.to_string().as_bytes());
+        drop(file);
+        let result = written.and_then(|()| {
+            let mut committed = Ok(false);
+            ardia_telemetry::consent::counted(Some(consent), || {
+                committed = std::fs::rename(&staged, &self.path).map(|()| true);
+            });
+            committed
+        });
+        if !matches!(result, Ok(true)) {
+            let _ = std::fs::remove_file(staged);
+        }
+        result
     }
 
     pub fn exchange(
@@ -2641,8 +2238,45 @@ fn note_extensions_installed(profile: &ProfileId, listed: &[ExtensionItem]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(unix)]
-    use ardia_engine::BrowserEngine;
+
+    #[test]
+    fn extension_listing_finishes_while_profile_health_is_pending() {
+        let _scope = ardia_telemetry::scope::isolated();
+        let world = crate::tab_lifecycle::tests::World::new(0);
+        let profile = ProfileId::new("held-extension-health");
+        world
+            .app
+            .store()
+            .dispatch(ardia_state::Action::CreateProfileAs {
+                id: profile.clone(),
+                name: "Work".into(),
+                color: None,
+                icon: None,
+            })
+            .unwrap();
+        world
+            .engine
+            .set_service_handler("ac_extensions_load_health", |_, _| {
+                Ok(json!({"enabled": 1, "dropped": 0}))
+            });
+        world
+            .engine
+            .set_service_handler("ac_extensions_list", |_, _| {
+                Ok(json!({"extensions": [{"id": "a".repeat(32), "name": "Sample"}]}))
+            });
+        let gate = world.engine.gate();
+        gate.hold_services(&["ac_extensions_load_health"]);
+        assert!(world.app.resolve_profile(&profile).is_some());
+        world.app.fetch_extensions(&profile);
+        world.app.poll_parked();
+        assert_eq!(gate.held().len(), 1);
+        assert_eq!(
+            world.app.bridge.lock().extension_lists[&profile][0].0.name,
+            "Sample"
+        );
+        assert_eq!(gate.release_all(), 1);
+        world.app.poll_parked();
+    }
 
     fn queued_extension_confirmation(enabled: Option<bool>, retry_succeeds: Option<bool>) {
         use ardia_state::actions::Action;
@@ -3007,38 +2641,6 @@ mod tests {
         assert!(toast.expires_at.is_some());
     }
 
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn the_menu_does_not_queue_work_for_an_unloaded_extension_list() {
-        use ardia_state::ids::IdGen;
-        use ardia_state::persistence::session::{LoadOptions, SessionData};
-
-        let state = ardia_state::BrowserState::from_session(
-            SessionData::fresh(LoadOptions::default()),
-            1_795_000_000_000,
-        );
-        let store = Arc::new(ardia_state::BrowserStore::in_memory(
-            state,
-            IdGen::with_launch("menu-extension-list"),
-        ));
-        let engine = Arc::new(ardia_engine::MockBrowserEngine::started());
-        let coordinator = AppCoordinator::new(store, engine, crate::CoordinatorConfig::default());
-        coordinator.set_waker(|| {});
-        coordinator.start();
-        for _ in 0..12 {
-            coordinator.poll_parked();
-            if coordinator.pump().rounds == 0 && coordinator.poll_parked() == 0 {
-                break;
-            }
-        }
-        let state = coordinator.store.snapshot();
-        assert!(crate::menu_bridge::focused_window(&state).is_some());
-        coordinator.bridge.lock().extension_lists.clear();
-
-        assert!(coordinator.menu_extensions(&state).is_empty());
-        assert!(coordinator.bridge.lock().snapshots_pending.is_empty());
-    }
-
     #[test]
     fn a_late_extension_reply_leaves_the_reopened_profiles_request_pending() {
         let mut bridge = crate::coordinator::Bridge::default();
@@ -3089,451 +2691,11 @@ mod tests {
         assert!(bridge.begin_extension_load(&profile, true).is_some());
     }
 
-    #[cfg(unix)]
-    fn a_crx_beside(root: &std::path::Path) -> std::path::PathBuf {
-        let dropped = root.join("blocker.crx");
-        std::fs::write(&dropped, b"Cr24 checked").unwrap();
-        dropped
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn a_staging_folder_that_is_a_link_or_open_to_others_is_refused() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(dir.path()).unwrap();
-        let dropped = a_crx_beside(&root);
-        let elsewhere = root.join("elsewhere");
-        std::fs::create_dir(&elsewhere).unwrap();
-        std::fs::set_permissions(&elsewhere, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let linked = root.join("linked");
-        std::os::unix::fs::symlink(&elsewhere, &linked).unwrap();
-        assert!(
-            stage_dropped_crx(&dropped, &linked, MAX_DROPPED_CRX).is_err(),
-            "a linked staging folder was used"
-        );
-        assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
-
-        let shared = root.join("shared");
-        std::fs::create_dir(&shared).unwrap();
-        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o770)).unwrap();
-        assert!(
-            stage_dropped_crx(&dropped, &shared, MAX_DROPPED_CRX).is_err(),
-            "a group-writable staging folder was used"
-        );
-        assert_eq!(std::fs::read_dir(&shared).unwrap().count(), 0);
-
-        let fresh = root.join("fresh");
-        let staged = stage_dropped_crx(&dropped, &fresh, MAX_DROPPED_CRX).unwrap();
-        assert_eq!(std::fs::read(&staged.file).unwrap(), b"Cr24 checked");
-        assert_eq!(
-            std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777,
-            0o700
-        );
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn a_staging_folder_owned_by_someone_else_is_refused() {
-        let me = unsafe { libc::geteuid() };
-        assert!(private_staging_folder(me, 0o40700, me).is_ok());
-        assert!(private_staging_folder(me + 1, 0o40700, me).is_err());
-        assert!(private_staging_folder(me, 0o40701, me).is_err());
-        assert!(private_staging_folder(me, 0o40750, me).is_err());
-        let dir = tempfile::tempdir().unwrap();
-        let dropped = a_crx_beside(&std::fs::canonicalize(dir.path()).unwrap());
-        let problem = stage_dropped_crx(&dropped, std::path::Path::new("/usr"), 64)
-            .err()
-            .expect("a root-owned folder was used");
-        assert!(problem.to_string().contains("someone else"), "{problem}");
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn launch_reclaim_removes_only_folders_it_staged_and_leaves_the_rest() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(dir.path()).unwrap();
-        let dropped = a_crx_beside(&root);
-        let staging = root.join(DROPPED_CRX_FOLDER);
-        let live = stage_dropped_crx(&dropped, &staging, MAX_DROPPED_CRX).unwrap();
-        let abandoned = stage_dropped_crx(&dropped, &staging, MAX_DROPPED_CRX).unwrap();
-        let abandoned_folder = abandoned.folder.clone();
-        std::mem::forget(abandoned);
-        STAGED_THIS_RUN
-            .lock()
-            .remove(abandoned_folder.file_name().unwrap().to_str().unwrap());
-        let outside = root.join("outside");
-        std::fs::create_dir(&outside).unwrap();
-        std::fs::write(outside.join("keep.txt"), b"keep").unwrap();
-        let unknown_folder = staging.join("someone-elses");
-        std::fs::create_dir(&unknown_folder).unwrap();
-        std::fs::write(unknown_folder.join("extension.crx"), b"theirs").unwrap();
-        let unmarked = staging.join(format!("{STAGING_PREFIX}{}", "0".repeat(32)));
-        std::fs::create_dir(&unmarked).unwrap();
-        std::fs::write(unmarked.join("extension.crx"), b"no marker").unwrap();
-        let crowded = staging.join(format!("{STAGING_PREFIX}{}", "1".repeat(32)));
-        std::fs::create_dir(&crowded).unwrap();
-        std::fs::write(crowded.join(STAGING_MARKER), b"").unwrap();
-        std::fs::write(crowded.join("notes.txt"), b"not ours").unwrap();
-        let linked = staging.join(format!("{STAGING_PREFIX}{}", "2".repeat(32)));
-        std::os::unix::fs::symlink(&outside, &linked).unwrap();
-        std::fs::write(staging.join("loose.txt"), b"loose").unwrap();
-        assert_eq!(reclaim_dropped_crx_staging(&staging).unwrap(), 1);
-        assert!(
-            !abandoned_folder.exists(),
-            "the abandoned staged drop is reclaimed"
-        );
-        assert!(unknown_folder.join("extension.crx").exists());
-        assert!(unmarked.join("extension.crx").exists());
-        assert!(crowded.join("notes.txt").exists());
-        assert!(std::fs::symlink_metadata(&linked).is_ok());
-        assert!(staging.join("loose.txt").exists());
-        assert_eq!(std::fs::read(outside.join("keep.txt")).unwrap(), b"keep");
-        assert_eq!(
-            std::fs::read(&live.file).unwrap(),
-            b"Cr24 checked",
-            "a drop staged in this run is kept"
-        );
-        let folder = live.folder.clone();
-        drop(live);
-        assert!(!folder.exists());
-        assert_eq!(
-            reclaim_dropped_crx_staging(&root.join("missing")).unwrap(),
-            0
-        );
-        let linked_root = root.join("linked");
-        std::os::unix::fs::symlink(&outside, &linked_root).unwrap();
-        assert!(reclaim_dropped_crx_staging(&linked_root).is_err());
-        assert!(outside.join("keep.txt").exists());
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn clean_up_never_unlinks_a_file_that_appeared_after_it_listed_the_folder() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(dir.path()).unwrap();
-        let staging = root.join(DROPPED_CRX_FOLDER);
-        let staged = stage_dropped_crx(&a_crx_beside(&root), &staging, MAX_DROPPED_CRX).unwrap();
-        let folder = staged.folder.clone();
-        std::mem::forget(staged);
-        STAGED_THIS_RUN
-            .lock()
-            .remove(folder.file_name().unwrap().to_str().unwrap());
-        std::fs::remove_file(folder.join(STAGED_CRX_NAME)).unwrap();
-        let late = folder.join(STAGED_CRX_NAME);
-        let planted = late.clone();
-        AFTER_STAGING_LISTED.with(|hook| {
-            *hook.borrow_mut() = Some(Box::new(move || {
-                std::fs::write(&planted, b"appeared later").unwrap();
-            }));
-        });
-        let reclaimed = reclaim_dropped_crx_staging(&staging);
-        AFTER_STAGING_LISTED.with(|hook| hook.borrow_mut().take());
-        assert_eq!(reclaimed.unwrap(), 0, "a folder that changed isn't counted");
-        assert_eq!(
-            std::fs::read(&late).unwrap(),
-            b"appeared later",
-            "the late file is left alone"
-        );
-    }
-
-    type SeenInstalls = Arc<parking_lot::Mutex<Vec<(String, Vec<u8>)>>>;
-
-    fn dropping_app(
-        root: &std::path::Path,
-    ) -> (
-        Arc<AppCoordinator>,
-        Arc<ardia_engine::MockBrowserEngine>,
-        SeenInstalls,
-    ) {
-        let store = Arc::new(ardia_state::BrowserStore::in_memory(
-            ardia_state::BrowserState::from_session(
-                ardia_state::persistence::session::SessionData::fresh(Default::default()),
-                1_795_000_000_000,
-            ),
-            ardia_state::ids::IdGen::with_launch("crx-staging"),
-        ));
-        let engine = Arc::new(ardia_engine::MockBrowserEngine::started());
-        let seen = SeenInstalls::default();
-        let saw = seen.clone();
-        engine.set_service_handler("ac_extensions_install_crx", move |_, args| {
-            let path = args["path"].as_str().unwrap_or_default().to_owned();
-            let bytes = std::fs::read(&path).unwrap_or_default();
-            saw.lock().push((path, bytes));
-            Ok(json!({"id": "abcdefghijklmnopabcdefghijklmnop"}))
-        });
-        let shared: Arc<dyn ardia_engine::BrowserEngine> = engine.clone();
-        let app = AppCoordinator::new(
-            store,
-            shared,
-            crate::CoordinatorConfig {
-                data_dir: Some(root.to_path_buf()),
-                ..crate::CoordinatorConfig::default()
-            },
-        );
-        app.start();
-        app.pump();
-        (app, engine, seen)
-    }
-
-    fn installs(engine: &ardia_engine::MockBrowserEngine) -> usize {
-        engine
-            .calls()
-            .into_iter()
-            .filter(|call| {
-                matches!(
-                    call,
-                    ardia_engine::mock::MockCall::Service { name, .. }
-                        if name == "ac_extensions_install_crx"
-                )
-            })
-            .count()
-    }
-
-    fn pump_until(app: &AppCoordinator, done: impl Fn() -> bool) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while !done() && std::time::Instant::now() < deadline {
-            app.pump();
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        app.pump();
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn a_dropped_crx_is_staged_off_the_calling_thread_then_installed_from_the_staged_copy() {
-        use std::os::unix::fs::DirBuilderExt;
-        let dir = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(dir.path()).unwrap();
-        let dropped = a_crx_beside(&root);
-        let staging = root.join(DROPPED_CRX_FOLDER);
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&staging)
-            .unwrap();
-        let abandoned = staging.join(format!("{STAGING_PREFIX}{}", "a".repeat(32)));
-        std::fs::create_dir(&abandoned).unwrap();
-        std::fs::write(abandoned.join(STAGING_MARKER), b"").unwrap();
-        std::fs::write(abandoned.join("extension.crx"), b"left").unwrap();
-        let (app, engine, seen) = dropping_app(&root);
-        pump_until(&app, || !abandoned.exists());
-        assert!(
-            !abandoned.exists(),
-            "a launch reclaims what a quit left staged"
-        );
-        let window = app.focused_window().expect("a window");
-        app.install_dropped_crx(&window, dropped.to_str().unwrap());
-        assert_eq!(
-            installs(&engine),
-            0,
-            "the copy runs on a worker, so nothing is installed before the caller returns"
-        );
-        pump_until(&app, || installs(&engine) > 0);
-        let seen = seen.lock().clone();
-        assert_eq!(seen.len(), 1);
-        assert!(std::path::Path::new(&seen[0].0).starts_with(&staging));
-        assert_eq!(seen[0].1, b"Cr24 checked");
-        assert_eq!(
-            std::fs::read_dir(&staging).unwrap().count(),
-            0,
-            "the staged copy goes once the install replies"
-        );
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn repeated_crx_drops_share_staging_slots() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(dir.path()).unwrap();
-        let dropped = a_crx_beside(&root);
-        let (app, engine, _) = dropping_app(&root);
-        let window = app.focused_window().unwrap();
-        let path = dropped.to_str().unwrap();
-
-        for _ in 0..5 {
-            app.install_dropped_crx(&window, path);
-        }
-        let state = app.store().snapshot();
-        let toasts = &state.window(window.as_str()).unwrap().chrome.toasts;
-        assert!(
-            toasts
-                .iter()
-                .any(|toast| toast.message.contains("Too many extension installs"))
-        );
-
-        let staging = root.join(DROPPED_CRX_FOLDER);
-        let finished = |total| {
-            installs(&engine) >= total
-                && std::fs::read_dir(&staging).is_ok_and(|mut files| files.next().is_none())
-        };
-        pump_until(&app, || finished(4));
-        assert!(finished(4));
-        assert_eq!(installs(&engine), 4);
-
-        app.install_dropped_crx(&window, path);
-        pump_until(&app, || finished(5));
-        assert!(finished(5));
-        assert_eq!(installs(&engine), 5);
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn a_crx_dropped_on_a_page_is_staged_like_one_dropped_on_the_window() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(dir.path()).unwrap();
-        let dropped = a_crx_beside(&root);
-        let page = root.join("page.html");
-        std::fs::write(&page, b"<p>").unwrap();
-        let (app, engine, seen) = dropping_app(&root);
-        let window = app.focused_window().unwrap();
-        let previous_profile = app
-            .store()
-            .snapshot()
-            .window(window.as_str())
-            .unwrap()
-            .profile_id
-            .clone();
-        let profile = app
-            .dispatch_action(ardia_state::Action::CreateProfile {
-                name: "Work".into(),
-                color: None,
-                icon: None,
-            })
-            .unwrap()
-            .profile
-            .unwrap();
-        let state_tab = app
-            .dispatch_action(ardia_state::Action::NewTab {
-                window: window.clone(),
-                tab: ardia_state::NewTab {
-                    profile: Some(profile.clone()),
-                    url: Some("https://example.test/".into()),
-                    ..Default::default()
-                },
-            })
-            .unwrap()
-            .tab
-            .unwrap();
-        pump_until(&app, || app.engine_tab(&state_tab).is_some());
-        let tab = app.engine_tab(&state_tab).unwrap();
-        app.dispatch_action(ardia_state::Action::SwitchProfile {
-            window: window.clone(),
-            profile: previous_profile,
-        })
-        .unwrap();
-        app.pump();
-        assert_ne!(
-            app.store()
-                .snapshot()
-                .window(window.as_str())
-                .unwrap()
-                .profile_id,
-            profile
-        );
-        let path = |file: &std::path::Path| file.to_string_lossy().into_owned();
-        engine.emit(ardia_engine::EngineEvent::ExtensionFilesDropped {
-            tab: None,
-            paths: vec![path(&dropped)],
-        });
-        engine.emit(ardia_engine::EngineEvent::ExtensionFilesDropped {
-            tab: Some(tab),
-            paths: vec![path(&dropped), path(&page)],
-        });
-        app.pump();
-        engine.emit(ardia_engine::EngineEvent::ExtensionFilesDropped {
-            tab: Some(tab),
-            paths: vec![path(&dropped)],
-        });
-        pump_until(&app, || installs(&engine) > 0);
-        let install_profile = app.service_profile_dir(&profile).unwrap();
-        assert!(engine.calls().iter().any(|call| {
-            matches!(
-                call,
-                ardia_engine::mock::MockCall::Service { name, profile_dir, args }
-                    if name == "ac_extensions_install_crx" && profile_dir == &install_profile
-                        && args["tabId"] == engine.tab_info(tab).unwrap().tab_id
-            )
-        }));
-        let seen = seen.lock().clone();
-        assert_eq!(
-            seen.len(),
-            1,
-            "a drop with a file that isn't a .crx installs nothing"
-        );
-        let staging = root.join(DROPPED_CRX_FOLDER);
-        assert!(
-            std::path::Path::new(&seen[0].0).starts_with(&staging),
-            "{} wasn't staged",
-            seen[0].0
-        );
-        assert_eq!(seen[0].1, b"Cr24 checked");
-        assert_eq!(std::fs::read_dir(&staging).unwrap().count(), 0);
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn a_dropped_crx_is_copied_from_the_file_that_was_checked_into_a_private_folder() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(dir.path()).unwrap();
-        let dropped = root.join("blocker.crx");
-        std::fs::write(&dropped, b"Cr24 checked").unwrap();
-        let staging = root.join("staging");
-        let staged = stage_dropped_crx(&dropped, &staging, MAX_DROPPED_CRX).unwrap();
-        std::fs::write(&dropped, b"swapped after the check").unwrap();
-        assert_eq!(std::fs::read(&staged.file).unwrap(), b"Cr24 checked");
-        let mode =
-            |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode(&staged.folder), 0o700);
-        assert_eq!(mode(&staged.file), 0o600);
-        let folder = staged.folder.clone();
-        drop(staged);
-        assert!(
-            !folder.exists(),
-            "the staged copy goes once the install is done"
-        );
-
-        let fifo = root.join("pipe.crx");
-        let name = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
-        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
-        let (done, finished) = std::sync::mpsc::channel();
-        let (fifo_path, fifo_staging) = (fifo, staging.clone());
-        std::thread::spawn(move || {
-            let _ =
-                done.send(stage_dropped_crx(&fifo_path, &fifo_staging, MAX_DROPPED_CRX).is_err());
-        });
-        assert_eq!(
-            finished.recv_timeout(std::time::Duration::from_secs(5)),
-            Ok(true),
-            "a FIFO is refused at once"
-        );
-        std::fs::create_dir(root.join("folder.crx")).unwrap();
-        let big = std::fs::File::create(root.join("big.crx")).unwrap();
-        big.set_len(65).unwrap();
-        std::fs::write(root.join("page.html"), b"<p>").unwrap();
-        for refused in [
-            root.join("folder.crx"),
-            root.join("big.crx"),
-            root.join("missing.crx"),
-            root.join("page.html"),
-            std::path::PathBuf::from("relative.crx"),
-        ] {
-            assert!(
-                stage_dropped_crx(&refused, &staging, 64).is_err(),
-                "{refused:?} was staged"
-            );
-        }
-        assert_eq!(
-            std::fs::read_dir(&staging).unwrap().count(),
-            0,
-            "a refused drop leaves nothing staged"
-        );
-    }
-
     #[test]
     fn a_launch_reports_drops_since_the_last_one_in_its_consent_period_and_what_was_on_then() {
         let dir = tempfile::tempdir().expect("dir");
-        let period = ardia_telemetry::Consent::from_epoch("load-health-a");
+        let _started = crate::telemetry::test_client::start_isolated(true);
+        let period = ardia_telemetry::consent_now();
         let first = json!({"dropped": 3, "enabled": 0});
         let mut book = LoadHealthBook::at(dir.path());
         assert_eq!(
@@ -3583,20 +2745,39 @@ mod tests {
         )
         .expect("json");
         assert_eq!(saved["version"], 2);
-        assert_eq!(saved["consent"], "load-health-a");
+        assert_eq!(saved["consent"], period.as_ref().unwrap().epoch());
         assert_eq!(saved["profiles"][""], json!({"dropped": 7, "enabled": 0}));
     }
 
     #[test]
     fn the_baseline_never_crosses_a_consent_period() {
         let dir = tempfile::tempdir().expect("dir");
-        let shared = ardia_telemetry::Consent::from_epoch("load-health-b");
-        let later = ardia_telemetry::Consent::from_epoch("load-health-c");
-        LoadHealthBook::at(dir.path()).exchange(
+        let started = crate::telemetry::test_client::start_isolated(true);
+        let shared = ardia_telemetry::consent_now();
+        let mut book = LoadHealthBook::at(dir.path());
+        book.exchange(
             "",
             &json!({"dropped": 2, "enabled": 5}),
             shared.as_ref(),
             true,
+        );
+        let saved = std::fs::read(&book.path).unwrap();
+        let valid = ardia_telemetry::consent::still_valid(shared.as_ref());
+        assert!(valid);
+        started
+            .client
+            .set_sharing(false, ardia_telemetry::SharingSource::Settings, None);
+        book.exchange(
+            "",
+            &json!({"dropped": 9, "enabled": 0}),
+            shared.as_ref(),
+            valid,
+        );
+        assert_eq!(std::fs::read(&book.path).unwrap(), saved);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        assert_eq!(
+            book.last_load("", shared.as_ref(), true).unwrap().enabled,
+            5
         );
         assert_eq!(
             LoadHealthBook::at(dir.path()).exchange(
@@ -3620,6 +2801,11 @@ mod tests {
             None,
             "a load whose period ended before it answered reads no baseline"
         );
+        started
+            .client
+            .set_sharing(true, ardia_telemetry::SharingSource::Settings, None);
+        let later = ardia_telemetry::consent_now();
+        assert_ne!(later, shared);
         assert_eq!(
             LoadHealthBook::at(dir.path()).exchange(
                 "",
@@ -3691,13 +2877,13 @@ mod tests {
             "a".into(),
             ardia_engine::ExtensionActionState {
                 title: "Alpha on this page".into(),
-                badge_text: "12345".into(),
+                badge_text: "123.8k".into(),
                 popup: Some(json!("chrome-extension://a/popup.html")),
                 ..Default::default()
             },
         );
         let merged = with_action_states(&items, &states);
-        assert_eq!(merged[0].badge, "1234");
+        assert_eq!(merged[0].badge, "124k");
         assert_eq!(merged[0].tooltip(), "Alpha on this page");
         assert_eq!(
             popup_url(&states, "a").as_deref(),
@@ -3711,11 +2897,7 @@ mod tests {
     fn rapid_extension_action_bursts_coalesce_instead_of_refreshing_each_event() {
         let started = crate::telemetry::test_client::start_isolated(true);
         let consent = ardia_telemetry::consent_now();
-        let store = Arc::new(ardia_state::BrowserStore::in_memory(
-            ardia_state::BrowserState::from_session(
-                ardia_state::persistence::session::SessionData::fresh(Default::default()),
-                1_795_000_000_000,
-            ),
+        let store = Arc::new(crate::test_fixtures::fresh_store(
             ardia_state::ids::IdGen::with_launch("ext-coalesce"),
         ));
         let shared: Arc<dyn ardia_engine::BrowserEngine> =
@@ -3758,21 +2940,66 @@ mod tests {
         assert_eq!(trailing, 1);
         drop(started);
     }
-}
 
-#[cfg(all(test, windows))]
-#[test]
-fn desktop_folder_stages_only_a_bounded_regular_crx_and_reclaims_it() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().join("staging");
-    let source = tmp.path().join("input.crx");
-    std::fs::write(&source, b"extension").unwrap();
-    assert!(stage_dropped_crx(&source, &root, 2).is_err());
-    assert!(stage_dropped_crx(std::path::Path::new("input.crx"), &root, 32).is_err());
-    let staged = stage_dropped_crx(&source, &root, 32).unwrap();
-    assert_eq!(std::fs::read(&staged.file).unwrap(), b"extension");
-    assert_eq!(reclaim_dropped_crx_staging(&root).unwrap(), 0);
-    let folder = staged.folder.clone();
-    drop(staged);
-    assert!(!folder.exists());
+    fn hold_install_prompt(app: &AppCoordinator, request_id: &str, icon: &str) {
+        app.bridge
+            .lock()
+            .prompts
+            .hold(ardia_engine::EngineEvent::ExtensionInstallPrompt {
+                profile: None,
+                tab: None,
+                prompt: ardia_engine::ExtensionInstallPrompt {
+                    request_id: request_id.into(),
+                    icon: icon.into(),
+                    ..Default::default()
+                },
+            });
+    }
+
+    fn drive_until(app: &AppCoordinator, mut done: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !done() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the icon worker stalled"
+            );
+            app.poll_parked();
+            std::thread::yield_now();
+        }
+        app.poll_parked();
+    }
+
+    #[test]
+    fn an_install_prompt_icon_is_prepared_on_a_worker_and_only_announced_while_held() {
+        let world = crate::tab_lifecycle::tests::World::new(0);
+        let app = &world.app;
+        let (announce, announced) = std::sync::mpsc::channel();
+        let _listening = app.signal.subscribe(HostTopics::EXTENSIONS, move |_| {
+            let _ = announce.send(());
+        });
+        let fresh = "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='8' height='8'><rect width='8' height='8' fill='%23a1b2c3'/></svg>";
+        hold_install_prompt(app, "fresh", fresh);
+        assert!(app.install_icon("fresh", fresh).is_none());
+        drive_until(app, || announced.try_recv().is_ok());
+        assert!(app.install_icon("fresh", fresh).is_some());
+
+        let cancelled = "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='8' height='8'><rect width='8' height='8' fill='%23c3b2a1'/></svg>";
+        assert!(app.install_icon("cancelled", cancelled).is_none());
+        drive_until(app, || app.bridge.lock().install_icons.is_empty());
+        assert!(matches!(
+            prepared_data_uri(cancelled),
+            PreparedImage::Ready(_)
+        ));
+        assert!(announced.try_recv().is_err());
+
+        let broken = "data:image/png;base64,@@@";
+        hold_install_prompt(app, "broken", broken);
+        assert!(app.install_icon("broken", broken).is_none());
+        drive_until(app, || announced.try_recv().is_ok());
+        assert!(app.install_icon("broken", broken).is_none());
+        assert!(matches!(
+            prepared_data_uri(broken),
+            PreparedImage::Unreadable
+        ));
+    }
 }

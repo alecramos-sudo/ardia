@@ -3,8 +3,8 @@
 #include "chrome/browser/ardia/ac_cli_visible_tabs.h"
 
 #include <cstdint>
-#include <map>
 #include <string>
+#include <unordered_map>
 #include <utility>
 
 #include "ardia/core/ac_content_hooks.h"
@@ -80,9 +80,14 @@ struct VisibleHold {
   base::ScopedClosureRunner capture;
 };
 
-std::map<const void*, VisibleHold>& Holds() {
-  static base::NoDestructor<std::map<const void*, VisibleHold>> holds;
+std::unordered_map<const void*, VisibleHold>& Holds() {
+  static base::NoDestructor<std::unordered_map<const void*, VisibleHold>> holds;
   return *holds;
+}
+
+std::unordered_map<uint64_t, const void*>& HoldSessions() {
+  static base::NoDestructor<std::unordered_map<uint64_t, const void*>> sessions;
+  return *sessions;
 }
 
 uint64_t NextHoldId() {
@@ -106,7 +111,13 @@ bool IsTabTarget(content::DevToolsAgentHost* host) {
          type == content::DevToolsAgentHost::kTypeTab;
 }
 
-void StartHold(const void* session, uint64_t id) {
+void StartHold(uint64_t id) {
+  auto id_it = HoldSessions().find(id);
+  if (id_it == HoldSessions().end()) {
+    return;
+  }
+  const void* session = id_it->second;
+  HoldSessions().erase(id_it);
   auto it = Holds().find(session);
   if (it == Holds().end() || it->second.id != id) {
     return;
@@ -134,16 +145,24 @@ void SessionAttached(content::DevToolsAgentHostClient* root_client,
   if (!contents || contents->IsBeingDestroyed()) {
     return;
   }
+  if (auto existing = Holds().find(session); existing != Holds().end()) {
+    HoldSessions().erase(existing->second.id);
+  }
   const uint64_t id = NextHoldId();
   Holds().insert_or_assign(
       session, VisibleHold{id, contents->GetWeakPtr(), {}});
+  HoldSessions().insert_or_assign(id, session);
   content::GetUIThreadTaskRunner({})->PostTask(
-      FROM_HERE, base::BindOnce(&StartHold, session, id));
+      FROM_HERE, base::BindOnce(&StartHold, id));
 }
 
 void SessionDetached(const void* session) {
   auto node = Holds().extract(session);
-  if (node.empty() || !node.mapped().capture) {
+  if (node.empty()) {
+    return;
+  }
+  HoldSessions().erase(node.mapped().id);
+  if (!node.mapped().capture) {
     return;
   }
   content::GetUIThreadTaskRunner({})->PostTask(

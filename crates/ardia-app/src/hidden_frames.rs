@@ -1,20 +1,15 @@
 use std::cell::RefCell;
-use std::collections::HashSet;
 use std::rc::Rc;
 use std::time::Duration;
 
-use gpui::{AnyWindowHandle, App, Window};
+use gpui::{App, Window};
+
+mod batch;
 
 pub const HIDDEN_FRAME_PACE: Duration = Duration::from_millis(16);
 
-#[cfg(target_os = "macos")]
 pub fn request_frame(window: &mut Window) {
-    window.draw_this_turn();
-}
-
-#[cfg(not(target_os = "macos"))]
-pub fn request_frame(window: &mut Window) {
-    let _ = window;
+    crate::host_window::request_hidden_frame(window);
 }
 
 pub fn nudges_hidden_windows(background: bool) -> bool {
@@ -31,11 +26,11 @@ pub fn keep_drawing(cx: &mut App) {
 
 fn nudge_on_demand(cx: &mut App, nudge: impl Fn(&mut Window) + 'static) {
     let nudge: Rc<dyn Fn(&mut Window)> = Rc::new(nudge);
-    let scheduled: Rc<RefCell<HashSet<AnyWindowHandle>>> = Rc::default();
+    let scheduled = Rc::new(RefCell::new(batch::FrameBatch::new()));
     let executor = cx.foreground_executor().clone();
     let async_cx = cx.to_async();
     cx.on_frame_demand(move |handle| {
-        if !scheduled.borrow_mut().insert(handle) {
+        if !scheduled.borrow_mut().request(handle) {
             return;
         }
         let scheduled = Rc::clone(&scheduled);
@@ -44,12 +39,14 @@ fn nudge_on_demand(cx: &mut App, nudge: impl Fn(&mut Window) + 'static) {
         executor
             .spawn(async move {
                 cx.background_executor().timer(HIDDEN_FRAME_PACE).await;
-                scheduled.borrow_mut().remove(&handle);
-                let _ = handle.update(&mut cx, |_, window, _| {
-                    if window.wants_frame() {
-                        nudge(window);
-                    }
-                });
+                let due = scheduled.borrow_mut().take();
+                for handle in due {
+                    let _ = handle.update(&mut cx, |_, window, _| {
+                        if window.wants_frame() {
+                            nudge(window);
+                        }
+                    });
+                }
             })
             .detach();
     });
@@ -58,7 +55,7 @@ fn nudge_on_demand(cx: &mut App, nudge: impl Fn(&mut Window) + 'static) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::AppContext;
+    use gpui::{AnyWindowHandle, AppContext};
     use std::cell::Cell;
 
     struct Blank;

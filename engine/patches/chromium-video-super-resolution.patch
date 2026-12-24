@@ -1,6 +1,6 @@
 --- a/components/viz/service/display/display.cc
 +++ b/components/viz/service/display/display.cc
-@@ -517,6 +517,21 @@
+@@ -530,6 +530,21 @@ void Display::SetDisplayColorSpaces(
      aggregator_->SetDisplayColorSpaces(display_color_spaces_);
  }
  
@@ -22,7 +22,7 @@
  void Display::SetOutputIsSecure(bool secure) {
    if (secure == output_is_secure_)
      return;
-@@ -1136,6 +1151,8 @@
+@@ -1149,6 +1164,8 @@ bool Display::DrawAndSwap(const DrawAndSwapParams& params) {
  #if BUILDFLAG(IS_MAC)
      swap_frame_data.frame_data.is_handling_interaction = has_interactive_frame;
      swap_frame_data.frame_data.is_handling_animation = has_animated_frame;
@@ -33,7 +33,7 @@
      // We must notify scheduler and increase |pending_swaps_| before calling
 --- a/components/viz/service/display/display.h
 +++ b/components/viz/service/display/display.h
-@@ -150,6 +150,9 @@
+@@ -150,6 +150,9 @@ class VIZ_SERVICE_EXPORT Display : public DisplaySchedulerClient,
    void SetDisplayColorSpaces(
        const gfx::DisplayColorSpaces& display_color_spaces);
    void SetOutputIsSecure(bool secure);
@@ -43,7 +43,7 @@
    void NotifyMinSupportedVsyncInterval(base::TimeDelta min_vsync_interval);
  
    const SurfaceId& CurrentSurfaceId() const;
-@@ -320,6 +323,9 @@
+@@ -320,6 +323,9 @@ class VIZ_SERVICE_EXPORT Display : public DisplaySchedulerClient,
    gfx::DisplayColorSpaces display_color_spaces_;
    mojom::DisplayVisibility visibility_ = mojom::DisplayVisibility::kInvisible;
    bool output_is_secure_ = false;
@@ -55,23 +55,22 @@
    std::unique_ptr<gpu::ScopedAllowScheduleGpuTask>
 --- a/components/viz/service/frame_sinks/root_compositor_frame_sink_impl.cc
 +++ b/components/viz/service/frame_sinks/root_compositor_frame_sink_impl.cc
-@@ -392,7 +392,13 @@
- 
- void RootCompositorFrameSinkImpl::SetOutputIsSecure(bool secure) {
+@@ -394,6 +394,12 @@ void RootCompositorFrameSinkImpl::SetOutputIsSecure(bool secure) {
    display_->SetOutputIsSecure(secure);
-+}
-+
+ }
+ 
 +#if BUILDFLAG(IS_MAC)
 +void RootCompositorFrameSinkImpl::SetVideoSuperResolutionAllowed(bool allowed) {
 +  display_->SetVideoSuperResolutionAllowed(allowed);
- }
++}
 +#endif
- 
++
  void RootCompositorFrameSinkImpl::SetDisplayVSyncParameters(
      base::TimeTicks timebase,
+     base::TimeDelta interval) {
 --- a/components/viz/service/frame_sinks/root_compositor_frame_sink_impl.h
 +++ b/components/viz/service/frame_sinks/root_compositor_frame_sink_impl.h
-@@ -84,6 +84,9 @@
+@@ -84,6 +84,9 @@ class VIZ_SERVICE_EXPORT RootCompositorFrameSinkImpl
    void SetVSyncDisplayID(int64_t display_id) override;
  #endif
    void SetOutputIsSecure(bool secure) override;
@@ -83,7 +82,7 @@
    void ForceImmediateDrawAndSwapIfPossible() override;
 --- a/content/browser/renderer_host/browser_compositor_view_mac.h
 +++ b/content/browser/renderer_host/browser_compositor_view_mac.h
-@@ -152,6 +152,8 @@
+@@ -152,6 +152,8 @@ class CONTENT_EXPORT BrowserCompositorMac : public DelegatedFrameHostClient,
  
    void SetEvictOnHide(bool evict_on_hide);
  
@@ -92,7 +91,7 @@
   private:
    // ui::LayerObserver implementation:
    void LayerDestroyed(ui::Layer* layer) override;
-@@ -192,6 +194,7 @@
+@@ -192,6 +194,7 @@ class CONTENT_EXPORT BrowserCompositorMac : public DelegatedFrameHostClient,
    std::unique_ptr<ui::LayerSurface> root_layer_;
  
    SkColor background_color_ = SK_ColorWHITE;
@@ -111,24 +110,22 @@
      recyclable_compositor_->widget()->SetNSView(
          accelerated_widget_mac_ns_view_);
      recyclable_compositor_->Unsuspend();
-@@ -461,6 +463,14 @@
- void BrowserCompositorMac::SetEvictOnHide(bool evict_on_hide) {
-   if (delegated_frame_host_) {
-     delegated_frame_host_->SetEvictOnHide(evict_on_hide);
-+  }
-+}
-+
+@@ -464,4 +466,12 @@
+   }
+ }
+ 
 +void BrowserCompositorMac::SetVideoSuperResolutionAllowed(bool allowed) {
 +  video_super_resolution_allowed_ = allowed;
 +  if (recyclable_compositor_) {
 +    recyclable_compositor_->compositor()->SetVideoSuperResolutionAllowed(
 +        allowed);
-   }
- }
- 
++  }
++}
++
+ }  // namespace content
 --- a/content/browser/renderer_host/render_widget_host_view_mac.h
 +++ b/content/browser/renderer_host/render_widget_host_view_mac.h
-@@ -198,6 +198,7 @@
+@@ -198,6 +198,7 @@ class CONTENT_EXPORT RenderWidgetHostViewMac
    viz::SurfaceId GetFallbackSurfaceIdForTesting() const override;
    bool HasSavedCompositorFrame() const override;
    void SetEvictOnHide(bool evict_on_hide) override;
@@ -138,22 +135,22 @@
    gfx::Rect GetBoundsInScreen() override;
 --- a/content/browser/renderer_host/render_widget_host_view_mac.mm
 +++ b/content/browser/renderer_host/render_widget_host_view_mac.mm
-@@ -1564,6 +1564,12 @@
- void RenderWidgetHostViewMac::SetEvictOnHide(bool evict_on_hide) {
-   if (browser_compositor_) {
-     browser_compositor_->SetEvictOnHide(evict_on_hide);
-+  }
-+}
-+
-+void RenderWidgetHostViewMac::SetVideoSuperResolutionAllowed(bool allowed) {
-+  if (browser_compositor_) {
-+    browser_compositor_->SetVideoSuperResolutionAllowed(allowed);
+@@ -1567,6 +1567,12 @@ void CombineTextNodesAndMakeCallback(SpeechCallback callback,
    }
  }
  
++void RenderWidgetHostViewMac::SetVideoSuperResolutionAllowed(bool allowed) {
++  if (browser_compositor_) {
++    browser_compositor_->SetVideoSuperResolutionAllowed(allowed);
++  }
++}
++
+ void RenderWidgetHostViewMac::TransformPointToRootSurface(gfx::PointF* point) {
+   browser_compositor_->TransformPointToRootSurface(point);
+ }
 --- a/content/public/browser/render_widget_host_view.h
 +++ b/content/public/browser/render_widget_host_view.h
-@@ -355,6 +355,8 @@
+@@ -355,6 +355,8 @@ class CONTENT_EXPORT RenderWidgetHostView {
  
    // Sets whether the view should evict its saved compositor frame when hidden.
    virtual void SetEvictOnHide(bool evict_on_hide) = 0;
@@ -164,7 +161,7 @@
  }  // namespace content
 --- a/gpu/ipc/service/image_transport_surface_overlay_mac.h
 +++ b/gpu/ipc/service/image_transport_surface_overlay_mac.h
-@@ -83,6 +83,12 @@
+@@ -83,6 +83,12 @@ class ImageTransportSurfaceOverlayMacEGL : public gl::Presenter {
        gl::GLSurface::PresentationCallback presentation_callback);
  
    void CommitPresentedFrameToCA();
@@ -195,7 +192,7 @@
  #include "base/time/time.h"
  #include "base/trace_event/trace_event.h"
  #include "components/viz/common/features.h"
-@@ -124,6 +126,11 @@
+@@ -124,6 +126,11 @@ void BufferPresented(base::WeakPtr<gpu::ImageTransportSurfaceOverlayMacEGL>
    ca_layer_tree_coordinator_ = std::make_unique<ui::CALayerTreeCoordinator>(
        !av_disabled_at_command_line, std::move(buffer_presented_callback),
        std::move(gl_make_current_callback), GetMTLDevice(context_state));
@@ -207,7 +204,7 @@
  
  #if BUILDFLAG(IS_IOS) && !BUILDFLAG(IS_IOS_TVOS)
    // The BELayerHierarchy needs to be created on a thread that supports
-@@ -195,6 +202,11 @@
+@@ -195,6 +202,11 @@ void BufferPresented(base::WeakPtr<gpu::ImageTransportSurfaceOverlayMacEGL>
    ca_layer_tree_coordinator_->GetPendingCARendererLayerTree()
        ->SetDisplayHDRHeadroom(data.display_hdr_headroom);
  
@@ -219,7 +216,7 @@
    ca_layer_tree_coordinator_->Present(std::move(completion_callback),
                                        std::move(presentation_callback));
  
-@@ -227,12 +239,47 @@
+@@ -227,12 +239,47 @@ void BufferPresented(base::WeakPtr<gpu::ImageTransportSurfaceOverlayMacEGL>
        return;
      }
    }
@@ -269,7 +266,7 @@
      base::TimeTicks start_time = base::TimeTicks::Now();
 --- a/services/viz/privileged/mojom/compositing/display_private.mojom
 +++ b/services/viz/privileged/mojom/compositing/display_private.mojom
-@@ -59,6 +59,9 @@
+@@ -59,6 +59,9 @@ interface DisplayPrivate {
    SetDisplayColorSpaces(gfx.mojom.DisplayColorSpaces display_color_spaces);
    SetOutputIsSecure(bool secure);
  
@@ -302,7 +299,7 @@
  namespace ui {
  class CARendererLayerTree;
  
-@@ -107,12 +114,20 @@
+@@ -107,12 +114,20 @@ class ACCELERATED_WIDGET_MAC_EXPORT CALayerTreeCoordinator {
  
    void SetMaxCALayerTrees(int cap_max_ca_layer_trees);
  
@@ -323,7 +320,7 @@
  
    const bool allow_remote_layers_ = true;
    const bool allow_av_sample_buffer_display_layer_ = true;
-@@ -152,6 +167,14 @@
+@@ -152,6 +167,14 @@ class ACCELERATED_WIDGET_MAC_EXPORT CALayerTreeCoordinator {
  
    // The frames has been presented.
    base::queue<PresentedFrame> presented_frames_;
@@ -435,7 +432,7 @@
  namespace ui {
  
  ACCELERATED_WIDGET_MAC_EXPORT BASE_DECLARE_FEATURE(
-@@ -74,6 +81,10 @@
+@@ -74,6 +81,10 @@ class ACCELERATED_WIDGET_MAC_EXPORT CARendererLayerTree {
      display_hdr_headroom_ = display_hdr_headroom;
    }
  
@@ -446,19 +443,19 @@
    // Create a CALayer tree for the scheduled layers, and set |superlayer| to
    // have only this tree as its sublayers. If |old_tree| is non-null, then try
    // to re-use the CALayers of |old_tree| as much as possible. |old_tree| will
-@@ -254,6 +265,11 @@
-     void UpdateMapAndMatchOldLayers(CALayerMap& old_ca_layer_map,
+@@ -255,6 +266,11 @@ class ACCELERATED_WIDGET_MAC_EXPORT CARendererLayerTree {
                                      int& layer_order,
                                      int& last_old_layer_order);
-+
+ 
 +    IOSurfaceRef ShownIOSurface() const;
 +    gfx::ColorSpace ShownColorSpace() const;
 +    gfx::RectF ShownContentsRect() const;
 +    void CommitUpscaledToCA();
- 
++
      // Parent layer that owns `this`.
      // Uses UnprotectedInRelease: Performance reasons (based on analysis of
-@@ -265,6 +281,7 @@
+     // MotionMark).
+@@ -265,6 +281,7 @@ class ACCELERATED_WIDGET_MAC_EXPORT CARendererLayerTree {
      // their use count.
      const gfx::ScopedInUseIOSurface io_surface_;
      const base::apple::ScopedCFTypeRef<CVPixelBufferRef> cv_pixel_buffer_;
@@ -479,7 +476,7 @@
  namespace ui {
  
  // Transitioning between AVSampleBufferDisplayLayer and CALayer with IOSurface
-@@ -526,6 +530,82 @@
+@@ -526,6 +530,82 @@ CATransform3D ToCATransform3D(const gfx::Transform& t) {
    has_committed_ = true;
  }
  
@@ -562,7 +559,7 @@
  void CARendererLayerTree::MatchLayersToOldTree(CARendererLayerTree* old_tree) {
    if (!old_tree)
      return;
-@@ -1278,7 +1358,8 @@
+@@ -1278,7 +1358,8 @@ const auto av_rect(
          old_layer_->io_surface_color_space_ != io_surface_color_space_ ||
          old_layer_->cv_pixel_buffer_ != cv_pixel_buffer_ ||
          old_layer_->solid_color_contents_ != solid_color_contents_ ||
@@ -572,7 +569,7 @@
      // If the HDR headroom has changed then the HDRCopierLayer's tone mapping
      // may change, so re-draw this layer.
      if (old_layer_->type_ == CALayerType::kHDRCopier &&
-@@ -1286,7 +1367,8 @@
+@@ -1286,7 +1367,8 @@ const auto av_rect(
              tree()->display_hdr_headroom_) {
        update_contents = true;
      }
@@ -582,7 +579,7 @@
      update_rect = old_layer_->rect_ != rect_;
      update_background_color =
          old_layer_->background_color_ != background_color_;
-@@ -1412,8 +1494,7 @@
+@@ -1412,8 +1494,7 @@ const auto av_rect(
            }
          } else {
            result = AVSampleBufferDisplayLayerEnqueueIOSurface(
@@ -592,7 +589,7 @@
            if (!result) {
              LOG(ERROR) << "AVSampleBufferDisplayLayerEnqueueIOSurface failed";
            }
-@@ -1425,8 +1506,8 @@
+@@ -1425,8 +1506,8 @@ const auto av_rect(
          break;
        }
        case CALayerType::kDefault:
@@ -603,7 +600,7 @@
          } else if (solid_color_contents_) {
            ca_layer_.contents = solid_color_contents_->GetContents();
          } else {
-@@ -1460,7 +1541,7 @@
+@@ -1460,7 +1541,7 @@ const auto av_rect(
  
    if (update_contents_rect) {
      if (type_ != CALayerType::kVideo) {
@@ -614,7 +611,7 @@
  }
 --- a/ui/compositor/compositor.cc
 +++ b/ui/compositor/compositor.cc
-@@ -371,6 +371,8 @@
+@@ -371,6 +371,8 @@ void Compositor::SetLayerTreeFrameSink(
      display_private_->SetOutputIsSecure(output_is_secure_);
  #if BUILDFLAG(IS_MAC)
      display_private_->SetVSyncDisplayID(display_id_);
@@ -623,12 +620,10 @@
  #endif
      if (has_vsync_params_) {
        display_private_->SetDisplayVSyncParameters(vsync_timebase_,
-@@ -994,7 +996,19 @@
-   output_is_secure_ = output_is_secure;
-   if (display_private_)
+@@ -996,6 +998,18 @@ void Compositor::SetOutputIsSecure(bool output_is_secure) {
      display_private_->SetOutputIsSecure(output_is_secure);
-+}
-+
+ }
+ 
 +#if BUILDFLAG(IS_MAC)
 +void Compositor::SetVideoSuperResolutionAllowed(bool allowed) {
 +  if (allowed == video_super_resolution_allowed_) {
@@ -638,14 +633,15 @@
 +  if (display_private_) {
 +    display_private_->SetVideoSuperResolutionAllowed(allowed);
 +  }
- }
++}
 +#endif
- 
++
  const cc::LayerTreeDebugState& Compositor::GetLayerTreeDebugState() const {
    return host_->GetDebugState();
+ }
 --- a/ui/compositor/compositor.h
 +++ b/ui/compositor/compositor.h
-@@ -455,6 +455,9 @@
+@@ -455,6 +455,9 @@ class COMPOSITOR_EXPORT Compositor
  
    bool output_is_secure() const { return output_is_secure_; }
    void SetOutputIsSecure(bool output_is_secure);
@@ -655,7 +651,7 @@
  
    const cc::LayerTreeDebugState& GetLayerTreeDebugState() const;
    void SetLayerTreeDebugState(const cc::LayerTreeDebugState& debug_state);
-@@ -680,6 +683,9 @@
+@@ -680,6 +683,9 @@ class COMPOSITOR_EXPORT Compositor
    gfx::DisplayColorSpaces display_color_spaces_;
  
    bool output_is_secure_ = false;
@@ -667,7 +663,7 @@
    const bool is_pixel_canvas_;
 --- a/ui/gfx/frame_data.h
 +++ b/ui/gfx/frame_data.h
-@@ -46,6 +46,7 @@
+@@ -46,6 +46,7 @@ struct COMPONENT_EXPORT(GFX) FrameData {
  #if BUILDFLAG(IS_MAC)
    bool is_handling_interaction = false;
    bool is_handling_animation = false;

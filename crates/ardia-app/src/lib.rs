@@ -1,12 +1,11 @@
-#![cfg_attr(
-    not(target_os = "macos"),
-    allow(dead_code, unused_imports, unused_variables, unused_mut)
-)]
-
+#[cfg(feature = "dev-dylib")]
+extern crate ardia_dev_dylib as _;
 pub mod acted_full_screen;
+pub mod adaptive_dark;
 pub mod adopt;
 pub mod app_commands;
-pub mod app_icon_choice;
+pub use platform::app_icon_choice;
+pub(crate) mod app_icon_theme;
 pub mod app_icons;
 pub mod app_link_tabs;
 pub mod approval_notices;
@@ -25,7 +24,10 @@ pub mod calendar;
 pub mod capture;
 pub mod cast;
 pub mod child_cpu;
+mod chromium_groups;
 pub mod cli;
+pub mod cli_active_tab;
+mod cli_args;
 pub mod clock;
 pub mod close_warnings;
 pub mod config_problems;
@@ -34,6 +36,7 @@ pub mod config_theme;
 pub mod content_blocker;
 pub mod context_menu_share;
 pub mod control_apply;
+pub mod control_apply_closes;
 pub mod control_approvals;
 pub mod control_decide;
 pub mod control_doorbell;
@@ -42,6 +45,7 @@ pub mod control_holds;
 pub mod control_methods;
 pub mod control_ops;
 pub mod control_peer;
+pub mod control_profiles;
 pub mod control_protocol;
 pub mod control_scope;
 pub mod control_signals;
@@ -51,31 +55,44 @@ pub mod control_workspace;
 pub mod coordinator;
 mod counted;
 pub mod crawler;
+#[path = "dev_hot_tokens/mod.rs"]
+mod dev_hot_tokens_shared;
+pub use platform::dev_hot_tokens;
+pub mod dock_default;
 pub mod download_hooks;
 pub mod download_mover;
 pub mod download_watch;
 pub mod engine_cli_counts;
+mod engine_mute;
+mod engine_zoom;
 pub mod events_pump;
 pub mod extension_package;
+mod extension_window_requests;
+mod extension_windows;
 pub mod extensions;
 pub mod favicons;
-pub mod file_arms;
-pub mod file_coordination;
+pub use ardia_fs::file_coordination;
+pub use platform::file_arms;
 pub mod find_replace;
-pub mod folder_watch;
-pub(crate) mod fs_modes;
+pub(crate) use ardia_fs::fs_modes;
+pub use platform::folder_watch;
+mod front_window;
 pub mod full_screen_menu_bar;
 pub mod global_hotkey;
 pub mod gpu_access;
 pub mod guarded_settings;
-pub mod held_keys;
+pub mod handoff;
+#[cfg(test)]
+mod held_clock_tests;
+mod held_windows;
 pub mod hidden_frames;
-pub mod hidden_pages;
+#[path = "hidden_pages/mod.rs"]
+mod hidden_page_state;
+pub use platform::hidden_pages;
 pub mod hidden_windows;
 pub mod history_sync;
+pub mod host_window;
 pub mod hosted_desktop;
-#[cfg(target_os = "macos")]
-pub mod hosted_input;
 mod icon_loader;
 pub mod idle_profiles;
 pub mod import;
@@ -84,11 +101,16 @@ pub mod import_clash;
 pub mod import_readers;
 pub mod import_run;
 mod incognito_opens;
+pub mod installed_apps;
 pub mod instance;
 pub mod internal_pages;
 pub mod intro_music;
 pub mod ipc;
+#[cfg(test)]
+mod keep_on_top_tests;
+mod last_tab_policy;
 pub mod last_window;
+pub mod launch_guard;
 pub mod launch_journey;
 pub mod launch_open;
 pub mod layout_write_counts;
@@ -98,30 +120,30 @@ pub mod link_clicks;
 pub mod link_sources;
 pub mod links;
 pub mod linux_page_keys;
-#[cfg(target_os = "linux")]
-pub mod linux_update_kind;
-#[cfg(target_os = "linux")]
-pub mod linux_updates;
+#[cfg(test)]
+mod little_ardia_prompts_tests;
+mod little_downloads;
 pub mod little_handoff;
 pub mod little_iphone;
 pub mod live;
 pub mod load_focus;
 pub mod logging;
-pub mod main_thread;
+pub use platform::main_thread;
 pub mod maps;
-pub mod meadow;
+pub use platform::meadow;
 pub mod media;
+pub mod media_artwork;
 pub mod menu_bridge;
 pub mod menu_marks;
-pub mod menu_swatch;
+pub use platform::menu_swatch;
 pub mod menu_test;
 pub mod menu_tracking;
+pub mod middle_click_autoscroll;
 pub mod mouse_gestures;
 pub mod mouse_shortcuts;
-#[cfg(windows)]
-pub mod mouse_watch;
 #[cfg(unix)]
-pub mod native_messaging;
+pub use platform::messaging as native_messaging;
+pub mod native_popover;
 pub mod native_ui;
 pub mod net;
 pub mod new_tab_links;
@@ -129,9 +151,12 @@ pub mod new_tab_pages;
 pub mod notifications;
 pub mod ntp_extras;
 pub mod onboarding_doc;
-pub mod opened_file;
-pub mod os_secrets;
+pub mod onboarding_launch;
+pub use ardia_import_readers::opened_file;
+mod mac_switcher_keys;
+pub use platform::os_secrets;
 pub mod page_actions;
+mod page_first;
 pub mod page_icons;
 #[cfg(windows)]
 pub mod page_inert;
@@ -143,23 +168,34 @@ pub mod page_script;
 pub mod page_scroll_direction;
 pub mod page_swipe;
 mod page_window_drag;
+pub(crate) mod page_world;
 pub mod page_zoom;
 pub mod password_app_pairing;
+#[cfg(test)]
+mod password_saving_tests;
+pub mod path_picker;
 pub mod peek_links;
+mod pin_address;
 pub mod pin_handoff;
 pub mod pip_activation;
 pub mod pip_telemetry;
+#[cfg_attr(target_os = "macos", path = "platform/macos.rs")]
+mod platform;
 pub mod plugins;
+pub mod pointer;
 pub mod pointer_hold;
-pub mod policy;
+pub use platform::policy;
+pub mod popup_host;
 #[cfg(unix)]
-pub(crate) mod posix;
-pub mod power_up;
+pub(crate) use ardia_fs::posix;
+pub use platform::power_up;
+pub mod premain;
 pub mod private_folder;
 pub mod private_pasteboard;
 pub mod profile_sync;
 pub mod profiling;
 pub mod program_control;
+mod program_control_caller;
 pub mod prompts;
 mod quote_link;
 #[cfg(test)]
@@ -167,6 +203,7 @@ mod race_lab;
 pub mod reader;
 pub mod reconcile;
 pub mod recorder;
+mod relaunch;
 pub mod report;
 pub mod report_draft;
 pub mod report_local;
@@ -178,7 +215,7 @@ pub mod scratch_dir;
 pub mod screen_capture;
 pub mod screen_lock;
 pub mod screen_share;
-pub mod scripting;
+pub use platform::scripting;
 pub mod scroll_bars;
 pub mod scroll_phase;
 pub mod scroll_zoom;
@@ -188,15 +225,21 @@ pub mod settings_data;
 pub mod settings_services;
 pub mod shared_folders;
 pub mod sharing_doc;
-pub mod shell;
+pub use platform::app_shell as shell;
+mod next_start;
+mod quit_steps;
 pub mod shutdown_watchdog;
 pub mod sidebar_edge;
 #[cfg(test)]
 mod single_main_window_tests;
 pub mod site;
 #[cfg(test)]
-pub(crate) mod sparse_files;
-pub mod spawn;
+pub(crate) use ardia_fs::sparse_files;
+pub use platform::spawn;
+#[path = "spawn.rs"]
+mod spawn_shared;
+pub mod state_files;
+mod stopped_loads;
 pub mod strip_follow;
 pub mod symbols;
 pub mod sync_engine;
@@ -210,9 +253,13 @@ pub mod system_state;
 pub mod tab_lifecycle;
 mod tab_offers;
 pub mod tab_pictures;
+mod tab_use;
 pub mod telemetry;
 pub mod telemetry_events;
 pub mod telemetry_snapshot;
+#[cfg(test)]
+mod test_fixtures;
+mod text_prompts;
 pub mod text_services;
 pub mod theme_preset_counts;
 pub mod translate;
@@ -227,15 +274,19 @@ pub use boot::run;
 pub use coordinator::{
     AppCoordinator, CoordinatorConfig, HostedWindow, Presentation, PumpReport, ShellEffect,
 };
+pub use platform::launch::*;
+pub(crate) mod desktop_update_worker;
 pub mod synthetic_input;
 pub mod update_cadence;
-#[cfg(target_os = "macos")]
-pub mod update_prewarm;
-pub mod updater;
+pub use platform::updater;
+pub mod updater_progress;
 pub mod user_scripts;
 pub mod webui_import;
 pub mod window_corner;
 pub mod window_frames;
+mod window_looks;
 pub mod window_occlusion;
-pub mod window_roles;
+mod window_present;
+mod window_watch;
+pub use platform::window_roles;
 pub mod windows_updates;

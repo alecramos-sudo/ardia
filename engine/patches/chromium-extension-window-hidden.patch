@@ -20,7 +20,7 @@
  
  namespace extensions {
  
-@@ -191,6 +197,12 @@
+@@ -194,6 +200,12 @@
      return false;
    }
  
@@ -199,7 +199,7 @@
      content::NavigationHandle* navigation_handle);
 --- a/chrome/browser/extensions/api/web_navigation/web_navigation_event_router.cc
 +++ b/chrome/browser/extensions/api/web_navigation/web_navigation_event_router.cc
-@@ -206,7 +206,8 @@
+@@ -207,7 +207,8 @@
      GURL target_url,
      content::WebContents* target_web_contents,
      bool not_yet_in_tabstrip) {

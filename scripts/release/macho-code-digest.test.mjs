@@ -1,16 +1,16 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, copyFileSync, symlinkSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, writeFileSync, readFileSync, copyFileSync, symlinkSync, rmSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
+import { testFolder } from "../lib/test-folder.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const script = join(here, "macho-code-digest.py");
 const checks = join(here, "engine-checks.sh");
 const onMac = process.platform === "darwin";
-const dir = mkdtempSync(join(tmpdir(), "macho-code-digest-"));
+const dir = testFolder("macho-code-digest-");
 const universal = "/usr/bin/true";
 
 const digest = (...args) => spawnSync("python3", ["-I", script, ...args], { encoding: "utf8" });
@@ -41,7 +41,9 @@ function relink(root, name, target) {
 }
 
 function fatTable(bytes) {
+  assert.equal(bytes.readUInt32BE(0), 0xcafebabe);
   const count = bytes.readUInt32BE(4);
+  assert.ok(count >= 2, "the fixture must be a universal Mach-O");
   return Array.from({ length: count }, (_, n) => {
     const at = 8 + n * 20;
     return { at, cputype: bytes.readInt32BE(at), cpusubtype: bytes.readUInt32BE(at + 4), offset: bytes.readUInt32BE(at + 8), size: bytes.readUInt32BE(at + 12) };
@@ -73,7 +75,7 @@ test("a framework whose entry point links elsewhere in the bundle isn't the publ
   const archive = join(dir, "entry.tar.xz");
   assert.equal(spawnSync("tar", ["-cJf", archive, "-C", dirname(published), "Chromium Framework.framework"]).status, 0);
   const sha = spawnSync("shasum", ["-a", "256", archive], { encoding: "utf8" }).stdout.split(" ")[0];
-  const run = (root) => spawnSync("bash", ["-c", `set -euo pipefail; . ${JSON.stringify(checks)}; framework_is_published_engine ${JSON.stringify(root)} ${JSON.stringify(archive)} ${sha}`], { encoding: "utf8" });
+  const run = (root) => spawnSync("bash", ["-c", `set -euo pipefail; . ${JSON.stringify(checks)}; framework_is_published_engine ${JSON.stringify(root)} ${JSON.stringify(archive)} ${sha} || exit 1`], { encoding: "utf8" });
   const same = run(framework("entry-same"));
   assert.equal(same.status, 0, same.stderr);
   const retargeted = framework("entry-retargeted");
@@ -127,25 +129,29 @@ test("a universal file's arch table must match its slices", { skip: !onMac && "n
   const good = digest(universal);
   assert.equal(good.status, 0, good.stderr);
   assert.equal(good.stdout.trim().split("\n").length, fatTable(readFileSync(universal)).length);
-  refused(digest(mutated("overlap", (b, t) => b.writeUInt32BE(t[0].offset, t[1].at + 8))), /overlap/);
+  refused(digest(mutated("overlap", (b, t) => {
+    const [first, next] = t.sort((a, b) => a.offset - b.offset);
+    b.writeUInt32BE(next.offset - first.offset + 1, first.at + 12);
+  })), /overlap/);
   refused(digest(mutated("past-end", (b, t) => b.writeUInt32BE(b.length, t[1].at + 12))), /runs past the file/);
-  refused(digest(mutated("cputype", (b, t) => b.writeInt32BE(t[1].cputype, t[0].at))), /cputype|duplicate/);
+  refused(digest(mutated("cputype", (b, t) => b.writeInt32BE(t[0].cputype ^ 1, t[0].at))), /cputype/);
   refused(digest(mutated("subtype", (b, t) => b.writeUInt32BE((t[1].cpusubtype ^ 0x01000000) >>> 0, t[1].at + 4))), /CPU subtype/);
-  refused(digest(mutated("in-table", (b, t) => b.writeUInt32BE(0, t[0].at + 8))), /inside the arch table|overlap/);
-  refused(digest(mutated("misaligned", (b, t) => b.writeUInt32BE(t[2].offset + 4, t[2].at + 8))), /aligned/);
+  refused(digest(mutated("in-table", (b, t) => b.writeUInt32BE(0, t[0].at + 8))), /inside the arch table/);
+  refused(digest(mutated("misaligned", (b, t) => b.writeUInt32BE(t[0].offset + 1, t[0].at + 8))), /aligned/);
   refused(digest(mutated("empty", (b) => b.writeUInt32BE(0, 4))), /no architectures/);
-  refused(digest(mutated("duplicate", (b, t) => b.copy(b, t[2].at, t[1].at, t[1].at + 8))), /twice|CPU subtype/);
+  refused(digest(mutated("duplicate", (b, t) => b.copy(b, t[1].at, t[0].at, t[0].at + 8))), /twice/);
 });
 
 test("signing a universal file again leaves every slice's digest as it was", { skip: !onMac && "needs codesign" }, () => {
   const copy = join(dir, "resigned-true");
   copyFileSync(universal, copy);
   const before = digest(copy);
+  assert.equal(before.status, 0, before.stderr);
   assert.equal(spawnSync("codesign", ["--force", "--sign", "-", "--identifier", "com.ardia.digest-test", copy]).status, 0);
   const after = digest(copy);
   assert.equal(after.status, 0, after.stderr);
   assert.equal(after.stdout, before.stdout);
-  assert.equal(after.stdout.trim().split("\n").length, 3);
+  assert.equal(after.stdout.trim().split("\n").length, fatTable(readFileSync(universal)).length);
 });
 
 function linkeditEnd(path) {
@@ -172,7 +178,7 @@ test("signing an unsigned x86_64 binary whose __LINKEDIT ends off a 16-byte boun
   assert.equal(after.stdout, before.stdout);
 });
 
-test("a different __LINKEDIT still changes the digest once its trailing zeros are set aside", { skip: !onMac && "needs clang" }, (t) => {
+test("a different __LINKEDIT still changes the digest once its trailing zeros are set aside", { skip: !onMac && "needs clang on macOS" }, (t) => {
   const source = join(dir, "linkedit-byte.c");
   writeFileSync(source, "int f(void) { return 1; }\nint main(void) { return f(); }\n");
   const original = join(dir, "linkedit-byte");

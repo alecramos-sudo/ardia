@@ -9,13 +9,14 @@ what changes in the app once it is there.
 ## The files
 
 `scripts/linux/linux_formats.py` is the one generator for both the release bundle and Flathub, so the two can't drift.
-`flathub` writes four files:
+`flathub` writes five files.
 
 | File | What it is |
 | --- | --- |
 | `dev.ardia.Ardia.json` | The manifest: `org.freedesktop.Platform` and `org.chromium.Chromium.BaseApp` at `FLATPAK_BRANCH`, zypak pinned by tag and commit, and the `ardia` module, whose source is the release tarball as an `archive` with its sha256 |
 | `dev.ardia.Ardia.metainfo.xml` | Name, summary, description, screenshots, light and dark brand colours, URLs, keywords, input and display support, the OARS rating and the last five stable releases, each with its Linux lines from `apps/site/src/content/release-notes/<version>.md` |
 | `cobalt.ini` | The Chromium BaseApp launcher's settings: starts `/app/lib/ardia/ardia` through zypak |
+| `zypak-bus-wait.patch` | Zypak's D-Bus thread locks the event loop while preparing a wait and releases it before polling. This prevents a race with event source changes during startup and shutdown. |
 | `flathub.json` | `{"only-arches": ["x86_64"]}`: the tarball is x86_64 only, so Flathub doesn't try aarch64 |
 
 ```bash
@@ -40,7 +41,7 @@ keeps serving the old ones.
 Flathub's steps are in [its submission docs](https://docs.flathub.org/docs/for-app-authors/submission). In short:
 
 1. Fork `flathub/flathub` with all branches, branch from `new-pr` (`git checkout -b add-dev-ardia-ardia origin/new-pr`).
-2. Copy the four files to the root of that branch, commit and push.
+2. Copy all five files to the root of that branch, commit and push.
 3. Open a pull request against `new-pr` titled `Add dev.ardia.Ardia`, with the body below. Comment `bot, build` for a test
    build; the reviewers ask for changes in the same thread.
 
@@ -181,7 +182,7 @@ feature completeness.
   reviewers question for any app, so it should stay out of the submission. It is not quick: it needs a wrapper per
   host or the WebExtensions portal, which isn't in xdg-desktop-portal yet.
 - **#3643, default browser.** Not a blocker. The quick, isolated part is UI only: inside a Flatpak (the desktop app
-  already reads `FLATPAK_ID` in `crates/ardia-app/src/system_setup.rs` to resolve its desktop ID), Settings could
+  already reads `FLATPAK_ID` in `crates/ardia-app/src/system_setup/linux.rs` to resolve its desktop ID), Settings could
   replace Set Ardia as Default with a line pointing at the desktop's default-apps settings instead of calling
   `xdg-settings` from inside the sandbox. Reporting whether Ardia is the default from inside the sandbox needs a
   host-side mechanism or portal.
@@ -215,5 +216,5 @@ scripts/linux/flatpak-install-test.sh flathub-submission/ardia.flatpak
 ```
 
 The only remaining note is appstream's pedantic `cid-contains-uppercase-letter`: the id is `dev.ardia.Ardia`, as
-Flathub's own naming rules allow, and Flathub ignores pedantic notes. The Linux workflow's `gpui-x64` job lints the
-manifest with the same image (pinned by digest) and validates the metainfo offline on every full run.
+Flathub's own naming rules allow, and Flathub ignores pedantic notes. The Linux workflow's `gpui-install` and `release-packages-x64` jobs lint the
+manifest with the same image (pinned by digest) and validate the metainfo offline on every full run.

@@ -39,6 +39,15 @@ impl Signature {
         self
     }
 
+    pub fn opt_param(mut self, name: impl Into<String>, ts_type: impl Into<String>) -> Self {
+        let mut name = name.into();
+        if !name.ends_with('?') {
+            name.push('?');
+        }
+        self.params.push((name, ts_type.into()));
+        self
+    }
+
     pub fn returns(mut self, ts_type: impl Into<String>) -> Self {
         self.returns = ts_type.into();
         self
@@ -342,7 +351,7 @@ impl HostRegistry {
     }
 }
 
-pub const MAX_HOST_ARGS_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_HOST_ARGS_BYTES: usize = 16 * 1024 * 1024 + 64 * 1024;
 
 fn parse_args(args_json: &str) -> Result<Vec<JsonValue>, String> {
     if args_json.len() > MAX_HOST_ARGS_BYTES {

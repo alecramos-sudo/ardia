@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { GATE_ROWS, gateVerdict, roundProblems, roundsProblems, rowVerdict } from "./gate-verdict.mjs";
+import { GATE_ROWS, fmt, gateVerdict, roundProblems, roundsProblems, rowVerdict, signed, verdictTable } from "./gate-verdict.mjs";
 
 const side = (values) => ({ values });
 const round = (control, candidate) => ({ control: side(control), candidate: side(candidate) });
@@ -49,7 +49,8 @@ test("the gate reads every row by name, pooled, and calls a round with samples l
   assert.deepEqual(pass.problems, []);
   assert.equal(pass.rows.length, GATE_ROWS.length);
   assert.equal(pass.rows[0].control.n, 6);
-  const fail = gateVerdict([{ control: rows(0), candidate: rows(5) }]);
+  const worse = { control: rows(0), candidate: rows(60) };
+  const fail = gateVerdict([worse, worse]);
   assert.equal(fail.fails.length, GATE_ROWS.length);
   const invalid = gateVerdict([{ control: rows(0), candidate: rows(0, 3) }]);
   assert.match(invalid.problems.join(), /round 1, candidate: 3 samples left out/);
@@ -103,13 +104,14 @@ test("every round must have measured the same two apps, so a retry can't score a
   assert.match(roundsProblems([{ control: ok.control, candidate: prepared("/dist/a") }, { control: ok.control, candidate: prepared("/dist/b") }]).join(), /differs between rounds/);
 });
 
-test("the judged rows are exactly the 19 the 0.2.47 and 0.2.48 gates' pooled tables judged; memory is reported beside them", () => {
+test("the judged rows are the 19 the 0.2.47 and 0.2.48 gates' pooled tables judged and the two power rows; memory is reported beside them", () => {
   assert.deepEqual(GATE_ROWS.map(([label]) => label), [
     "launch → window shown", "launch → with content", "launch → JS running", "launch → first page painted", "launch → first frame",
     "new tab → first paint", "new tab → first frame", "tab switch → shown",
     "new window → on screen", "new window → first paint", "new window → first frame",
     "idle CPU 1 tab, all", "idle CPU 1 tab, browser", "idle wakeups 1 tab, all", "idle wakeups 1 tab, browser",
     "idle CPU 20 tab, all", "idle CPU 20 tab, browser", "idle wakeups 20 tab, all", "idle wakeups 20 tab, browser",
+    "idle power, visible window", "video power",
   ]);
   const memory = (mb) => [...GATE_ROWS.map(([, name]) => ({ name, values: [1, 2] })), { name: "memory (phys_footprint), 20 tab(s)", values: [mb, mb] }];
   const v = gateVerdict([{ control: memory(700), candidate: memory(900) }]);
@@ -248,4 +250,40 @@ test("results that are a bare JSON null are invalid through the CLI, not a crash
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("a finite footprint cannot validate an orphaned close or a mixed refresh-rate comparison", () => {
+  for (const invalid of [{ pagesClosed: 4 }, { pagesClosed: 1, windowsClosed: 2 }]) {
+    const r = complete();
+    Object.assign(r.session[0], invalid);
+    assert.match(roundProblems(r).join(), /close_leaked_pages/);
+  }
+  const withDisplay = (displayHz) => ({ ...complete(), quick: [{ swipe: { displayHz } }] });
+  assert.match(roundsProblems([{ control: withDisplay(60), candidate: withDisplay(120) }]).join(), /refresh/);
+});
+
+test("a failing sub-0.01 CPU delta prints its own digits, never +0.00", () => {
+  const name = "idle CPU, 1 tab(s) (browser process)";
+  const rows = (value) => [{ name, values: [value] }];
+  const v = gateVerdict([
+    { control: rows(0.069188), candidate: rows(0.071617) },
+    { control: rows(0.068765), candidate: rows(0.073928) },
+  ], { rows: [["idle CPU 1 tab, browser", name]], reported: false });
+  assert.deepEqual(v.fails, ["idle CPU 1 tab, browser"]);
+  const line = verdictTable(v, ["0.2.51", "0.2.52"]).split("\n").find((l) => l.startsWith("| idle CPU 1 tab, browser |"));
+  assert.doesNotMatch(line, /[+−]0\.00(?![0-9])/);
+  assert.match(line, /\| \+0\.00380 \| \+0\.00243 \+0\.00516 \| 0\.000423 \| FAIL/);
+  assert.match(line, /0\.0688 \/ 0\.0690 \/ 0\.0692 \(2\)/);
+});
+
+test("deltas keep three significant digits down to a millionth and rows of 0.1 or more read as before", () => {
+  for (let exponent = -6; exponent < 1; exponent += 0.05) {
+    const x = 10 ** exponent;
+    assert.notEqual(Number(fmt(x)), 0, `${x} printed as zero`);
+    assert.notEqual(Number(fmt(-x)), 0, `${-x} printed as zero`);
+    assert.ok(signed(x).startsWith("+") && signed(-x).startsWith("−"));
+    if (x >= 1e-4 && x < 0.1) assert.ok(Math.abs(Number(fmt(x)) - x) / x < 0.006, `${x} printed as ${fmt(x)}`);
+  }
+  assert.deepEqual([0, 0.1, 0.5, 3.49, 9.996, 12.3, 1440].map(fmt), ["0.00", "0.10", "0.50", "3.49", "10.00", "12", "1440"]);
+  assert.deepEqual([0.0035, 0.000423, -0.002429].map(signed), ["+0.00350", "+0.000423", "−0.00243"]);
 });

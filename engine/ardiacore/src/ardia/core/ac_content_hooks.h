@@ -85,6 +85,8 @@ extern bool g_ardia_auto_picture_in_picture_off;
 
 extern bool g_ardia_pip_close_pauses_video;
 
+extern bool g_ardia_pip_glass;
+
 extern bool g_ardia_widevine_without_cdm;
 
 extern bool (*g_ardia_safe_storage_key_may_be_created)();
@@ -108,6 +110,8 @@ void ArdiaSetHybridUiShown(const void* model, bool shown);
 
 extern bool (*g_ardia_restricted_component_extension)(
     const extensions::ExtensionId& extension_id);
+
+extern content::WebContents* g_ardia_window_close_dialog;
 
 extern void (*g_ardia_initial_main_document_accessed)(
     content::WebContents* contents);

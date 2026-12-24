@@ -30,6 +30,12 @@ std::u16string_view ACFindBar::GetFindText() const {
 gfx::Range ACFindBar::GetSelectedRange() const {
   return gfx::Range();
 }
+bool ACFindBar::IsMatchCase() const {
+  return match_case_;
+}
+void ACFindBar::SetMatchCase(bool match_case) {
+  match_case_ = match_case;
+}
 bool ACFindBar::IsFindBarVisible() const {
   return visible_;
 }

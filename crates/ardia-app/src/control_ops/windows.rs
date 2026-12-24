@@ -1,20 +1,27 @@
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
+use ardia_platform::{FrameOpError, WindowGeometry};
 use ardia_state::actions::Action;
 use ardia_state::model::TabLayout;
 use ardia_state::windows::WindowKind;
 use ardia_state::{BrowserState, TabId, WindowId};
 use serde_json::{Value, json};
 
-use super::table::{Done, Run, SocketMethod};
+use super::kit::{bad, no_window, or_done, refused};
+use super::table::{Done, SocketMethod, method};
 use super::targets::{
-    ANY_WINDOW, LITTLE, NORMAL, Serving, expect, openable, profile_arg, timer, window_of,
+    ANY_WINDOW, LITTLE, NORMAL, Serving, container_arg, expect, openable, profile_arg, timer,
+    window_of,
 };
 use crate::control_methods::{eligible_kind, eligible_tab};
 use crate::control_scope::PerScope;
 use crate::coordinator::{AppCoordinator, ShellEffect};
 use crate::ipc::ControlError;
+
+mod private;
+
+pub use private::close_private_windows_of;
 
 const FULL_SCREEN_WAIT: Duration = Duration::from_millis(4000);
 const FULL_SCREEN_LIMIT: Duration = Duration::from_secs(6);
@@ -25,6 +32,7 @@ const UNSEEN: &str = "Ardia would have to ask first, and nobody can see that que
 
 static FULL_SCREEN_TURNS: PerScope<HashSet<String>> = PerScope::new();
 static CLOSING: PerScope<HashSet<String>> = PerScope::new();
+const CONTAINER_WINDOWS_OPENED: &str = "cli_container_windows_opened";
 
 fn window_tab_count(state: &BrowserState, window: &str) -> usize {
     state.window(window).map_or(0, |w| {
@@ -95,24 +103,45 @@ fn get(c: &AppCoordinator, _connection: u64, params: &Value) -> Result<Value, Co
     Ok(window_row(&state, w.as_str()))
 }
 
-fn create(c: &AppCoordinator, _connection: u64, params: &Value) -> Result<Value, ControlError> {
+fn create(c: &AppCoordinator, connection: u64, params: &Value) -> Result<Value, ControlError> {
+    if params.get("private").and_then(Value::as_bool) == Some(true) {
+        return private::create(c, connection, params);
+    }
     let state = c.store().snapshot();
     let profile = profile_arg(&state, params.get("profile"))?;
+    let container = container_arg(&state, &profile, params.get("container"))?;
     let url = openable(params.get("url"))?;
-    let outcome = c
-        .dispatch_action(Action::OpenWindow {
+    let action = match container {
+        Some(container) => Action::OpenInContainer {
+            profile,
+            container: Some(container),
+            window: None,
+            url,
+            new_window: true,
+        },
+        None => Action::OpenWindow {
             kind: WindowKind::Main,
             profile: Some(profile),
             url,
             frame: None,
-        })
-        .map_err(failed)?;
+        },
+    };
+    let in_container = matches!(action, Action::OpenInContainer { .. });
+    let outcome = c.dispatch_action(action).map_err(failed)?;
     let id = outcome.window;
     let opened = id
         .as_ref()
         .is_some_and(|id| c.store().snapshot().window(id.as_str()).is_some());
     expect(opened, "the window didn't open.")?;
+    if in_container {
+        ardia_telemetry::counts::count(CONTAINER_WINDOWS_OPENED);
+    }
     let id = id.unwrap_or_else(|| WindowId::new(""));
+    apply_layout(c, &id, params)?;
+    Ok(window_row(&c.store().snapshot(), id.as_str()))
+}
+
+fn apply_layout(c: &AppCoordinator, id: &WindowId, params: &Value) -> Result<(), ControlError> {
     if let Some(layout) = params.get("layout").and_then(Value::as_str)
         && layout_word(c.store().snapshot().tab_layout(id.as_str())) != layout
     {
@@ -122,7 +151,7 @@ fn create(c: &AppCoordinator, _connection: u64, params: &Value) -> Result<Value,
         })
         .map_err(failed)?;
     }
-    Ok(window_row(&c.store().snapshot(), id.as_str()))
+    Ok(())
 }
 
 fn focus(c: &AppCoordinator, _connection: u64, params: &Value) -> Result<Value, ControlError> {
@@ -139,10 +168,7 @@ fn set_layout(c: &AppCoordinator, _connection: u64, params: &Value) -> Result<Va
     let layout = params.get("layout").and_then(Value::as_str);
     let shown = params.get("tabsShown").and_then(Value::as_bool);
     if layout.is_none() && shown.is_none() {
-        return Err(ControlError::new(
-            "bad_request",
-            "windows.setLayout needs layout or tabsShown.",
-        ));
+        return Err(bad("windows.setLayout needs layout or tabsShown."));
     }
     if let Some(layout) = layout
         && layout_word(state.tab_layout(w.as_str())) != layout
@@ -193,38 +219,41 @@ fn switch_profile(
 fn merge(c: &AppCoordinator, _connection: u64, params: &Value) -> Result<Value, ControlError> {
     let state = c.store().snapshot();
     let target = window_of(&state, params.get("window"), NORMAL)?;
-    let others: Vec<WindowId> = state
-        .window_order
-        .iter()
-        .filter(|id| **id != target)
-        .filter(|id| {
-            state
-                .window(id.as_str())
-                .is_some_and(|w| w.kind == WindowKind::Main && !w.profile_id.is_incognito())
-        })
-        .cloned()
-        .collect();
-    let mut index = state.window(target.as_str()).map_or(0, |w| w.tab_ids.len());
-    for other in others {
-        let moving: Vec<TabId> = c
-            .store()
-            .snapshot()
-            .window(other.as_str())
-            .map(|w| w.tab_ids.clone())
-            .unwrap_or_default();
-        for tab in moving {
-            if c.dispatch_action(Action::MoveTab {
-                tab,
-                window: target.clone(),
-                index,
+    c.merge_windows_into(&target);
+    Ok(window_row(&c.store().snapshot(), target.as_str()))
+}
+
+impl crate::coordinator::AppCoordinator {
+    pub(crate) fn merge_windows_into(&self, target: &WindowId) {
+        let state = self.store().snapshot();
+        let others: Vec<WindowId> = state
+            .window_order
+            .iter()
+            .filter(|id| *id != target)
+            .filter(|id| {
+                state
+                    .window(id.as_str())
+                    .is_some_and(|w| w.kind == WindowKind::Main && !w.profile_id.is_incognito())
             })
-            .is_ok()
-            {
-                index += 1;
+            .cloned()
+            .collect();
+        for other in others {
+            let moving: Vec<TabId> = self
+                .store()
+                .snapshot()
+                .window(other.as_str())
+                .map(|w| w.tab_ids.clone())
+                .unwrap_or_default();
+            if moving.is_empty() {
+                continue;
             }
+            self.dispatch_quietly(Action::MoveTabs {
+                tabs: moving,
+                window: target.clone(),
+                before: None,
+            });
         }
     }
-    Ok(window_row(&c.store().snapshot(), target.as_str()))
 }
 
 fn open_little(
@@ -274,6 +303,9 @@ fn little_to_main(
 }
 
 fn close_window(c: &AppCoordinator, connection: u64, params: Value, done: Done) {
+    let Some(done) = private::close_owned(c, connection, &params, done) else {
+        return;
+    };
     close_in(c, connection, params, done, ANY_WINDOW, "windows.close");
 }
 
@@ -298,18 +330,14 @@ fn close_in(
     method: &'static str,
 ) {
     let state = c.store().snapshot();
-    let w = match window_of(&state, params.get("window"), kinds) {
-        Ok(w) => w,
-        Err(problem) => return done(Err(problem)),
-    };
+    let w = or_done!(window_of(&state, params.get("window"), kinds), done);
     let busy = c
         .engine_window(&w)
         .is_some_and(|engine| c.bridge.lock().closing_windows.contains_key(&engine));
     if busy || !claim(&CLOSING, w.as_str()) {
-        return done(Err(ControlError::new(
-            "refused",
-            format!("Window {w} is already closing or asking whether to close."),
-        )));
+        return done(Err(refused(format!(
+            "Window {w} is already closing or asking whether to close."
+        ))));
     }
     let serving = Serving::new(c, connection, method);
     let action = Action::CloseWindow { window: w.clone() };
@@ -336,16 +364,13 @@ fn close_in(
         return watch_close(c, w, serving, Box::new(finish));
     };
     if c.config.background || !native::visible(c, &w) {
-        return finish(Err(ControlError::new(
-            "refused",
-            format!("Window {w} stayed open: {UNSEEN}."),
-        )));
+        return finish(Err(refused(format!("Window {w} stayed open: {UNSEEN}."))));
     }
     let (mut reply, ask) = c.ask_warning_with(&warning, true);
     c.spawn(async move {
         let mut taken_away = false;
         let answer = loop {
-            match futures::future::select(&mut reply, question_poll()).await {
+            match futures::future::select(&mut reply, crate::platform::question_poll(POLL)).await {
                 futures::future::Either::Left((answer, _)) => break answer.unwrap_or_default(),
                 futures::future::Either::Right((Err(_), _)) => {
                     if !taken_away && !serving.serving() {
@@ -361,10 +386,7 @@ fn close_in(
             }
         };
         if ask.had_no_sheet() {
-            return finish(Err(ControlError::new(
-                "refused",
-                format!("Window {w} stayed open: {UNSEEN}."),
-            )));
+            return finish(Err(refused(format!("Window {w} stayed open: {UNSEEN}."))));
         }
         let Ok(coordinator) = serving.still() else {
             let why =
@@ -378,10 +400,9 @@ fn close_in(
             } else {
                 ""
             };
-            return finish(Err(ControlError::new(
-                "refused",
-                format!("Window {w} stayed open: {why}{took}."),
-            )));
+            return finish(Err(refused(format!(
+                "Window {w} stayed open: {why}{took}."
+            ))));
         };
         if answer.suppressed {
             let _ = coordinator.dispatch_action(Action::UpdateSettings {
@@ -390,30 +411,15 @@ fn close_in(
             });
         }
         if !answer.confirmed {
-            return finish(Err(ControlError::new(
-                "refused",
-                format!("Window {w} stayed open: closing it was cancelled."),
-            )));
+            return finish(Err(refused(format!(
+                "Window {w} stayed open: closing it was canceled."
+            ))));
         }
         let _ = crate::close_warnings::without_warnings(|| {
             coordinator.dispatch_action(Action::CloseWindow { window: w.clone() })
         });
         watch_close(&coordinator, w, serving, Box::new(finish));
     });
-}
-
-#[cfg(target_os = "macos")]
-fn question_poll() -> futures::channel::oneshot::Receiver<()> {
-    let (done, wait) = futures::channel::oneshot::channel();
-    crate::counted::main_queue::later_under(crate::counted::token(), POLL, move || {
-        let _ = done.send(());
-    });
-    wait
-}
-
-#[cfg(not(target_os = "macos"))]
-fn question_poll() -> futures::channel::oneshot::Receiver<()> {
-    timer(POLL)
 }
 
 fn closing_tabs(c: &AppCoordinator, window: &WindowId) -> bool {
@@ -424,7 +430,7 @@ fn closing_tabs(c: &AppCoordinator, window: &WindowId) -> bool {
     let engine_window = c.engine_window(window);
     let bridge = c.bridge.lock();
     engine_window.is_some_and(|e| bridge.closing_windows.contains_key(&e))
-        || w.tab_ids.iter().any(|t| bridge.closing_rows.contains(t))
+        || w.tab_ids.iter().any(|t| bridge.runtime(t).closing)
 }
 
 fn watch_close(c: &AppCoordinator, window: WindowId, serving: Serving, done: Done) {
@@ -443,10 +449,9 @@ fn watch_close(c: &AppCoordinator, window: WindowId, serving: Serving, done: Don
                 return done(Ok(json!({ "ok": true })));
             }
             if !closing_tabs(&coordinator, &window) {
-                return done(Err(ControlError::new(
-                    "refused",
-                    format!("Window {window} stayed open: closing it was cancelled."),
-                )));
+                return done(Err(refused(format!(
+                    "Window {window} stayed open: closing it was canceled."
+                ))));
             }
             if !serving.serving() {
                 return done(Err(ControlError::new("failed", super::targets::STOPPED)));
@@ -471,18 +476,17 @@ fn geometry_window(
     window_of(state, params.get("window"), kinds)
 }
 
-fn on_screen(c: &AppCoordinator, w: &WindowId) -> Result<native::Geometry, ControlError> {
-    native::geometry(c, w)
-        .ok_or_else(|| ControlError::new("no_window", format!("Window {w} isn't on screen.")))
+fn on_screen(c: &AppCoordinator, w: &WindowId) -> Result<WindowGeometry, ControlError> {
+    native::geometry(c, w).ok_or_else(|| no_window(format!("Window {w} isn't on screen.")))
 }
 
-fn answered(c: &AppCoordinator, w: &WindowId, geometry: &native::Geometry) -> Value {
+fn answered(c: &AppCoordinator, w: &WindowId, geometry: &WindowGeometry) -> Value {
     let mut row = window_row(&c.store().snapshot(), w.as_str());
     if let Some(fields) = row.as_object_mut() {
-        fields.insert("frame".into(), json!(geometry.frame));
-        fields.insert("maximized".into(), json!(geometry.zoomed));
-        fields.insert("fullScreen".into(), json!(geometry.full_screen));
-        fields.insert("geometry".into(), geometry.to_json());
+        fields.insert("frame".into(), json!(geometry.frame.to_array()));
+        fields.insert("maximized".into(), json!(geometry.is_zoomed()));
+        fields.insert("fullScreen".into(), json!(geometry.is_full_screen()));
+        fields.insert("geometry".into(), native::geometry_json(geometry));
     }
     row
 }
@@ -492,10 +496,9 @@ fn full_screen_refusal(state: &BrowserState, w: &WindowId) -> Result<(), Control
         .window(w.as_str())
         .is_some_and(|win| win.full_screen.is_some())
     {
-        return Err(ControlError::new(
-            "refused",
-            format!("Window {w} is full screen; leave full screen first (windows.setFullScreen)."),
-        ));
+        return Err(refused(format!(
+            "Window {w} is full screen; leave full screen first (windows.setFullScreen)."
+        )));
     }
     Ok(())
 }
@@ -503,7 +506,7 @@ fn full_screen_refusal(state: &BrowserState, w: &WindowId) -> Result<(), Control
 fn geometry(c: &AppCoordinator, _connection: u64, params: &Value) -> Result<Value, ControlError> {
     let state = c.store().snapshot();
     let w = geometry_window(&state, params, ANY_WINDOW)?;
-    Ok(on_screen(c, &w)?.to_json())
+    Ok(native::geometry_json(&on_screen(c, &w)?))
 }
 
 fn set_frame(c: &AppCoordinator, _connection: u64, params: &Value) -> Result<Value, ControlError> {
@@ -516,33 +519,37 @@ fn set_frame(c: &AppCoordinator, _connection: u64, params: &Value) -> Result<Val
         .map(|items| items.iter().filter_map(Value::as_f64).collect())
         .unwrap_or_default();
     let [x, y, width, height] = frame[..] else {
-        return Err(ControlError::new(
-            "bad_request",
-            format!(
-                "Window {w} didn't move: a frame is finite numbers with a positive width and height."
-            ),
-        ));
+        return Err(bad(format!(
+            "Window {w} didn't move: a frame is finite numbers with a positive width and height."
+        )));
     };
-    let geometry = native::set_frame(c, &w, [x, y, width, height])
-        .ok_or_else(|| ControlError::new("no_window", format!("Window {w} isn't on screen.")))?;
-    match geometry.refused {
-        Some("invalid") => {
-            return Err(ControlError::new(
-                "bad_request",
-                format!(
-                    "Window {w} didn't move: a frame is finite numbers with a positive width and height."
-                ),
-            ));
+    let geometry = match native::set_frame(c, &w, [x, y, width, height]) {
+        Ok(geometry) => geometry,
+        Err(FrameOpError::NotOnScreen) => {
+            return Err(no_window(format!("Window {w} isn't on screen.")));
         }
-        Some(_) => {
-            return Err(ControlError::new(
-                "refused",
-                format!("Window {w} didn't move: that frame isn't on any display."),
-            ));
+        Err(FrameOpError::FullScreen) => {
+            expect(false, "the window is full screen.")?;
+            unreachable!()
         }
-        None => {}
-    }
-    expect(!geometry.full_screen, "the window is full screen.")?;
+        Err(FrameOpError::HasParent) => on_screen(c, &w)?,
+        Err(FrameOpError::InvalidFrame) => {
+            return Err(bad(format!(
+                "Window {w} didn't move: a frame is finite numbers with a positive width and height."
+            )));
+        }
+        Err(FrameOpError::Offscreen) => {
+            return Err(refused(format!(
+                "Window {w} didn't move: that frame isn't on any display."
+            )));
+        }
+        Err(FrameOpError::Unsupported) => {
+            return Err(refused(format!(
+                "Window {w} didn't move: this desktop does not allow apps to position windows."
+            )));
+        }
+    };
+    expect(!geometry.is_full_screen(), "the window is full screen.")?;
     Ok(answered(c, &w, &geometry))
 }
 
@@ -555,11 +562,27 @@ fn set_maximized(
     let w = geometry_window(&state, params, ANY_WINDOW)?;
     full_screen_refusal(&state, &w)?;
     let on = params.get("on").and_then(Value::as_bool).unwrap_or(false);
-    let geometry = native::set_zoomed(c, &w, on)
-        .ok_or_else(|| ControlError::new("no_window", format!("Window {w} isn't on screen.")))?;
-    expect(!geometry.full_screen, "the window is full screen.")?;
+    let geometry = match native::set_zoomed(c, &w, on) {
+        Ok(geometry) => geometry,
+        Err(FrameOpError::NotOnScreen) => {
+            return Err(no_window(format!("Window {w} isn't on screen.")));
+        }
+        Err(FrameOpError::FullScreen) => {
+            expect(false, "the window is full screen.")?;
+            unreachable!()
+        }
+        Err(FrameOpError::Unsupported) => {
+            return Err(refused(format!(
+                "Window {w} didn't change zoom: this desktop does not support changing zoom programmatically."
+            )));
+        }
+        Err(other) => {
+            return Err(refused(format!("Window {w} didn't change zoom: {other}.")));
+        }
+    };
+    expect(!geometry.is_full_screen(), "the window is full screen.")?;
     expect(
-        geometry.zoomed == on,
+        geometry.is_zoomed() == on,
         if on {
             "the window isn't zoomed."
         } else {
@@ -571,45 +594,34 @@ fn set_maximized(
 
 fn set_full_screen(c: &AppCoordinator, connection: u64, params: Value, done: Done) {
     let state = c.store().snapshot();
-    let w = match geometry_window(&state, &params, NORMAL) {
-        Ok(w) => w,
-        Err(problem) => return done(Err(problem)),
-    };
+    let w = or_done!(geometry_window(&state, &params, NORMAL), done);
     let on = params.get("on").and_then(Value::as_bool).unwrap_or(false);
     let serving = Serving::new(c, connection, "windows.setFullScreen");
-    let before = match on_screen(c, &w) {
-        Ok(found) => found,
-        Err(problem) => return done(Err(problem)),
-    };
-    if !before.visible || before.miniaturized {
-        return done(Err(ControlError::new(
-            "refused",
-            format!("Window {w} is hidden or in the Dock; show it first (windows.focus)."),
-        )));
+    let before = or_done!(on_screen(c, &w), done);
+    if !before.is_visible() || before.is_miniaturized() {
+        return done(Err(refused(format!(
+            "Window {w} is hidden or in the Dock; show it first (windows.focus)."
+        ))));
     }
     let page_refusal = || {
-        ControlError::new(
-            "refused",
-            format!("A page in window {w} is full screen; the page leaves it first (Escape)."),
-        )
+        refused(format!(
+            "A page in window {w} is full screen; the page leaves it first (Escape)."
+        ))
     };
-    if before.page_full_screen {
+    if before.is_page_full_screen() {
         return done(Err(page_refusal()));
     }
     if !claim(&FULL_SCREEN_TURNS, w.as_str()) {
-        return done(Err(ControlError::new(
-            "refused",
-            format!(
-                "Window {w} is still finishing an earlier full-screen change; try again once it ends."
-            ),
-        )));
+        return done(Err(refused(format!(
+            "Window {w} is still finishing an earlier full-screen change; try again once it ends."
+        ))));
     }
     let id = w.to_string();
     let done: Done = Box::new(move |answer| {
         release(&FULL_SCREEN_TURNS, &id);
         done(answer)
     });
-    if before.full_screen != on
+    if before.is_full_screen() != on
         && let Err(problem) = c.run_command_at("std:toggleFullScreen:", None, Some(w.clone()), None)
     {
         return done(Err(ControlError::new("failed", problem)));
@@ -617,17 +629,11 @@ fn set_full_screen(c: &AppCoordinator, connection: u64, params: Value, done: Don
     let started = Instant::now();
     c.spawn(async move {
         loop {
-            let coordinator = match serving.still() {
-                Ok(c) => c,
-                Err(problem) => return done(Err(problem)),
-            };
+            let coordinator = or_done!(serving.still(), done);
             let Some(now) = native::geometry(&coordinator, &w) else {
-                return done(Err(ControlError::new(
-                    "no_window",
-                    format!("Window {w} isn't on screen."),
-                )));
+                return done(Err(no_window(format!("Window {w} isn't on screen."))));
             };
-            if now.full_screen == on {
+            if now.is_full_screen() == on {
                 break;
             }
             if started.elapsed() > FULL_SCREEN_LIMIT {
@@ -644,10 +650,7 @@ fn set_full_screen(c: &AppCoordinator, connection: u64, params: Value, done: Don
         }
         let stored_by = Instant::now();
         loop {
-            let coordinator = match serving.still() {
-                Ok(c) => c,
-                Err(problem) => return done(Err(problem)),
-            };
+            let coordinator = or_done!(serving.still(), done);
             let state = coordinator.store().snapshot();
             let Some(win) = state.window(w.as_str()) else {
                 return done(Err(ControlError::new(
@@ -660,10 +663,7 @@ fn set_full_screen(c: &AppCoordinator, connection: u64, params: Value, done: Don
             };
             if win.full_screen.is_some() == on {
                 let Some(after) = native::geometry(&coordinator, &w) else {
-                    return done(Err(ControlError::new(
-                        "no_window",
-                        format!("Window {w} isn't on screen."),
-                    )));
+                    return done(Err(no_window(format!("Window {w} isn't on screen."))));
                 };
                 return done(Ok(answered(&coordinator, &w, &after)));
             }
@@ -699,430 +699,254 @@ fn coordinate(minimum: i64) -> Value {
 }
 
 pub const METHODS: &[SocketMethod] = &[
-    SocketMethod {
-        name: "windows.get",
-        mutates: false,
-        description: "One window: kind, profile, layout, frame, focus and its active tab",
-        params: window_schema,
-        result: "window",
-        run: Run::Now(get),
-        wait: None,
+    method! {
+        "windows.get", false, Now(get), "window",
+        "One window: kind, profile, layout, frame, focus and its active tab",
+        window_schema()
     },
-    SocketMethod {
-        name: "windows.create",
-        mutates: true,
-        description: "Open a new window",
-        params: || {
-            json!({ "type": "object", "properties": {
-                "profile": profile_param(),
-                "url": { "type": "string", "description": "The first tab's URL; a New Tab when left out" },
-                "layout": layout_param()
-            }, "required": [], "additionalProperties": false })
-        },
-        result: "window",
-        run: Run::Now(create),
-        wait: None,
+    method! {
+        "windows.create", true, Now(create), "window",
+        "Open a new window, in a container or private when asked",
+        json!({ "type": "object", "properties": {
+            "profile": profile_param(),
+            "url": { "type": "string", "description": "The first tab's URL; a New Tab when left out" },
+            "layout": layout_param(),
+            "container": { "type": "string", "minLength": 1, "maxLength": 200, "description": "A container of the profile, by id or name (profiles.containers); its first tab opens in it" },
+            "private": { "type": "boolean", "description": "Open a private window that only this connection can see and close, and that closes when it disconnects; needs Let it open private windows in Settings" }
+        }, "required": [], "additionalProperties": false })
     },
-    SocketMethod {
-        name: "windows.close",
-        mutates: true,
-        description: "Close a window as its close button does: Ardia asks first when the user set it to (refused when nobody can see the question), and the last window is kept to reopen (its tabs go to recently closed)",
-        params: window_schema,
-        result: "{ok}",
-        run: Run::Later(close_window),
-        wait: Some(super::table::A_PERSON_ANSWERS),
+    method! {
+        "windows.close", true, Later(close_window) wait Some(super::table::A_PERSON_ANSWERS), "{ok}",
+        "Close a window as its close button does: Ardia asks first when the user set it to (refused when nobody can see the question), and the last window is kept to reopen (its tabs go to recently closed)",
+        window_schema()
     },
-    SocketMethod {
-        name: "windows.focus",
-        mutates: true,
-        description: "Bring a window to the front and make it key",
-        params: window_schema,
-        result: "{ok}",
-        run: Run::Now(focus),
-        wait: None,
+    method! {
+        "windows.focus", true, Now(focus), "{ok}",
+        "Bring a window to the front and make it key",
+        window_schema()
     },
-    SocketMethod {
-        name: "windows.setLayout",
-        mutates: true,
-        description: "Put a window's tabs in the sidebar or along the top, and show or hide them",
-        params: || {
-            json!({ "type": "object", "properties": {
-                "window": { "type": "string", "description": "A window id from windows" },
-                "layout": layout_param(),
-                "tabsShown": { "type": "boolean", "description": "false hides the tabs until the pointer reaches the edge" }
-            }, "required": ["window"], "additionalProperties": false })
-        },
-        result: "window",
-        run: Run::Now(set_layout),
-        wait: None,
+    method! {
+        "windows.setLayout", true, Now(set_layout), "window",
+        "Put a window's tabs in the sidebar or along the top, and show or hide them",
+        json!({ "type": "object", "properties": {
+            "window": { "type": "string", "description": "A window id from windows" },
+            "layout": layout_param(),
+            "tabsShown": { "type": "boolean", "description": "false hides the tabs until the pointer reaches the edge" }
+        }, "required": ["window"], "additionalProperties": false })
     },
-    SocketMethod {
-        name: "windows.switchProfile",
-        mutates: true,
-        description: "Show another profile (space) in a window",
-        params: || {
-            json!({ "type": "object", "properties": {
-                "window": { "type": "string", "description": "A window id from windows" },
-                "profile": profile_param()
-            }, "required": ["window", "profile"], "additionalProperties": false })
-        },
-        result: "window",
-        run: Run::Now(switch_profile),
-        wait: None,
+    method! {
+        "windows.switchProfile", true, Now(switch_profile), "window",
+        "Show another profile (space) in a window",
+        json!({ "type": "object", "properties": {
+            "window": { "type": "string", "description": "A window id from windows" },
+            "profile": profile_param()
+        }, "required": ["window", "profile"], "additionalProperties": false })
     },
-    SocketMethod {
-        name: "windows.merge",
-        mutates: true,
-        description: "Move every other window's tabs into this one",
-        params: window_schema,
-        result: "window",
-        run: Run::Now(merge),
-        wait: None,
+    method! {
+        "windows.merge", true, Now(merge), "window",
+        "Move every other window's tabs into this one",
+        window_schema()
     },
-    SocketMethod {
-        name: "littleArdia.open",
-        mutates: true,
-        description: "Open a Little Ardia window",
-        params: || {
-            json!({ "type": "object", "properties": {
-                "url": { "type": "string", "description": "Its page; a New Tab when left out" },
-                "profile": profile_param()
-            }, "required": [], "additionalProperties": false })
-        },
-        result: "window",
-        run: Run::Now(open_little),
-        wait: None,
+    method! {
+        "littleArdia.open", true, Now(open_little), "window",
+        "Open a Little Ardia window",
+        json!({ "type": "object", "properties": {
+            "url": { "type": "string", "description": "Its page; a New Tab when left out" },
+            "profile": profile_param()
+        }, "required": [], "additionalProperties": false })
     },
-    SocketMethod {
-        name: "littleArdia.close",
-        mutates: true,
-        description: "Close a Little Ardia window; the reply comes once it's closed",
-        params: window_schema,
-        result: "{ok}",
-        run: Run::Later(close_little),
-        wait: Some(Duration::from_secs(110)),
+    method! {
+        "littleArdia.close", true, Later(close_little) wait Some(Duration::from_secs(110)), "{ok}",
+        "Close a Little Ardia window; the reply comes once it's closed",
+        window_schema()
     },
-    SocketMethod {
-        name: "littleArdia.toMain",
-        mutates: true,
-        description: "Move a Little Ardia's page into a main window as a tab",
-        params: window_schema,
-        result: "{tab, window}",
-        run: Run::Now(little_to_main),
-        wait: None,
+    method! {
+        "littleArdia.toMain", true, Now(little_to_main), "{tab, window}",
+        "Move a Little Ardia's page into a main window as a tab",
+        window_schema()
     },
-    SocketMethod {
-        name: "windows.geometry",
-        mutates: false,
-        description: "Where a window is on screen: its frame, whether it's zoomed, full screen or in the Dock, and its display",
-        params: window_schema,
-        result: "{frame, zoomed, fullScreen, miniaturized, visible, display}",
-        run: Run::Now(geometry),
-        wait: None,
+    method! {
+        "windows.geometry", false, Now(geometry), "{frame, zoomed, fullScreen, miniaturized, visible, display}",
+        "Where a window is on screen: its frame, whether it's zoomed, full screen or in the Dock, and its display",
+        window_schema()
     },
-    SocketMethod {
-        name: "windows.setFrame",
-        mutates: true,
-        description: "Move and resize a window; it stays on a display and at least its smallest size",
-        params: || {
-            json!({ "type": "object", "properties": {
-                "window": { "type": "string", "description": "A window id from windows" },
-                "frame": {
-                    "type": "array",
-                    "description": "[x, y, width, height] in screen points, from the bottom-left of the main display, as windows reports it; it has to overlap a display",
-                    "prefixItems": [coordinate(-(COORDINATE as i64)), coordinate(-(COORDINATE as i64)), coordinate(1), coordinate(1)],
-                    "minItems": 4,
-                    "maxItems": 4
-                }
-            }, "required": ["window", "frame"], "additionalProperties": false })
-        },
-        result: "window",
-        run: Run::Now(set_frame),
-        wait: None,
+    method! {
+        "windows.setFrame", true, Now(set_frame), "window",
+        "Move and resize a window; it stays on a display and at least its smallest size",
+        json!({ "type": "object", "properties": {
+            "window": { "type": "string", "description": "A window id from windows" },
+            "frame": {
+                "type": "array",
+                "description": "[x, y, width, height] in screen points, from the bottom-left of the main display, as windows reports it; it has to overlap a display",
+                "prefixItems": [coordinate(-(COORDINATE as i64)), coordinate(-(COORDINATE as i64)), coordinate(1), coordinate(1)],
+                "minItems": 4,
+                "maxItems": 4
+            }
+        }, "required": ["window", "frame"], "additionalProperties": false })
     },
-    SocketMethod {
-        name: "windows.setMaximized",
-        mutates: true,
-        description: "Zoom a window to fill its display, as double-clicking its title bar does, or put it back",
-        params: || {
-            json!({ "type": "object", "properties": {
-                "window": { "type": "string", "description": "A window id from windows" },
-                "on": { "type": "boolean", "description": "Zoomed or not" }
-            }, "required": ["window", "on"], "additionalProperties": false })
-        },
-        result: "window",
-        run: Run::Now(set_maximized),
-        wait: None,
+    method! {
+        "windows.setMaximized", true, Now(set_maximized), "window",
+        "Zoom a window to fill its display, as double-clicking its title bar does, or put it back",
+        json!({ "type": "object", "properties": {
+            "window": { "type": "string", "description": "A window id from windows" },
+            "on": { "type": "boolean", "description": "Zoomed or not" }
+        }, "required": ["window", "on"], "additionalProperties": false })
     },
-    SocketMethod {
-        name: "windows.setFullScreen",
-        mutates: true,
-        description: "Put a window in full screen in its own Space, or bring it back; answers once the change has finished, one change at a time per window",
-        params: || {
-            json!({ "type": "object", "properties": {
-                "window": { "type": "string", "description": "A window id from windows" },
-                "on": { "type": "boolean", "description": "Full screen or not" }
-            }, "required": ["window", "on"], "additionalProperties": false })
-        },
-        result: "window",
-        run: Run::Later(set_full_screen),
-        wait: Some(Duration::from_secs(12)),
+    method! {
+        "windows.setFullScreen", true, Later(set_full_screen) wait Some(Duration::from_secs(12)), "window",
+        "Put a window in full screen in its own Space, or bring it back; answers once the change has finished, one change at a time per window",
+        json!({ "type": "object", "properties": {
+            "window": { "type": "string", "description": "A window id from windows" },
+            "on": { "type": "boolean", "description": "Full screen or not" }
+        }, "required": ["window", "on"], "additionalProperties": false })
     },
 ];
 
 pub mod native {
+    use ardia_platform::{FrameOpError, LogicalRect, WindowGeometry};
     use ardia_state::WindowId;
     use serde_json::{Value, json};
 
+    use crate::control_ops::trace::n as js_number;
     use crate::coordinator::AppCoordinator;
 
-    #[derive(Clone, Debug, Default, PartialEq)]
-    pub struct Geometry {
-        pub frame: [f64; 4],
-        pub zoomed: bool,
-        pub full_screen: bool,
-        pub page_full_screen: bool,
-        pub miniaturized: bool,
-        pub visible: bool,
-        pub display: Option<String>,
-        pub refused: Option<&'static str>,
-    }
-
-    impl Geometry {
-        pub fn to_json(&self) -> Value {
-            let mut out = json!({
-                "frame": self.frame.iter().map(|v| js_number(*v)).collect::<Vec<_>>(),
-                "zoomed": self.zoomed,
-                "fullScreen": self.full_screen,
-                "pageFullScreen": self.page_full_screen,
-                "miniaturized": self.miniaturized,
-                "visible": self.visible,
-                "display": self.display,
-            });
-            if let Some(refused) = self.refused {
-                out["refused"] = json!(refused);
-            }
-            out
-        }
-    }
-
-    fn js_number(value: f64) -> Value {
-        if value.fract() == 0.0 && value.abs() < 9_007_199_254_740_992.0 {
-            json!(value as i64)
-        } else {
-            json!(value)
-        }
+    pub fn geometry_json(geometry: &WindowGeometry) -> Value {
+        json!({
+            "frame": geometry.frame.to_array().iter().map(|v| js_number(*v)).collect::<Vec<_>>(),
+            "zoomed": geometry.is_zoomed(),
+            "fullScreen": geometry.is_full_screen(),
+            "pageFullScreen": geometry.is_page_full_screen(),
+            "miniaturized": geometry.is_miniaturized(),
+            "visible": geometry.is_visible(),
+            "display": geometry.display,
+        })
     }
 
     pub fn usable(frame: [f64; 4]) -> bool {
-        frame
-            .iter()
-            .all(|v| v.is_finite() && v.abs() <= super::COORDINATE)
-            && frame[2] > 0.0
-            && frame[3] > 0.0
+        LogicalRect::from_array(frame).is_usable(super::COORDINATE)
     }
 
-    fn page_full_screen(c: &AppCoordinator, w: &WindowId) -> bool {
-        c.store().snapshot().fullscreen_tab(w.as_str()).is_some()
+    pub fn geometry(c: &AppCoordinator, w: &WindowId) -> Option<WindowGeometry> {
+        crate::host_window::geometry(c, w)
     }
 
-    fn stored_full_screen(c: &AppCoordinator, w: &WindowId) -> bool {
-        c.store()
-            .snapshot()
-            .window(w.as_str())
-            .is_some_and(|win| win.full_screen.is_some())
+    pub fn visible(c: &AppCoordinator, w: &WindowId) -> bool {
+        crate::host_window::is_visible(c, w)
     }
 
-    #[cfg(target_os = "macos")]
-    mod mac {
-        use objc2::msg_send;
-        use objc2::runtime::AnyObject;
-        use objc2_foundation::{NSPoint, NSRect, NSSize};
-
-        const FULL_SCREEN_MASK: usize = 1 << 14;
-
-        pub unsafe fn frame(w: *mut AnyObject) -> [f64; 4] {
-            let f: NSRect = unsafe { msg_send![w, frame] };
-            [f.origin.x, f.origin.y, f.size.width, f.size.height]
-        }
-
-        pub unsafe fn full_screen(w: *mut AnyObject) -> bool {
-            let style: usize = unsafe { msg_send![w, styleMask] };
-            style & FULL_SCREEN_MASK != 0
-        }
-
-        pub unsafe fn flag(w: *mut AnyObject, name: &str) -> bool {
-            unsafe {
-                match name {
-                    "zoomed" => msg_send![w, isZoomed],
-                    "miniaturized" => msg_send![w, isMiniaturized],
-                    _ => msg_send![w, isVisible],
-                }
-            }
-        }
-
-        pub unsafe fn display(w: *mut AnyObject) -> Option<String> {
-            let screen: *mut AnyObject = unsafe { msg_send![w, screen] };
-            unsafe { crate::acted_full_screen::screen_identifier(screen) }
-        }
-
-        fn overlap(a: NSRect, b: NSRect) -> f64 {
-            let left = a.origin.x.max(b.origin.x);
-            let right = (a.origin.x + a.size.width).min(b.origin.x + b.size.width);
-            let bottom = a.origin.y.max(b.origin.y);
-            let top = (a.origin.y + a.size.height).min(b.origin.y + b.size.height);
-            if right <= left || top <= bottom {
-                0.0
-            } else {
-                (right - left) * (top - bottom)
-            }
-        }
-
-        pub unsafe fn screen_holding(frame: NSRect) -> Option<*mut AnyObject> {
-            unsafe {
-                let class = objc2::runtime::AnyClass::get(c"NSScreen")?;
-                let screens: *mut AnyObject = msg_send![class, screens];
-                let count: usize = msg_send![screens, count];
-                let mut best: Option<(*mut AnyObject, f64)> = None;
-                for index in 0..count {
-                    let screen: *mut AnyObject = msg_send![screens, objectAtIndex: index];
-                    let shared = overlap(msg_send![screen, frame], frame);
-                    if shared > 0.0 && best.is_none_or(|(_, area)| shared > area) {
-                        best = Some((screen, shared));
-                    }
-                }
-                best.map(|(screen, _)| screen)
-            }
-        }
-
-        pub unsafe fn place(w: *mut AnyObject, wanted: [f64; 4]) -> bool {
-            unsafe {
-                let asked = NSRect::new(
-                    NSPoint::new(wanted[0], wanted[1]),
-                    NSSize::new(wanted[2], wanted[3]),
-                );
-                let Some(screen) = screen_holding(asked) else {
-                    return false;
-                };
-                let room: NSRect = msg_send![screen, visibleFrame];
-                let min: NSSize = msg_send![w, minSize];
-                let size = NSSize::new(
-                    wanted[2].max(min.width).min(room.size.width.max(min.width)),
-                    wanted[3]
-                        .max(min.height)
-                        .min(room.size.height.max(min.height)),
-                );
-                let rect = NSRect::new(asked.origin, size);
-                let fitted: NSRect = msg_send![w, constrainFrameRect: rect, toScreen: screen];
-                let visible: bool = msg_send![w, isVisible];
-                let _: () = msg_send![w, setFrame: fitted, display: visible];
-                true
-            }
-        }
-
-        pub unsafe fn has_parent(w: *mut AnyObject) -> bool {
-            let parent: *mut AnyObject = unsafe { msg_send![w, parentWindow] };
-            !parent.is_null()
-        }
-
-        pub unsafe fn zoom(w: *mut AnyObject) {
-            let nobody: *mut AnyObject = std::ptr::null_mut();
-            let _: () = unsafe { msg_send![w, zoom: nobody] };
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    fn with_native<T>(
+    pub fn set_frame(
         c: &AppCoordinator,
         w: &WindowId,
-        act: impl FnOnce(*mut objc2::runtime::AnyObject) -> T,
-    ) -> Option<T> {
-        let engine_window = c.engine_window(w)?;
-        let native = c.hosted_native_window(engine_window)?;
-        let pointer = native.handle().as_ptr().cast::<objc2::runtime::AnyObject>();
-        (!pointer.is_null()).then(|| act(pointer))
+        frame: [f64; 4],
+    ) -> Result<WindowGeometry, FrameOpError> {
+        crate::host_window::set_frame(c, w, LogicalRect::from_array(frame))
     }
 
-    #[cfg(target_os = "macos")]
-    pub fn geometry(c: &AppCoordinator, w: &WindowId) -> Option<Geometry> {
-        let page = page_full_screen(c, w);
-        let stored = stored_full_screen(c, w);
-        with_native(c, w, |n| unsafe {
-            let full_screen = stored || mac::full_screen(n);
-            Geometry {
-                frame: mac::frame(n),
-                zoomed: !full_screen && mac::flag(n, "zoomed"),
-                full_screen,
-                page_full_screen: page,
-                miniaturized: mac::flag(n, "miniaturized"),
-                visible: mac::flag(n, "visible"),
-                display: mac::display(n),
-                refused: None,
-            }
-        })
+    pub fn set_zoomed(
+        c: &AppCoordinator,
+        w: &WindowId,
+        on: bool,
+    ) -> Result<WindowGeometry, FrameOpError> {
+        crate::host_window::set_zoomed(c, w, on)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use ardia_engine::{BrowserEngine, MockBrowserEngine};
+    use ardia_platform::{LogicalRect, WindowStateFlag};
+    use ardia_state::ids::IdGen;
+    use serde_json::json;
+
+    use super::*;
+    use crate::coordinator::CoordinatorConfig;
+    use crate::host_window::fake::{DesktopProfile, FakeHostWindowBridge, FakeWindowEntry};
+
+    fn app(tag: &str) -> Arc<AppCoordinator> {
+        let store = Arc::new(crate::test_fixtures::fresh_store(IdGen::with_launch(tag)));
+        let engine: Arc<dyn BrowserEngine> = Arc::new(MockBrowserEngine::started());
+        let coordinator = AppCoordinator::new(store, engine, CoordinatorConfig::default());
+        coordinator.start();
+        coordinator.pump();
+        coordinator
     }
 
-    #[cfg(target_os = "macos")]
-    pub fn visible(c: &AppCoordinator, w: &WindowId) -> bool {
-        with_native(c, w, |n| unsafe {
-            mac::flag(n, "visible") && !mac::flag(n, "miniaturized")
-        })
-        .unwrap_or(false)
-    }
+    #[test]
+    fn windows_and_linux_visible_windows_report_visible_instead_of_unseen() {
+        let c = app("ctrl-win-vis");
+        let w = c.focused_window().expect("initial window");
 
-    #[cfg(target_os = "macos")]
-    pub fn set_frame(c: &AppCoordinator, w: &WindowId, frame: [f64; 4]) -> Option<Geometry> {
-        let blocked = stored_full_screen(c, w)
-            || with_native(c, w, |n| unsafe {
-                mac::full_screen(n) || mac::has_parent(n)
-            })?;
-        if blocked {
-            return geometry(c, w);
+        for profile in [
+            DesktopProfile::Windows,
+            DesktopProfile::LinuxX11,
+            DesktopProfile::LinuxWayland,
+        ] {
+            let bridge = FakeHostWindowBridge::for_profile(profile);
+            bridge.set_window(
+                w.clone(),
+                FakeWindowEntry::visible(1, LogicalRect::new(10.0, 20.0, 1000.0, 700.0)),
+            );
+            let _guard = crate::host_window::install_test_bridge(bridge.clone());
+            assert!(
+                native::visible(&c, &w),
+                "{profile:?} visible window must be seen"
+            );
+
+            let mut minimized =
+                FakeWindowEntry::visible(1, LogicalRect::new(10.0, 20.0, 1000.0, 700.0));
+            minimized.geometry.flags = minimized
+                .geometry
+                .flags
+                .with(WindowStateFlag::Miniaturized, true);
+            bridge.set_window(w.clone(), minimized);
+            assert!(!native::visible(&c, &w), "{profile:?} minimized is unseen");
         }
-        if !usable(frame) {
-            return geometry(c, w).map(|g| Geometry {
-                refused: Some("invalid"),
-                ..g
-            });
+    }
+
+    #[test]
+    fn set_frame_and_set_maximized_return_capability_aware_refusals_on_wayland_and_tiling() {
+        let c = app("ctrl-win-caps");
+        let w = c.focused_window().expect("initial window");
+        let frame_params = json!({ "window": w.as_str(), "frame": [100, 80, 900, 640] });
+        let zoom_params = json!({ "window": w.as_str(), "on": true });
+
+        let wayland = FakeHostWindowBridge::for_profile(DesktopProfile::LinuxWayland);
+        wayland.set_window(
+            w.clone(),
+            FakeWindowEntry::visible(2, LogicalRect::new(0.0, 0.0, 800.0, 600.0)),
+        );
+        {
+            let _guard = crate::host_window::install_test_bridge(wayland);
+            let err = set_frame(&c, 1, &frame_params).expect_err("Wayland refuses origin move");
+            assert_eq!(err.code, "refused");
+            assert!(err.message.contains("desktop"), "{}", err.message);
+            let zoomed = set_maximized(&c, 1, &zoom_params).expect("Wayland supports zoom");
+            assert_eq!(zoomed["maximized"], json!(true));
         }
-        let placed = with_native(c, w, |n| unsafe { mac::place(n, frame) })?;
-        let after = geometry(c, w)?;
-        Some(if placed {
-            after
-        } else {
-            Geometry {
-                refused: Some("offscreen"),
-                ..after
-            }
-        })
-    }
 
-    #[cfg(target_os = "macos")]
-    pub fn set_zoomed(c: &AppCoordinator, w: &WindowId, on: bool) -> Option<Geometry> {
-        let before = geometry(c, w)?;
-        if !before.full_screen && before.zoomed != on {
-            with_native(c, w, |n| unsafe { mac::zoom(n) })?;
+        let tiling = FakeHostWindowBridge::for_profile(DesktopProfile::LinuxTilingWm);
+        tiling.set_window(
+            w.clone(),
+            FakeWindowEntry::visible(3, LogicalRect::new(0.0, 0.0, 800.0, 600.0)),
+        );
+        {
+            let _guard = crate::host_window::install_test_bridge(tiling);
+            let err = set_maximized(&c, 1, &zoom_params).expect_err("tiling WM refuses zoom");
+            assert_eq!(err.code, "refused");
+            assert!(err.message.contains("desktop"), "{}", err.message);
         }
-        geometry(c, w)
-    }
 
-    #[cfg(not(target_os = "macos"))]
-    pub fn geometry(_: &AppCoordinator, _: &WindowId) -> Option<Geometry> {
-        None
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    pub fn visible(_: &AppCoordinator, _: &WindowId) -> bool {
-        false
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    pub fn set_frame(_: &AppCoordinator, _: &WindowId, _: [f64; 4]) -> Option<Geometry> {
-        None
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    pub fn set_zoomed(_: &AppCoordinator, _: &WindowId, _: bool) -> Option<Geometry> {
-        None
+        let win = FakeHostWindowBridge::for_profile(DesktopProfile::Windows);
+        win.set_window(
+            w,
+            FakeWindowEntry::visible(4, LogicalRect::new(0.0, 0.0, 800.0, 600.0)),
+        );
+        {
+            let _guard = crate::host_window::install_test_bridge(win);
+            let moved = set_frame(&c, 1, &frame_params).expect("Windows moves frame");
+            assert_eq!(moved["frame"], json!([100.0, 80.0, 900.0, 640.0]));
+        }
     }
 }

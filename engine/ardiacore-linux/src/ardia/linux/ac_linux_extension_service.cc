@@ -376,14 +376,11 @@ content::WebContents* ProfileTab(const LinuxExtensionWindow& window, Profile* pr
   return code->empty() ? contents : nullptr;
 }
 
-void ActionStates(const LinuxExtensionWindow& window, Profile* profile, const base::DictValue& input, Done done) {
-  std::string code;
-  content::WebContents* contents = ProfileTab(window, profile, *input.FindString("tabId"), &code);
-  if (!contents) return Fail(std::move(done), code, "The tab is not this profile's tab in this window");
+base::DictValue ActionStatesOf(content::WebContents* contents, const base::ListValue& ids) {
   content::BrowserContext* context = contents->GetBrowserContext();
   const int tab_id = extensions::ExtensionTabUtil::GetTabId(contents);
   base::DictValue states;
-  for (const auto& id : *input.FindList("ids")) {
+  for (const auto& id : ids) {
     const extensions::Extension* extension = Enabled(context, id.GetString());
     extensions::ExtensionAction* action =
         extension ? extensions::ExtensionActionManager::Get(context)->GetExtensionAction(*extension) : nullptr;
@@ -400,20 +397,31 @@ void ActionStates(const LinuxExtensionWindow& window, Profile* profile, const ba
     facts.icon = PngDataUrl(icon);
     states.Set(id.GetString(), ext::ActionState(facts));
   }
-  std::move(done).Run(true, base::Value(std::move(states)));
+  return states;
+}
+
+base::Value SidePanelUrlOf(content::WebContents* contents, const std::string& extension_id) {
+  content::BrowserContext* context = contents->GetBrowserContext();
+  const extensions::Extension* extension = Enabled(context, extension_id);
+  auto* service = extension ? extensions::SidePanelService::Get(context) : nullptr;
+  if (!service) return base::Value();
+  const auto options = service->GetOptions(*extension, extensions::ExtensionTabUtil::GetTabId(contents));
+  if (!options.path || !options.enabled.value_or(false)) return base::Value();
+  return base::Value(extension->GetResourceURL(*options.path).spec());
+}
+
+void ActionStates(const LinuxExtensionWindow& window, Profile* profile, const base::DictValue& input, Done done) {
+  std::string code;
+  content::WebContents* contents = ProfileTab(window, profile, *input.FindString("tabId"), &code);
+  if (!contents) return Fail(std::move(done), code, "The tab is not this profile's tab in this window");
+  std::move(done).Run(true, base::Value(ActionStatesOf(contents, *input.FindList("ids"))));
 }
 
 void SidePanelUrl(const LinuxExtensionWindow& window, Profile* profile, const base::DictValue& input, Done done) {
   std::string code;
   content::WebContents* contents = ProfileTab(window, profile, *input.FindString("tabId"), &code);
   if (!contents) return Fail(std::move(done), code, "The tab is not this profile's tab in this window");
-  content::BrowserContext* context = contents->GetBrowserContext();
-  const extensions::Extension* extension = Enabled(context, *input.FindString("extensionId"));
-  auto* service = extension ? extensions::SidePanelService::Get(context) : nullptr;
-  if (!service) return std::move(done).Run(true, base::Value());
-  const auto options = service->GetOptions(*extension, extensions::ExtensionTabUtil::GetTabId(contents));
-  if (!options.path || !options.enabled.value_or(false)) return std::move(done).Run(true, base::Value());
-  std::move(done).Run(true, base::Value(extension->GetResourceURL(*options.path).spec()));
+  std::move(done).Run(true, SidePanelUrlOf(contents, *input.FindString("extensionId")));
 }
 
 bool InstallPromptHook(Profile* profile, content::WebContents* parent, const extensions::InstallPromptData& prompt,
@@ -636,6 +644,19 @@ void LinuxExtensionsCall(const LinuxExtensionWindow& window, std::string_view re
   if (const auto invalid = ext::ValidateRequest(name, input); !invalid.empty())
     return Fail(std::move(done), "ERR_EXTENSION_REQUEST", invalid);
   CallProfile(window, name, requested_profile, base::BindOnce(&Dispatch, window, name, std::move(input), std::move(done)));
+}
+
+std::optional<base::DictValue> LinuxExtensionActionStates(content::WebContents* contents, const base::ListValue& ids) {
+  if (!contents || ids.size() > ext::kMaxActionIds) return std::nullopt;
+  for (const auto& id : ids) {
+    if (!id.is_string() || !ext::ValidExtensionId(id.GetString())) return std::nullopt;
+  }
+  return ActionStatesOf(contents, ids);
+}
+
+std::optional<base::Value> LinuxExtensionSidePanelUrl(content::WebContents* contents, const std::string& extension_id) {
+  if (!contents || !ext::ValidExtensionId(extension_id)) return std::nullopt;
+  return SidePanelUrlOf(contents, extension_id);
 }
 
 std::string LinuxExecuteExtensionAction(content::WebContents* contents, const base::ListValue& values) {

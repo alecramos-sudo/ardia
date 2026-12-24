@@ -1,0 +1,9 @@
+id: no-raw-libc-dup
+valid:
+  - "fn f(fd: i32) -> i32 { crate::posix::listing_copy(fd) }"
+  - "fn f(fd: i32) -> i32 { unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) } }"
+  - "fn f(a: i32, b: i32) -> i32 { unsafe { libc::dup2(a, b) } }"
+invalid:
+  - "fn f(fd: i32) -> i32 { unsafe { libc::dup(fd) } }"
+  - "fn f(fd: i32) { let copy = unsafe { libc::dup(fd) }; let dir = unsafe { libc::fdopendir(copy) }; }"
+  - "fn f(fd: i32) -> i32 { unsafe { ::libc::dup(fd) } }"

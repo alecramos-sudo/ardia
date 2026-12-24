@@ -1,17 +1,14 @@
-use crate::actions::{HistoryPageLookup, parked_tab_snapshot_with};
-use crate::closed::{ParkedGroup, ParkedPins, ParkedTab, SplitShape};
-use crate::groups::{self, TabGroup};
-use crate::ids::{ProfileId, TabId};
-use crate::model::{Millis, TabPin};
+use crate::closed::ParkedPins;
+use crate::ids::ProfileId;
+use crate::model::Millis;
 use crate::persistence::documents::{MAX_PIN_BACKUPS, PINS_BACKUP, PINS_BACKUP_VERSION, PinBackup};
 use crate::persistence::{DataDir, JsonProblem, Limits, PersistError, version_field, versioned};
 use crate::state::{BrowserState, ProfileMap};
-use crate::tabs::Tab;
 use crate::windows::WindowKind;
 use indexmap::IndexMap;
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -63,8 +60,9 @@ struct Cover {
 }
 
 pub struct PinGuard {
-    saved: Arc<BrowserState>,
-    census_saved: Option<PinCensus>,
+    pub(crate) saved_revision: Option<u64>,
+    census_saved: PinCensus,
+    pins_saved: IndexMap<String, ParkedPins>,
     cover: Option<Cover>,
 }
 
@@ -137,125 +135,8 @@ pub fn dropped_pins(
     dropped
 }
 
-pub fn pins_of(state: &BrowserState, profile_ids: &[ProfileId]) -> IndexMap<String, ParkedPins> {
-    let mut pins = IndexMap::new();
-    for profile in profile_ids {
-        let mut tabs: Vec<ParkedTab> = Vec::new();
-        let mut tab_ids: HashSet<String> = HashSet::new();
-        let mut groups_out: Vec<ParkedGroup> = Vec::new();
-        let mut group_ids: HashSet<String> = HashSet::new();
-        let mut splits: Vec<SplitShape> = Vec::new();
-        let mut history = state.history_of(profile).map(|h| HistoryPageLookup::new(h));
-
-        for w in state.windows.values() {
-            if w.kind != WindowKind::Main {
-                continue;
-            }
-            let pinned_groups: Vec<&Arc<TabGroup>> = state
-                .groups
-                .values()
-                .filter(|g| g.window_id == w.id && g.pinned && g.profile_id == *profile)
-                .collect();
-            let innermost = |t: &Tab| {
-                pinned_groups
-                    .iter()
-                    .filter(|g| g.tab_ids.contains(&t.id))
-                    .max_by_key(|g| groups::depth(&state.groups, g.id.as_str()))
-            };
-            let own: Vec<&Arc<Tab>> = w
-                .tab_ids
-                .iter()
-                .filter_map(|id| state.tabs.get(id))
-                .filter(|t| t.profile_id == *profile)
-                .filter(|t| t.is_pinned() || innermost(t).is_some())
-                .collect();
-            for tab in &own {
-                let key = tab.pin_key().to_owned();
-                if tab_ids.insert(key) {
-                    let group_id = if tab.is_pinned() {
-                        None
-                    } else {
-                        innermost(tab).map(|g| g.pin_key().to_owned())
-                    };
-                    tabs.push(parked_tab_snapshot_with(
-                        &state.settings,
-                        history.as_mut(),
-                        tab,
-                        group_id,
-                        false,
-                    ));
-                }
-            }
-            let pane_keys: HashMap<&TabId, &str> = own
-                .iter()
-                .filter(|t| t.pin.as_ref().is_none_or(TabPin::is_row))
-                .map(|t| (&t.id, t.pin_key()))
-                .collect();
-            for v in state.splits.values().filter(|v| v.window_id == w.id) {
-                let keys: Option<Vec<TabId>> = v
-                    .tab_ids()
-                    .iter()
-                    .map(|t| pane_keys.get(t).map(|k| TabId::new(*k)))
-                    .collect();
-                if let Some(keys) = keys {
-                    let shape = SplitShape::of(&v.with_pane_ids(&keys));
-                    if !splits.contains(&shape) {
-                        splits.push(shape);
-                    }
-                }
-            }
-            for g in &pinned_groups {
-                let key = g.pin_key().to_owned();
-                if group_ids.insert(key.clone()) {
-                    groups_out.push(ParkedGroup {
-                        id: key,
-                        name: g.name.clone(),
-                        icon: g.icon.clone(),
-                        color: g.color,
-                        collapsed: g.collapsed,
-                        parent_id: g
-                            .parent_id
-                            .as_ref()
-                            .and_then(|p| pinned_groups.iter().find(|x| x.id == *p))
-                            .map(|p| p.pin_key().to_owned()),
-                    });
-                }
-            }
-        }
-
-        if let Some(park) = state.persisted.parked_pins.get(profile) {
-            for tab in &park.tabs {
-                if tab_ids.insert(tab.id.clone()) {
-                    let mut clean = tab.clone();
-                    clean.restore_from = None;
-                    tabs.push(clean);
-                }
-            }
-            for g in &park.groups {
-                if group_ids.insert(g.id.clone()) {
-                    groups_out.push(g.clone());
-                }
-            }
-            for shape in park.splits.iter().flatten() {
-                if !splits.contains(shape) {
-                    splits.push(shape.clone());
-                }
-            }
-        }
-
-        if !tabs.is_empty() || !groups_out.is_empty() {
-            pins.insert(
-                profile.as_str().to_owned(),
-                ParkedPins {
-                    tabs,
-                    groups: groups_out,
-                    splits: (!splits.is_empty()).then_some(splits),
-                },
-            );
-        }
-    }
-    pins
-}
+mod snapshot;
+pub use snapshot::pins_of;
 
 fn positive_finite(value: &Value) -> bool {
     value.as_f64().is_some_and(|n| n.is_finite() && n > 0.0)
@@ -522,19 +403,14 @@ fn serialize_bounded(mut backups: Vec<Value>, max_bytes: usize) -> Result<Vec<u8
     }
 }
 
-fn pin_sources_unchanged(saved: &BrowserState, next: &BrowserState) -> bool {
-    Arc::ptr_eq(&saved.windows, &next.windows)
-        && Arc::ptr_eq(&saved.tabs, &next.tabs)
-        && Arc::ptr_eq(&saved.groups, &next.groups)
-        && Arc::ptr_eq(&saved.splits, &next.splits)
-        && Arc::ptr_eq(&saved.persisted, &next.persisted)
-}
-
 impl PinGuard {
     pub fn new(initial: Arc<BrowserState>) -> Self {
+        let census_saved = pin_census(&initial);
+        let profiles = census_saved.keys().cloned().collect::<Vec<_>>();
         PinGuard {
-            saved: initial,
-            census_saved: None,
+            saved_revision: None,
+            census_saved,
+            pins_saved: pins_of(&initial, &profiles),
             cover: None,
         }
     }
@@ -555,14 +431,10 @@ impl PinGuard {
         now: Millis,
         max_bytes: usize,
     ) -> Result<PinBackupOutcome, PersistError> {
-        if Arc::ptr_eq(&self.saved, next) || pin_sources_unchanged(&self.saved, next) {
+        if self.census_saved.is_empty() {
             return Ok(PinBackupOutcome::None);
         }
-        let after = pin_census(next);
-        let before = self
-            .census_saved
-            .get_or_insert_with(|| pin_census(&self.saved));
-        let dropped = dropped_pins(before, &after, &next.profiles);
+        let dropped = dropped_pins(&self.census_saved, &pin_census(next), &next.profiles);
         if let Some(cover) = &mut self.cover {
             cover
                 .dropped
@@ -596,7 +468,6 @@ impl PinGuard {
         for (profile, count) in &missing {
             cover.dropped.insert(profile.clone(), *count);
         }
-        let all_profiles: Vec<ProfileId> = cover.dropped.keys().cloned().collect();
         let entry = PinBackup {
             at: cover.at,
             dropped: cover
@@ -604,7 +475,12 @@ impl PinGuard {
                 .iter()
                 .map(|(p, n)| (p.as_str().to_owned(), *n))
                 .collect(),
-            pins: pins_of(&self.saved, &all_profiles),
+            pins: cover
+                .dropped
+                .keys()
+                .filter_map(|profile| self.pins_saved.get_key_value(profile.as_str()))
+                .map(|(profile, pins)| (profile.clone(), pins.clone()))
+                .collect(),
         };
         let entry_value =
             serde_json::to_value(&entry).map_err(|_| PersistError::Json(JsonProblem::Invalid))?;
@@ -647,9 +523,7 @@ impl PinGuard {
     }
 
     pub fn commit(&mut self, next: Arc<BrowserState>) {
-        self.saved = next;
-        self.census_saved = None;
-        self.cover = None;
+        *self = Self::new(next);
     }
 }
 
@@ -658,8 +532,29 @@ mod tests {
     use super::*;
     use crate::actions::{Action, NewTab, PageUpdate};
     use crate::ids::IdGen;
+    use crate::model::TabPin;
     use crate::persistence::documents::load_pin_backups;
     use crate::persistence::session::{LoadOptions, SessionData};
+
+    fn unpin_first(
+        initial: &BrowserState,
+        ids: &IdGen,
+        win: &crate::ids::WindowId,
+        profile: &ProfileId,
+        now: Millis,
+    ) -> BrowserState {
+        let pin = initial.windows[win]
+            .tab_ids
+            .iter()
+            .find(|t| initial.tabs[*t].profile_id == *profile && initial.tabs[*t].is_pinned())
+            .unwrap()
+            .clone();
+        let unpin = Action::SetPin {
+            tab: pin,
+            pin: None,
+        };
+        initial.reduce(unpin, now, ids).unwrap().0
+    }
 
     fn base_state() -> (
         BrowserState,
@@ -728,6 +623,34 @@ mod tests {
     }
 
     #[test]
+    fn pin_guard_releases_cleared_history() {
+        let (state, ids, _, profile, _) = base_state();
+        let store = crate::BrowserStore::in_memory_with_clock(state, ids, || 42);
+        let visit = Action::RecordVisit {
+            profile: profile.clone(),
+            url: "https://example.test/".into(),
+            title: "Example".into(),
+            favicon: None,
+        };
+        store.dispatch(visit.clone()).unwrap();
+        let history = || Arc::downgrade(store.snapshot().history_of(&profile).unwrap());
+        let initial = history();
+        let mut guard = PinGuard::new(store.snapshot());
+        store.dispatch(visit).unwrap();
+        let retained_at_start = initial.strong_count();
+        guard.commit(store.snapshot());
+        let saved = history();
+        store
+            .dispatch(Action::ClearHistory {
+                profile,
+                since: None,
+                until: Millis::MAX,
+            })
+            .unwrap();
+        assert_eq!([retained_at_start, saved.strong_count()], [0, 0]);
+    }
+
+    #[test]
     fn retry_after_session_failure_never_repeats_or_piles_up_backup_entries() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = DataDir::new(tmp.path());
@@ -735,24 +658,7 @@ mod tests {
         let now = 1_795_000_001_000;
         let mut guard = PinGuard::new(Arc::new(initial.clone()));
 
-        let pin_a = initial.windows[&win]
-            .tab_ids
-            .iter()
-            .find(|t| {
-                initial.tabs[*t].profile_id == default_profile && initial.tabs[*t].is_pinned()
-            })
-            .unwrap()
-            .clone();
-        let (after_a, _) = initial
-            .reduce(
-                Action::SetPin {
-                    tab: pin_a,
-                    pin: None,
-                },
-                now,
-                &ids,
-            )
-            .unwrap();
+        let after_a = unpin_first(&initial, &ids, &win, &default_profile, now);
         let after_a = Arc::new(after_a);
         assert_eq!(
             guard.prepare(&dir, &after_a, now).unwrap(),
@@ -851,24 +757,7 @@ mod tests {
         let (initial, ids, win, default_profile, _work) = base_state();
         let now = 1_795_000_003_000;
         let mut guard = PinGuard::new(Arc::new(initial.clone()));
-        let pin_a = initial.windows[&win]
-            .tab_ids
-            .iter()
-            .find(|t| {
-                initial.tabs[*t].profile_id == default_profile && initial.tabs[*t].is_pinned()
-            })
-            .unwrap()
-            .clone();
-        let (after_a, _) = initial
-            .reduce(
-                Action::SetPin {
-                    tab: pin_a,
-                    pin: None,
-                },
-                now,
-                &ids,
-            )
-            .unwrap();
+        let after_a = unpin_first(&initial, &ids, &win, &default_profile, now);
         assert_eq!(
             guard.prepare(&dir, &Arc::new(after_a), now).unwrap(),
             PinBackupOutcome::BackedUp {
@@ -891,24 +780,7 @@ mod tests {
         let (initial, ids, win, default_profile, _work) = base_state();
         let now = 1_795_000_004_000;
         let mut guard = PinGuard::new(Arc::new(initial.clone()));
-        let pin_a = initial.windows[&win]
-            .tab_ids
-            .iter()
-            .find(|t| {
-                initial.tabs[*t].profile_id == default_profile && initial.tabs[*t].is_pinned()
-            })
-            .unwrap()
-            .clone();
-        let (after_a, _) = initial
-            .reduce(
-                Action::SetPin {
-                    tab: pin_a,
-                    pin: None,
-                },
-                now,
-                &ids,
-            )
-            .unwrap();
+        let after_a = unpin_first(&initial, &ids, &win, &default_profile, now);
         let result = guard.prepare_with_limit(&dir, &Arc::new(after_a), now, 32);
         assert!(matches!(
             result,
@@ -937,7 +809,7 @@ mod tests {
                     profile: default_profile.clone(),
                     url: "https://a.example/".into(),
                     title: "Home Title".into(),
-                    favicon: None,
+                    favicon: Some("home-icon".into()),
                 },
                 now,
                 &ids,
@@ -959,6 +831,17 @@ mod tests {
             )
             .unwrap();
         let mut guard = PinGuard::new(Arc::new(state.clone()));
+        let (state, _) = state
+            .reduce(
+                Action::ClearHistory {
+                    profile: default_profile.clone(),
+                    since: None,
+                    until: now,
+                },
+                now,
+                &ids,
+            )
+            .unwrap();
         let (dropped, _) = state
             .reduce(
                 Action::SetPin {
@@ -974,6 +857,7 @@ mod tests {
         let backed = &backups[0].pins[default_profile.as_str()].tabs[0];
         assert_eq!(backed.snapshot.url, "https://a.example/");
         assert_eq!(backed.snapshot.title, "Home Title");
+        assert_eq!(backed.snapshot.favicon.as_deref(), Some("home-icon"));
         assert!(backed.restore_from.is_none());
     }
 
@@ -1067,24 +951,7 @@ mod tests {
         }
         let (initial, ids, win, default_profile, _work) = base_state();
         let mut guard = PinGuard::new(Arc::new(initial.clone()));
-        let pin_a = initial.windows[&win]
-            .tab_ids
-            .iter()
-            .find(|t| {
-                initial.tabs[*t].profile_id == default_profile && initial.tabs[*t].is_pinned()
-            })
-            .unwrap()
-            .clone();
-        let (after_a, _) = initial
-            .reduce(
-                Action::SetPin {
-                    tab: pin_a,
-                    pin: None,
-                },
-                now,
-                &ids,
-            )
-            .unwrap();
+        let after_a = unpin_first(&initial, &ids, &win, &default_profile, now);
         assert_eq!(
             guard.prepare(&dir, &Arc::new(after_a), now).unwrap(),
             PinBackupOutcome::BackedUp {
@@ -1116,24 +983,7 @@ mod tests {
         let (initial, ids, win, default_profile, _work) = base_state();
         let now = 1_795_000_008_000;
         let mut guard = PinGuard::new(Arc::new(initial.clone()));
-        let pin_a = initial.windows[&win]
-            .tab_ids
-            .iter()
-            .find(|t| {
-                initial.tabs[*t].profile_id == default_profile && initial.tabs[*t].is_pinned()
-            })
-            .unwrap()
-            .clone();
-        let (after_a, _) = initial
-            .reduce(
-                Action::SetPin {
-                    tab: pin_a,
-                    pin: None,
-                },
-                now,
-                &ids,
-            )
-            .unwrap();
+        let after_a = unpin_first(&initial, &ids, &win, &default_profile, now);
         assert_eq!(
             guard.prepare(&dir, &Arc::new(after_a), now).unwrap(),
             PinBackupOutcome::BackedUp {
@@ -1157,24 +1007,7 @@ mod tests {
         let (initial, ids, win, default_profile, _work) = base_state();
         let now = 1_795_000_009_000;
         let mut guard = PinGuard::new(Arc::new(initial.clone()));
-        let pin_a = initial.windows[&win]
-            .tab_ids
-            .iter()
-            .find(|t| {
-                initial.tabs[*t].profile_id == default_profile && initial.tabs[*t].is_pinned()
-            })
-            .unwrap()
-            .clone();
-        let (after_a, _) = initial
-            .reduce(
-                Action::SetPin {
-                    tab: pin_a,
-                    pin: None,
-                },
-                now,
-                &ids,
-            )
-            .unwrap();
+        let after_a = unpin_first(&initial, &ids, &win, &default_profile, now);
         assert_eq!(
             guard.prepare(&dir, &Arc::new(after_a), now).unwrap(),
             PinBackupOutcome::BackedUp {
@@ -1204,24 +1037,7 @@ mod tests {
             let (initial, ids, win, default_profile, _work) = base_state();
             let now = 1_795_000_010_000 + (i as i64) * 1000;
             let mut guard = PinGuard::new(Arc::new(initial.clone()));
-            let pin_a = initial.windows[&win]
-                .tab_ids
-                .iter()
-                .find(|t| {
-                    initial.tabs[*t].profile_id == default_profile && initial.tabs[*t].is_pinned()
-                })
-                .unwrap()
-                .clone();
-            let (after_a, _) = initial
-                .reduce(
-                    Action::SetPin {
-                        tab: pin_a,
-                        pin: None,
-                    },
-                    now,
-                    &ids,
-                )
-                .unwrap();
+            let after_a = unpin_first(&initial, &ids, &win, &default_profile, now);
             assert_eq!(
                 guard.prepare(&dir, &Arc::new(after_a), now).unwrap(),
                 PinBackupOutcome::BackedUp {

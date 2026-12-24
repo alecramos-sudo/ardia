@@ -1,19 +1,20 @@
 ---
 import { base, homeUrl, pagePath } from "../data/site";
+import "../styles/guides.css";
 import Base from "../layouts/Base.astro";
 import Header from "../components/Header.astro";
 import DownloadButton from "../components/DownloadButton.astro";
 import Closing from "../components/Closing.astro";
 import Footer from "../components/Footer.astro";
 import { compareAgainst } from "../data/benchCompare";
-import { ANDROID_APK, ANDROID_VERSION, MIN_MACOS, TESTFLIGHT } from "../data/release";
+import { ANDROID_APK, ANDROID_VERSION, LINUX_NIGHTLY, MIN_MACOS, TESTFLIGHT, WINDOWS_NIGHTLY } from "../data/release";
 import { aboutArdiaPage, breadcrumbs, faqPageJsonLd, howToJsonLd } from "../data/jsonLd";
 
 const home = homeUrl(Astro.site);
 const url = new URL("arc/", home).href;
-const title = "Moving from Arc? The free open-source Arc replacement · Ardia";
+const title = "Move from Arc to Ardia · Bring your sidebar";
 const description =
-  "Arc stops opening on December 22, 2026. Ardia is the free, open-source Chromium browser with Arc’s sidebar and Dia’s polish that imports your spaces, pinned tabs, nested folders, themes, passwords and Air Traffic Control rules in one click — on Mac, Windows, Linux, iPhone and Android.";
+  "Move your Arc spaces, pinned tabs, folders and themes to Ardia. See where each item goes and which extensions to reinstall.";
 
 const vsDia = compareAgainst("dia");
 const vsHelium = compareAgainst("helium");
@@ -30,29 +31,32 @@ const carried = [
   { from: "Pinned folders", to: "Pinned groups with full nested folder depth preserved." },
   { from: "Favorites", to: "Top tiles right at the head of the sidebar." },
   { from: "Split views", to: "Multi-pane splits, pinned or open, right where you left them." },
-  { from: "Open tabs", to: "An “Imported” group, deduplicated cleanly against tabs already open." },
-  { from: "Bookmarks, history, passwords, cookies", to: "Imported into your first profile so you stay signed in immediately." },
+  { from: "Open tabs", to: "An “Imported” group, with duplicates removed." },
+  { from: "Bookmarks, history, passwords, cookies", to: "Imported into your first profile where supported." },
   { from: "Air Traffic Control", to: "Link routing rules in Arc’s exact order, sending links to matching profiles or Little Ardia." },
   { from: "Archived tabs", to: "Recently Cleaned in the same profile: your newest 100 tabs ready if you need them." },
-  { from: "Extensions", to: "A ready post-import checklist so you can add your favorites back from the Chrome Web Store in seconds." },
+  { from: "Extensions", to: "A checklist of extensions to reinstall from the Chrome Web Store." },
 ];
+
+const previews = [WINDOWS_NIGHTLY && "Windows", LINUX_NIGHTLY && "Linux"].filter(Boolean).join(" and ");
+const previewNote = previews ? ` The Mac version is stable. ${previews} versions are nightly previews for now.` : "";
 
 const steps = [
   {
     name: "Download Ardia",
-    text: "Download Ardia for Mac, Windows, or Linux (or install on macOS via brew install ardia-browser/tap/ardia).",
+    text: `Download Ardia for your computer (or install on macOS via brew install ardia-browser/tap/ardia).${previewNote}`,
   },
   {
     name: "Open the Arc importer",
-    text: "Keep Arc installed. In Ardia, open Ardia › Import from Another Browser… and pick Arc.",
+    text: "Keep Arc installed. When Ardia first opens and asks which browser you’re coming from, choose Arc to start with tabs and the address bar in the sidebar. If Ardia is already set up, open Ardia › Import from Another Browser… and pick Arc.",
   },
   {
     name: "Pick your spaces",
     text: "Select the spaces you want to bring over. macOS asks once to unlock Arc’s saved passwords so your logins and cookies move cleanly too.",
   },
   {
-    name: "Set Ardia as default",
-    text: "Make Ardia your default browser in Settings › General, and optionally turn on encrypted iCloud Drive or folder Sync for your phone and other devices.",
+    name: "Check your sidebar, then set Ardia as default",
+    text: "Compare your favorites, pinned tabs and folders with Arc. Then make Ardia your default browser in Settings › General, and optionally turn on encrypted iCloud Drive or folder Sync for your phone and other devices.",
   },
 ];
 
@@ -77,9 +81,9 @@ const timeline = [
 
 const arcFaq = [
   {
-    question: "What is the best free Arc browser replacement in 2026?",
+    question: "Can I keep my Arc workflow?",
     answer:
-      "Ardia is built specifically to carry forward Arc’s sidebar, spaces, pinned tabs, folders, split views, Peek, Little Ardia, and gradient themes on fast open-source Chromium with Dia’s polish, built-in uBlock Origin, and one-click Arc import.",
+      "Yes. Pin a tab, group it in a folder or open it beside another page. Each imported space gets its own profile, so you can switch contexts without rearranging your tabs.",
   },
   {
     question: "Will my Arc spaces, pinned tabs, passwords, and Air Traffic Control rules import?",
@@ -94,7 +98,7 @@ const arcFaq = [
   {
     question: "Why choose Ardia over Dia?",
     answer:
-      "Ardia gives you Dia’s clean look while keeping Arc’s sidebar, full uBlock Origin, GPL-3.0 open-source code, and 6.5× faster cold launch — with zero forced built-in AI and an official CLI when you want to plug in your own Claude Code or Codex.",
+      "Ardia supports vertical tabs and nested folders, includes uBlock Origin and lets you sync through a folder you control. The desktop browser is open source and has no built-in AI.",
   },
 ];
 
@@ -114,14 +118,11 @@ const jsonLd = [
 <Base title={title} description={description} jsonLd={jsonLd}>
   <Header home={`${base}/`} current="arc" />
   <main id="main">
-    <section class="intro" aria-labelledby="arc-title">
+    <section class="guide-intro" aria-labelledby="arc-title">
       <div class="wrap">
-        <p class="label kicker">Moving from Arc</p>
-        <h1 class="poster" id="arc-title"><span class="visually-hidden">Moving from Arc to Ardia: </span>Keep the sidebar.</h1>
+        <h1 class="poster" id="arc-title">Bring your Arc sidebar.</h1>
         <p class="lede">
-          Arc stops opening on December 22, 2026. Ardia is the free, open-source Arc alternative on real Chromium: Arc’s sidebar
-          and Dia’s polish, built-in uBlock Origin, zero forced AI, and one-click import for your spaces, pinned tabs, nested
-          folders, themes, passwords and Air Traffic Control rules.
+          Keep Arc installed while you move. Choose the spaces you want in Ardia, then check your pinned tabs, folders and split views before Arc stops opening on December 22, 2026.
         </p>
         <div class="cta">
           <DownloadButton location="arc" />
@@ -134,9 +135,9 @@ const jsonLd = [
       </div>
     </section>
 
-    <section class="block" aria-labelledby="carried-title">
+    <section class="guide-block" aria-labelledby="carried-title">
       <div class="wrap">
-        <h2 class="poster" id="carried-title">Everything that comes over in one click</h2>
+        <h2 class="poster" id="carried-title">What Ardia imports</h2>
         <dl class="rows">
           {
             carried.map((row) => (
@@ -150,9 +151,9 @@ const jsonLd = [
       </div>
     </section>
 
-    <section class="block" aria-labelledby="compare-title">
+    <section class="guide-block" aria-labelledby="compare-title">
       <div class="wrap">
-        <h2 class="poster" id="compare-title">How Ardia compares to Arc alternatives</h2>
+        <h2 class="poster" id="compare-title">Compare browsers</h2>
         <p class="note">
           Same Chromium engine and Chrome extensions as Arc, measured {launchDia?.deltaText} at cold launch and {mem10Dia?.deltaText} at 10 tabs than Dia.{" "}
           <a class="link" href={pagePath("vsDia")}>Full Ardia vs Dia breakdown →</a>{" "}
@@ -189,46 +190,46 @@ const jsonLd = [
       </div>
     </section>
 
-    <section class="block" aria-labelledby="same-title">
+    <section class="guide-block" aria-labelledby="same-title">
       <div class="wrap">
-        <h2 class="poster" id="same-title">Everything you loved about Arc, faster</h2>
-        <div class="cols">
-          <div class="col">
+        <h2 class="poster" id="same-title">Where to find familiar features</h2>
+        <div class="guide-columns">
+          <div>
             <h3>The sidebar</h3>
-            <p>Pinned tabs, nested groups and today’s tabs down the side, in Dia’s look or Arc’s classic layout. Hide it anytime for the full screen.</p>
+            <p>Find favorites at the top, pinned groups below and today’s tabs underneath. Choose the classic Arc layout in Settings.</p>
           </div>
-          <div class="col">
+          <div>
             <h3>Split view, Peek, Little Ardia</h3>
             <p>Up to three pages side by side. ⇧-click a link to peek at it. ⌥⌘N opens a Little Ardia quick window, just like Little Arc.</p>
           </div>
-          <div class="col">
+          <div>
             <h3>The command bar</h3>
             <p>⌘T and ⌘L open one fast box for tabs, history, settings, quick math, and search.</p>
           </div>
-          <div class="col">
+          <div>
             <h3>Gradient themes</h3>
             <p>Multi-color gradient themes per profile, grain included. Settings › Profiles › Theme › Import from Arc… brings any theme over on its own.</p>
           </div>
-          <div class="col">
-            <h3>Real Chromium + uBlock Origin</h3>
+          <div>
+            <h3>Extensions and ad blocking</h3>
             <p>Sites, Chrome Web Store extensions and DevTools work natively, with full uBlock Origin built in and Google’s background services removed.</p>
           </div>
-          <div class="col">
+          <div>
             <h3>Bring your own agent</h3>
-            <p>Zero forced browser AI. Plug in your own Claude Code or Codex through the <a class="link" href={pagePath("cli")}>ardia CLI</a> whenever you want automation.</p>
+            <p>Connect Claude Code or Codex through the <a class="link" href={pagePath("cli")}>ardia CLI</a> whenever you want automation.</p>
           </div>
         </div>
       </div>
     </section>
 
-    <section class="block" aria-labelledby="mobile-title">
+    <section class="guide-block" aria-labelledby="mobile-title">
       <div class="wrap">
-        <h2 class="poster" id="mobile-title">Moving from Arc Search on your phone too</h2>
+        <h2 class="poster" id="mobile-title">Moving from Arc Search</h2>
         <p class="note">
           Arc Search lost sign-in and sync on November 23. Ardia ships native phone apps that sync privately with your desktop
           browser and include on-device Browse for Me, Talk to Me, and Pinch to Summarize.
         </p>
-        <div class="mobile-actions">
+        <div class="related-links">
           <a class="link" href={TESTFLIGHT} rel="noopener" data-track="testflight_clicked" data-track-location="arc">iPhone &amp; iPad on TestFlight →</a>
           <a class="link" href={ANDROID_APK} rel="noopener" data-track="android_apk_clicked" data-track-location="arc">Android signed APK (v{ANDROID_VERSION}) →</a>
           <a class="link" href={pagePath("downloads")}>Windows, Linux &amp; all platforms →</a>
@@ -236,7 +237,7 @@ const jsonLd = [
       </div>
     </section>
 
-    <section class="block" aria-labelledby="switch-title">
+    <section class="guide-block" aria-labelledby="switch-title">
       <div class="wrap">
         <h2 class="poster" id="switch-title">How to switch in four steps</h2>
         <ol class="steps">
@@ -249,12 +250,12 @@ const jsonLd = [
           }
         </ol>
         <p class="note">
-          Want the full pre-flight and post-import verification checklist? <a class="link" href={pagePath("importFromArc")}>Read the Import from Arc guide →</a>
+          Need help checking your import? <a class="link" href={pagePath("importFromArc")}>Read the import guide →</a>
         </p>
       </div>
     </section>
 
-    <section class="block" aria-labelledby="when-title">
+    <section class="guide-block" aria-labelledby="when-title">
       <div class="wrap">
         <h2 class="poster" id="when-title">Arc’s shutdown timeline</h2>
         <dl class="rows">
@@ -271,7 +272,7 @@ const jsonLd = [
       </div>
     </section>
 
-    <section class="block last" aria-labelledby="arc-faq-title">
+    <section class="guide-block" aria-labelledby="arc-faq-title">
       <div class="wrap">
         <h2 class="poster" id="arc-faq-title">Questions from Arc switchers</h2>
         <dl class="rows">
@@ -293,149 +294,11 @@ const jsonLd = [
 </Base>
 
 <style>
-  .intro {
-    padding: clamp(36px, 5vw, 80px) 0 clamp(8px, 1.5vw, 24px);
+  .guide-intro {
+    --guide-lede-width: 34em;
   }
-  .intro h1 {
-    font-size: var(--t-mega);
-    margin-left: -0.04em;
-  }
-  .lede {
-    margin-top: clamp(20px, 2.4vw, 32px);
-    max-width: 34em;
-    font-size: var(--t-lede);
-    color: var(--ink-2);
-  }
-  .cta {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 16px 28px;
-    margin-top: 32px;
-  }
-  .cta .link {
-    min-height: 44px;
-    display: inline-flex;
-    align-items: center;
-  }
-  .fine {
-    margin-top: 18px;
-    color: var(--ink-3);
-  }
-  .block {
-    margin-top: clamp(56px, 7vw, 112px);
-  }
-  .block h2 {
-    font-size: var(--t-h3);
-  }
-  .rows {
-    margin: clamp(20px, 2.4vw, 32px) 0 0;
-    border-top: 2px solid var(--ink);
-    max-width: 60rem;
-  }
-  .row {
-    display: grid;
-    grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
-    gap: 8px var(--gutter);
-    padding: 16px 0;
-    border-bottom: 1px solid var(--rule);
-  }
-  .row dt {
-    font-weight: 620;
-  }
-  .row dd {
-    margin: 0;
-    color: var(--ink-2);
-  }
-  .table-wrap {
-    margin-top: 24px;
-    overflow-x: auto;
-    border-top: 2px solid var(--ink);
-  }
-  .cmp {
-    width: 100%;
-    border-collapse: collapse;
+  .guide-block .cmp {
     min-width: 680px;
-    font-size: var(--t-small);
-  }
-  .cmp th,
-  .cmp td {
-    text-align: left;
-    padding: 12px 14px 12px 0;
-    border-bottom: 1px solid var(--rule);
-    vertical-align: top;
-  }
-  .cmp thead th {
-    font-family: var(--mono);
-    font-size: var(--t-label);
-    text-transform: uppercase;
-    letter-spacing: 0.05em;
-    color: var(--ink-3);
-  }
-  .cmp tbody th {
-    font-weight: 620;
-    color: var(--ink);
-  }
-  .cmp td {
-    color: var(--ink-2);
-  }
-  .cmp .us {
-    color: var(--forest-deep);
-    font-weight: 640;
-  }
-  .cols {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: clamp(24px, 3vw, 48px);
-    margin-top: clamp(20px, 2.4vw, 32px);
-    border-top: 2px solid var(--ink);
-    padding-top: 24px;
-  }
-  .col h3 {
-    font-weight: 640;
-    font-size: 1.25rem;
-    line-height: 1.25;
-    letter-spacing: -0.022em;
-  }
-  .col p {
-    margin-top: 10px;
-    color: var(--ink-2);
-  }
-  .steps {
-    margin: clamp(20px, 2.4vw, 32px) 0 0;
-    max-width: 44rem;
-    border-top: 2px solid var(--ink);
-    padding: 16px 0 0 1.4em;
-  }
-  .steps li {
-    padding: 8px 0;
-    color: var(--ink-2);
-  }
-  .steps strong {
-    color: var(--ink);
-    font-weight: 620;
-  }
-  .mobile-actions {
-    margin-top: 20px;
-    display: flex;
-    flex-wrap: wrap;
-    gap: 12px 28px;
-  }
-  .note {
-    margin-top: 20px;
-    max-width: 44rem;
-    color: var(--ink-2);
-  }
-  .block.last {
-    margin-bottom: var(--section);
-  }
-  @media (max-width: 820px) {
-    .cols {
-      grid-template-columns: 1fr;
-    }
-    .row {
-      grid-template-columns: 1fr;
-    }
   }
 </style>
 

@@ -88,6 +88,7 @@ where
         .name("ardia-sync-folder".into())
         .spawn(move || {
             let _counting = carried.enter();
+            ardia_platform::scheduling::ThreadRole::Utility.apply();
             let (state, exists) = probe_fn(target.as_deref());
             let Some(coordinator) = me.upgrade() else {
                 return;
@@ -277,6 +278,7 @@ impl AppCoordinator {
             .name("ardia-sync-status".into())
             .spawn(move || {
                 let _counting = carried.enter();
+                ardia_platform::scheduling::ThreadRole::Utility.apply();
                 let status = read_status(&data_dir);
                 if let Some(coordinator) = me.upgrade() {
                     coordinator.post(move |coordinator| {
@@ -420,13 +422,7 @@ mod tests {
     }
 
     fn test_coordinator() -> std::sync::Arc<AppCoordinator> {
-        let store = std::sync::Arc::new(ardia_state::BrowserStore::in_memory(
-            ardia_state::BrowserState::from_session(
-                ardia_state::persistence::session::SessionData::fresh(
-                    ardia_state::persistence::session::LoadOptions::default(),
-                ),
-                1_795_000_000_000,
-            ),
+        let store = std::sync::Arc::new(crate::test_fixtures::fresh_store(
             ardia_state::ids::IdGen::with_launch("syncstatus"),
         ));
         let engine: std::sync::Arc<dyn ardia_engine::BrowserEngine> =

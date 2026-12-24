@@ -1,6 +1,6 @@
 use std::sync::OnceLock;
 
-use super::emoji_data::EMOJI_GROUPS;
+const EMOJI_TSV: &str = include_str!("emoji.tsv");
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EmojiEntry {
@@ -49,27 +49,25 @@ fn words_of(text: &str) -> String {
 pub fn emoji_sections() -> &'static [EmojiSection] {
     static SECTIONS: OnceLock<Vec<EmojiSection>> = OnceLock::new();
     SECTIONS.get_or_init(|| {
-        EMOJI_GROUPS
-            .iter()
-            .map(|(title, list)| EmojiSection {
-                title,
-                emoji: list
-                    .split('\n')
-                    .map(|line| {
-                        let mut parts = line.split('\t');
-                        let emoji = parts.next().unwrap_or_default();
-                        let name = parts.next().unwrap_or_default();
-                        let words = parts.next().unwrap_or_default();
-                        EmojiEntry {
-                            emoji,
-                            name,
-                            name_words: words_of(name),
-                            words: format!(" {}", fold(words)),
-                        }
-                    })
-                    .collect(),
-            })
-            .collect()
+        let mut sections: Vec<EmojiSection> = Vec::new();
+        for line in EMOJI_TSV.lines().filter(|line| !line.is_empty()) {
+            let mut parts = line.split('\t');
+            let emoji = parts.next().unwrap_or_default();
+            match (parts.next(), sections.last_mut()) {
+                (None, _) => sections.push(EmojiSection {
+                    title: emoji,
+                    emoji: Vec::new(),
+                }),
+                (Some(name), Some(section)) => section.emoji.push(EmojiEntry {
+                    emoji,
+                    name,
+                    name_words: words_of(name),
+                    words: format!(" {}", fold(parts.next().unwrap_or_default())),
+                }),
+                (Some(_), None) => {}
+            }
+        }
+        sections
     })
 }
 
@@ -137,6 +135,55 @@ mod tests {
         assert_eq!(sections[0].title, "Smileys");
         assert_eq!(sections[0].emoji[0].emoji, "😀");
         assert_eq!(sections[0].emoji[0].name, "grinning face");
+    }
+
+    #[test]
+    fn every_tsv_row_lands_in_its_section_in_order() {
+        let sections = emoji_sections();
+        let counts: Vec<(&str, usize)> = sections
+            .iter()
+            .map(|section| (section.title, section.emoji.len()))
+            .collect();
+        assert_eq!(
+            counts,
+            [
+                ("Smileys", 166),
+                ("People", 363),
+                ("Animals & Nature", 152),
+                ("Food & Drink", 133),
+                ("Activities", 85),
+                ("Travel & Places", 218),
+                ("Objects", 261),
+                ("Symbols", 223),
+                ("Flags", 269),
+            ]
+        );
+        let rebuilt = sections.iter().flat_map(|section| {
+            std::iter::once(section.title.to_owned()).chain(
+                section
+                    .emoji
+                    .iter()
+                    .map(|entry| format!("{}\t{}", entry.emoji, entry.name)),
+            )
+        });
+        let mut rows = 0;
+        for (line, prefix) in EMOJI_TSV.lines().zip(rebuilt) {
+            rows += 1;
+            assert!(
+                line == prefix || line.starts_with(&format!("{prefix}\t")),
+                "{line:?} lost its fields as {prefix:?}"
+            );
+        }
+        assert_eq!(rows, EMOJI_TSV.lines().count());
+        assert_eq!(rows, 1879);
+        let last = sections.last().and_then(|section| section.emoji.last());
+        assert_eq!(last.map(|entry| entry.name), Some("flag: wales"));
+        let cat = sections
+            .iter()
+            .flat_map(|section| &section.emoji)
+            .find(|entry| entry.emoji == "🐈")
+            .map(|entry| entry.words.clone());
+        assert!(cat.is_some_and(|words| words.contains(" pet")));
     }
 
     #[test]

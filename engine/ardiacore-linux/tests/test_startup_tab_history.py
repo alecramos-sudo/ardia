@@ -1,12 +1,5 @@
-from pathlib import Path
 import unittest
-
-ROOT = Path(__file__).resolve().parents[1]
-LINUX = ROOT / 'src/ardia/linux'
-
-
-def body(text, start, end):
-    return text[text.index(start):text.index(end, text.index(start))]
+from support import LINUX, between as body
 
 
 class StartupTabHistoryTests(unittest.TestCase):
@@ -22,7 +15,7 @@ class StartupTabHistoryTests(unittest.TestCase):
     def test_a_saved_history_is_restored_and_loaded_at_once_instead_of_a_bare_page(self):
         opened = body(self.host, 'void ShellHostView::OpenStartupTab(', '\n}\n')
         restored = opened[opened.index('if (contents) {'):opened.index('} else {')]
-        self.assertIn('InsertRestored(browser_->GetProfile(), history)', opened)
+        self.assertIn('InsertRestored(browser_->GetProfile(), history, std::string())', opened)
         self.assertIn('contents->GetController().LoadIfNecessary();', restored)
         self.assertNotIn('LoadURLWithParams', restored)
         self.assertIn('model->CloseWebContentsAt(index, TabCloseTypes::CLOSE_NONE);', restored)

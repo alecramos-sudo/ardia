@@ -24,6 +24,7 @@ chromium-capture-wake-lock-awake-only.patch
 chromium-fullscreen-ignores-own-capture.patch
 chromium-device-emulation-size-reset.patch
 chromium-devtools-find-detach-keeps-selection.patch
+chromium-devtools-device-mode-first-fit.patch
 chromium-extension-install-prompt-hook.patch
 chromium-action-popup-hook.patch
 chromium-linux-settings-overrides.patch
@@ -45,6 +46,7 @@ chromium-tpm-metrics-off.patch
 chromium-component-extension-restricted-urls.patch
 chromium-component-extension-disk-messages.patch
 chromium-helium-ublock-off.patch
+chromium-component-loader-parsed-manifest.patch
 chromium-helium-onboarding-off.patch
 chromium-helium-services-page-off.patch
 chromium-helium-behavior-switches-off.patch
@@ -52,10 +54,12 @@ chromium-helium-search-assets-off.patch
 chromium-helium-bangs-off.patch
 chromium-helium-web-push-off.patch
 chromium-helium-translate-providers-off.patch
+chromium-spellcheck-dictionary-downloads.patch
 chromium-helium-rlz-for-cdm-storage-id.patch
 chromium-helium-ntp-third-party.patch
 chromium-helium-context-menu-cast.patch
 chromium-helium-devtools-inspect-shortcut.patch
+chromium-helium-canvas-noise-keeps-channel-limits.patch
 chromium-neterror-game.patch
 chromium-branding.patch
 chromium-pref-hash-safe-storage-key-change.patch
@@ -86,6 +90,7 @@ chromium-linux-page-status.patch
 chromium-linux-wheel-zoom.patch
 chromium-linux-private-links.patch
 chromium-linux-devtools-open-tab.patch
+chromium-desktop-devtools-lifecycle.patch
 chromium-media-session-main-frame-handler.patch
 chromium-pip-user-agent-ignores-page-opt-out.patch
 chromium-widevine-without-cdm.patch
@@ -112,6 +117,24 @@ chromium-linux-geolocation.patch
 chromium-blink-page-snapshot.patch
 chromium-agent-tab-interceptors.patch
 chromium-lean-mode-loader-hook.patch
+chromium-ardia-container-partitions.patch
+chromium-adaptive-dark-web-content.patch
+chromium-hidden-document-pip-focus.patch
+chromium-pip-document-observer-ends-with-its-window.patch
+chromium-extension-tab-opener.patch
+chromium-user-script-listener-per-profile.patch
+chromium-hidden-window-navigate.patch
+chromium-isolated-world-trusted-events.patch
+chromium-lazy-subframe-input-hook.patch
+chromium-link-to-copy.patch
+chromium-blink-memory-monitor-off.patch
+chromium-selector-token-collector-fast-path.patch
+chromium-html-fastpath-character-references.patch
+chromium-viz-compositor-hang-watchdog.patch
+chromium-regexp-interpreter-fallback.patch
+chromium-console-flood-limit.patch
+chromium-split-view-needs-new-active-tab.patch
+chromium-page-storage-open-retry.patch
 chromium-win-rtl-unittest-domsub.patch
 chromium-win-mac-host-sdk-any-toolchain.patch
 chromium-win-app-message-pump.patch
@@ -119,6 +142,7 @@ chromium-win-hosted-browser-windows.patch
 chromium-win-app-in-browser-process.patch
 chromium-win-install-names.patch
 chromium-win-webui-user-data-dir.patch
+chromium-win-data-dir-picks-profile.patch
 chromium-win-hosted-page-fills-window.patch
 chromium-win-hosted-no-browser-shortcuts.patch
 chromium-win-relaunch-to-app.patch
@@ -132,3 +156,5 @@ chromium-win-hosted-theme-change.patch
 chromium-win-renderer-efficiency.patch
 chromium-win-app-user-model-id.patch
 chromium-win-companion-fullscreen.patch
+chromium-win-hot-cold-split.patch
+chromium-win-cancelled-sign-out.patch

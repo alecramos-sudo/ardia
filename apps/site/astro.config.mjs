@@ -1,6 +1,6 @@
 import { defineConfig } from "astro/config";
 import { createHash } from "node:crypto";
-import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { createReadStream, existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { constants, gunzipSync, gzipSync } from "node:zlib";
@@ -8,6 +8,7 @@ import { constants, gunzipSync, gzipSync } from "node:zlib";
 function demoWasmProxy() {
   const releaseBase = "https://github.com/ardia-browser/ardia/releases/download/web-demo-v1/";
   const demoDir = fileURLToPath(new URL("./public/demo/", import.meta.url));
+  const localDir = fileURLToPath(new URL("../../target/ardia-web-demo/", import.meta.url));
   const indexHtml = readFileSync(join(demoDir, "index.html"), "utf8");
   const wasmName = indexHtml.match(/WASM_PATH\s*=\s*"\.\/(ardia_web_demo_bg\.[0-9a-f]{8}\.wasm)"/)?.[1];
   const expectedIntegrity = indexHtml.match(/WASM_INTEGRITY\s*=\s*"(sha256-[A-Za-z0-9+/=]+)"/)?.[1];
@@ -16,7 +17,31 @@ function demoWasmProxy() {
   const attach = (middlewares) => {
     if (!wasmName || !expectedIntegrity) return;
     middlewares.use(async (req, res, next) => {
-      const path = (req.url ?? "").split("?")[0];
+      const rawUrl = req.url ?? "";
+      const qAt = rawUrl.indexOf("?");
+      const path = qAt >= 0 ? rawUrl.slice(0, qAt) : rawUrl;
+      const query = qAt >= 0 ? rawUrl.slice(qAt) : "";
+      if (path === "/demo") {
+        res.statusCode = 302;
+        res.setHeader("Location", `/demo/${query}`);
+        res.end();
+        return;
+      }
+      if (path === "/demo/") {
+        const params = new URLSearchParams(query);
+        const local = join(localDir, params.has("candidate") ? "candidate.html" : "active.html");
+        res.setHeader("Content-Type", "text/html; charset=utf-8");
+        res.end(readFileSync(!params.has("release") && existsSync(local) ? local : join(demoDir, "index.html")));
+        return;
+      }
+      const asset = path.match(/^\/demo\/local\/(ardia_web_demo(?:_bg)?\.[0-9a-f]{8}\.(wasm|js))$/);
+      if (asset) {
+        const file = join(localDir, asset[1]);
+        if (!existsSync(file)) return next();
+        res.setHeader("Content-Type", asset[2] === "wasm" ? "application/wasm" : "text/javascript");
+        createReadStream(file).on("error", next).pipe(res);
+        return;
+      }
       if (path !== `/demo/${wasmName}`) return next();
       if (existsSync(join(demoDir, wasmName))) return next();
       try {
@@ -56,7 +81,13 @@ function demoWasmProxy() {
   };
   return {
     name: "ardia:demo-wasm-proxy",
-    configureServer: (server) => attach(server.middlewares),
+    async configureServer(server) {
+      const renderer = new URL("./scripts/demo-renderer.mjs", import.meta.url);
+      renderer.searchParams.set("mtime", String(statSync(renderer).mtimeMs));
+      const { attachBrowser } = await import(renderer.href);
+      attachBrowser(server.httpServer);
+      attach(server.middlewares);
+    },
   };
 }
 

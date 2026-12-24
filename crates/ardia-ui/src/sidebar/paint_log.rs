@@ -7,6 +7,7 @@ use gpui::{AnyElement, Bounds, IntoElement, Pixels, SharedString, Styled, canvas
 pub enum Mark {
     Row,
     NewTabRow,
+    ProfileTooltip,
 }
 
 #[derive(Clone, Debug, PartialEq)]

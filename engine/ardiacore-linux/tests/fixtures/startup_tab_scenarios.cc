@@ -69,6 +69,16 @@ void SkipsAnEmptySessionOrADisabledRestore() {
   base::DictValue off = OneWindow("https://b.test/");
   off.Set("settings", base::DictValue().Set("restoreSession", base::Value(false)));
   assert(!StartupTabFor(off, "main", "default"));
+  base::DictValue unloaded = OneWindow("https://b.test/");
+  unloaded.Set("settings", base::DictValue()
+                               .Set("restoreSession", base::Value(true))
+                               .Set("restoreTabsUnloaded", base::Value(true)));
+  assert(!StartupTabFor(unloaded, "main", "default"));
+  base::DictValue shown = OneWindow("https://b.test/");
+  shown.Set("settings", base::DictValue()
+                            .Set("restoreSession", base::Value(true))
+                            .Set("restoreTabsUnloaded", base::Value(false)));
+  assert(StartupTabFor(shown, "main", "default"));
 }
 
 void SkipsOtherProfilesAndPrivateOrSmallWindows() {
@@ -82,6 +92,11 @@ void SkipsOtherProfilesAndPrivateOrSmallWindows() {
   auto stray = Session(base::DictValue().Set("main", Window("main", "b", {"b"})),
                        base::DictValue().Set("b", Tab("other", "https://b.test/")));
   assert(!StartupTabFor(stray, "main", "default"));
+  base::DictValue walled = Tab("main", "https://b.test/");
+  walled.Set("containerId", "default-work");
+  auto container_tab = Session(base::DictValue().Set("main", Window("main", "b", {"b"})),
+                               base::DictValue().Set("b", std::move(walled)));
+  assert(!StartupTabFor(container_tab, "main", "default"));
   assert(ShellProfile("") == "default");
   assert(ShellProfile("incognito:3") == "default");
   assert(ShellProfile("work") == "work");

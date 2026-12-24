@@ -1,3 +1,4 @@
+use crate::primitives::tokens::typography::TextRole;
 use std::collections::HashSet;
 
 use crate::scale::px;
@@ -5,25 +6,27 @@ use ardia_state::BookmarkId;
 use ardia_state::bookmarks::{BookmarkNode, BookmarkTree};
 use ardia_theme::tokens::{radius, space};
 use gpui::{
-    AnyElement, App, Entity, FontWeight, Hsla, IntoElement, ParentElement, SharedString, Styled,
-    Subscription, Window, anchored, deferred, div, point, prelude::*,
+    AnyElement, App, Entity, IntoElement, ParentElement, SharedString, Styled, Subscription,
+    Window, anchored, deferred, div, point, prelude::*,
 };
 
-use super::BarCtx;
-use crate::content::split_view::pane_rects;
+use super::{BarCtx, BarUi};
+use crate::content::split_view::visible_pane_rects;
 use crate::content::toolbar::lower_pane_bar;
 use crate::pages::bookmarks::{edits, model, resolved_url, tree_row};
 use crate::primitives::controls::{ButtonKind, PushButton};
+use crate::primitives::sheets::dialog_actions;
 use crate::primitives::text_input::{InputEvent, InputStyle, TextInput, focus_input};
+use crate::primitives::tokens::SheetSize;
 use crate::window::chrome::Chrome;
 use crate::window::layout::{ARC_FIELD_GAP, ChromeLayout, Rect};
 
-pub const EDITOR_WIDTH: f32 = 420.0;
+pub const EDITOR_WIDTH: f32 = SheetSize::S.width();
 pub const ADDED_WIDTH: f32 = 320.0;
 pub const BELOW_FIELD: f32 = space::XS;
 pub const BELOW_TOOLBAR: f32 = space::XXS;
 pub const RIGHT_INSET: f32 = space::ML;
-pub const SIDEBAR_INSET: f32 = 8.0;
+pub const SIDEBAR_INSET: f32 = ardia_theme::tokens::space::M;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Anchor {
@@ -106,12 +109,12 @@ fn active_pane(c: &Chrome) -> Option<PaneBar> {
     let active = c.active?;
     let split = c.state.split_of(active.id.as_str())?;
     let page = c.layout.page();
-    let (_, rect) = pane_rects(split, page.w, page.h, c.layout.frame.split_gap)
+    let (_, rect) = visible_pane_rects(c, split, page)
         .into_iter()
         .find(|(tab, _)| *tab == active.id)?;
     Some(PaneBar {
         rect,
-        bar: lower_pane_bar(c.state, c.layout.toolbar, rect.y),
+        bar: lower_pane_bar(c, active, rect),
     })
 }
 
@@ -141,6 +144,7 @@ pub struct Fields {
     pub url: Entity<TextInput>,
     pub folder: Option<BookmarkId>,
     pub expanded: HashSet<BookmarkId>,
+    take_focus: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -183,14 +187,7 @@ impl Dialog {
 
 fn input(placeholder: &'static str, text: &str, ctx: &BarCtx, cx: &mut App) -> Entity<TextInput> {
     let p = ctx.p;
-    let style = InputStyle {
-        text: p.text,
-        placeholder: p.placeholder,
-        caret: p.caret,
-        selection: p.selection,
-        font_size: crate::primitives::tokens::type_size::body(),
-        weight: FontWeight::NORMAL,
-    };
+    let style = InputStyle::palette(&p);
     let text = text.to_owned();
     cx.new(|cx| {
         let mut field = TextInput::new(placeholder, cx);
@@ -297,6 +294,7 @@ pub fn open_editor(
             name: name.clone(),
             url,
             folder: chosen,
+            take_focus: false,
             _subscriptions: subscriptions,
         },
     };
@@ -327,6 +325,7 @@ pub fn open_added(
             name: name.clone(),
             url,
             folder,
+            take_focus: false,
             _subscriptions: subscriptions,
         },
     };
@@ -346,6 +345,7 @@ pub fn open_all_tabs(ctx: &BarCtx, tabs: Vec<(String, String)>, window: &mut Win
             name: name.clone(),
             url,
             folder,
+            take_focus: false,
             _subscriptions: subscriptions,
         },
     };
@@ -544,9 +544,17 @@ pub fn prompt_new_folder_for(
     });
 }
 
+fn take_prompt(ui: &mut BarUi) -> Option<FolderPrompt> {
+    let prompt = ui.prompt.take()?;
+    if let Some(dialog) = ui.dialog.as_mut() {
+        dialog.fields_mut().take_focus = true;
+    }
+    Some(prompt)
+}
+
 pub fn cancel_prompt(ctx: &BarCtx, cx: &mut App) {
     ctx.ui.update(cx, |ui, cx| {
-        ui.prompt = None;
+        take_prompt(ui);
         cx.notify();
     });
 }
@@ -554,7 +562,7 @@ pub fn cancel_prompt(ctx: &BarCtx, cx: &mut App) {
 pub fn submit_prompt(ctx: &BarCtx, cx: &mut App) {
     let Some(prompt) = ctx.ui.update(cx, |ui, cx| {
         cx.notify();
-        ui.prompt.take()
+        take_prompt(ui)
     }) else {
         return;
     };
@@ -581,86 +589,6 @@ pub fn submit_prompt(ctx: &BarCtx, cx: &mut App) {
     }
 }
 
-pub const PROMPT_WIDTH: f32 = 292.;
-pub const PROMPT_HEIGHT: f32 = 136.;
-pub const PROMPT_RADIUS: f32 = 18.;
-pub const PROMPT_TITLE_TOP: f32 = 19.5;
-pub const PROMPT_TITLE_LEFT: f32 = 23.;
-pub const PROMPT_FIELD_TOP: f32 = 52.;
-pub const PROMPT_FIELD_LEFT: f32 = 16.5;
-pub const PROMPT_FIELD_WIDTH: f32 = 259.;
-pub const PROMPT_FIELD_HEIGHT: f32 = 24.;
-pub const PROMPT_FIELD_INSET: f32 = 4.5;
-pub const PROMPT_RING: f32 = 3.;
-pub const PROMPT_BUTTON_TOP: f32 = 92.;
-pub const PROMPT_BUTTON_LEFT: f32 = 32.;
-pub const PROMPT_BUTTON_WIDTH: f32 = 110.;
-pub const PROMPT_BUTTON_HEIGHT: f32 = 28.;
-pub const PROMPT_BUTTON_GAP: f32 = 8.;
-pub const PROMPT_DIM: f32 = 0.2;
-pub const PROMPT_TINT: f32 = 0.88;
-
-struct SheetInk {
-    panel: Hsla,
-    field: Hsla,
-    button: Hsla,
-    text: Hsla,
-    default_button: Hsla,
-    ring: Hsla,
-}
-
-fn sheet_ink(p: &crate::look::Palette) -> SheetInk {
-    let gray = |v: f32| gpui::hsla(0., 0., v / 255., 1.);
-    if p.dark {
-        SheetInk {
-            panel: gray(54.),
-            field: gray(27.),
-            button: gray(69.),
-            text: gpui::white(),
-            default_button: gpui::rgb(0x3478f6).into(),
-            ring: gpui::rgb(0x48749c).into(),
-        }
-    } else {
-        SheetInk {
-            panel: gray(236.),
-            field: gray(255.),
-            button: gray(222.),
-            text: gpui::black(),
-            default_button: gpui::rgb(0x3478f6).into(),
-            ring: Hsla::from(gpui::rgb(0x3478f6)).opacity(0.5),
-        }
-    }
-}
-
-fn prompt_button(
-    id: &'static str,
-    title: &'static str,
-    left: f32,
-    fill: Hsla,
-    ink: Hsla,
-    run: impl Fn(&mut App) + 'static,
-) -> AnyElement {
-    div()
-        .id(id)
-        .debug_selector(move || format!("bookmark-prompt-button:{title}"))
-        .absolute()
-        .left(px(left))
-        .top(px(PROMPT_BUTTON_TOP))
-        .w(px(PROMPT_BUTTON_WIDTH))
-        .h(px(PROMPT_BUTTON_HEIGHT))
-        .rounded(px(PROMPT_BUTTON_HEIGHT / 2.))
-        .bg(fill)
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_size(px(crate::primitives::tokens::type_size::body()))
-        .text_color(ink)
-        .active(|style| style.opacity(0.8))
-        .on_click(move |_, _, cx| run(cx))
-        .child(title)
-        .into_any_element()
-}
-
 pub fn render_prompt(
     ctx: &BarCtx,
     place: Place,
@@ -677,109 +605,53 @@ pub fn render_prompt(
         focus_input(&field, window, cx);
     }
     let p = ctx.p;
-    let ink = sheet_ink(&p);
-    let (cancel, create) = (ctx.clone(), ctx.clone());
-    let contents: [AnyElement; 4] = [
-        div()
-            .absolute()
-            .left(px(PROMPT_TITLE_LEFT))
-            .top(px(PROMPT_TITLE_TOP))
-            .text_size(px(crate::primitives::tokens::type_size::body()))
-            .line_height(px(crate::primitives::tokens::line_height::body()))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(ink.text)
-            .child(crate::i18n::t("New Folder"))
-            .into_any_element(),
-        div()
-            .absolute()
-            .left(px(PROMPT_FIELD_LEFT - PROMPT_RING))
-            .top(px(PROMPT_FIELD_TOP - PROMPT_RING))
-            .w(px(PROMPT_FIELD_WIDTH + PROMPT_RING * 2.))
-            .h(px(PROMPT_FIELD_HEIGHT + PROMPT_RING * 2.))
-            .rounded(px(radius::control() + PROMPT_RING))
-            .border(px(PROMPT_RING))
-            .border_color(ink.ring)
-            .child(
-                div()
-                    .size_full()
-                    .rounded(px(radius::control()))
-                    .bg(ink.field)
-                    .px(px(PROMPT_FIELD_INSET))
-                    .flex()
-                    .items_center()
-                    .child(div().flex_1().min_w_0().child(field)),
-            )
-            .into_any_element(),
-        prompt_button(
+    let actions = [
+        (
             "bookmark-prompt-cancel",
             "Cancel",
-            PROMPT_BUTTON_LEFT,
-            ink.button,
-            ink.text,
-            move |cx| cancel_prompt(&cancel, cx),
+            ButtonKind::Plain,
+            cancel_prompt as fn(&BarCtx, &mut App),
         ),
-        prompt_button(
+        (
             "bookmark-prompt-create",
             "Create",
-            PROMPT_BUTTON_LEFT + PROMPT_BUTTON_WIDTH + PROMPT_BUTTON_GAP,
-            ink.default_button,
-            gpui::white(),
-            move |cx| submit_prompt(&create, cx),
+            ButtonKind::Primary,
+            submit_prompt,
         ),
-    ];
-    let panel = if p.glass {
-        crate::primitives::controls::glass_panel("bookmark-prompt", true, PROMPT_RADIUS, &p)
-            .debug_selector(|| "bookmark-prompt".into())
-            .occlude()
-            .w(px(PROMPT_WIDTH))
-            .h(px(PROMPT_HEIGHT))
-            .on_click(|_, _, cx| cx.stop_propagation())
-            .children(contents)
-            .into_any_element()
-    } else {
-        gpui::visual_effect(gpui::VisualEffectMaterial::Sheet)
-            .blending(gpui::VisualEffectBlending::WithinWindow)
-            .appearance(crate::primitives::theme_bridge::backdrop_appearance(
-                p.surface_dark,
-            ))
-            .id("bookmark-prompt")
-            .debug_selector(|| "bookmark-prompt".into())
-            .occlude()
-            .relative()
-            .w(px(PROMPT_WIDTH))
-            .h(px(PROMPT_HEIGHT))
-            .rounded(px(PROMPT_RADIUS))
-            .bg(ink.panel)
-            .border(px(0.5))
-            .border_color(p.panel_border)
-            .shadow(crate::primitives::tokens::shadows(
-                &crate::primitives::tokens::shadow::DIALOG,
-                p.dark,
-            ))
-            .on_click(|_, _, cx| cx.stop_propagation())
+    ]
+    .map(|(id, title, kind, run)| {
+        let target = ctx.clone();
+        div()
+            .debug_selector(move || format!("bookmark-prompt-button:{title}"))
             .child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .rounded(px(PROMPT_RADIUS))
-                    .bg(ink.panel.opacity(PROMPT_TINT)),
+                PushButton::new(id, title, &p)
+                    .kind(kind)
+                    .on_click(move |_, _, cx| run(&target, cx)),
             )
-            .children(contents)
             .into_any_element()
-    };
+    });
+    let cancel = ctx.clone();
+    let prompt = crate::primitives::sheets::Dialog::sheet("bookmark-prompt", SheetSize::Xs, &p)
+        .selector("bookmark-prompt")
+        .backdrop_closes(false)
+        .on_dismiss(move |_, cx| cancel_prompt(&cancel, cx))
+        .child(
+            crate::primitives::sheets::dialog_title("New Folder", None, None, &p).mb(px(space::L)),
+        )
+        .child(field_box(&field, "Folder name", ctx))
+        .child(crate::primitives::sheets::dialog_actions(
+            None, None, actions, &p,
+        ));
     Some(
         deferred(
             anchored().position(point(px(0.), px(0.))).child(
                 div()
                     .id("bookmark-prompt-dim")
                     .occlude()
+                    .relative()
                     .w(px(place.width))
                     .h(px(place.height))
-                    .bg(gpui::black().opacity(PROMPT_DIM))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(panel),
+                    .child(prompt),
             ),
         )
         .with_priority(9)
@@ -788,17 +660,16 @@ pub fn render_prompt(
 }
 
 fn label(text: &'static str, ctx: &BarCtx) -> AnyElement {
-    div()
+    TextRole::Caption
+        .apply(div())
         .mb(px(space::XS))
-        .text_size(px(crate::primitives::tokens::type_size::caption()))
-        .line_height(px(crate::primitives::tokens::line_height::caption()))
         .text_color(ctx.p.text_secondary)
         .child(text)
         .into_any_element()
 }
 
 fn field_box(field: &Entity<TextInput>, name: &'static str, ctx: &BarCtx) -> AnyElement {
-    crate::primitives::controls::text_field_box(&ctx.p, false)
+    crate::primitives::controls::text_field_box(field, &ctx.p, false)
         .debug_selector(move || format!("bookmark-dialog-field:{name}"))
         .child(div().flex_1().min_w_0().child(field.clone()))
         .into_any_element()
@@ -811,9 +682,9 @@ fn picker(ctx: &BarCtx, tree: &BookmarkTree, fields: &Fields) -> AnyElement {
         .id("bookmark-folder-picker")
         .debug_selector(|| "bookmark-folder-picker".into())
         .h(px(model::PICKER_HEIGHT))
-        .rounded(px(radius::tile()))
+        .rounded(px(radius::field()))
         .bg(p.field)
-        .border(px(0.5))
+        .border(px(crate::primitives::tokens::HAIRLINE))
         .border_color(p.field_border)
         .overflow_y_scroll()
         .p(px(space::XS))
@@ -874,6 +745,17 @@ fn button(
         .into_any_element()
 }
 
+fn new_folder_button(ctx: &BarCtx) -> AnyElement {
+    button(
+        "bookmark-dialog-new-folder",
+        "New Folder",
+        ButtonKind::Plain,
+        true,
+        ctx,
+        new_folder_from_dialog,
+    )
+}
+
 fn new_folder_from_dialog(ctx: &BarCtx, cx: &mut App) {
     let parent = ctx
         .ui
@@ -894,17 +776,21 @@ pub fn render(
     window: &mut Window,
     cx: &mut App,
 ) -> Option<AnyElement> {
-    let _ = window;
+    let refocus = ctx.ui.update(cx, |ui, _| {
+        let fields = ui.dialog.as_mut()?.fields_mut();
+        std::mem::take(&mut fields.take_focus).then(|| fields.name.clone())
+    });
+    if let Some(name) = refocus {
+        focus_input(&name, window, cx);
+    }
     let p = ctx.p;
     let ui = ctx.ui.read(cx);
     let dialog = ui.dialog.as_ref()?;
-    let escape_keeps = matches!(dialog, Dialog::Added { .. } | Dialog::AllTabs { .. });
     let fields = dialog.fields();
     let tree = tree?;
     let template = template(ctx);
     let mut body: Vec<AnyElement> = Vec::new();
     let hang = dialog.hang();
-    let placed = hang.is_some();
     let (title, width): (SharedString, f32) = match dialog {
         Dialog::Added { editing, .. } => (
             if *editing {
@@ -974,66 +860,52 @@ pub fn render(
         );
     }
     let actions = match dialog {
-        Dialog::Added { .. } => div()
-            .mt(px(space::XL))
-            .flex()
-            .items_center()
-            .gap(px(space::M))
-            .child(button(
-                "bookmark-dialog-new-folder",
-                "New Folder",
-                ButtonKind::Plain,
-                true,
-                ctx,
-                new_folder_from_dialog,
-            ))
-            .child(div().flex_1())
-            .child(button(
-                "bookmark-dialog-remove",
-                "Remove",
-                ButtonKind::Plain,
-                true,
-                ctx,
-                remove_added,
-            ))
-            .child(button(
-                "bookmark-dialog-done",
-                "Done",
-                ButtonKind::Primary,
-                true,
-                ctx,
-                done,
-            )),
-        Dialog::AllTabs { .. } => div()
-            .mt(px(space::XL))
-            .flex()
-            .items_center()
-            .gap(px(space::M))
-            .child(button(
-                "bookmark-dialog-new-folder",
-                "New Folder",
-                ButtonKind::Plain,
-                true,
-                ctx,
-                new_folder_from_dialog,
-            ))
-            .child(div().flex_1())
-            .child(button(
-                "bookmark-dialog-cancel",
-                "Cancel",
-                ButtonKind::Plain,
-                true,
-                ctx,
-                close,
-            ))
-            .child(button(
-                "bookmark-dialog-save",
-                "Save",
-                ButtonKind::Primary,
-                true,
-                ctx,
-                done,
-            )),
+        Dialog::Added { .. } => dialog_actions(
+            Some(new_folder_button(ctx)),
+            None,
+            [
+                button(
+                    "bookmark-dialog-remove",
+                    "Remove",
+                    ButtonKind::Plain,
+                    true,
+                    ctx,
+                    remove_added,
+                ),
+                button(
+                    "bookmark-dialog-done",
+                    "Done",
+                    ButtonKind::Primary,
+                    true,
+                    ctx,
+                    done,
+                ),
+            ],
+            &p,
+        ),
+        Dialog::AllTabs { .. } => dialog_actions(
+            Some(new_folder_button(ctx)),
+            None,
+            [
+                button(
+                    "bookmark-dialog-cancel",
+                    "Cancel",
+                    ButtonKind::Plain,
+                    true,
+                    ctx,
+                    close,
+                ),
+                button(
+                    "bookmark-dialog-save",
+                    "Save",
+                    ButtonKind::Primary,
+                    true,
+                    ctx,
+                    done,
+                ),
+            ],
+            &p,
+        ),
         Dialog::Editor { folder_kind, .. } => {
             let ok = valid(
                 *folder_kind,
@@ -1041,32 +913,61 @@ pub fn render(
                 fields.url.read(cx).text(),
                 &template,
             );
-            div()
-                .mt(px(space::XL))
-                .flex()
-                .items_center()
-                .gap(px(space::M))
-                .child(div().flex_1())
-                .child(button(
-                    "bookmark-dialog-cancel",
-                    "Cancel",
-                    ButtonKind::Plain,
-                    true,
-                    ctx,
-                    close,
-                ))
-                .child(button(
-                    "bookmark-dialog-save",
-                    "Save",
-                    ButtonKind::Primary,
-                    ok,
-                    ctx,
-                    save,
-                ))
+            dialog_actions(
+                None,
+                None,
+                [
+                    button(
+                        "bookmark-dialog-cancel",
+                        "Cancel",
+                        ButtonKind::Plain,
+                        true,
+                        ctx,
+                        close,
+                    ),
+                    button(
+                        "bookmark-dialog-save",
+                        "Save",
+                        ButtonKind::Primary,
+                        ok,
+                        ctx,
+                        save,
+                    ),
+                ],
+                &p,
+            )
         }
     };
     body.push(actions.into_any_element());
-    let title_size = if placed { 13. } else { 15. };
+    let Some(hang) = hang else {
+        let leave = ctx.clone();
+        let named = title.clone();
+        let editor = crate::primitives::sheets::Dialog::sheet("bookmark-dialog", SheetSize::S, &p)
+            .selector("bookmark-dialog")
+            .on_dismiss(move |_, cx| close(&leave, cx))
+            .child(
+                div()
+                    .debug_selector(move || format!("bookmark-dialog-title:{named}"))
+                    .child(crate::primitives::sheets::dialog_title(
+                        title, None, None, &p,
+                    )),
+            )
+            .children(body);
+        return Some(
+            deferred(
+                anchored().position(point(px(0.), px(0.))).child(
+                    div()
+                        .id("bookmark-dialog-scrim")
+                        .relative()
+                        .w(px(place.width))
+                        .h(px(place.height))
+                        .child(editor),
+                ),
+            )
+            .with_priority(8)
+            .into_any_element(),
+        );
+    };
     let panel = crate::primitives::sheets::panel_surface(
         &p,
         radius::sheet(),
@@ -1080,53 +981,32 @@ pub fn render(
     .on_click(|_, _, cx| cx.stop_propagation())
     .child({
         let named = title.clone();
-        div()
+        TextRole::Label
+            .apply(div())
             .debug_selector(move || format!("bookmark-dialog-title:{named}"))
-            .text_size(px(title_size))
-            .line_height(px(if title_size > 13. { 20. } else { 16. }))
-            .font_weight(FontWeight::SEMIBOLD)
             .text_color(p.text)
             .child(title)
     })
     .children(body);
     let escape = ctx.clone();
-    let panel = crate::primitives::sheets::SheetFocus::new("bookmark-dialog", panel).on_dismiss(
-        move |_, cx| {
-            if escape_keeps {
-                done(&escape, cx);
-            } else {
-                close(&escape, cx);
-            }
-        },
-    );
+    let panel = crate::primitives::sheets::SheetFocus::new("bookmark-dialog", panel)
+        .on_dismiss(move |_, cx| done(&escape, cx));
     let dismiss = ctx.clone();
-    let dismiss_placed = placed;
+    let (left, top) = match place.anchor_for(hang) {
+        Anchor::Right { top, right } => (place.width - right - width, top),
+        Anchor::Left { top, left } => (left, top),
+    };
     let backdrop = div()
         .id("bookmark-dialog-scrim")
         .w(px(place.width))
         .h(px(place.height))
-        .when(!placed, |this| this.bg(p.scrim))
-        .on_click(move |_, _, cx| {
-            if dismiss_placed {
-                done(&dismiss, cx);
-            } else {
-                close(&dismiss, cx);
-            }
-        });
-    let backdrop = if let Some(hang) = hang {
-        let (left, top) = match place.anchor_for(hang) {
-            Anchor::Right { top, right } => (place.width - right - width, top),
-            Anchor::Left { top, left } => (left, top),
-        };
-        backdrop.child(
+        .on_click(move |_, _, cx| done(&dismiss, cx))
+        .child(
             anchored()
                 .position(point(px(left), px(top)))
                 .snap_to_window_with_margin(px(SIDEBAR_INSET))
                 .child(panel),
-        )
-    } else {
-        backdrop.flex().items_center().justify_center().child(panel)
-    };
+        );
     Some(
         deferred(anchored().position(point(px(0.), px(0.))).child(backdrop))
             .with_priority(8)
@@ -1137,6 +1017,7 @@ pub fn render(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::content::split_view::pane_rects;
 
     #[test]
     fn editors_need_a_name_or_an_address() {

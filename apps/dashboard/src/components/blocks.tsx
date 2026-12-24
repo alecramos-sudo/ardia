@@ -2,7 +2,6 @@ import { ArrowDownRight, ArrowUpRight, Info, Minus } from "lucide-react";
 import { useState, type ReactNode } from "react";
 import { SparkChart } from "@/components/ruixen/spark-chart";
 import { SourceBadges, type Source } from "@/components/source-badge";
-import { Card } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { formatBucket, formatCount, formatDelta, formatExact, formatPercent } from "@/lib/format";
@@ -27,19 +26,19 @@ export function Panel({
   bodyClassName?: string;
 }) {
   return (
-    <Card className={cn("gap-0 overflow-hidden py-0 shadow-none", className)}>
-      <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-2 px-4 pt-4 pb-3 sm:px-5">
+    <section className={cn("flex min-w-0 flex-col overflow-hidden rounded-xl border border-border bg-card", className)}>
+      <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-2 px-5 pt-4 pb-3">
         <div className="min-w-0">
-          <h2 className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[0.95rem] font-semibold tracking-[-0.01em]">
+          <h2 className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[14px] font-medium text-balance text-foreground">
             {title}
             <SourceBadges source={source} />
           </h2>
-          {description ? <p className="mt-0.5 text-xs text-muted-foreground">{description}</p> : null}
+          {description ? <p className="mt-0.5 text-xs text-pretty text-muted-foreground">{description}</p> : null}
         </div>
         {action}
       </div>
-      <div className={cn("px-4 pb-4 sm:px-5", bodyClassName)}>{children}</div>
-    </Card>
+      <div className={cn("flex-1 px-5 pb-5", bodyClassName)}>{children}</div>
+    </section>
   );
 }
 
@@ -51,8 +50,8 @@ export function Delta({ value, previous, format, goodWhenUp = true }: { value: n
   return (
     <span
       className={cn(
-        "inline-flex shrink-0 items-center gap-0.5 rounded-full px-1.5 py-0.5 text-[11px] font-medium whitespace-nowrap tnum",
-        good === null ? "bg-muted text-muted-foreground" : good ? "bg-good/12 text-good" : "bg-bad/12 text-bad",
+        "inline-flex shrink-0 items-center gap-0.5 text-[11px] font-medium whitespace-nowrap tnum",
+        good === null ? "text-muted-foreground" : good ? "text-[var(--orchid-success)]" : "text-[var(--orchid-danger)]",
       )}
     >
       <Icon className="size-3" aria-hidden />
@@ -80,12 +79,12 @@ export function KpiTile({ kpi, buckets, color, compareLabel, source }: { kpi: Kp
   const sparkBuckets = buckets.slice(buckets.length - kpi.spark.length);
   const scrubValue = scrub === null ? null : kpi.spark[scrub];
   return (
-    <Card className="relative gap-0 overflow-hidden py-0 shadow-none">
+    <div className="flex flex-col overflow-hidden rounded-xl border border-border bg-card">
       <div className="flex items-start justify-between gap-2 px-4 pt-3.5">
-        <span className="label-mono min-w-0 text-muted-foreground">{kpi.label}</span>
+        <span className="text-xs text-muted-foreground">{kpi.label}</span>
         <Tooltip delayDuration={100}>
           <TooltipTrigger asChild>
-            <button type="button" className="mt-px shrink-0 rounded-full text-muted-foreground/60 hover:text-foreground" aria-label={`About ${kpi.label}`}>
+            <button type="button" className="mt-px shrink-0 cursor-pointer rounded-full text-muted-foreground/50 hover:text-foreground" aria-label={`About ${kpi.label}`}>
               <Info className="size-3.5" />
             </button>
           </TooltipTrigger>
@@ -94,16 +93,16 @@ export function KpiTile({ kpi, buckets, color, compareLabel, source }: { kpi: Kp
           </TooltipContent>
         </Tooltip>
       </div>
-      <div className="flex min-h-[3.25rem] items-start gap-2 px-4 pt-1.5">
+      <div className="flex min-h-[3.1rem] items-start gap-2 px-4 pt-1.5">
         {scrubValue !== null && scrubValue !== undefined ? (
           <div className="grid min-w-0">
-            <span className="text-[1.7rem] leading-none font-semibold tracking-[-0.02em] tnum">{fmt(scrubValue)}</span>
+            <span className="text-2xl leading-none font-semibold tnum">{fmt(scrubValue)}</span>
             <span className="mt-1 text-[11px] text-muted-foreground">{formatBucket(sparkBuckets[scrub!] ?? 0, kpi.sparkStep)}</span>
           </div>
         ) : (
           <div className="grid min-w-0">
-            <span className="text-[1.7rem] leading-none font-semibold tracking-[-0.02em]">{kpi.display ?? fmt(kpi.value)}</span>
-            <span className="mt-1 flex min-w-0 items-center gap-1.5 text-[11px] text-muted-foreground">
+            <span className="text-2xl leading-none font-semibold tnum">{kpi.display ?? fmt(kpi.value)}</span>
+            <span className="mt-1.5 flex min-w-0 items-center gap-1.5 text-[11px] text-muted-foreground">
               <Delta value={kpi.value} previous={kpi.previous} format={kpi.format} goodWhenUp={kpi.goodWhenUp} />
               {kpi.previous !== null ? <span className="truncate">vs {fmt(kpi.previous)} {compareLabel}</span> : <span>&nbsp;</span>}
             </span>
@@ -113,24 +112,23 @@ export function KpiTile({ kpi, buckets, color, compareLabel, source }: { kpi: Kp
       <div className="flex flex-wrap gap-1 px-4 pt-2">
         <SourceBadges source={source} />
       </div>
-      <SparkChart data={kpi.spark} color={color} height={46} onScrub={setScrub} className="mt-2" label={`${kpi.label} trend`} />
-    </Card>
+      <SparkChart data={kpi.spark} color={color} height={40} onScrub={setScrub} className="mt-auto pt-2" label={`${kpi.label} trend`} />
+    </div>
   );
 }
 
 export function KpiTileSkeleton() {
   return (
-    <Card className="gap-0 overflow-hidden py-0 shadow-none" aria-busy="true">
+    <div className="overflow-hidden rounded-xl border border-border bg-card" aria-busy="true">
       <div className="px-4 pt-4">
-        <Skeleton className="h-2.5 w-24" />
+        <Skeleton className="h-3 w-20" />
       </div>
       <div className="grid gap-2 px-4 pt-3">
         <Skeleton className="h-7 w-20" />
-        <Skeleton className="h-3 w-32" />
-        <Skeleton className="h-[18px] w-16" />
+        <Skeleton className="h-3 w-28" />
       </div>
-      <Skeleton className="mx-0 mt-3 h-[46px] rounded-none opacity-50" />
-    </Card>
+      <Skeleton className="mt-4 h-10 rounded-none opacity-40" />
+    </div>
   );
 }
 
@@ -138,12 +136,12 @@ export function Stat({ label, value, sub, delta, source }: { label: string; valu
   return (
     <div className="grid content-start gap-1">
       <span className="flex flex-wrap items-center gap-1.5">
-        <span className="label-mono text-muted-foreground">{label}</span>
+        <span className="text-xs text-muted-foreground">{label}</span>
         <SourceBadges source={source} />
       </span>
-      <span className="text-2xl leading-none font-semibold tracking-[-0.02em]">{value}</span>
+      <span className="text-2xl leading-none font-semibold text-foreground tnum">{value}</span>
       {sub || delta ? (
-        <span className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
+        <span className="mt-0.5 flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
           {delta}
           {sub}
         </span>
@@ -169,9 +167,9 @@ export function Funnel({ steps, note }: { steps: FunnelStep[]; note?: ReactNode 
           const previousConversion = before && step.previous != null ? step.previous / before : null;
           return (
             <li key={step.key} className="grid gap-1">
-              <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-sm">
+              <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[13px]">
                 <span className="flex min-w-0 items-center gap-1.5">
-                  <span className="truncate">{step.label}</span>
+                  <span className="truncate font-medium text-foreground">{step.label}</span>
                   <SourceBadges source={step.source} />
                 </span>
                 <span className="ml-auto flex shrink-0 items-center gap-2 tnum sm:gap-3">
@@ -182,7 +180,7 @@ export function Funnel({ steps, note }: { steps: FunnelStep[]; note?: ReactNode 
               </div>
               <Tooltip delayDuration={80}>
                 <TooltipTrigger asChild>
-                  <div tabIndex={0} className="h-6 w-full rounded-md bg-muted/70 outline-none focus-visible:ring-2 focus-visible:ring-ring/50">
+                  <div tabIndex={0} className="h-5 w-full overflow-hidden rounded-md bg-surface-subtle outline-none focus-visible:ring-2 focus-visible:ring-ring/50">
                     <div
                       className="h-full rounded-md"
                       style={{ width: `${Math.max(share ?? 0, 0.006) * 100}%`, backgroundColor: FUNNEL_RAMP[Math.min(i, FUNNEL_RAMP.length - 1)] }}
@@ -206,12 +204,12 @@ export function SplitBar({ parts }: { parts: { key: string; label: string; value
   const total = parts.reduce((s, p) => s + p.value, 0);
   return (
     <div className="grid gap-2.5">
-      <div className="flex h-3 w-full gap-0.5 overflow-hidden rounded-full bg-muted">
+      <div className="flex h-2.5 w-full gap-0.5 overflow-hidden rounded-full bg-surface-subtle">
         {parts.map((part) =>
           part.value > 0 ? (
             <Tooltip key={part.key} delayDuration={80}>
               <TooltipTrigger asChild>
-                <div tabIndex={0} className="h-full first:rounded-l-full last:rounded-r-full outline-none" style={{ width: `${(part.value / total) * 100}%`, backgroundColor: part.color }} />
+                <div tabIndex={0} className="h-full outline-none first:rounded-l-full last:rounded-r-full" style={{ width: `${(part.value / total) * 100}%`, backgroundColor: part.color }} />
               </TooltipTrigger>
               <TooltipContent className="text-xs">
                 <span className="font-semibold tnum">{formatExact(part.value)}</span> {part.label} · {formatPercent(part.value / total)}
@@ -223,7 +221,7 @@ export function SplitBar({ parts }: { parts: { key: string; label: string; value
       <ul className="flex flex-wrap gap-x-5 gap-y-1 text-xs">
         {parts.map((part) => (
           <li key={part.key} className="flex items-center gap-1.5">
-            <span className="size-2.5 rounded-[3px]" style={{ backgroundColor: part.color }} />
+            <span className="size-2 rounded-full" style={{ backgroundColor: part.color }} />
             <span className="text-muted-foreground">{part.label}</span>
             <span className="font-medium tnum">{formatExact(part.value)}</span>
             <span className="text-muted-foreground tnum">{formatPercent(total ? part.value / total : null)}</span>
@@ -236,12 +234,10 @@ export function SplitBar({ parts }: { parts: { key: string; label: string; value
 
 export function PageHeader({ title, description, children }: { title: string; description?: ReactNode; children?: ReactNode }) {
   return (
-    <div className="flex flex-wrap items-end justify-between gap-3">
+    <div className="flex flex-wrap items-end justify-between gap-4">
       <div>
-        <h1 className="text-2xl font-semibold tracking-[-0.025em] sm:text-[1.7rem]" style={{ fontStretch: "92%" }}>
-          {title}
-        </h1>
-        {description ? <p className="mt-1 max-w-2xl text-sm text-muted-foreground">{description}</p> : null}
+        <h1 className="text-xl font-semibold text-balance text-foreground">{title}</h1>
+        {description ? <p className="mt-1 max-w-2xl text-[13px] text-pretty text-muted-foreground">{description}</p> : null}
       </div>
       {children}
     </div>

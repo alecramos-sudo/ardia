@@ -1,4 +1,6 @@
+import gzip
 import hashlib
+import hmac
 import io
 import json
 import os
@@ -10,11 +12,15 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 import zipfile
 
 CI = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(CI))
+sys.path.insert(0, str(CI.parents[1] / "lib"))
 
+from scratch_git import SCRATCH_GIT_CONFIG  # noqa: E402
+import snapshot_index  # noqa: E402
 import sync_tree  # noqa: E402
 
 KEY = "k" * 40
@@ -57,6 +63,27 @@ class TripwireTest(Scratch):
         self.seal()
         self.assertIn("match", self.tripwire("verify", check=True).stdout)
 
+    def test_format_one_verifies_then_reseals_as_two_and_detects_deletion(self):
+        root = self.tmp / "root"
+        path = write(root / "src/legacy.cc", "legacy")
+        st = path.stat()
+        row = ["src/legacy.cc", stat.S_IFREG, 0o644, st.st_size, st.st_mtime_ns, hashlib.sha256(b"legacy").hexdigest()]
+        blob = (json.dumps(row) + "\n").encode()
+        message = json.dumps([1, hashlib.sha256(blob).hexdigest(), "linux-x64", "g1", "old", "42"]).encode()
+        seal = {"format": 1, "commit": "old", "run": "42", "mac": hmac.new(KEY.encode(), message, "sha256").hexdigest()}
+        folder = root / ".ardia-ci-seal"
+        folder.mkdir()
+        (folder / "manifest.gz").write_bytes(gzip.compress(blob))
+        (folder / "seal.json").write_text(json.dumps(seal))
+        self.tripwire("verify", check=True)
+        self.seal()
+        self.assertEqual(json.loads((folder / "seal.json").read_text())["format"], 2)
+        self.tripwire("verify", check=True)
+        path.unlink()
+        result = self.tripwire("verify")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("src/legacy.cc", result.stderr)
+
     def test_a_tree_with_files_and_no_seal_is_refused(self):
         write(self.tmp / "root/src/a.cc", "a")
         self.assertNotEqual(self.tripwire("verify").returncode, 0)
@@ -70,6 +97,16 @@ class TripwireTest(Scratch):
         result = self.tripwire("verify")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("src/a.cc", result.stderr)
+
+    def test_manifest_version_is_bound_to_the_seal(self):
+        root = self.tmp / "root"
+        write(root / "a", "a")
+        self.seal()
+        path = root / ".ardia-ci-seal/seal.json"
+        seal = json.loads(path.read_text())
+        seal["format"] = 1
+        path.write_text(json.dumps(seal))
+        self.assertIn("invalid seal format", self.tripwire("verify").stderr)
 
     def test_mode_symlink_and_new_files_are_caught(self):
         write(self.tmp / "root/src/a.cc", "a")
@@ -108,6 +145,213 @@ class TripwireTest(Scratch):
         result = run(CI / "tripwire.py", "verify", "--root", self.tmp / "root", "--platform", "p", "--generation", "g",
                      "--state", self.tmp / "s", env={"TRIPWIRE_KEY": "short"}, check=False)
         self.assertNotEqual(result.returncode, 0)
+
+    def test_verify_copies_manifest_to_state_and_handles_edge_filenames_and_large_files(self):
+        import tripwire
+
+        root = self.tmp / "root"
+        write(root / "lost+found/ignored.txt", "skip")
+        write(root / "sub/lost+found/kept.txt", "keep")
+        write(root / "dir_target/inside.txt", "inside")
+        os.symlink("dir_target", root / "a_dir_link")
+        os.symlink("/nonexistent/target", root / "b_broken_link")
+        for name, text in (
+            ("-dash.txt", "dash"),
+            ("with space.txt", "space"),
+            ("back\\slash.txt", "slash"),
+            ("new\nline.txt", "newline"),
+            ("tab\t%09%25%0a.txt", "percent"),
+            ("empty.txt", ""),
+        ):
+            write(root / "edge" / name, text)
+        large = root / "big.bin"
+        large.write_bytes(b"Z" * ((1 << 20) + 17))
+        os.symlink("link\t%0a\n", root / "edge/strange")
+        for i in range(6):
+            write(root / "many" / f"f{i}.txt", f"payload-{i}")
+
+        rows_default = tripwire.decode(tripwire.scan(root)[0])
+        self.assertEqual(rows_default["edge/strange"][4], "->link\t%0a\n")
+        self.assertIn("edge/tab\t%09%25%0a.txt", rows_default)
+        for path, full, st in tripwire.walk_entries(root):
+            if stat.S_ISREG(st.st_mode):
+                self.assertEqual(rows_default[path][4], hashlib.sha256(pathlib.Path(full).read_bytes()).hexdigest())
+        self.assertNotIn("lost+found/ignored.txt", rows_default)
+        self.assertIn("sub/lost+found/kept.txt", rows_default)
+        self.assertEqual(rows_default["a_dir_link"][4], "->dir_target")
+        self.assertEqual(rows_default["b_broken_link"][4], "->/nonexistent/target")
+        self.assertEqual(rows_default["big.bin"][4], hashlib.sha256(large.read_bytes()).hexdigest())
+
+        self.seal()
+        self.tripwire("verify", check=True)
+        self.assertEqual((self.tmp / "state").read_bytes(), (root / tripwire.SEAL_DIR / "manifest.gz").read_bytes())
+
+    def test_walk_entries_refuses_mount_points_in_sorted_order(self):
+        from unittest import mock
+        import tripwire
+
+        root = self.tmp / "mount-root"
+        (root / "z_mount").mkdir(parents=True)
+        (root / "a_mount").mkdir(parents=True)
+        real_scandir = os.scandir
+
+        class FakeDirEntry:
+            def __init__(self, entry, fake_dev=None):
+                self._entry = entry
+                self.name = entry.name
+                self.path = entry.path
+                self._fake_dev = fake_dev
+
+            def is_dir(self, follow_symlinks=True):
+                return self._entry.is_dir(follow_symlinks=follow_symlinks)
+
+            def stat(self, follow_symlinks=True):
+                st = self._entry.stat(follow_symlinks=follow_symlinks)
+                if self._fake_dev is None:
+                    return st
+                return mock.Mock(st_dev=self._fake_dev, st_ino=st.st_ino, st_mode=st.st_mode,
+                                 st_size=st.st_size, st_mtime_ns=st.st_mtime_ns)
+
+        class FakeScandir:
+            def __init__(self, path):
+                self._ctx = real_scandir(path)
+
+            def __enter__(self):
+                entries = list(self._ctx.__enter__())
+                out = []
+                for e in entries:
+                    if e.name in ("a_mount", "z_mount"):
+                        st = e.stat(follow_symlinks=False)
+                        out.append(FakeDirEntry(e, fake_dev=st.st_dev + 999))
+                    else:
+                        out.append(FakeDirEntry(e))
+                return out
+
+            def __exit__(self, *exc):
+                return self._ctx.__exit__(*exc)
+
+        with mock.patch.object(os, "scandir", side_effect=FakeScandir):
+            with self.assertRaises(SystemExit) as ctx:
+                list(tripwire.walk_entries(root))
+        self.assertIn("a_mount", str(ctx.exception))
+        self.assertIn("mount point", str(ctx.exception))
+
+    def test_symlink_root_uses_target_device_and_helper_env_drops_tripwire_key(self):
+        from unittest import mock
+        import tripwire
+
+        target = self.tmp / "target-root"
+        write(target / "sub/file.txt", "ok")
+        link_root = self.tmp / "link-root"
+        os.symlink(target, link_root)
+        real_stat = os.stat
+        real_lstat = os.lstat
+
+        def fake_lstat(path, *args, **kwargs):
+            st = real_lstat(path, *args, **kwargs)
+            if os.fspath(path) == os.fspath(link_root):
+                return mock.Mock(st_dev=st.st_dev + 777, st_ino=st.st_ino, st_mode=st.st_mode,
+                                 st_size=st.st_size, st_mtime_ns=st.st_mtime_ns)
+            return st
+
+        with mock.patch.object(os, "lstat", side_effect=fake_lstat), mock.patch.object(os, "stat", side_effect=real_stat):
+            entries = list(tripwire.walk_entries(link_root))
+        self.assertEqual([rel for rel, _, _ in entries], ["sub/file.txt"])
+
+        with mock.patch.dict(os.environ, {"TRIPWIRE_KEY": KEY, "OTHER_VAR": "1"}):
+            tripwire.init_worker({})
+            env = os.environ.copy()
+        self.assertNotIn("TRIPWIRE_KEY", env)
+        self.assertEqual(env.get("OTHER_VAR"), "1")
+
+    def test_two_phase_lpt_matches_serial_manifest_and_fails_fast_before_hashing(self):
+        from unittest import mock
+        import tree_scan
+        import tripwire
+
+        root = self.tmp / "root"
+        (root / "out/Release_GN_win_x64").mkdir(parents=True)
+        (root / "out/Release_GN_win_x64/big_a.pdb").write_bytes(b"A" * (tripwire.LARGE_FILE_BYTES + 128))
+        (root / "out/Release_GN_win_x64/big_b.pdb").write_bytes(b"B" * (tripwire.LARGE_FILE_BYTES + 512))
+        for i in range(40):
+            write(root / f"out/Release_GN_win_x64/obj/third_party/blink/renderer/f{i:02d}.o", f"obj-{i}")
+        write(root / "out/Release_GN_win_x64/thinlto-cache/item", "lto")
+        os.symlink("item", root / "out/Release_GN_win_x64/thinlto-cache/link")
+
+        batches = tripwire.pack_lpt_batches([
+            (0, "small1", 10),
+            (1, "big_a", tripwire.LARGE_FILE_BYTES + 128),
+            (2, "small2", 20),
+            (3, "big_b", tripwire.LARGE_FILE_BYTES + 512),
+        ])
+        self.assertEqual(batches[0], [(3, "big_b", tripwire.LARGE_FILE_BYTES + 512)])
+        self.assertEqual(batches[1], [(1, "big_a", tripwire.LARGE_FILE_BYTES + 128)])
+        self.assertEqual(batches[2], [(2, "small2", 20), (0, "small1", 10)])
+
+        expected_rows = []
+        for rel, full, st in tripwire.walk_entries(root):
+            kind, mode, size, mtime = stat.S_IFMT(st.st_mode), st.st_mode & 0o7777, st.st_size, st.st_mtime_ns
+            if stat.S_ISLNK(st.st_mode):
+                value = "->" + tripwire.escape(os.readlink(full))
+            elif stat.S_ISREG(st.st_mode):
+                value = tree_scan.digest(full, size)
+            else:
+                value = "special"
+            expected_rows.append(f"{tripwire.escape(rel)}\t{kind}\t{mode}\t{size}\t{mtime}\t{value}\n")
+        expected_blob = tripwire.V2 + "".join(expected_rows).encode("utf-8", "surrogateescape")
+
+        actual_blob, _ = tripwire.scan(root)
+        self.assertEqual(actual_blob, expected_blob)
+
+        self.seal()
+        argv_ok = ["tripwire.py", "verify", "--root", str(root), "--platform", "linux-x64",
+                   "--generation", "g1", "--state", str(self.tmp / "state")]
+        with mock.patch.dict(os.environ, {"TRIPWIRE_KEY": KEY}), \
+                mock.patch.object(sys, "argv", argv_ok), \
+                mock.patch.object(tripwire, "decode", side_effect=AssertionError("happy v2 verify must skip decode")):
+            tripwire.main()
+
+        write(root / "extra.txt", "surprise")
+        argv = ["tripwire.py", "verify", "--root", str(root), "--platform", "linux-x64",
+                "--generation", "g1", "--state", str(self.tmp / "state")]
+        with mock.patch.dict(os.environ, {"TRIPWIRE_KEY": KEY}), \
+                mock.patch.object(sys, "argv", argv), \
+                mock.patch.object(tripwire, "hash_records", side_effect=AssertionError("should fail fast before hashing")):
+            with self.assertRaises(SystemExit) as ctx:
+                tripwire.main()
+        self.assertIn("extra.txt", str(ctx.exception))
+
+    def test_pool_uses_fork_process_pool_on_linux_and_matches_thread_fallback(self):
+        import concurrent.futures
+        import multiprocessing
+        import tripwire
+
+        root = self.tmp / "root"
+        for shard in ("src/a", "src/b", "third_party/blink/renderer", "out/Release_GN_linux_x64/obj"):
+            for i in range(12):
+                write(root / shard / f"f{i:02d}.cc", f"{shard}-{i}\n")
+        os.symlink("f00.cc", root / "src/a/link.cc")
+
+        with mock.patch.object(tripwire, "use_fork_pool", return_value=False):
+            thread_blob, _ = tripwire.scan(root)
+            pool = tripwire.make_pool(2)
+            self.assertIsInstance(pool, concurrent.futures.ThreadPoolExecutor)
+            pool.shutdown(wait=True)
+
+        with mock.patch.object(tripwire.sys, "platform", "linux"), \
+                mock.patch.object(multiprocessing, "get_all_start_methods", return_value=["fork", "spawn"]):
+            self.assertTrue(tripwire.use_fork_pool())
+        with mock.patch.object(tripwire.sys, "platform", "win32"), \
+                mock.patch.object(multiprocessing, "get_all_start_methods", return_value=["spawn"]):
+            self.assertFalse(tripwire.use_fork_pool())
+
+        if "fork" in multiprocessing.get_all_start_methods():
+            with mock.patch.object(tripwire, "use_fork_pool", return_value=True):
+                pool = tripwire.make_pool(2)
+                self.assertIsInstance(pool, concurrent.futures.ProcessPoolExecutor)
+                pool.shutdown(wait=True)
+                fork_blob, _ = tripwire.scan(root)
+            self.assertEqual(fork_blob, thread_blob)
 
 
 @unittest.skipUnless(any(shutil.which(t) and b"GNU tar" in subprocess.run([shutil.which(t), "--version"], capture_output=True).stdout
@@ -245,8 +489,31 @@ class RangedDownloadTest(Scratch):
 
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         return f"http://127.0.0.1:{server.server_port}", seen
+
+    def test_stored_zip_streams_across_ranges_and_checks_crc_without_staging(self):
+        from unittest import mock
+        import artifact_store
+        payload = bytes(range(256)) * 4096
+        data = io.BytesIO()
+        with zipfile.ZipFile(data, "w", compression=zipfile.ZIP_STORED) as archive:
+            archive.writestr("piece", payload)
+        for corrupt in (False, True):
+            blob = bytearray(data.getvalue())
+            if corrupt:
+                blob[len(blob) // 2] ^= 1
+            url, _ = self.serve(blob, 0)
+            with mock.patch.object(artifact_store, "redirect_location", return_value=url), \
+                    mock.patch.object(artifact_store.RangeReader, "block_size", 65536), \
+                    mock.patch.object(tempfile, "TemporaryFile", side_effect=AssertionError("staged ZIP")):
+                if corrupt:
+                    with self.assertRaises(zipfile.BadZipFile):
+                        artifact_store.download({"name": "base"}, self.tmp / "bad")
+                else:
+                    artifact_store.download({"name": "base"}, self.tmp / "good")
+                    self.assertEqual((self.tmp / "good/piece").read_bytes(), payload)
 
     def test_ranges_assemble_the_whole_file_and_a_refused_url_is_signed_again(self):
         import artifact_store
@@ -424,6 +691,20 @@ class WindowsPinTest(Scratch):
 
 
 class SnapshotIndexTest(Scratch):
+    def test_split_preserves_combined_hash_and_signed_piece_order(self):
+        import snapshot_index
+        payload = b"abcdefghijkl"
+        for size in (3, 5):
+            folder = self.tmp / str(size)
+            folder.mkdir()
+            result = snapshot_index.split_base(io.BytesIO(payload), folder, size)
+            pieces = [payload[i:i+size] for i in range(0, len(payload), size)]
+            self.assertEqual(result["sha256"], hashlib.sha256(payload).hexdigest())
+            self.assertEqual(result["pieces"], [hashlib.sha256(part).hexdigest() for part in pieces])
+            for n, part in enumerate(pieces, 1):
+                self.assertEqual((folder / f"base-{n}/piece").read_bytes(), part)
+
+
     def listing(self, root, *exclude):
         args = [CI / "snapshot_index.py", "list", "--root", root]
         for e in exclude:
@@ -489,6 +770,201 @@ class SnapshotIndexTest(Scratch):
         (self.tmp / "index.json").write_text(json.dumps(index))
         self.assertNotEqual(run(CI / "snapshot_index.py", "keys", self.tmp / "index.json", check=False).returncode, 0)
 
+    def test_scandir_listing_handles_symlinks_symlinked_dirs_lost_and_found_excludes_and_order(self):
+        import snapshot_index
+        root = self.tmp / "scan-root"
+        write(root / "lost+found/ignored.txt", "skip")
+        write(root / "sub/lost+found/kept.txt", "keep")
+        write(root / "dir_target/inside.txt", "inside")
+        write(root / "z_root.txt", "root-file", 0o755)
+        os.symlink("dir_target", root / "a_dir_link")
+        os.symlink("z_root.txt", root / "m_file_link")
+        os.symlink("/nonexistent/target", root / "b_broken_link")
+        write(root / "out/a.o", "obj")
+        write(root / "out/nested/b.o", "nested-obj")
+        write(root / "out2/keep.o", "keep")
+        write(root / "out2/siso_output", "log")
+        write(root / "out2/siso_cache/entry", "cache")
+        rows = snapshot_index.listing(root, ["out", "out2/siso_"])
+        rels = [row[0] for row in rows]
+        self.assertEqual(rels, [
+            "a_dir_link",
+            "b_broken_link",
+            "m_file_link",
+            "z_root.txt",
+            "dir_target/inside.txt",
+            "out2/keep.o",
+            "sub/lost+found/kept.txt",
+        ])
+        by_rel = {row[0]: row for row in rows}
+        self.assertEqual(by_rel["a_dir_link"][1], oct(stat.S_IFLNK))
+        self.assertEqual(by_rel["a_dir_link"][5], "dir_target")
+        self.assertEqual(by_rel["b_broken_link"][1], oct(stat.S_IFLNK))
+        self.assertEqual(by_rel["b_broken_link"][5], "/nonexistent/target")
+        self.assertEqual(by_rel["m_file_link"][5], "z_root.txt")
+        st_root = os.lstat(root / "z_root.txt")
+        self.assertEqual(by_rel["z_root.txt"], (
+            "z_root.txt",
+            oct(stat.S_IFREG),
+            oct(st_root.st_mode & 0o7777),
+            str(st_root.st_size),
+            str(st_root.st_mtime_ns),
+            "",
+        ))
+        self.assertEqual(snapshot_index.listing(self.tmp / "does-not-exist", []), [])
+
+    def test_sharded_listing_matches_serial_files_first_walk_byte_for_byte(self):
+        root = self.tmp / "tree"
+        for part in ("third_party", "out", "base", "base.2"):
+            for group in ("b", "a"):
+                write(root / part / group / "z.cc", group)
+                write(root / part / group / "a.cc", part)
+                os.symlink("z.cc", root / part / group / "link")
+            write(root / part / "z", part)
+        expected = []
+        for folder, dirs, files in os.walk(root):
+            dirs.sort()
+            for name in sorted(files):
+                path = pathlib.Path(folder) / name
+                st = path.lstat()
+                expected.append("\t".join([str(path.relative_to(root)), oct(stat.S_IFMT(st.st_mode)),
+                                           oct(st.st_mode & 0o7777), str(st.st_size), str(st.st_mtime_ns),
+                                           os.readlink(path) if path.is_symlink() else ""]) + "\n")
+        self.assertEqual(self.listing(root).encode(), "".join(expected).encode())
+
+    def test_reconcile_lists_once_even_when_removing_files_and_directories(self):
+        from unittest import mock
+        import snapshot_index
+        root = self.tmp / "rec-root"
+        write(root / "a/f.txt", "hello")
+        listing_file = self.tmp / "listing.tsv"
+        listing_file.write_text(self.listing(root))
+
+        real_listing = snapshot_index.listing
+        with mock.patch.object(snapshot_index, "listing", side_effect=real_listing) as spy:
+            snapshot_index.reconcile(root, listing_file)
+        self.assertEqual(spy.call_count, 1)
+
+        write(root / "a/extra.txt", "extra")
+        with mock.patch.object(snapshot_index, "listing", side_effect=real_listing) as spy:
+            snapshot_index.reconcile(root, listing_file)
+        self.assertEqual(spy.call_count, 1)
+        self.assertFalse((root / "a/extra.txt").exists())
+
+        (root / "empty_parent/empty_child").mkdir(parents=True)
+        with mock.patch.object(snapshot_index, "listing", side_effect=real_listing) as spy:
+            snapshot_index.reconcile(root, listing_file)
+        self.assertEqual(spy.call_count, 1)
+        self.assertFalse((root / "empty_parent").exists())
+
+        os.utime(root / "a/f.txt", ns=(0, 1))
+        with mock.patch.object(snapshot_index, "listing", side_effect=real_listing) as spy:
+            with self.assertRaises(SystemExit) as ctx:
+                snapshot_index.reconcile(root, listing_file)
+        self.assertEqual(spy.call_count, 1)
+        self.assertIn("1 differ", str(ctx.exception))
+
+    def test_parallel_verify_and_index_report_mismatches_in_deterministic_order(self):
+        import snapshot_index
+        parts = self.tmp / "par-parts"
+        payloads = {
+            "base-1/piece": b"base-one",
+            "base-2/piece": b"base-two",
+            "overlay/part.tar.zst": b"overlay-bytes",
+            "out/part.tar.zst": b"out-bytes",
+            "listing/listing.zst": b"listing-bytes",
+        }
+        for rel, data in payloads.items():
+            path = parts / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        base_sha = hashlib.sha256(b"base-onebase-two").hexdigest()
+        index = snapshot_index.build_index("engine-mac-g-x-27", "5-1", "c", "true", base_sha, "2", "1", str(parts))
+        self.assertEqual(index["overlay"]["sha256"], hashlib.sha256(b"overlay-bytes").hexdigest())
+        self.assertEqual(index["out"]["sha256"], hashlib.sha256(b"out-bytes").hexdigest())
+        self.assertEqual(index["listing"]["sha256"], hashlib.sha256(b"listing-bytes").hexdigest())
+        verified = snapshot_index.verify_parts(index, str(parts))
+        self.assertEqual(index["base"]["pieces"], [hashlib.sha256(payloads[f"base-{n}/piece"]).hexdigest() for n in (1, 2)])
+        legacy = snapshot_index.build_index("engine-mac-g-x-27", "6-1", "d", "true", base_sha, "2", "0", str(parts))
+        self.assertEqual(snapshot_index.verify_parts(legacy, str(parts)), verified)
+        upgraded = snapshot_index.build_index("engine-mac-g-x-27", "7-1", "e", "true", base_sha, "2", "0", str(parts), verified)
+        self.assertEqual(upgraded["base"]["pieces"], verified["pieces"])
+        (parts / "base-1/piece").write_bytes(b"base-One")
+        for candidate in (legacy, upgraded):
+            with self.assertRaisesRegex(SystemExit, "base doesn't match"):
+                snapshot_index.verify_parts(candidate, str(parts))
+        (parts / "base-1/piece").write_bytes(payloads["base-1/piece"])
+
+        for rel in ("base-2/piece", "overlay/part.tar.zst", "out/part.tar.zst", "listing/listing.zst"):
+            (parts / rel).write_bytes(b"corrupt")
+        with self.assertRaises(SystemExit) as ctx:
+            snapshot_index.verify_parts(index, str(parts))
+        self.assertEqual(str(ctx.exception), "snapshot: the base doesn't match its SHA-256")
+
+        (parts / "base-2/piece").write_bytes(payloads["base-2/piece"])
+        with self.assertRaises(SystemExit) as ctx:
+            snapshot_index.verify_parts(index, str(parts))
+        self.assertEqual(str(ctx.exception), "snapshot: overlay doesn't match its SHA-256")
+
+        (parts / "overlay/part.tar.zst").write_bytes(payloads["overlay/part.tar.zst"])
+        with self.assertRaises(SystemExit) as ctx:
+            snapshot_index.verify_parts(index, str(parts))
+        self.assertEqual(str(ctx.exception), "snapshot: out doesn't match its SHA-256")
+
+        (parts / "out/part.tar.zst").write_bytes(payloads["out/part.tar.zst"])
+        with self.assertRaises(SystemExit) as ctx:
+            snapshot_index.verify_parts(index, str(parts))
+        self.assertEqual(str(ctx.exception), "snapshot: listing doesn't match its SHA-256")
+
+        (parts / "listing/listing.zst").write_bytes(payloads["listing/listing.zst"])
+        snapshot_index.verify_parts(index, str(parts))
+
+    def test_inline_digests_avoid_rereading_parts_and_reject_tampered_files_or_signatures(self):
+        from unittest import mock
+        import snapshot_index
+
+        parts = self.tmp / "inline-parts"
+        payloads = {
+            "base-1/piece": b"base-one",
+            "base-2/piece": b"base-two",
+            "overlay/part.tar.zst": b"overlay-bytes",
+            "out/part.tar.zst": b"out-bytes",
+            "listing/listing.zst": b"listing-bytes",
+        }
+        files_meta = {}
+        for rel, data in payloads.items():
+            path = parts / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+            st = os.lstat(path)
+            files_meta[rel] = {
+                "sha256": hashlib.sha256(data).hexdigest(),
+                "size": st.st_size,
+                "mtime_ns": st.st_mtime_ns,
+                "ino": st.st_ino,
+                "dev": st.st_dev,
+            }
+        base_sha = hashlib.sha256(b"base-onebase-two").hexdigest()
+        index = snapshot_index.build_index("engine-mac-g-x-27", "5-1", "c", "true", base_sha, "2", "1", str(parts))
+        record = {"format": 1, "files": files_meta}
+        with mock.patch.dict(os.environ, {"TRIPWIRE_KEY": KEY}):
+            record["mac"] = snapshot_index.signature(record)
+            (parts / ".inline-digests.json").write_text(json.dumps(record))
+            with mock.patch.object(snapshot_index.tree_scan, "digest", side_effect=AssertionError("should not re-read disk")):
+                verified = snapshot_index.verify_parts(index, str(parts))
+            self.assertEqual(verified["pieces"], index["base"]["pieces"])
+
+            (parts / "out/part.tar.zst").write_bytes(b"out-tampered")
+            with self.assertRaisesRegex(SystemExit, "out doesn't match"):
+                snapshot_index.verify_parts(index, str(parts))
+
+            (parts / "out/part.tar.zst").write_bytes(payloads["out/part.tar.zst"])
+            record["mac"] = "0" * 64
+            (parts / ".inline-digests.json").write_text(json.dumps(record))
+            with mock.patch.object(snapshot_index.tree_scan, "digest", wraps=snapshot_index.tree_scan.digest) as spy:
+                snapshot_index.verify_parts(index, str(parts))
+            self.assertEqual(spy.call_count, 5)
+
 
 @unittest.skipUnless(sys.platform == "darwin" and shutil.which("zstd") and shutil.which("bsdtar"), "macOS with zstd")
 class MacTreeTest(Scratch):
@@ -531,6 +1007,134 @@ class MacTreeTest(Scratch):
         bad = self.mac_tree("unpack", "--root", self.tmp / "restored2", "--parts", self.tmp / "p2", check=False)
         self.assertNotEqual(bad.returncode, 0)
         self.assertFalse((self.tmp / "restored2/chromium_git").exists())
+
+    def test_finish_preunpacked_verifies_reconciles_and_matches_full_unpack(self):
+        import artifact_store
+        root = self.tmp / "pre-root"
+        src = root / "chromium_git/chromium/src"
+        write(src / "base/a.cc", "a", 0o755)
+        write(src / "base/gone.cc", "gone")
+        write(src / "out/Release_GN_arm64/a.o", "o")
+        self.mac_tree("pack", "--root", root, "--parts", self.tmp / "pre-p1", "--prefix", "engine-mac-g-x-27", "--run", "1-1",
+                      "--commit", "c", "--base")
+        write(src / "base/a.cc", "b", 0o600)
+        os.unlink(src / "base/gone.cc")
+        write(src / "out/Release_GN_arm64/a.o", "o2")
+        self.mac_tree("pack", "--root", root, "--parts", self.tmp / "pre-p2", "--prefix", "engine-mac-g-x-27", "--run", "2-1",
+                      "--commit", "d", "--complete")
+        shutil.copytree(self.tmp / "pre-p1/base-1", self.tmp / "pre-p2/base-1")
+        index = json.loads((self.tmp / "pre-p2/index.json").read_text())
+        restored = self.tmp / "pre-restored"
+        restored.mkdir()
+        unpacker = artifact_store.StreamUnpacker(index, self.tmp / "pre-p2", restored)
+        for folder in ("listing", "overlay", "base-1", "out"):
+            unpacker.on_part_ready(folder, self.tmp / "pre-p2" / folder, None)
+        unpacker.finish()
+        self.mac_tree("unpack", "--root", restored, "--parts", self.tmp / "pre-p2", "--finish-preunpacked")
+        listing = lambda r, *e: run(CI / "snapshot_index.py", "list", "--root", r, *sum((["--exclude", x] for x in e), [])).stdout
+        self.assertEqual(listing(root, "chromium_git/chromium/src/out/Release_GN_arm64/siso_"), listing(restored))
+        self.assertTrue((self.tmp / "pre-p2/verified-base.json").is_file())
+        self.assertFalse((restored / "chromium_git/chromium/src/base/gone.cc").exists())
+
+    def test_parallel_pack_and_unpack_handle_missing_out_symlinked_dirs_and_corrupt_stream(self):
+        root = self.tmp / "par-root"
+        src = root / "chromium_git/chromium/src"
+        write(src / "base/a.cc", "a", 0o755)
+        write(src / "dir_real/x.h", "x")
+        os.symlink("dir_real", src / "dir_link")
+        self.mac_tree("pack", "--root", root, "--parts", self.tmp / "no-out", "--prefix", "engine-mac-g-x-27", "--run", "1-1",
+                      "--commit", "c", "--base")
+        restored_no_out = self.tmp / "restored-no-out"
+        self.mac_tree("unpack", "--root", restored_no_out, "--parts", self.tmp / "no-out")
+        listing = lambda r, *e: run(CI / "snapshot_index.py", "list", "--root", r, *sum((["--exclude", x] for x in e), [])).stdout
+        self.assertEqual(listing(root), listing(restored_no_out))
+        self.assertTrue((restored_no_out / "chromium_git/chromium/src/dir_link").is_symlink())
+        self.assertFalse((restored_no_out / "chromium_git/chromium/src/out").exists())
+
+        proof = self.tmp / "no-out/verified-base.json"
+        (self.tmp / "with-out").mkdir()
+        shutil.copyfile(proof, self.tmp / "with-out/verified-base.json")
+        for i in range(10):
+            write(src / f"sub-{i}/f.cc", f"src-{i}")
+            write(src / f"out/Release_GN_arm64/obj-{i}/f.o", f"obj-{i}")
+        write(src / "out/Release_GN_arm64/siso_output", "ignored")
+        self.mac_tree("pack", "--root", root, "--parts", self.tmp / "with-out", "--prefix", "engine-mac-g-x-27", "--run", "2-1",
+                      "--commit", "d", "--complete")
+        carried = json.loads((self.tmp / "with-out/index.json").read_text())
+        self.assertEqual(carried["base"]["pieces"], json.loads(proof.read_text())["pieces"])
+        shutil.copytree(self.tmp / "no-out/base-1", self.tmp / "with-out/base-1")
+        restored_with_out = self.tmp / "restored-with-out"
+        self.mac_tree("unpack", "--root", restored_with_out, "--parts", self.tmp / "with-out")
+        self.assertEqual(listing(root, "chromium_git/chromium/src/out/Release_GN_arm64/siso_"), listing(restored_with_out))
+
+        bad_parts = self.tmp / "bad-stream"
+        shutil.copytree(self.tmp / "with-out", bad_parts)
+        (bad_parts / "out/part.tar.zst").write_bytes(b"not-a-zstd-stream")
+        index = json.loads((bad_parts / "index.json").read_text())
+        index["out"]["sha256"] = hashlib.sha256(b"not-a-zstd-stream").hexdigest()
+        (bad_parts / "index.json").write_text(json.dumps(index))
+        run(CI / "snapshot_index.py", "sign", "--index", bad_parts / "index.json", env={"TRIPWIRE_KEY": KEY})
+        failed = self.mac_tree("unpack", "--root", self.tmp / "restored-bad", "--parts", bad_parts, check=False)
+        self.assertNotEqual(failed.returncode, 0)
+
+    def test_hash_write_and_stat_checked_part_digests_avoid_rereading_parts(self):
+        parts = self.tmp / "hw-parts"
+        digests = self.tmp / "hw-digests"
+        digests.mkdir()
+        (parts / "base-1").mkdir(parents=True)
+        (parts / "base-1/piece").write_bytes(b"base")
+        payloads = {
+            "overlay": (parts / "overlay/part.tar.zst", b"overlay-bytes"),
+            "out": (parts / "out/part.tar.zst", b"out-bytes" * 100),
+            "listing": (parts / "listing/listing.zst", b"listing-bytes"),
+        }
+        for name, (dest, data) in payloads.items():
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            proc = subprocess.run(
+                [sys.executable, "-I", str(CI / "snapshot_index.py"), "hash-write",
+                 "--out", str(dest), "--digest-out", str(digests / f"{name}.json")],
+                input=data, capture_output=True, check=True,
+            )
+            self.assertEqual(proc.returncode, 0)
+            self.assertEqual(dest.read_bytes(), data)
+        base_sha = hashlib.sha256(b"base").hexdigest()
+        verified = {"sha256": base_sha, "pieces": [base_sha]}
+        with mock.patch.object(snapshot_index.tree_scan, "digest", side_effect=AssertionError("unexpected disk re-read")):
+            idx = snapshot_index.build_index(
+                "engine-mac-g-x-27", "9-1", "abc", "true", base_sha, "1", "0", str(parts), verified, str(digests),
+            )
+        for name, (_, data) in payloads.items():
+            self.assertEqual(idx[name]["sha256"], hashlib.sha256(data).hexdigest())
+        out_path = payloads["out"][0]
+        out_path.write_bytes(b"mutated-after-hash-write")
+        self.assertEqual(
+            snapshot_index.part_digest(str(out_path), str(digests / "out.json")),
+            hashlib.sha256(b"mutated-after-hash-write").hexdigest(),
+        )
+
+    def test_mac_tree_prefix_reads_version_plist_without_xcodebuild_and_falls_back(self):
+        fake_xcode = self.tmp / "Xcode.app/Contents"
+        dev_dir = fake_xcode / "Developer"
+        dev_dir.mkdir(parents=True)
+        (fake_xcode / "version.plist").write_text("stub-plist")
+        stub_bin = self.tmp / "stub-bin"
+        stub_bin.mkdir()
+        write(stub_bin / "plutil", "#!/bin/sh\necho 27A9275\n", 0o755)
+        write(stub_bin / "xcrun", "#!/bin/sh\necho 27.0\n", 0o755)
+        write(stub_bin / "xcodebuild", "#!/bin/sh\nexit 99\n", 0o755)
+        env = dict(os.environ, DEVELOPER_DIR=str(dev_dir), PATH=f"{stub_bin}:{os.environ.get('PATH', '')}")
+        res = subprocess.run(
+            ["bash", str(CI / "mac_tree.sh"), "prefix", "--generation", "gen1"],
+            capture_output=True, text=True, env=env, check=True,
+        )
+        self.assertEqual(res.stdout.strip(), "prefix=engine-mac-gen1-27A9275-27.0")
+        (fake_xcode / "version.plist").unlink()
+        write(stub_bin / "xcodebuild", "#!/bin/sh\nprintf 'Xcode 27.0\\nBuild version 27B100\\n'\n", 0o755)
+        res_fallback = subprocess.run(
+            ["bash", str(CI / "mac_tree.sh"), "prefix", "--generation", "gen1"],
+            capture_output=True, text=True, env=env, check=True,
+        )
+        self.assertEqual(res_fallback.stdout.strip(), "prefix=engine-mac-gen1-27B100-27.0")
 
 
 class UnpackArtifactTest(Scratch):
@@ -863,6 +1467,29 @@ esac
         self.assertEqual(patched[str(tool)], tool.stat().st_mtime_ns)
         self.assertEqual(patched[str(changed)], 3_000_000_000)
 
+    def test_mtime_record_skips_export_only_when_every_present_path_and_state_match(self):
+        files = [write(self.tmp / f"src/{n}.cc", str(n)) for n in range(33)]
+        entries = [self.entry(f, f.stat().st_mtime_ns) for f in files]
+        siso, out = self.fake_siso(entries)
+        record = self.tmp / "out/mtimes.gz"
+        record.parent.mkdir()
+        args = [CI / "mtime_rescue.py", "--out", out, "--siso", siso]
+        run(*args, "--save-mtimes", record)
+        index = write(self.tmp / "index.json", json.dumps({"out": {"mtimes_sha256": hashlib.sha256(record.read_bytes()).hexdigest()}}))
+        args.extend(["--index", index])
+        saved = siso.read_bytes()
+        siso.unlink()
+        self.assertIn("all present entries match", run(*args).stdout)
+        siso.write_bytes(saved)
+        siso.chmod(0o755)
+        os.utime(files[17], ns=(1, 1))
+        self.assertIn("1 restore", run(*args).stdout)
+        self.assertEqual(files[17].stat().st_mtime_ns, entries[17]["id"]["mod_time"])
+        (out / ".siso_fs_state").write_bytes(b"new")
+        self.assertIn("33 right", run(*args).stdout)
+        record.write_bytes(b"changed")
+        self.assertIn("SHA-256", run(*args, check=False).stderr)
+
     def test_dry_run_writes_nothing(self):
         src_file = write(self.tmp / "src/a.cc", "a")
         before = src_file.stat().st_mtime_ns
@@ -870,6 +1497,23 @@ esac
         run(CI / "mtime_rescue.py", "--out", out, "--siso", siso, "--dry-run")
         self.assertEqual(src_file.stat().st_mtime_ns, before)
         self.assertFalse((self.tmp / "imported.json").exists())
+
+    def test_parallel_mtimes_match_checks_large_entry_lists_and_detects_mismatch(self):
+        import mtime_rescue
+
+        out = self.tmp / "out/R"
+        out.mkdir(parents=True)
+        state = out / ".siso_fs_state"
+        state.write_bytes(b"state-bytes")
+        files = [write(self.tmp / f"many/{i}.cc", str(i)) for i in range(600)]
+        record = {
+            "out": str(out),
+            "state": hashlib.sha256(b"state-bytes").hexdigest(),
+            "entries": [(str(f), f.stat().st_mtime_ns) for f in files],
+        }
+        self.assertTrue(mtime_rescue.mtimes_match(record, state))
+        os.utime(files[412], ns=(1, 1))
+        self.assertFalse(mtime_rescue.mtimes_match(record, state))
 
 
 class PlanTest(Scratch):
@@ -897,6 +1541,64 @@ class PlanTest(Scratch):
         git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "seed")
         return plan, repo, git
 
+    def test_plan_and_locked_recheck_recover_only_finished_release_rows(self):
+        plan, repo, git = self.seed_repo()
+        for path in ("scripts/engine/series_base.py", "scripts/engine/ci/plan.py", "scripts/engine/ci/publish.sh",
+                     "scripts/lib/releases.sh"):
+            shutil.copy(plan.ROOT / path, write(repo / path, ""))
+        key, digest = "a" * 40, "b" * 64
+        write(repo / "engine/engine-key.sh", f"#!/bin/sh\necho {key}\n", 0o755)
+        for table in plan.TABLES.values():
+            write(repo / table, "")
+        write(repo / "scripts/windows/engine/prebuilt.json", '{"key":""}')
+        git("branch", "-M", "main")
+        git("add", "-A")
+        git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "tables")
+        git("remote", "add", "origin", repo.as_uri())
+        write(self.tmp / "bin/gh", f"""#!/bin/bash
+case "$1 $2" in
+  'api -i') cat "{self.tmp}/release" ;;
+  'api repos/o/r/commits/refs/tags/'*) echo {git("rev-parse", "HEAD")} ;;
+  'release download') cat "{self.tmp}/marker" ;;
+  *) exit 9 ;;
+esac
+""", 0o755)
+        names = []
+        for platform, kind in plan.PLATFORMS:
+            suffix = "" if platform == "mac-arm64" else f"-{platform}"
+            stem = f"ArdiaCore-{key[:12]}{suffix}"
+            archive = f"ardia-chromium-{platform}.zip" if kind == "win" else f"{stem}.tar.xz"
+            names.extend([archive, archive + ".sha256", archive + ".published.json"])
+            if kind != "win":
+                names.append(stem + "-symbols.tar.xz")
+                if kind == "linux":
+                    names.append(stem + "-symbols.tar.xz.sha256")
+                else:
+                    names.extend([stem + "-uuids.txt", stem + "-source.tar.xz"])
+        assets = [{"name": n, "state": "uploaded", "size": 10, "digest": "sha256:" + digest} for n in names]
+        release = json.dumps({"prerelease": True, "draft": False, "assets": assets})
+        write(self.tmp / "release", "HTTP/2 200 OK\r\n\r\n" + release)
+        write(self.tmp / "marker", json.dumps({"sha256": digest}))
+        env = dict(PATH=f"{self.tmp}/bin:{os.environ['PATH']}", GITHUB_REPOSITORY="o/r",
+                   GITHUB_REF="refs/heads/main", GH_TOKEN="fixture")
+        args = [repo / "scripts/engine/ci/plan.py", "--event", "push"]
+        out = run(*args, env=env).stdout
+        self.assertIn("tree=[]", out)
+        self.assertIn("macrunner=[]", out)
+        for platform, kind in plan.PLATFORMS:
+            tag = ("windows-" if kind == "win" else "") + "engine-" + key[:12]
+            self.assertIn(f"row-{platform}={key}\t{tag}\t{digest}", out)
+        locked = [*args, "--only", "win-arm64"]
+        out = run(*locked, env=env).stdout
+        self.assertIn("row-win-arm64=", out)
+        self.assertIn("needed=false", out)
+        write(self.tmp / "marker", '{"sha256":"wrong"}')
+        bad = run(*locked, env=env, check=False)
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertNotIn("row-", bad.stdout)
+        write(self.tmp / "release", "HTTP/2 404 Not Found\r\n\r\n{}")
+        self.assertEqual(run(*locked, env=env).stdout, "needed=true\n")
+
     def test_every_seed_only_input_moves_its_generation(self):
         plan, repo, git = self.seed_repo()
         original = plan.ROOT
@@ -921,7 +1623,7 @@ class PlanTest(Scratch):
         finally:
             plan.ROOT = original
 
-    def planned(self, pr, base_keys, head_keys, published=(), reseed=()):
+    def planned(self, pr, base_keys, head_keys, published=(), reseed=(), keepalive=False):
         import plan
         saved = plan.key, plan.generation, plan.published
         plan.key = lambda platform, commit: (base_keys if commit == "base" else head_keys).get(platform)
@@ -930,7 +1632,7 @@ class PlanTest(Scratch):
         try:
             gens = {name: name for name, _ in plan.PLATFORMS}
             wanted, reseeds = plan.wanted_platforms(pr, "base", "head", gens)
-            return plan.outputs(pr, wanted), wanted, reseeds
+            return plan.outputs(pr, wanted, keepalive), wanted, reseeds
         finally:
             plan.key, plan.generation, plan.published = saved
 
@@ -944,6 +1646,12 @@ class PlanTest(Scratch):
         self.assertEqual(out["macrunner"], [])
         self.assertEqual({name for name, value in wanted.items() if value}, {"mac-arm64", "linux-x64", "win-x64"})
         self.assertEqual(reseed, [])
+        out, wanted, _ = self.planned(True, before, moved, published={"mac-arm64", "linux-x64", "win-x64"})
+        self.assertEqual((out["tree"], out["build"], out["mac"]), ([], [], False))
+        self.assertFalse(any(wanted.values()))
+        out, _, _ = self.planned(True, before, moved, published={"linux-x64"})
+        self.assertEqual(out["build"], ["win-x64"])
+        self.assertTrue(out["mac"])
         out, _, reseed = self.planned(True, before, moved, reseed={"linux-arm64", "mac-x64", "linux-x64"})
         self.assertEqual(reseed, ["linux-x64"])
         self.assertEqual(out["build"], ["win-x64"])
@@ -953,9 +1661,169 @@ class PlanTest(Scratch):
         self.assertEqual(out["macrunner"], ["mac-arm64", "win-arm64", "mac-x64"])
         out, wanted, _ = self.planned(False, {}, moved, published={"mac-arm64", "linux-x64", "win-x64", "win-arm64"})
         self.assertEqual(out["build"], ["linux-arm64"])
-        self.assertEqual(out["tree"], ["linux-x64", "win-x64", "linux-arm64"])
+        self.assertEqual(out["tree"], ["linux-arm64"])
         self.assertEqual(out["macrunner"], ["mac-x64"])
         self.assertFalse(out["mac"])
+        everything = {"mac-arm64", "linux-x64", "win-x64", "win-arm64", "mac-x64", "linux-arm64"}
+        out, _, _ = self.planned(False, {}, moved, published=everything)
+        self.assertEqual((out["tree"], out["build"], out["macrunner"]), ([], [], []))
+        out, _, _ = self.planned(False, {}, moved, published=everything, keepalive=True)
+        self.assertEqual(out["tree"], ["linux-x64", "win-x64", "linux-arm64"])
+        self.assertEqual(out["build"], [])
+        out, _, _ = self.planned(True, before, moved, keepalive=True)
+        self.assertEqual(out["tree"], ["linux-x64", "win-x64"])
+
+    def test_only_a_schedule_mounts_trees_main_has_nothing_to_build_in(self):
+        workflow = (CI.parents[2] / ".github/workflows/engine-ci.yml").read_text()
+        self.assertRegex(workflow, r'(?m)^    - cron: "[^"]+ \* \* 1,4"$')
+        keepalive = workflow.split("\n  keepalive:\n", 1)[1].split("\n\n  ", 1)[0]
+        self.assertIn("needs.plan.outputs.tree != '[]'", keepalive)
+        self.assertIn("github.event_name == 'schedule'", keepalive)
+        main_tree = workflow.split("\n  main-tree:\n", 1)[1].split("\n\n  ", 1)[0]
+        self.assertIn("needs.plan.outputs.tree != '[]'", main_tree)
+        self.assertIn("github.event_name != 'schedule'", main_tree)
+        verdict = workflow.split("\n  main-tree-verdict:\n", 1)[1].split("\n\n  ", 1)[0]
+        self.assertIn("!cancelled()", verdict)
+        self.assertIn("needs.main-tree.result != 'cancelled'", verdict)
+        pr_mac = workflow.split("\n  pr-mac:\n", 1)[1].split("\n\n  ", 1)[0]
+        self.assertIn("runs-on: blacksmith-6vcpu-macos-27", pr_mac)
+        checks = workflow.split("\n  checks:\n", 1)[1].split("\n\n  ", 1)[0]
+        self.assertIn("git config --global checkout.workers 0", checks)
+        self.assertNotIn("filter: blob:none", checks)
+        self.assertNotIn("sparse-checkout:", checks)
+        for cmd in (
+            "python3 -m unittest discover -s scripts/engine/ci/tests -v",
+            "python3 -m unittest discover -s scripts/engine/pgo -v",
+            "node --test .github/vouch/engine.test.cjs",
+            "python3 -I scripts/engine/ci/paths_check.py",
+            "ARDIA_REQUIRE_PGO_TOOLS=1 node --test scripts/engine/pgo/*.test.mjs scripts/benchmarks/desktop/pgo-train.test.mjs",
+        ):
+            self.assertIn(cmd, checks)
+
+    def test_main_packages_only_windows_and_forwards_recovered_rows(self):
+        import plan
+        import paths_check
+        path = CI.parents[2] / ".github/workflows/engine-ci.yml"
+        self.assertFalse(paths_check.covered("scripts/windows/engine/prebuilt.json", paths_check.workflow_patterns(path)))
+        workflow = path.read_text()
+        self.assertIn("needs: [plan, main-tree, main-mac]", workflow)
+        for job, platforms in (("main-tree", plan.TREE_PLATFORMS), ("main-mac", plan.MAC_RUNNER_PLATFORMS)):
+            body = workflow.split(f"\n  {job}:\n", 1)[1].split("\n\n  ", 1)[0]
+            package, publish = body.split("- id: package", 1)[1].split("- id: publish", 1)
+            self.assertIn("&& startsWith(matrix.platform, 'win-')", package)
+            self.assertIn("!startsWith(matrix.platform, 'win-') || steps.package.outcome == 'success'", publish)
+            for platform in platforms:
+                self.assertIn(f"steps.plan.outputs.row-{platform}", workflow)
+                self.assertIn(f"steps.publish.outputs.row-{platform} || steps.todo.outputs.row-{platform}", body)
+
+    def test_main_mac_overlaps_publish_and_pack_with_isolated_lock_root(self):
+        publish_sh = (CI / "publish.sh").read_text()
+        self.assertIn("AC_LOCK_ROOT=$dest/.locks", publish_sh)
+        self.assertNotIn("AC_LOCK_ROOT=$root/.locks", publish_sh)
+        workflow = (CI.parents[2] / ".github/workflows/engine-ci.yml").read_text()
+        main_mac = workflow.split("\n  main-mac:\n", 1)[1].split("\n\n  ", 1)[0]
+        self.assertIn("runs-on: blacksmith-6vcpu-macos-27", main_mac)
+        publish_step = main_mac.split("      - id: publish\n", 1)[1].split("      - id: pack\n", 1)[0]
+        pack_step = main_mac.split("      - id: pack\n", 1)[1].split("      - id: upload-overlay\n", 1)[0]
+        pub_script = "\n".join(line[10:] for line in publish_step.split("        run: |\n", 1)[1].splitlines())
+        pack_script = "\n".join(line[10:] for line in pack_step.split("        run: |\n", 1)[1].splitlines())
+        pack_script = (pack_script
+                       .replace("${{ matrix.platform }}", "mac-arm64")
+                       .replace("${{ steps.prefix.outputs.prefix }}", "engine-mac-g1-27A-27")
+                       .replace("${{ github.run_id }}-${{ github.run_attempt }}", "9-1"))
+        for pub_rc, pack_rc in ((0, 0), (1, 0), (0, 2)):
+            case_dir = self.tmp / f"overlap-{pub_rc}-{pack_rc}"
+            repo = case_dir / "repo"
+            runner_temp = case_dir / "temp"
+            parts = case_dir / "parts"
+            index_dir = case_dir / "index"
+            tree_root = case_dir / "tree"
+            for folder in (repo / "scripts/engine/ci", runner_temp, parts, tree_root):
+                folder.mkdir(parents=True, exist_ok=True)
+            subprocess.run(["git", "init", "-q", str(repo)], check=True)
+            subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t",
+                            "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "c"], check=True)
+            started = case_dir / "started"
+            write(repo / "scripts/engine/ci/publish.sh", f"""#!/usr/bin/env bash
+set -euo pipefail
+[ -z "${{TRIPWIRE_KEY:-}}" ] || exit 91
+echo pub >> "{started}"
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+  grep -qx pack "{started}" 2>/dev/null && break
+  sleep 0.05
+done
+grep -qx pack "{started}" || exit 92
+echo "row-mac-arm64=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\tengine-aaaaaaaaaaaa\tbbbb"
+exit {pub_rc}
+""", 0o755)
+            write(repo / "scripts/engine/ci/mac_tree.sh", f"""#!/usr/bin/env bash
+set -euo pipefail
+if [ "$1" = pack ]; then
+  [ -z "${{GH_TOKEN:-}}" ] || exit 93
+  echo pack >> "{started}"
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    grep -qx pub "{started}" 2>/dev/null && break
+    sleep 0.05
+  done
+  grep -qx pub "{started}" || exit 94
+  mkdir -p "{parts}"
+  echo '{{}}' > "{parts}/index.json"
+  exit {pack_rc}
+fi
+echo "overlay=k-overlay"
+echo "out=k-out"
+echo "listing=k-listing"
+""", 0o755)
+            pub_out_file = case_dir / "pub_github_output"
+            pub_out_file.write_text("")
+            env = dict(os.environ, RUNNER_TEMP=str(runner_temp), TREE_ROOT_MAC=str(tree_root),
+                       MAC_PARTS=str(parts), MAC_INDEX=str(index_dir), GITHUB_OUTPUT=str(pub_out_file),
+                       GH_TOKEN="tok", TRIPWIRE_KEY="secret", PLATFORM="mac-arm64",
+                       PREFIX="engine-mac-g1-27A-27", RUN_ID="9-1", BUILD_STATUS="complete")
+            r_pub = subprocess.run(["bash", "-c", pub_script], cwd=repo, capture_output=True, text=True, env=env)
+            self.assertEqual(r_pub.returncode, pub_rc, (pub_rc, pack_rc, r_pub.stdout, r_pub.stderr))
+            outputs = dict(line.split("=", 1) for line in pub_out_file.read_text().splitlines() if "=" in line)
+            self.assertEqual(outputs.get("packed"), "true" if pack_rc == 0 else "false")
+            if pub_rc == 0:
+                self.assertIn("row-mac-arm64", outputs)
+            else:
+                self.assertNotIn("row-mac-arm64", outputs)
+            pack_out_file = case_dir / "pack_github_output"
+            pack_out_file.write_text("")
+            pack_env = dict(env, GITHUB_OUTPUT=str(pack_out_file), PACKED=outputs.get("packed", ""),
+                            PACK_CODE=outputs.get("pack_code", ""))
+            r_pack = subprocess.run(["bash", "-c", pack_script], cwd=repo, capture_output=True, text=True, env=pack_env)
+            self.assertEqual(r_pack.returncode, pack_rc, (pub_rc, pack_rc, r_pack.stdout, r_pack.stderr))
+            if pack_rc == 0:
+                self.assertTrue((index_dir / "index.json").is_file())
+                self.assertIn("overlay=k-overlay", pack_out_file.read_text())
+            else:
+                self.assertFalse((index_dir / "index.json").exists())
+        fallback_dir = self.tmp / "overlap-fallback"
+        repo = fallback_dir / "repo"
+        parts = fallback_dir / "parts"
+        index_dir = fallback_dir / "index"
+        (repo / "scripts/engine/ci").mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t",
+                        "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "c"], check=True)
+        write(repo / "scripts/engine/ci/mac_tree.sh", f"""#!/usr/bin/env bash
+set -euo pipefail
+if [ "$1" = pack ]; then
+  mkdir -p "{parts}"
+  echo '{{"fallback":true}}' > "{parts}/index.json"
+  exit 0
+fi
+echo "overlay=fb-overlay"
+""", 0o755)
+        fb_out = fallback_dir / "fb_out"
+        fb_out.write_text("")
+        fb_env = dict(os.environ, TREE_ROOT_MAC=str(fallback_dir / "tree"), MAC_PARTS=str(parts),
+                      MAC_INDEX=str(index_dir), GITHUB_OUTPUT=str(fb_out), PACKED="", PACK_CODE="")
+        r_fb = subprocess.run(["bash", "-c", pack_script], cwd=repo, capture_output=True, text=True, env=fb_env)
+        self.assertEqual(r_fb.returncode, 0, r_fb.stdout + r_fb.stderr)
+        self.assertIn('"fallback":true', (index_dir / "index.json").read_text())
+        self.assertIn("overlay=fb-overlay", fb_out.read_text())
 
     def test_each_cpu_is_published_by_its_own_table(self):
         import plan
@@ -998,6 +1866,34 @@ class PlanTest(Scratch):
         self.assertGreater(len(out), 100)
 
 
+class TimeoutTest(unittest.TestCase):
+    def test_external_term_starts_kill_after_before_the_build_budget_expires(self):
+        import runpy
+        import signal
+        from unittest import mock
+
+        helper = CI / "bin/timeout"
+        handlers = {}
+
+        def wait(timeout=None):
+            handlers[signal.SIGTERM](signal.SIGTERM, None)
+            killpg.assert_called_once_with(popen.return_value.pid, signal.SIGTERM)
+            timer.assert_called_with(signal.ITIMER_REAL, 600)
+            handlers[signal.SIGALRM](signal.SIGALRM, None)
+            killpg.assert_called_with(popen.return_value.pid, signal.SIGKILL)
+            return -signal.SIGKILL
+
+        with mock.patch.object(sys, "argv", [str(helper), "-s", "INT", "-k", "600", "9000", "build"]), \
+                mock.patch.object(signal, "signal", handlers.__setitem__), \
+                mock.patch.object(signal, "setitimer") as timer, \
+                mock.patch.object(os, "killpg") as killpg, \
+                mock.patch.object(subprocess, "Popen") as popen:
+            popen.return_value.wait.side_effect = wait
+            with self.assertRaises(SystemExit) as exit_status:
+                runpy.run_path(str(helper))
+            self.assertEqual(exit_status.exception.code, 137)
+
+
 class TreePlatformTest(Scratch):
     def tree(self, *args):
         env = {k: v for k, v in os.environ.items() if not k.startswith("AC_")}
@@ -1018,6 +1914,101 @@ class TreePlatformTest(Scratch):
             self.assertIn("another generation", moved.stdout, name)
         unknown = self.tree("warm", "--platform", "linux-riscv64", "--root", self.tmp / "x", "--generation", "g")
         self.assertEqual(unknown.returncode, 64)
+
+    def fake_repo(self):
+        repo = self.tmp / "repo"
+        shutil.copy(CI / "tree.sh", write(repo / "scripts/engine/ci/tree.sh", ""))
+        log = self.tmp / "calls.log"
+        logger = f'#!/bin/sh\necho "$(basename "$0") $*" >> {log}\n'
+        for rel in ("engine/patches/build/01-sync.sh", "engine/patches/build/04-series.sh",
+                    "engine/patches/build/02-gn-args.sh", "scripts/windows/engine/01-sync.sh",
+                    "scripts/windows/engine/toolchain.sh", "scripts/windows/engine/04-series.sh",
+                    "scripts/windows/engine/02-gn-args.sh", "scripts/ci/metal-toolchain.sh"):
+            write(repo / rel, logger, 0o755)
+        for rel in ("scripts/engine/run-step3.py", "scripts/engine/run-capture.py", "scripts/engine/ci/sync_tree.py",
+                    "scripts/windows/engine/03-helium.py", "scripts/engine/ci/sync_tree_win.py"):
+            write(repo / rel, f"import pathlib, sys\nwith open({str(log)!r}, 'a') as f:\n"
+                              "    f.write(pathlib.Path(sys.argv[0]).name + ' ' + ' '.join(sys.argv[1:]) + '\\n')\n")
+        write(repo / "scripts/agent/locked", '#!/bin/sh\nwhile [ "$1" != -- ]; do shift; done\nshift\nexec "$@"\n', 0o755)
+        helium = self.tmp / "helium-upstream"
+        subprocess.run(["git", "init", "-q", str(helium)], check=True)
+        subprocess.run(["git", "-C", str(helium), "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false",
+                        "commit", "-q", "--allow-empty", "-m", "pin"], check=True)
+        commit = subprocess.run(["git", "-C", str(helium), "rev-parse", "HEAD"], capture_output=True, text=True,
+                                check=True).stdout.strip()
+        pins = "".join(f"[{s}]\nurl = {helium}\ncommit = {commit}\n" for s in
+                       ("helium-chromium", "helium-macos", "helium-linux", "helium-windows"))
+        write(repo / "engine/patches/build/helium-pins.ini", pins)
+        write(repo / "scripts/windows/engine/helium-pins.ini", pins)
+        return repo, log
+
+    def fake_root(self, name):
+        root = self.tmp / name
+        write(root / "depot_tools/gclient", "#!/bin/sh\n", 0o755)
+        write(root / "depot_tools/python3_bin_reldir.txt", "")
+        write(root / "depot_tools/.cipd_bin/luci-auth", "#!/bin/sh\n", 0o755)
+        write(root / "chromium_git/chromium/src/.git/HEAD", "")
+        return root
+
+    def seed(self, repo, platform, root):
+        env = {k: v for k, v in os.environ.items() if not k.startswith("AC_")}
+        env["PATH"] = f"{self.tmp / 'bin'}:{env['PATH']}"
+        write(self.tmp / "bin/sudo", "#!/bin/sh\nexit 0\n", 0o755)
+        write(self.tmp / "bin/dpkg-query", "#!/bin/sh\necho 'install ok installed'\n", 0o755)
+        return subprocess.run([str(repo / "scripts/engine/ci/tree.sh"), "seed", "--platform", platform, "--root", str(root),
+                               "--generation", "g"], capture_output=True, text=True, env=env)
+
+    def test_a_seed_syncs_the_current_series_before_gn_gen_even_when_it_resumes(self):
+        repo, log = self.fake_repo()
+        for platform, sync, gn_args, steps in (("linux-x64", "sync_tree.py", "02-gn-args.sh", ("sync", "helium", "capture", "series")),
+                                                ("mac-arm64", "sync_tree.py", "02-gn-args.sh", ("sync", "helium", "capture", "series")),
+                                                ("win-x64", "sync_tree_win.py", "02-gn-args.sh", ("sync", "helium", "series"))):
+            for resumed in (False, True):
+                root = self.fake_root(f"{platform}-{resumed}")
+                if resumed:
+                    for step in steps:
+                        write(root / ".ardia-ci-seed" / step, "")
+                log.write_text("")
+                result = self.seed(repo, platform, root)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                calls = [line.split()[0] for line in log.read_text().splitlines()]
+                self.assertIn(sync, calls, (platform, resumed, calls))
+                self.assertIn(gn_args, calls, (platform, resumed, calls))
+                self.assertLess(calls.index(sync), len(calls) - 1 - calls[::-1].index(gn_args), (platform, resumed, calls))
+                self.assertEqual("04-series.sh" in calls, not resumed, (platform, resumed, calls))
+                self.assertTrue((root / ".ardia-ci-tree.json").is_file())
+
+    def run_base(self, repo, platform, root, dest):
+        env = {k: v for k, v in os.environ.items() if not k.startswith("AC_")}
+        return subprocess.run([str(repo / "scripts/engine/ci/tree.sh"), "base", "--platform", platform, "--root", str(root),
+                               "--dest", str(dest)], capture_output=True, text=True, env=env)
+
+    def test_base_packs_a_fresh_tree_after_step_4_and_never_builds_or_touches_a_seeded_one(self):
+        repo, log = self.fake_repo()
+        write(repo / "scripts/engine/series-base-pack.py", f"import sys\nwith open({str(log)!r}, 'a') as f:\n"
+                                                           "    f.write('series-base-pack.py ' + ' '.join(sys.argv[1:]) + '\\n')\n")
+        for platform, os_name, cpu, base in (("linux-x64", "linux", "x64", "series-base-linux-x64"),
+                                             ("mac-arm64", "mac", "arm64", "series-base")):
+            root = self.fake_root(f"base-{platform}")
+            dest = self.tmp / f"dest-{platform}"
+            log.write_text("")
+            result = self.run_base(repo, platform, root, dest)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            calls = [line.split() for line in log.read_text().splitlines()]
+            names = [call[0] for call in calls if call[0] != "metal-toolchain.sh"]
+            self.assertEqual(names, ["01-sync.sh", "run-step3.py", "run-capture.py", "04-series.sh", "series-base-pack.py"])
+            self.assertEqual(calls[-1][1:], ["pack", "--platform", os_name, "--cpu", cpu, "--base", str(root / base),
+                                             "--src", str(root / "chromium_git/chromium/src"), "--dest", str(dest)])
+            self.assertFalse((root / ".ardia-ci-tree.json").exists())
+        seeded = self.fake_root("seeded")
+        write(seeded / ".ardia-ci-tree.json", "{}")
+        partial = self.fake_root("partial")
+        write(partial / ".ardia-ci-seed/sync", "")
+        for platform, root in (("linux-x64", seeded), ("linux-x64", partial), ("win-x64", self.fake_root("win"))):
+            log.write_text("")
+            result = self.run_base(repo, platform, root, self.tmp / "dest-refused")
+            self.assertEqual(result.returncode, 64, (platform, root, result.stderr))
+            self.assertEqual(log.read_text(), "")
 
     def test_the_mac_runner_trees_know_their_out_dirs(self):
         import plan
@@ -1045,6 +2036,87 @@ class TreePlatformTest(Scratch):
         bad = run(CI / "snapshot_index.py", "index", "--prefix", "engine-linux-arm64-158.0-ab-27", *args, check=False)
         self.assertNotEqual(bad.returncode, 0)
 
+    def test_a_mac_build_that_relinks_nothing_still_dates_the_framework_and_a_failed_one_never_does(self):
+        repo, _ = self.fake_repo()
+        env = {k: v for k, v in os.environ.items() if not k.startswith("AC_")}
+        for platform, out in (("mac-arm64", "Release_GN_arm64"), ("mac-x64", "Release_GN_x64")):
+            for code in (0, 1):
+                write(repo / "scripts/agent/engine-build", f"#!/bin/sh\nexit {code}\n", 0o755)
+                root = self.fake_root(f"dated-{platform}-{code}")
+                src = root / "chromium_git/chromium/src"
+                binary = write(src / "out" / out / "Chromium Framework.framework/Versions/A/Chromium Framework", "binary")
+                (binary.parent.parent / "Current").symlink_to("A")
+                source = write(src / "chrome/browser/ardia/BUILD.gn", "changed for Linux")
+                os.utime(binary, (1000, 1000))
+                os.utime(source, (2000, 2000))
+                result = subprocess.run([str(repo / "scripts/engine/ci/tree.sh"), "build", "--platform", platform, "--root", str(root),
+                                         "--budget-minutes", "1"], capture_output=True, text=True, env=env)
+                self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+                self.assertEqual(binary.stat().st_mtime > source.stat().st_mtime, code == 0, (platform, code))
+
+    def test_win_seed_and_build_prune_staging_and_mac_build_avoids_duplicate_gn_gen(self):
+        repo, log = self.fake_repo()
+        logger = f'#!/bin/sh\necho "$(basename "$0") $*" >> {log}\n'
+        for rel in ("scripts/agent/engine-build", "scripts/windows/engine/05-build.sh", "engine/engine-key.sh"):
+            write(repo / rel, logger, 0o755)
+        write(repo / "scripts/windows/engine/06-package.sh", f"""#!/bin/sh
+echo "06-package.sh $*" >> {log}
+mkdir -p "$AC_CHROMIUM_BUILD/package/$WIN_CPU" "$PACKAGE_DIR"
+echo work > "$AC_CHROMIUM_BUILD/package/$WIN_CPU/tmp.txt"
+echo zip > "$PACKAGE_DIR/ardia-chromium-win-$WIN_CPU.zip"
+echo sha > "$PACKAGE_DIR/SHA256SUMS"
+""", 0o755)
+
+        root_resumed = self.fake_root("win-resumed")
+        write(root_resumed / ".ardia-ci-seed/sync", "")
+        write(root_resumed / ".ardia-ci-seed/helium", "")
+        write(root_resumed / ".ardia-ci-seed/series", "")
+        write(root_resumed / "win-toolchain/env.sh", "export KEEP=1\n")
+        for dead in ("cache/x", "msvc/x", "zips/x.zip", "dbgeng/x", "msvc-wine/x", "package.log"):
+            write(root_resumed / "win-toolchain" / dead, "dead")
+        log.write_text("")
+        res = self.seed(repo, "win-x64", root_resumed)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        calls = [line.split()[0] for line in log.read_text().splitlines()]
+        self.assertNotIn("toolchain.sh", calls)
+        self.assertTrue((root_resumed / "win-toolchain/env.sh").is_file())
+        for dead in ("cache", "msvc", "zips", "dbgeng", "msvc-wine", "package.log"):
+            self.assertFalse((root_resumed / "win-toolchain" / dead).exists(), dead)
+
+        write(root_resumed / "win-toolchain/cache/stale", "dead")
+        write(root_resumed / "package/x64/stale.zip", "stale")
+        env = {k: v for k, v in os.environ.items() if not k.startswith("AC_")}
+        env["PATH"] = f"{self.tmp / 'bin'}:{env['PATH']}"
+        env["RUNNER_TEMP"] = str(self.tmp / "runner-temp")
+        (self.tmp / "runner-temp").mkdir(exist_ok=True)
+        log.write_text("")
+        build_win = subprocess.run([str(repo / "scripts/engine/ci/tree.sh"), "build", "--platform", "win-x64",
+                                    "--root", str(root_resumed), "--budget-minutes", "10"],
+                                   capture_output=True, text=True, env=env)
+        self.assertEqual(build_win.returncode, 0, build_win.stdout + build_win.stderr)
+        self.assertTrue((root_resumed / "win-toolchain/env.sh").is_file())
+        self.assertFalse((root_resumed / "win-toolchain/cache").exists())
+        self.assertFalse((root_resumed / "package").exists())
+
+        dest = self.tmp / "pkg-dest"
+        pkg = subprocess.run([str(repo / "scripts/engine/ci/tree.sh"), "package", "--platform", "win-x64",
+                              "--root", str(root_resumed), "--dest", str(dest)],
+                             capture_output=True, text=True, env=env)
+        self.assertEqual(pkg.returncode, 0, pkg.stdout + pkg.stderr)
+        self.assertFalse((root_resumed / "package").exists())
+        self.assertFalse((root_resumed / "package").is_symlink())
+        self.assertTrue((dest / "ardia-chromium-win-x64.zip").is_file())
+
+        mac_root = self.fake_root("mac-build")
+        log.write_text("")
+        build_mac = subprocess.run([str(repo / "scripts/engine/ci/tree.sh"), "build", "--platform", "mac-arm64",
+                                    "--root", str(mac_root), "--budget-minutes", "10"],
+                                   capture_output=True, text=True, env=env)
+        self.assertEqual(build_mac.returncode, 0, build_mac.stdout + build_mac.stderr)
+        mac_lines = log.read_text().splitlines()
+        self.assertFalse(any(line.startswith("02-gn-args.sh") for line in mac_lines), mac_lines)
+        self.assertTrue(any(line.startswith("engine-build ") and "--synced" in line and "--write-args" in line for line in mac_lines), mac_lines)
+
 
 class MacPublisherCpuTest(Scratch):
     def test_the_cpu_is_checked_before_anything_is_packed(self):
@@ -1062,9 +2134,23 @@ class MacPublisherCpuTest(Scratch):
         self.assertNotEqual(symbols.returncode, 0)
         self.assertIn("--cpu takes arm64 or x64", symbols.stderr)
 
+    def test_xz_preset_for_publish_dry_run_and_override(self):
+        source = (CI.parents[2] / "scripts/publish-engine.sh").read_text()
+        options = source[source.index("die() {"):source.index('case "$cpu" in')]
+        pack = next(line for line in source.splitlines() if " | xz " in line)
+        script = options + 'tar() { :; }\nxz() { echo "$*"; }\n' + pack
+        archive = self.tmp / "archive"
+        for args, override, preset in (([], "", 6), (["--dry-run"], "", 1), (["--dry-run"], "4", 4), ([], "0", 0)):
+            env = dict(os.environ, archive=str(archive), work=str(self.tmp), ARDIA_ENGINE_XZ_LEVEL=override)
+            subprocess.run(["bash", "-ec", script, "publish", *args], env=env, check=True)
+            self.assertEqual(archive.read_text().strip(), f"-T0 -{preset}")
+        env["ARDIA_ENGINE_XZ_LEVEL"] = "10"
+        bad = subprocess.run(["bash", "-ec", script], env=env, capture_output=True)
+        self.assertNotEqual(bad.returncode, 0)
+
 
 class EngineTagTest(Scratch):
-    GIT_ENV = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "GIT_AUTHOR_NAME": "T", "GIT_AUTHOR_EMAIL": "t@example.com",
+    GIT_ENV = {"GIT_CONFIG_GLOBAL": SCRATCH_GIT_CONFIG, "GIT_CONFIG_NOSYSTEM": "1", "GIT_AUTHOR_NAME": "T", "GIT_AUTHOR_EMAIL": "t@example.com",
                "GIT_COMMITTER_NAME": "T", "GIT_COMMITTER_EMAIL": "t@example.com"}
 
     def git(self, *args):
@@ -1093,6 +2179,41 @@ class EngineTagTest(Scratch):
         script = f'. "{self.tmp}/repo/scripts/lib/releases.sh"\nengine_tag_has_key "{self.tmp}/repo" o/r engine-x macos {key}\n'
         return subprocess.run(["bash", "-c", script], capture_output=True, text=True,
                               env=dict(os.environ, PATH=f"{self.tmp / 'bin'}:{os.environ['PATH']}", **self.GIT_ENV))
+
+    def test_shallow_tables_fetch_the_windows_tag_commit(self):
+        repo = self.tmp / "repo"
+        for name in ("commit-tables.sh", "windows_pin.py"):
+            shutil.copy(CI / name, write(repo / "scripts/engine/ci" / name, ""))
+        write(repo / "engine/engine-key.sh", '#!/bin/sh\ngit -C "$(dirname "$0")/.." show "${3:-HEAD}:key.txt"\n', 0o755)
+        write(repo / "scripts/windows/engine/helium-pins.ini", "[chromium]\nversion = 123.0.0.1\n")
+        write(repo / "scripts/windows/engine/prebuilt.json", '{"key":""}')
+        key, sha = "b" * 40, "c" * 64
+        tagged = self.commit(key)
+        write(repo / "other", "main moved")
+        self.commit(key)
+        clone = self.tmp / "tables"
+        subprocess.run(["git", "clone", "-q", "--depth=1", repo.as_uri(), clone], check=True)
+        assets = [{"name": f"ardia-chromium-win-{cpu}.zip{suffix}", "state": "uploaded", "size": 1, "digest": "sha256:" + sha}
+                  for cpu in ("arm64", "x64") for suffix in ("", ".sha256", ".published.json")]
+        write(self.tmp / "release", json.dumps({"prerelease": True, "draft": False, "assets": assets}))
+        write(self.tmp / "bin/gh", f"""#!/bin/bash
+case "$1 $2" in
+  'api repos/o/r/releases/'*) cat "{self.tmp}/release" ;;
+  'api repos/o/r/commits/'*) echo {tagged} ;;
+  'release download') echo '{{"sha256":"{sha}"}}' >"$9" ;;
+  'issue create'|'pr create') echo https://example.org/1 ;;
+  *) exit 9 ;;
+esac
+""", 0o755)
+        rows = [{"row-win-arm64": f"{key}\twindows-engine-{key[:12]}\t{sha}"}]
+        env = dict(os.environ, **self.GIT_ENV, PATH=f"{self.tmp}/bin:{os.environ['PATH']}",
+                   GITHUB_REPOSITORY="o/r", GH_TOKEN="fixture")
+        result = subprocess.run([clone / "scripts/engine/ci/commit-tables.sh", "--run", "1", "--rows-json", json.dumps(rows)],
+                                env=env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("prebuilt.json waits", result.stdout)
+        pin = json.loads(self.git("show", "engine-tables/1:scripts/windows/engine/prebuilt.json"))
+        self.assertEqual(pin["source"], tagged)
 
     def test_the_tag_must_point_at_a_commit_of_the_engine_key(self):
         self.assertEqual(self.check(self.new).returncode, 0)
@@ -1159,6 +2280,133 @@ class EngineTagTest(Scratch):
                     self.assertNotIn(f"row-{platform}=", r.stdout)
                     self.assertNotIn("fell-through", r.stdout)
                     self.assertIn(f"whose {expected_plat} engine key isn't {k}: refusing to upload into it", r.stderr)
+
+
+class SeriesOverlayTest(Scratch):
+    def checkout(self, name, files):
+        root = self.tmp / name
+        for rel, text in files.items():
+            write(root / "engine/patches" / rel, text)
+        return root
+
+    def test_only_the_series_and_patch_files_come_from_the_pull_request(self):
+        import series_overlay
+        main = self.checkout("main", {"series": "chromium a.patch\n", "a.patch": "a\n", "series.py": "main\n",
+                                      "build/03-helium.py": "step3\n"})
+        pr = self.checkout("pr", {"series": "chromium a.patch\nchromium b.patch\n", "a.patch": "a\n", "b.patch": "b\n",
+                                  "series.py": "evil\n", "build/03-helium.py": "step3\n", "build/04-series.sh": "evil\n",
+                                  "notes.txt": "x\n"})
+        self.assertEqual(series_overlay.overlay(pr, main), ["series", "b.patch"])
+        self.assertEqual((main / "engine/patches/b.patch").read_text(), "b\n")
+        self.assertEqual((main / "engine/patches/series.py").read_text(), "main\n")
+        self.assertFalse((main / "engine/patches/build/04-series.sh").exists())
+        self.assertFalse((main / "engine/patches/notes.txt").exists())
+
+    def test_a_symlinked_patch_or_a_changed_step3_input_is_refused(self):
+        import series_base
+        import series_overlay
+        main = self.checkout("main", {"series": "", "build/03-helium.py": "step3\n"})
+        linked = self.checkout("linked", {"series": "", "build/03-helium.py": "step3\n"})
+        os.symlink("/etc/hosts", linked / "engine/patches/x.patch")
+        with self.assertRaises(series_base.Problem):
+            series_overlay.overlay(linked, main)
+        moved = self.checkout("moved", {"series": "", "build/03-helium.py": "changed\n"})
+        with self.assertRaises(series_base.Problem) as caught:
+            series_overlay.overlay(moved, main)
+        self.assertIn("03-helium.py", str(caught.exception))
+        self.assertFalse((main / "engine/patches/x.patch").exists())
+
+
+class AuditSamplingTest(unittest.TestCase):
+    def test_audit_uses_exact_event_counts_instead_of_recent_page_event_shares(self):
+        import importlib.util
+        from unittest import mock
+
+        audit_path = CI.parents[2] / ".agents/skills/optimize-ci/scripts/audit.py"
+        spec = importlib.util.spec_from_file_location("ci_audit_test", audit_path)
+        audit = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(audit)
+
+        def fake_gh_api(path):
+            if path.endswith("/actions/cache/usage"):
+                return {"active_caches_size_in_bytes": 0, "active_caches_count": 0}
+            if "per_page=1&created=" in path:
+                if "/workflows/engine-ci.yml/" not in path:
+                    return {"total_count": 0}
+                if "&event=pull_request" in path:
+                    return {"total_count": 50}
+                if "&event=push&branch=main" in path:
+                    return {"total_count": 1}
+                return {"total_count": 51}
+            if "/workflows/engine-ci.yml/runs?" in path:
+                if "&event=pull_request" in path:
+                    return {"workflow_runs": [{"id": 101, "status": "completed", "event": "pull_request", "head_branch": "pr-1", "conclusion": "success"}]}
+                if "&event=push&branch=main" in path:
+                    return {"workflow_runs": [{"id": 202, "status": "completed", "event": "push", "head_branch": "main", "conclusion": "success"}]}
+                return {"workflow_runs": []}
+            if "/actions/runs/101/jobs" in path:
+                return {"total_count": 1, "jobs": [{"name": "pr-tree", "conclusion": "success", "runner_id": 11, "steps": [{"name": "build"}], "labels": ["blacksmith-32vcpu-ubuntu-2404"], "started_at": "2026-12-20T00:00:00Z", "completed_at": "2026-12-20T00:01:00Z"}]}
+            if "/actions/runs/202/jobs" in path:
+                return {"total_count": 1, "jobs": [{"name": "main-tree", "conclusion": "success", "runner_id": 22, "steps": [{"name": "build"}], "labels": ["blacksmith-32vcpu-ubuntu-2404"], "started_at": "2026-12-20T00:00:00Z", "completed_at": "2026-12-20T00:10:00Z"}]}
+            return {"workflow_runs": []}
+
+        buf = io.StringIO()
+        with mock.patch.object(audit, "gh_api", side_effect=fake_gh_api), \
+                mock.patch("sys.stdout", buf):
+            audit.run_audit(days=7, sample_pr=10, sample_main=10, exclude_prefix="", as_json=True)
+        payload = json.loads(buf.getvalue())
+        engine = payload["workflows"]["engine-ci.yml"]
+        expected_pr = round(50 * 0.064 * 30.0, 2)
+        expected_main = round(1 * (10 * 0.064) * 30.0, 2)
+        self.assertEqual(engine["pr_monthly_usd"], expected_pr)
+        self.assertEqual(engine["main_monthly_usd"], expected_main)
+        self.assertEqual(engine["monthly_usd"], round(expected_pr + expected_main, 2))
+
+    def test_audit_skips_never_started_queued_jobs_and_attributes_cancelled_cost_per_job(self):
+        import importlib.util
+        from unittest import mock
+
+        audit_path = CI.parents[2] / ".agents/skills/optimize-ci/scripts/audit.py"
+        spec = importlib.util.spec_from_file_location("ci_audit_phantom_test", audit_path)
+        audit = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(audit)
+
+        def fake_gh_api(path):
+            if path.endswith("/actions/cache/usage"):
+                return {"active_caches_size_in_bytes": 0, "active_caches_count": 0}
+            if "per_page=1&created=" in path:
+                if "/workflows/engine-ci.yml/" not in path:
+                    return {"total_count": 0}
+                if "&event=push&branch=main" in path:
+                    return {"total_count": 1}
+                if "&event=pull_request" in path:
+                    return {"total_count": 0}
+                return {"total_count": 1}
+            if "/workflows/engine-ci.yml/runs?" in path:
+                if "&event=push&branch=main" in path:
+                    return {"workflow_runs": [{"id": 303, "status": "completed", "event": "push", "head_branch": "main", "conclusion": "cancelled"}]}
+                return {"workflow_runs": []}
+            if "/actions/runs/303/jobs" in path:
+                return {"total_count": 4, "jobs": [
+                    {"name": "main-tree (linux-x64)", "conclusion": "success", "runner_id": 31, "steps": [{"name": "build"}], "labels": ["blacksmith-32vcpu-ubuntu-2404"], "started_at": "2026-12-20T00:00:00Z", "completed_at": "2026-12-20T00:10:00Z"},
+                    {"name": "main-tree (win-x64)", "conclusion": "cancelled", "runner_id": 32, "steps": [{"name": "verify"}], "labels": ["blacksmith-32vcpu-ubuntu-2404"], "started_at": "2026-12-20T00:00:00Z", "completed_at": "2026-12-20T00:02:00Z"},
+                    {"name": "main-tree (linux-arm64)", "conclusion": "cancelled", "runner_id": 0, "steps": [], "labels": ["blacksmith-32vcpu-ubuntu-2404"], "started_at": "2026-12-20T00:00:00Z", "completed_at": "2026-12-20T00:30:00Z"},
+                    {"name": "main-mac (mac-arm64)", "conclusion": "cancelled", "runner_id": None, "steps": [], "labels": ["blacksmith-6vcpu-macos-27"], "started_at": "2026-12-20T00:00:00Z", "completed_at": "2026-12-20T00:45:00Z"},
+                ]}
+            return {"workflow_runs": []}
+
+        buf = io.StringIO()
+        with mock.patch.object(audit, "gh_api", side_effect=fake_gh_api), \
+                mock.patch("sys.stdout", buf):
+            audit.run_audit(days=7, sample_pr=10, sample_main=10, exclude_prefix="", as_json=True)
+        payload = json.loads(buf.getvalue())
+        engine = payload["workflows"]["engine-ci.yml"]
+        expected_total = round((10 + 2) * 0.064 * 30.0, 2)
+        expected_cancelled = round(2 * 0.064 * 30.0, 2)
+        self.assertEqual(engine["main_monthly_usd"], expected_total)
+        self.assertEqual(engine["monthly_usd"], expected_total)
+        self.assertEqual(engine["cancelled_monthly_usd"], expected_cancelled)
+        self.assertEqual([j["job"] for j in payload["jobs"]], ["main-tree (linux-x64)", "main-tree (win-x64)"])
 
 
 if __name__ == "__main__":

@@ -61,6 +61,7 @@ class FakeDevice(var enabledOnStart: Boolean = true) : SyncDevice {
     val calls = ArrayList<String>()
     val threads = ArrayList<String>()
     var duringSync: () -> Unit = {}
+    var duringBackgroundCycle: () -> Unit = {}
     var duringConnect: () -> Unit = {}
     var connectResult: ConnectResult = ConnectResult.Connected
     var nextPhase: SyncPhase = SyncPhase.Updated
@@ -131,6 +132,7 @@ class FakeDevice(var enabledOnStart: Boolean = true) : SyncDevice {
 
     override fun backgroundCycle(): Boolean {
         record("background")
+        duringBackgroundCycle()
         if (!isRunning) start()
         if (!isEnabled) return true
         syncNow()

@@ -1,9 +1,37 @@
 use std::sync::Arc;
 
+use ardia_state::{BrowserState, ProfileId};
+use ardia_theme::RgbaColor;
 use gpui::{App, ClickEvent, SharedString, Window};
 
 use crate::host::{NativeMenuItem, UiHost};
 use crate::msg::{Emit, Msg};
+
+pub struct ProfileMenuRow<'a> {
+    pub id: &'a ProfileId,
+    pub title: &'a str,
+    pub accent: RgbaColor,
+}
+
+pub fn profile_menu_rows(state: &BrowserState) -> impl Iterator<Item = ProfileMenuRow<'_>> {
+    state.profile_order.iter().filter_map(|id| {
+        let profile = state.profile(id.as_str())?;
+        Some(ProfileMenuRow {
+            id,
+            title: &profile.name,
+            accent: ardia_theme::profile_accent(profile.look()),
+        })
+    })
+}
+
+impl ProfileMenuRow<'_> {
+    pub fn choice(&self, checked: bool, msgs: Vec<Msg>) -> PopUpChoice {
+        let mut choice =
+            PopUpChoice::raw(self.title.to_owned(), checked, msgs).value(self.id.to_string());
+        choice.swatch = Some(self.accent);
+        choice
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PopUpChoice {
@@ -13,6 +41,7 @@ pub struct PopUpChoice {
     pub separator_before: bool,
     pub enabled: bool,
     pub symbol: Option<SharedString>,
+    pub swatch: Option<RgbaColor>,
     pub msgs: Vec<Msg>,
 }
 
@@ -29,6 +58,7 @@ impl PopUpChoice {
             separator_before: false,
             enabled: true,
             symbol: None,
+            swatch: None,
             msgs,
         }
     }
@@ -82,15 +112,17 @@ pub fn native_items(choices: &[PopUpChoice]) -> Vec<NativeMenuItem> {
         if choice.separator_before && index > 0 {
             items.push(NativeMenuItem::separator());
         }
-        items.push(
-            NativeMenuItem::new(
-                id,
-                choice.title.to_string(),
-                choice.symbol.as_deref().unwrap_or(""),
-            )
-            .checked(choice.checked)
-            .enabled(choice.enabled),
-        );
+        let mut item = NativeMenuItem::new(
+            id,
+            choice.title.to_string(),
+            choice.symbol.as_deref().unwrap_or(""),
+        )
+        .checked(choice.checked)
+        .enabled(choice.enabled);
+        if let Some(color) = choice.swatch {
+            item = item.swatch(color.to_u32() >> 8);
+        }
+        items.push(item);
     }
     items
 }
@@ -100,6 +132,7 @@ pub fn picked_index(id: &str, ids: &[String]) -> Option<usize> {
 }
 
 pub fn show_native(
+    bounds: Option<gpui::Bounds<gpui::Pixels>>,
     host: &Arc<dyn UiHost>,
     choices: &[PopUpChoice],
     window: &mut Window,
@@ -108,7 +141,12 @@ pub fn show_native(
 ) -> bool {
     let items = native_items(choices);
     let ids = menu_ids(choices);
-    let Some(reply) = host.show_menu(items) else {
+    let reply = match bounds {
+        Some(bounds) if host.native_menus() => host.show_popup_menu(items, bounds),
+        Some(_) => None,
+        None => host.show_menu(items),
+    };
+    let Some(reply) = reply else {
         return false;
     };
     window
@@ -132,16 +170,49 @@ pub fn show_choices(
     window: &mut Window,
     cx: &mut App,
 ) -> bool {
+    show_choices_at(None, host, emit, choices, window, cx)
+}
+
+pub(crate) fn show_choices_at(
+    bounds: Option<gpui::Bounds<gpui::Pixels>>,
+    host: &Arc<dyn UiHost>,
+    emit: &Emit,
+    choices: &[PopUpChoice],
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
     let picks: Vec<Option<Vec<Msg>>> = choices
         .iter()
         .map(|choice| (!choice.checked && choice.enabled).then(|| choice.msgs.clone()))
         .collect();
     let emit = emit.clone();
-    show_native(host, choices, window, cx, move |index, window, cx| {
-        for msg in picks.into_iter().nth(index).flatten().unwrap_or_default() {
-            emit.send(msg, window, cx);
+    show_native(
+        bounds,
+        host,
+        choices,
+        window,
+        cx,
+        move |index, window, cx| {
+            for msg in picks.into_iter().nth(index).flatten().unwrap_or_default() {
+                emit.send(msg, window, cx);
+            }
+        },
+    )
+}
+
+pub fn popup_opener(
+    host: &Arc<dyn UiHost>,
+    emit: &Emit,
+    choices: Vec<PopUpChoice>,
+    fallback: Msg,
+) -> impl Fn(gpui::Bounds<gpui::Pixels>, &mut Window, &mut App) + 'static {
+    let host = Arc::clone(host);
+    let emit = emit.clone();
+    move |bounds, window, cx| {
+        if !show_choices_at(Some(bounds), &host, &emit, &choices, window, cx) {
+            emit.send(fallback.clone(), window, cx);
         }
-    })
+    }
 }
 
 pub fn opener(

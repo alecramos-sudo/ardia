@@ -1,9 +1,10 @@
+use crate::primitives::controls::flow_buttons;
+use crate::primitives::tokens::typography::TextRole;
 use std::collections::BTreeMap;
 
-use ardia_theme::tokens::{radius, space};
+use ardia_theme::tokens::space;
 use gpui::{
-    AnyElement, Context, FontWeight, IntoElement, ParentElement, SharedString, Styled, Window, div,
-    prelude::*,
+    AnyElement, Context, IntoElement, ParentElement, SharedString, Styled, Window, div, prelude::*,
 };
 
 use super::OnboardingWindowView;
@@ -14,7 +15,7 @@ use crate::icon_picker::symbols::{SymbolWeight, symbol};
 use crate::scale::px;
 
 pub const PRESELECTED: [&str; 1] = ["cli"];
-pub const SOON_OPACITY: f32 = 0.6;
+pub const SOON_OPACITY: f32 = ardia_theme::tokens::opacity::MUTED;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Phase {
@@ -135,8 +136,22 @@ impl PluginsStep {
     pub fn primary_title(&self, plugins: &[OfficialPlugin]) -> &'static str {
         match self.phase {
             Phase::Working => "Installing…",
+            Phase::Offer if plugins.iter().any(|p| p.name == "cli" && self.is_picked(p)) => {
+                "Set up agents"
+            }
             Phase::Offer if !self.picked(plugins).is_empty() => "Install",
             _ => "Continue",
+        }
+    }
+
+    fn installed_subtitle(&self, ready: bool) -> &'static str {
+        if self.installed.iter().any(|name| name == "cli") {
+            if !ready {
+                return "Finish setting up Command Line in Settings → Plugins.";
+            }
+            "Start a new agent session and ask “Use Ardia to read the title of example.com in a temporary tab, then close it.”"
+        } else {
+            "Open a new terminal to use it."
         }
     }
 
@@ -217,7 +232,7 @@ impl PluginsStep {
 
 impl OnboardingWindowView {
     pub(crate) fn official_plugins(&self) -> Vec<OfficialPlugin> {
-        offered(&self.host.official_plugins().unwrap_or_default())
+        offered(self.official_plugins.as_deref().unwrap_or_default())
     }
 
     fn install_queue(
@@ -246,6 +261,7 @@ impl OnboardingWindowView {
                 if this.plugins_step.run != run {
                     return;
                 }
+                this.official_plugins = this.host.official_plugins();
                 this.plugins_step.finished_one(&name, result);
                 this.install_queue(names, window, cx);
             });
@@ -313,12 +329,12 @@ impl OnboardingWindowView {
             && !plugins
                 .iter()
                 .any(|p| p.state == OfficialPluginState::Available);
-        let (title, subtitle) = if nothing {
-            ("You're already set", "Nothing to install.")
+        let title = if nothing {
+            "You're already set"
         } else if phase == Phase::Installed {
-            ("Installed", "Open a new terminal to use it.")
+            "Installed"
         } else {
-            ("Want the extras?", "Official plugins. Optional.")
+            "Install optional plugins?"
         };
         let cards: Vec<AnyElement> = plugins
             .iter()
@@ -336,7 +352,6 @@ impl OnboardingWindowView {
                         SharedString::from(format!("onboarding-plugin-{}", plugin.name)),
                         Some(parts::card_symbol(&plugin.icon, &ink)),
                         &plugin.title,
-                        &plugin.blurb,
                         picked,
                         false,
                         &ink,
@@ -346,9 +361,30 @@ impl OnboardingWindowView {
                 self.plugin_status_card(plugin, cx)
             })
             .collect();
+        let hint = match phase {
+            Phase::Offer
+                if plugins
+                    .iter()
+                    .any(|p| p.name == "cli" && self.plugins_step.is_picked(p)) =>
+            {
+                Some("Let programs control Ardia and install skills for detected coding agents.")
+            }
+            Phase::Installed => {
+                let ready = self
+                    .host
+                    .plugin_detail("cli")
+                    .is_some_and(|detail| detail.active && detail.official)
+                    && self
+                        .host
+                        .plugin_programs()
+                        .iter()
+                        .any(|entry| entry.links_ardia());
+                Some(self.plugins_step.installed_subtitle(ready))
+            }
+            _ => None,
+        };
         super::screens::section_layout(
-            title,
-            Some(subtitle),
+            crate::i18n::t(title),
             None,
             vec![
                 div()
@@ -356,6 +392,14 @@ impl OnboardingWindowView {
                     .flex_col()
                     .gap(px(space::M))
                     .children(cards)
+                    .when_some(hint, |this, text| {
+                        this.child(
+                            div()
+                                .text_color(ink.subtitle)
+                                .text_size(px(crate::primitives::tokens::type_size::small()))
+                                .child(crate::i18n::t(text)),
+                        )
+                    })
                     .into_any_element(),
             ],
             &ink,
@@ -385,30 +429,24 @@ impl OnboardingWindowView {
         } else if installed {
             Some("Installed".to_owned())
         } else {
-            Some(plugin.blurb.clone())
+            None
         };
         let retry = (failure.is_some() && self.plugins_step.phase == Phase::Failed).then(|| {
             let name = plugin.name.clone();
             let click = self.listen(cx, move |this, window, cx| {
                 this.install_queue(vec![name.clone()], window, cx)
             });
-            div().flex().child(parts::secondary_button(
+            div().flex().child(flow_buttons::secondary_button(
                 SharedString::from(format!("onboarding-plugin-retry-{}", plugin.name)),
                 "Try Again",
                 false,
-                &ink,
+                &ink.actions,
                 click,
             ))
         });
-        div()
-            .py(px(space::M))
-            .px(px(space::L))
-            .rounded(px(radius::panel()))
+        parts::option_panel(&ink)
             .bg(ink.tile)
-            .border(px(1.))
-            .border_color(ink.tile_border)
             .opacity(if soon { SOON_OPACITY } else { 1.0 })
-            .flex()
             .flex_col()
             .gap(px(space::M))
             .child(
@@ -417,23 +455,14 @@ impl OnboardingWindowView {
                     .flex_row()
                     .items_center()
                     .gap(px(space::L))
-                    .child(
-                        div()
-                            .size(px(28.))
-                            .rounded(px(radius::tile()))
-                            .bg(ink.icon_container)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(symbol(
-                                self.host.as_ref(),
-                                &plugin.icon,
-                                13.,
-                                16.,
-                                SymbolWeight::Regular,
-                                ink.title,
-                            )),
-                    )
+                    .child(parts::icon_box(28., &ink).child(symbol(
+                        self.host.as_ref(),
+                        &plugin.icon,
+                        13.,
+                        16.,
+                        SymbolWeight::Regular,
+                        ink.title,
+                    )))
                     .child(
                         div()
                             .flex_1()
@@ -442,18 +471,14 @@ impl OnboardingWindowView {
                             .flex_col()
                             .gap(px(space::XXS))
                             .child(
-                                div()
-                                    .text_size(px(crate::primitives::tokens::type_size::body()))
-                                    .font_weight(FontWeight::MEDIUM)
+                                TextRole::BodyEmphasis
+                                    .apply(div())
                                     .text_color(ink.title)
                                     .child(SharedString::from(plugin.title.clone())),
                             )
                             .children(status.map(|text| {
-                                div()
-                                    .text_size(px(crate::primitives::tokens::type_size::small()))
-                                    .line_height(
-                                        px(crate::primitives::tokens::line_height::small()),
-                                    )
+                                crate::primitives::tokens::typography::TextRole::Supporting
+                                    .apply(div())
                                     .text_color(ink.row_subtitle)
                                     .when(failure.is_none(), |this| this.truncate())
                                     .child(SharedString::from(text))
@@ -530,11 +555,34 @@ mod tests {
         ];
         let mut step = PluginsStep::default();
         assert_eq!(step.picked(&plugins), vec!["cli".to_owned()]);
-        assert_eq!(step.primary_title(&plugins), "Install");
+        assert_eq!(step.primary_title(&plugins), "Set up agents");
         step.toggle(&plugins[0]);
         assert_eq!(step.primary_title(&plugins), "Continue");
         step.phase = Phase::Working;
         assert_eq!(step.primary_title(&plugins), "Installing…");
+    }
+
+    #[test]
+    fn agent_setup_requires_the_cli_and_only_suggests_a_task_after_success() {
+        let plugins = vec![
+            plugin("cli", OfficialPluginState::Available),
+            plugin("other", OfficialPluginState::Available),
+        ];
+        let mut step = PluginsStep::default();
+        step.toggle(&plugins[0]);
+        step.toggle(&plugins[1]);
+        assert_eq!(step.primary_title(&plugins), "Install");
+        assert_eq!(step.picked(&plugins), vec!["other"]);
+        step.finished_one("other", Ok(()));
+        step.finished_one("cli", Err("Cancelled".into()));
+        step.settle();
+        assert!(!step.installed_subtitle(true).contains("example.com"));
+        step.finished_one("cli", Ok(()));
+        step.settle();
+        assert!(!step.installed_subtitle(false).contains("example.com"));
+        assert!(step.installed_subtitle(true).contains("example.com"));
+        step.reset();
+        assert!(!step.installed_subtitle(true).contains("example.com"));
     }
 
     #[test]

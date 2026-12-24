@@ -133,7 +133,7 @@ diff --git a/content/browser/webui/web_ui_url_loader_factory.cc b/content/browse
 index caf5809c5e..98b6e1cb99 100644
 --- a/content/browser/webui/web_ui_url_loader_factory.cc
 +++ b/content/browser/webui/web_ui_url_loader_factory.cc
-@@ -380,7 +380,8 @@ class WebUIURLLoaderFactory : public network::SelfDeletingURLLoaderFactory {
+@@ -379,7 +379,8 @@ class WebUIURLLoaderFactory : public network::SelfDeletingURLLoaderFactory {
      // does not trigger this path.
      if (request.url.scheme() == kChromeUIScheme &&
          (request.url.host() == kChromeUINetworkErrorHost ||

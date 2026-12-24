@@ -1,3 +1,4 @@
+import argparse
 import contextlib
 import hashlib
 import importlib.util
@@ -17,6 +18,8 @@ from unittest import mock
 
 ENGINE = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ENGINE))
+sys.path.insert(0, str(ENGINE.parent / "lib"))
+from scratch_git import SCRATCH_GIT_CONFIG  # noqa: E402
 import series_base  # noqa: E402
 
 spec = importlib.util.spec_from_file_location("series_zero_fuzz", ENGINE / "series-zero-fuzz.py")
@@ -170,6 +173,31 @@ class StrictApply(Fixture):
         self.assertIn("series-base-pack.py", message)
         [result] = self.run_tree([step])
         self.assertIn("isn't in the scratch tree", result.problems[0])
+
+    def two_file_step(self):
+        grown = edited(ORIGINAL, l5="line five\nadded a\nadded b\n", l30="line thirty\n")
+        f = make_patch(os.path.join(self.patches, "f.d"), "f.patch", "chrome/f.cc", ORIGINAL, grown)
+        g = make_patch(os.path.join(self.patches, "g.d"), "g.patch", "chrome/g.cc", ORIGINAL, edited(ORIGINAL, l3="x\n"))
+        both = os.path.join(self.patches, "both.patch")
+        append = "@@ -40,0 +43,1 @@\n+last line\n"
+        pathlib.Path(both).write_text(pathlib.Path(f).read_text() + append + pathlib.Path(g).read_text())
+        return FakeStep("both", both)
+
+    def test_a_missing_file_is_the_only_problem_when_the_other_hunks_land_where_their_headers_say(self):
+        self.write_tree(ORIGINAL)
+        [result] = self.run_tree([self.two_file_step()])
+        self.assertEqual(len(result.problems), 1, result.problems)
+        self.assertIn("chrome/g.cc isn't in the scratch tree", result.problems[0])
+        self.assertEqual(result.offsets, [])
+
+    def test_a_hunk_of_a_failed_step_that_lands_elsewhere_is_an_offset_not_a_problem(self):
+        self.write_tree("extra\n" + ORIGINAL)
+        [result] = self.run_tree([self.two_file_step()])
+        self.assertEqual(len(result.problems), 1, result.problems)
+        self.assertEqual([(path, number, offset) for path, number, _, offset in result.offsets],
+                         [("chrome/f.cc", 1, 1), ("chrome/f.cc", 2, 1), ("chrome/f.cc", 3, 1)])
+        failing, warned, moves = checker.judge([("linux", [result])], strict={"both"})
+        self.assertEqual((failing, warned, moves), ({}, {}, {}))
 
     def test_a_file_a_patch_deletes_must_be_in_the_base(self):
         step = self.patch("deletes", path="chrome/gone.cc", before="bye\n", after="")
@@ -416,7 +444,7 @@ class Pins(unittest.TestCase):
 def git_patch(directory, *commands):
     repo = os.path.join(directory, "repo")
     os.makedirs(repo, exist_ok=True)
-    env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+    env = dict(os.environ, GIT_CONFIG_GLOBAL=SCRATCH_GIT_CONFIG, GIT_CONFIG_NOSYSTEM="1")
     git = ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "init.defaultBranch=main"]
     if not os.path.isdir(os.path.join(repo, ".git")):
         subprocess.run(git + ["init", "-q"], cwd=repo, env=env, check=True)
@@ -481,7 +509,7 @@ class GitForms(Fixture):
 class ChangedPatches(unittest.TestCase):
     def test_nested_patch_names_stay_relative_to_the_series(self):
         with tempfile.TemporaryDirectory() as repo:
-            env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+            env = dict(os.environ, GIT_CONFIG_GLOBAL=SCRATCH_GIT_CONFIG, GIT_CONFIG_NOSYSTEM="1")
             git = ["git", "-c", "user.name=t", "-c", "user.email=t@t"]
             subprocess.run(git + ["init", "-q"], cwd=repo, env=env, check=True)
             os.makedirs(os.path.join(repo, "engine/patches/nested"))
@@ -650,7 +678,7 @@ class Packer(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             with self.assertRaises(SystemExit):
                 packer.verify_helium(os.path.join(root, "helium"), "0" * 40, "helium_chromium")
-            env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+            env = dict(os.environ, GIT_CONFIG_GLOBAL=SCRATCH_GIT_CONFIG, GIT_CONFIG_NOSYSTEM="1")
             git = ["git", "-c", "user.name=t", "-c", "user.email=t@t"]
             subprocess.run(git + ["init", "-q"], cwd=root, env=env, check=True)
             pathlib.Path(root, "a").write_text("a")
@@ -1062,6 +1090,77 @@ class Extend(unittest.TestCase):
         self.assertEqual(pathlib.Path(unpacked, "components/store/new.cc").read_text(), "store\n")
         self.assertEqual(pathlib.Path(unpacked, "chrome/f.cc").read_text(), ORIGINAL)
 
+    @contextlib.contextmanager
+    def extension_sources(self, data):
+        blob = subprocess.check_output(["git", "-C", self.src, "rev-parse", "HEAD:components/store/new.cc"],
+                                       text=True).strip()
+        listing = {"entries": [{"type": "blob", "mode": 0o100644, "id": blob, "name": "new.cc"}]}
+        checker.tag_directory.cache_clear()
+        self.addCleanup(checker.tag_directory.cache_clear)
+        sources = [io.BytesIO(b")]}'\n" + json.dumps(listing).encode()), io.BytesIO(data)]
+        with mock.patch.object(checker.packer, "helium_pin", return_value=packer.git_head(self.src)), \
+                mock.patch.object(checker.packer, "helium_for_check", return_value=self.checkouts), \
+                mock.patch("urllib.request.urlopen", side_effect=sources) as download:
+            yield download
+
+    def test_pinned_extensions_match_the_packed_files_only_for_their_parent(self):
+        _, archive = self.base_archive()
+        path = "components/store/new.cc"
+        commit = packer.git_head(self.src)
+        files = packer.pristine_extensions(self.src, self.checkouts, [path], commit)
+        extended, _ = packer.extend_archive(archive, files, self.dir, f"chromium {commit}", "def")
+        pins = pathlib.Path(self.dir, "pins.tsv")
+        pins.write_text(packer.extension_pins(extended, files, commit))
+        scratch = pathlib.Path(self.dir, "stage")
+        scratch.mkdir()
+        manifest = series_base.extract(archive, scratch)
+        with self.extension_sources(files[path][0]) as download:
+            checker.stage_extensions({"sha256": "0" * 64}, manifest, scratch, self.dir, pins)
+            download.assert_not_called()
+            self.assertNotIn(path, manifest["files"])
+            checker.stage_extensions(extended["extended_from"], manifest, scratch, self.dir, pins)
+            self.assertIn("/refs/tags/1.2.3.4/components/store/?format=JSON", download.call_args_list[0].args[0])
+            self.assertEqual(download.call_args.args[0], f"https://raw.githubusercontent.com/chromium/chromium/{commit}/{path}")
+        self.assertEqual(manifest["files"], extended["files"])
+        self.assertEqual(manifest["extensions"], extended["extensions"])
+        self.assertEqual((scratch / path).read_bytes(), files[path][0])
+        self.assertEqual(series_base.normal_mode((scratch / path).stat().st_mode), files[path][1])
+
+    def test_extensions_reject_changed_bytes_unsafe_paths_and_preexisting_entries(self):
+        manifest, archive = self.base_archive()
+        digest = series_base.sha256_file(archive)
+        pins = pathlib.Path(self.dir, "pins.tsv")
+        commit = packer.git_head(self.src)
+        with self.extension_sources(b"wrong") as download:
+            for path in ("../escape", "chrome/f.cc", "ardia/layer.cc", "components/store/new.cc"):
+                pins.write_text(f"{digest}\t{commit}\t644\t{'0' * 64}\t{path}\n")
+                with self.subTest(path=path), self.assertRaises(series_base.Problem):
+                    checker.stage_extensions({"sha256": digest}, manifest, self.dir, self.dir, pins)
+            self.assertEqual(download.call_count, 2)
+        self.assertFalse(pathlib.Path(self.dir, "components/store/new.cc").exists())
+
+    def test_cached_extensions_still_require_the_tagged_file_and_step_3_clearance(self):
+        manifest, archive = self.base_archive()
+        parent = series_base.sha256_file(archive)
+        commit = packer.git_head(self.src)
+        pins = pathlib.Path(self.dir, "pins.tsv")
+        cases = [("0" * 40, "644", "new.cc", b"store\n", "not pinned"),
+                 (commit, "755", "new.cc", b"store\n", "mode 755"),
+                 (commit, "644", "new.cc", b"substitute", "Chromium's blob"),
+                 (commit, "644", "helium.cc", b"upstream\n", "patches/core/p.patch"),
+                 (commit, "644", "domsub.cc", b"google.com\n", "domain_substitution.list")]
+        with self.extension_sources(b"unused") as download:
+            for revision, mode, name, data, reason in cases:
+                digest = hashlib.sha256(data).hexdigest()
+                pathlib.Path(self.dir, f"chromium-{digest}").write_bytes(data)
+                path = f"components/store/{name}"
+                pins.write_text(f"{parent}\t{revision}\t{mode}\t{digest}\t{path}\n")
+                with self.subTest(reason=reason), self.assertRaisesRegex(series_base.Problem, reason):
+                    checker.stage_extensions({"sha256": parent}, manifest, self.dir, self.dir, pins)
+                self.assertNotIn(path, manifest["files"])
+                self.assertFalse(pathlib.Path(self.dir, path).exists())
+            download.assert_called_once()
+
     def test_a_file_the_base_already_holds_is_not_added_again(self):
         _, archive = self.base_archive()
         dest = os.path.join(self.dir, "extended")
@@ -1153,8 +1252,9 @@ class Extend(unittest.TestCase):
 
     def test_the_tag_commit_is_the_peeled_commit_the_remote_lists(self):
         listed = subprocess.CompletedProcess([], 0, stdout="aaa\trefs/tags/1.2.3.4\nbbb\trefs/tags/1.2.3.4^{}\n", stderr="")
-        with mock.patch.object(packer.subprocess, "run", return_value=listed):
+        with mock.patch.object(packer.subprocess, "run", return_value=listed) as run:
             self.assertEqual(packer.tag_commit("1.2.3.4"), "bbb")
+            self.assertIn("--tags", run.call_args.args[0])
         with mock.patch.object(packer.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout="", stderr="")):
             with self.assertRaises(series_base.Problem):
                 packer.tag_commit("1.2.3.4")
@@ -1169,6 +1269,139 @@ class Extend(unittest.TestCase):
         content = {"files": manifest["files"], "absent": manifest["absent"], "provenance": manifest["provenance"]}
         self.assertEqual(series_base.content_revision(manifest),
                          hashlib.sha256(json.dumps(content, sort_keys=True).encode()).hexdigest()[:12])
+
+    def extend_args(self, check_only, helium=None):
+        return argparse.Namespace(platform="linux", cpu="x64", src=os.path.join(self.dir, "no-tree"), archive=None,
+                                  cache=os.path.join(self.dir, "cache"), dest=None, check_only=check_only,
+                                  helium=helium or self.helium, helium_platform=self.helium)
+
+    def run_extend(self, args, required):
+        manifest, archive = self.base_archive()
+        steps = mock.Mock()
+        steps.read_series.return_value = []
+        with mock.patch.object(series_base, "identity", return_value=self.ident), \
+                mock.patch.object(packer, "pinned_archive", return_value=archive) as pinned, \
+                mock.patch.object(series_base, "load_series", return_value=steps), \
+                mock.patch.object(series_base, "base_paths", return_value=(required, {})), \
+                mock.patch.object(packer, "step3_named_files", return_value={"chrome/VERSION"}), \
+                mock.patch.object(packer, "tree_version", side_effect=AssertionError("read the tree")) as tree, \
+                mock.patch.object(packer, "helium_for_check", return_value=[(self.helium, self.pinned)]):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                try:
+                    packer.cmd_extend(args)
+                    code = 0
+                except SystemExit as stop:
+                    code = stop.code
+                except series_base.Problem as problem:
+                    code, err = "problem", io.StringIO(str(problem))
+        return code, out.getvalue() + err.getvalue(), pinned, tree
+
+    def test_check_only_says_in_seconds_without_a_tree_that_a_helium_file_needs_a_repack(self):
+        code, text, pinned, tree = self.run_extend(self.extend_args(True), {
+            "components/store/helium.cc": "pr.patch", "components/store/new.cc": "pr.patch"})
+        self.assertEqual(code, 3)
+        self.assertIn("components/store/helium.cc: step 3 may change it (helium/patches/core/p.patch names it)", text)
+        self.assertNotIn("components/store/new.cc: ", text)
+        self.assertIn("Engine series base workflow", text)
+        self.assertTrue(pinned.call_args.kwargs["download"])
+        tree.assert_not_called()
+
+    def test_check_only_passes_without_a_tree_when_every_missing_file_can_come_from_the_tag(self):
+        code, text, _, tree = self.run_extend(self.extend_args(True), {"components/store/new.cc": "pr.patch"})
+        self.assertEqual(code, 0)
+        self.assertIn("extend can add all 1 files", text)
+        tree.assert_not_called()
+
+    def test_extend_refuses_a_helium_file_before_it_reads_the_tree(self):
+        code, text, pinned, tree = self.run_extend(self.extend_args(False), {"components/store/domsub.cc": "pr.patch"})
+        self.assertEqual(code, "problem")
+        self.assertIn("helium/domain_substitution.list names it", text)
+        self.assertFalse(pinned.call_args.kwargs["download"])
+        tree.assert_not_called()
+
+    def test_step3_blockers_read_only_the_name_the_archive_and_helium(self):
+        blocked = packer.step3_blockers(["components/store/new.cc", "components/store/helium.cc", "chrome/app/x.grdp",
+                                         "ardia/layer.cc"], self.checkouts, absent=["ardia/layer.cc"], named=set())
+        self.assertEqual(sorted(blocked), ["ardia/layer.cc", "chrome/app/x.grdp", "components/store/helium.cc"])
+
+    def test_a_helium_checkout_without_the_pinned_commit_is_fetched_at_depth_one_into_the_cache(self):
+        cache = os.path.join(self.dir, "cache", "series-base")
+        with mock.patch.object(packer, "helium_url", return_value="file://" + self.helium):
+            got = packer.helium_checkout("helium", "helium-chromium", self.pinned, beside=os.path.join(self.dir, "none"),
+                                         cache=cache)
+            self.assertEqual(got, os.path.join(self.dir, "cache", "helium", f"helium-{self.pinned[:12]}"))
+            self.assertEqual(packer.helium_mentions([(got, self.pinned)], "components/store/helium.cc"),
+                             [f"helium-{self.pinned[:12]}/patches/core/p.patch"])
+        self.assertEqual(packer.helium_checkout("helium", "helium-chromium", self.pinned, beside=self.dir, cache=cache),
+                         self.helium)
+        with self.assertRaises(series_base.Problem):
+            packer.helium_checkout("helium", "helium-chromium", "f" * 40, given=self.helium, cache=cache)
+
+
+class FetchRetry(unittest.TestCase):
+    def test_close_failure_reports_the_asset_and_removes_the_partial_file(self):
+        @contextlib.contextmanager
+        def fail_on_close(handle, mode):
+            with open(handle, mode) as sink:
+                yield sink
+            raise OSError("disk full")
+
+        payload = b"archive-bytes"
+        digest = hashlib.sha256(payload).hexdigest()
+        with tempfile.TemporaryDirectory() as cache, mock.patch("os.fdopen", fail_on_close), \
+                mock.patch("urllib.request.urlopen", return_value=io.BytesIO(payload)):
+            with self.assertRaisesRegex(series_base.Problem, r"base\.tar\.xz.*disk full"):
+                checker.fetch_pinned("https://example/base.tar.xz", "base.tar.xz", digest, cache)
+            self.assertEqual(os.listdir(cache), [])
+
+    def test_fetch_retries_transient_errors_and_fails_fast_on_404(self):
+        import email.message
+        import urllib.error
+
+        payload = b"archive-bytes"
+        row = {"tag": "t", "asset": "base.tar.xz", "sha256": hashlib.sha256(payload).hexdigest()}
+        sleeps = []
+
+        class FakeResp(io.BytesIO):
+            headers = {}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        msg = email.message.Message()
+        msg["Retry-After"] = "3"
+        outcomes = [
+            urllib.error.HTTPError("https://example/base.tar.xz", 503, "Unavailable", email.message.Message(), io.BytesIO(b"")),
+            urllib.error.HTTPError("https://example/base.tar.xz", 429, "Too Many", msg, io.BytesIO(b"")),
+            ConnectionResetError("reset"),
+            FakeResp(payload),
+        ]
+
+        def fake_open(url, timeout=None):
+            out = outcomes.pop(0)
+            if isinstance(out, Exception):
+                raise out
+            return out
+
+        with tempfile.TemporaryDirectory() as cache:
+            with mock.patch.object(checker.urllib.request, "urlopen", side_effect=fake_open), \
+                    mock.patch("sys.stderr", new_callable=io.StringIO):
+                got = checker.fetch(row, cache, "o/r", sleep=sleeps.append)
+            self.assertEqual(pathlib.Path(got).read_bytes(), payload)
+            self.assertEqual(sleeps, [1.0, 3.0, 4.0])
+
+        sleeps.clear()
+        with tempfile.TemporaryDirectory() as cache:
+            err = urllib.error.HTTPError("https://example/base.tar.xz", 404, "Not Found", email.message.Message(), io.BytesIO(b""))
+            with mock.patch.object(checker.urllib.request, "urlopen", side_effect=err):
+                with self.assertRaises(series_base.Problem):
+                    checker.fetch(row, cache, "o/r", sleep=sleeps.append)
+            self.assertEqual(sleeps, [])
+            self.assertEqual(os.listdir(cache), [])
 
 
 if __name__ == "__main__":

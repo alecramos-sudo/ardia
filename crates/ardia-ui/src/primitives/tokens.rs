@@ -4,10 +4,20 @@ use crate::scale::px;
 use ardia_theme::motion::{CubicBezier, Spring};
 use gpui::{BoxShadow, Hsla, black, point};
 
+pub use ardia_theme::plugin_style::spacing;
 pub use ardia_theme::tokens::{
-    DISABLED_OPACITY, ShadowLevel, capsule, concentric, hairline, radius, shadow, sheet_width,
-    space, swatch, toast_layout,
+    DISABLED_OPACITY, ShadowLevel, capsule, concentric, hairline, icon_size, opacity, radius,
+    shadow, sheet_width, space, swatch, toast_layout,
 };
+
+pub mod typography;
+
+pub mod border {
+    pub const DIVIDER: f32 = super::HAIRLINE;
+    pub const FIELD: f32 = super::THICK_HAIRLINE;
+    pub const FOCUS: f32 = 3.;
+    pub const DROP: f32 = 1.5;
+}
 
 pub mod type_size {
     use ardia_theme::tokens::TypeSize;
@@ -38,6 +48,18 @@ pub mod type_size {
 
     pub fn large() -> f32 {
         TypeSize::Large.points()
+    }
+
+    pub fn display() -> f32 {
+        ardia_theme::tokens::display_points()
+    }
+
+    pub fn hero() -> f32 {
+        ardia_theme::tokens::hero_points()
+    }
+
+    pub fn wordmark() -> f32 {
+        64.0
     }
 }
 
@@ -72,27 +94,28 @@ pub mod line_height {
         TypeSize::Large.line_height()
     }
 
+    pub const CODE_LARGE: f32 = 25.0;
     pub const PROSE_SMALL: f32 = 17.0;
     pub const PROSE_BODY: f32 = 18.0;
 }
 
 pub const HAIRLINE: f32 = hairline::PANEL;
-pub const THICK_HAIRLINE: f32 = hairline::PANEL * 2.0;
+pub const THICK_HAIRLINE: f32 = HAIRLINE * 2.0;
+
+pub use ardia_theme::motion::ease;
 
 pub mod duration {
-    use std::time::Duration;
-
-    pub const FAST: Duration = Duration::from_millis(100);
-    pub const BASE: Duration = Duration::from_millis(150);
-    pub const SLOW: Duration = Duration::from_millis(250);
-    pub const LONG: Duration = Duration::from_millis(400);
+    pub use ardia_theme::motion::duration::*;
+    pub use ardia_theme::motion::live::{base, fast, long, slow};
 }
 
 pub mod hover_fade {
     use std::time::Duration;
 
-    pub const SHOW: Duration = Duration::from_millis(50);
-    pub const HIDE: Duration = Duration::from_millis(200);
+    pub const SHOW: Duration = super::duration::INSTANT;
+    pub const HIDE: Duration = super::duration::MEDIUM;
+
+    pub use ardia_theme::motion::live::{hover_in as show, hover_out as hide};
 }
 
 pub mod press_scale {
@@ -101,6 +124,14 @@ pub mod press_scale {
 }
 
 pub const SNAPPY: Spring = Spring::new(0.2, 0.9);
+
+pub fn snappy() -> Spring {
+    ardia_theme::dev_tokens::spring_or(
+        ardia_theme::dev_tokens::TokenSlot::SpringSnappyResponse,
+        ardia_theme::dev_tokens::TokenSlot::SpringSnappyDamping,
+        SNAPPY,
+    )
+}
 
 pub mod empty_state {
     pub const ICON: f32 = 30.0;
@@ -146,6 +177,10 @@ pub fn box_shadow(level: &ShadowLevel, dark: bool) -> BoxShadow {
 
 pub fn shadows(level: &ShadowLevel, dark: bool) -> Vec<BoxShadow> {
     vec![box_shadow(level, dark)]
+}
+
+pub fn layered_shadows(levels: &[ShadowLevel], dark: bool) -> Vec<BoxShadow> {
+    levels.iter().map(|level| box_shadow(level, dark)).collect()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -201,6 +236,9 @@ impl Tween {
         let Some(started) = self.started else {
             return self.to;
         };
+        if crate::sidebar::motion_clock::still() {
+            return if now < started { self.from } else { self.to };
+        }
         if self.duration.is_zero() {
             return self.to;
         }
@@ -213,8 +251,13 @@ impl Tween {
     }
 
     pub fn running(&self, now: Instant) -> bool {
-        self.started
-            .is_some_and(|started| now.saturating_duration_since(started) < self.duration)
+        self.started.is_some_and(|started| {
+            if crate::sidebar::motion_clock::still() {
+                now < started
+            } else {
+                now.saturating_duration_since(started) < self.duration
+            }
+        })
     }
 
     pub fn retarget(&mut self, to: f32, duration: Duration, curve: Curve, now: Instant) {
@@ -224,7 +267,7 @@ impl Tween {
         self.from = self.value(now);
         self.to = to;
         self.started = Some(now);
-        self.duration = duration;
+        self.duration = ardia_theme::plugin_style::transition(duration);
         self.curve = curve;
     }
 
@@ -237,7 +280,7 @@ impl Tween {
 pub struct SpringPair {
     pub from: (f32, f32),
     pub to: (f32, f32),
-    pub started: Option<Instant>,
+    flight: Option<(Instant, ardia_theme::motion::SpringCurve)>,
 }
 
 impl SpringPair {
@@ -245,12 +288,15 @@ impl SpringPair {
         SpringPair {
             from: value,
             to: value,
-            started: None,
+            flight: None,
         }
     }
 
-    fn progress(&self, now: Instant, spring: Spring) -> Option<f32> {
-        let started = self.started?;
+    fn progress(&self, now: Instant) -> Option<f32> {
+        let (started, spring) = self.flight?;
+        if crate::sidebar::motion_clock::still() {
+            return None;
+        }
         let seconds = now.saturating_duration_since(started).as_secs_f64();
         if seconds >= spring.settling_time(0.001) {
             return None;
@@ -258,8 +304,8 @@ impl SpringPair {
         Some(spring.value(seconds, 0.0) as f32)
     }
 
-    pub fn value(&self, now: Instant, spring: Spring) -> (f32, f32) {
-        match self.progress(now, spring) {
+    pub fn value(&self, now: Instant) -> (f32, f32) {
+        match self.progress(now) {
             Some(t) => (
                 self.from.0 + (self.to.0 - self.from.0) * t,
                 self.from.1 + (self.to.1 - self.from.1) * t,
@@ -268,17 +314,17 @@ impl SpringPair {
         }
     }
 
-    pub fn running(&self, now: Instant, spring: Spring) -> bool {
-        self.progress(now, spring).is_some()
+    pub fn running(&self, now: Instant) -> bool {
+        self.progress(now).is_some()
     }
 
     pub fn retarget(&mut self, to: (f32, f32), now: Instant, spring: Spring) {
         if self.to == to {
             return;
         }
-        self.from = self.value(now, spring);
+        self.from = self.value(now);
         self.to = to;
-        self.started = Some(now);
+        self.flight = Some((now, spring.snapshot()));
     }
 
     pub fn jump(&mut self, to: (f32, f32)) {
@@ -294,10 +340,11 @@ mod tests {
     fn tokens_match_the_old_tokens_ts() {
         assert_eq!(space::ML, 10.0);
         assert_eq!(space::XXXL, 24.0);
-        assert_eq!(radius::control(), 4.0);
-        assert_eq!(radius::tile(), 8.0);
+        assert_eq!(radius::badge(), 4.0);
+        assert_eq!(radius::control(), 8.0);
         assert_eq!(radius::sheet(), 16.0);
         assert_eq!(SheetSize::Xs.width(), 320.0);
+        assert_eq!(SheetSize::L.width(), 480.0);
         assert_eq!(SheetSize::Xl.width(), 560.0);
         assert_eq!(toast_layout::CAPSULE_HEIGHT, 32.0);
         assert_eq!(toast_layout::STACK_GAP, 6.0);
@@ -305,8 +352,6 @@ mod tests {
         assert_eq!(concentric(4.0, 1.0), 3.0);
         assert_eq!(concentric(1.0, 4.0), 0.0);
         assert_eq!(capsule(18.0), 9.0);
-        assert!((shadow::CARD.opacity(true) - 0.4).abs() < 1e-6);
-        assert!((shadow::CARD.opacity(false) - 0.144).abs() < 1e-6);
         assert_eq!(box_shadow(&shadow::DIALOG, false).blur_radius, px(24.));
         assert_eq!(duration::BASE, Duration::from_millis(150));
     }
@@ -354,12 +399,40 @@ mod tests {
         let start = Instant::now();
         let mut pair = SpringPair::at((0.0, 40.0));
         pair.retarget((60.0, 50.0), start, SNAPPY);
-        assert!(pair.running(start + Duration::from_millis(50), SNAPPY));
-        let (x, _) = pair.value(start + Duration::from_millis(50), SNAPPY);
+        assert!(pair.running(start + Duration::from_millis(50)));
+        let (x, _) = pair.value(start + Duration::from_millis(50));
         assert!(x > 0.0 && x < 60.0);
-        assert_eq!(
-            pair.value(start + Duration::from_secs(2), SNAPPY),
-            (60.0, 50.0)
+        assert_eq!(pair.value(start + Duration::from_secs(2)), (60.0, 50.0));
+    }
+
+    #[test]
+    fn reduced_motion_lands_tweens_and_springs_on_their_first_frame() {
+        let start = Instant::now();
+        crate::sidebar::motion_clock::note_still(true);
+        let mut tween = Tween::at(0.0);
+        tween.retarget(1.0, duration::SLOW, Curve::Enter, start);
+        let tween_frame = (tween.value(start), tween.running(start));
+        let mut pair = SpringPair::at((0.0, 40.0));
+        pair.retarget((60.0, 50.0), start, SNAPPY);
+        let pair_frame = (pair.value(start), pair.running(start));
+        let held = Tween {
+            from: 1.0,
+            to: 0.0,
+            started: Some(start + duration::BASE),
+            duration: duration::BASE,
+            curve: Curve::Exit,
+        };
+        let held_frames = (
+            held.value(start),
+            held.running(start),
+            held.value(start + duration::BASE),
+            held.running(start + duration::BASE),
         );
+        crate::sidebar::motion_clock::note_still(false);
+        assert_eq!(tween_frame, (1.0, false));
+        assert_eq!(pair_frame, ((60.0, 50.0), false));
+        assert_eq!(held_frames, (1.0, true, 0.0, false));
+        assert!(tween.running(start));
+        assert_eq!(tween.value(start), 0.0);
     }
 }

@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { spawnSync, spawn } from "node:child_process";
-import { mkdtempSync, writeFileSync, readFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { writeFileSync, readFileSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
+import { testFolder } from "../lib/test-folder.mjs";
 
 const portOf = (server) =>
   new Promise((resolve, reject) => {
@@ -15,7 +15,7 @@ const portOf = (server) =>
   });
 
 const script = join(dirname(fileURLToPath(import.meta.url)), "shipped-engine.py");
-const dir = mkdtempSync(join(tmpdir(), "shipped-engine-"));
+const dir = testFolder("shipped-engine-");
 const plist = (version) =>
   `<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleShortVersionString</key><string>${version}</string></dict></plist>`;
 const FRAMEWORK = "Ardia.app/Contents/Frameworks/Chromium Framework.framework/Versions/C/Resources/Info.plist";
@@ -54,6 +54,19 @@ test("a zip that holds Netnyahoo.app, as 0.2.49 and earlier do, is read the same
   const result = run("--zip", legacy);
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout.trim(), "158.0.8127.88");
+});
+
+test("--app-kind reads which Mac app a release zip holds from its Info.plist alone", () => {
+  const info = (extra) => `<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.ardia.browser</string>${extra}</dict></plist>`;
+  const gpui = run("--app-kind", zip("kind-gpui.zip", { "Ardia.app/Contents/Info.plist": info("<key>ArdiaMacApp</key><string>gpui</string>"), [FRAMEWORK]: plist("158.0.8127.88") }));
+  assert.equal(gpui.status, 0, gpui.stderr);
+  assert.equal(gpui.stdout.trim(), "gpui");
+  const native = run("--app-kind", zip("kind-rn.zip", { "Netnyahoo.app/Contents/Info.plist": info(""), "Netnyahoo.app/Contents/Resources/main.jsbundle": "x" }));
+  assert.equal(native.status, 0, native.stderr);
+  assert.equal(native.stdout.trim(), "react-native");
+  refused(run("--app-kind", zip("kind-none.zip", { "a.txt": "a" })), /holds 0 apps' Info\.plist, not one/);
+  refused(run("--app-kind", zip("kind-two.zip", { "A.app/Contents/Info.plist": info(""), "B.app/Contents/Info.plist": info("") })), /holds 2 apps' Info\.plist/);
+  refused(run("--app-kind", zip("kind-bad.zip", { "Ardia.app/Contents/Info.plist": "not a plist" })), /doesn't parse/);
 });
 
 test("a version that isn't a Chromium version is refused", () => {

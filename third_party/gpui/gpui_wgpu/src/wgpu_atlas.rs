@@ -50,7 +50,7 @@ impl WgpuAtlas {
         queue: Arc<wgpu::Queue>,
         color_texture_format: wgpu::TextureFormat,
     ) -> Self {
-        let max_texture_size = device.limits().max_texture_dimension_2d;
+        let max_texture_size = crate::fast::atlas::max_texture_size(&device);
         WgpuAtlas(Mutex::new(AtlasState::new(WgpuAtlasTextures {
             device,
             queue,
@@ -103,6 +103,7 @@ impl WgpuAtlas {
         self.0.lock().clear(|textures| {
             textures.device = context.device.clone();
             textures.queue = context.queue.clone();
+            textures.max_texture_size = crate::fast::atlas::max_texture_size(&context.device);
             textures.color_texture_format = context.color_texture_format();
             textures.storage = WgpuAtlasStorage::default();
             textures.pending_uploads.clear();
@@ -121,6 +122,14 @@ impl PlatformAtlas for WgpuAtlas {
 
     fn remove(&self, key: &AtlasKey) {
         self.0.lock().remove(key);
+    }
+
+    fn eviction_generation(&self) -> u64 {
+        self.0.lock().eviction_generation()
+    }
+
+    fn full_clear_generation(&self) -> u64 {
+        self.0.lock().full_clear_generation()
     }
 }
 
@@ -402,6 +411,13 @@ mod tests {
     use std::sync::Arc;
 
     fn test_device_and_queue() -> anyhow::Result<(Arc<wgpu::Device>, Arc<wgpu::Queue>)> {
+        let (_, _, device, queue) = test_device(None)?;
+        Ok((Arc::new(device), Arc::new(queue)))
+    }
+
+    fn test_device(
+        max_texture_size: Option<u32>,
+    ) -> anyhow::Result<(wgpu::Instance, wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
         block_on(async {
             let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
                 backends: wgpu::Backends::all(),
@@ -419,13 +435,17 @@ mod tests {
                 })
                 .await
                 .map_err(|error| anyhow::anyhow!("failed to request adapter: {error}"))?;
+            let mut required_limits = wgpu::Limits::downlevel_defaults()
+                .using_resolution(adapter.limits())
+                .using_alignment(adapter.limits());
+            if let Some(limit) = max_texture_size {
+                required_limits.max_texture_dimension_2d = limit;
+            }
             let (device, queue) = adapter
                 .request_device(&wgpu::DeviceDescriptor {
                     label: Some("wgpu_atlas_test_device"),
                     required_features: wgpu::Features::empty(),
-                    required_limits: wgpu::Limits::downlevel_defaults()
-                        .using_resolution(adapter.limits())
-                        .using_alignment(adapter.limits()),
+                    required_limits,
                     memory_hints: wgpu::MemoryHints::MemoryUsage,
                     trace: wgpu::Trace::Off,
                     experimental_features: wgpu::ExperimentalFeatures::disabled(),
@@ -433,8 +453,47 @@ mod tests {
                 })
                 .await
                 .map_err(|error| anyhow::anyhow!("failed to request device: {error}"))?;
-            Ok((Arc::new(device), Arc::new(queue)))
+            Ok((instance, adapter, device, queue))
         })
+    }
+
+    #[test]
+    fn device_replacement_updates_texture_limit() -> anyhow::Result<()> {
+        let context = |limit| -> anyhow::Result<_> {
+            let (instance, adapter, device, queue) = test_device(Some(limit))?;
+            Ok(WgpuContext::from_native_adapter_and_device(
+                instance,
+                adapter,
+                device,
+                queue,
+                false,
+                wgpu::TextureFormat::Bgra8Unorm,
+            ))
+        };
+        let small = context(1024)?;
+        let large = context(2048)?;
+        let atlas = WgpuAtlas::from_context(&small);
+        let key = AtlasKey::Image(RenderImageParams {
+            image_id: ImageId(1),
+            frame_index: 0,
+            half_float: false,
+        });
+        let size = Size {
+            width: DevicePixels(1025),
+            height: DevicePixels(1),
+        };
+        let insert = || {
+            atlas.get_or_insert_with(key.clone(), &mut || {
+                Ok(Some((size, Cow::Owned(vec![0; 1025 * 4]))))
+            })
+        };
+
+        assert!(insert().is_err());
+        atlas.handle_device_lost(&large);
+        assert!(insert()?.is_some());
+        atlas.handle_device_lost(&small);
+        assert!(insert().is_err());
+        Ok(())
     }
 
     #[test]
@@ -445,6 +504,7 @@ mod tests {
         let key = AtlasKey::Image(RenderImageParams {
             image_id: ImageId(1),
             frame_index: 0,
+            half_float: false,
         });
         let size = Size {
             width: DevicePixels(1),
@@ -479,6 +539,7 @@ mod tests {
             AtlasKey::Image(RenderImageParams {
                 image_id: ImageId(image_id),
                 frame_index: 0,
+                half_float: false,
             })
         };
         let insert = |key: AtlasKey, size: Size<DevicePixels>| {
@@ -517,6 +578,7 @@ mod tests {
             AtlasKey::Image(RenderImageParams {
                 image_id: ImageId(image_id),
                 frame_index: 0,
+                half_float: false,
             })
         };
         let insert = |key: AtlasKey| {

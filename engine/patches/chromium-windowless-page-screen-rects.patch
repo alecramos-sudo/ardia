@@ -1,7 +1,7 @@
 diff --git a/content/browser/renderer_host/render_widget_host_impl.cc b/content/browser/renderer_host/render_widget_host_impl.cc
 --- a/content/browser/renderer_host/render_widget_host_impl.cc
 +++ b/content/browser/renderer_host/render_widget_host_impl.cc
-@@ -192,6 +192,9 @@ using blink::WebKeyboardEvent;
+@@ -194,6 +194,9 @@ using blink::WebKeyboardEvent;
  using blink::WebMouseEvent;
  using blink::WebMouseWheelEvent;
  
@@ -11,7 +11,7 @@ diff --git a/content/browser/renderer_host/render_widget_host_impl.cc b/content/
  namespace content {
  namespace {
  
-@@ -698,7 +701,9 @@ void RenderWidgetHostImpl::SendScreenRects() {
+@@ -700,7 +703,9 @@ void RenderWidgetHostImpl::SendScreenRects() {
    if (waiting_for_screen_rects_ack_) {
      return;
    }
@@ -25,7 +25,7 @@ diff --git a/content/browser/renderer_host/render_widget_host_impl.cc b/content/
 diff --git a/content/browser/renderer_host/render_widget_host_view_mac.mm b/content/browser/renderer_host/render_widget_host_view_mac.mm
 --- a/content/browser/renderer_host/render_widget_host_view_mac.mm
 +++ b/content/browser/renderer_host/render_widget_host_view_mac.mm
-@@ -93,6 +93,13 @@
+@@ -96,6 +96,13 @@
  #include "ui/gfx/mac/coordinate_conversion.h"
  #include "ui/gfx/native_ui_types.h"
  #include "ui/menus/cocoa/text_services_context_menu.h"
@@ -39,7 +39,7 @@ diff --git a/content/browser/renderer_host/render_widget_host_view_mac.mm b/cont
  
  using blink::WebGestureEvent;
  using blink::WebInputEvent;
-@@ -104,6 +111,16 @@
+@@ -107,6 +114,16 @@
  
  namespace {
  
@@ -56,7 +56,7 @@ diff --git a/content/browser/renderer_host/render_widget_host_view_mac.mm b/cont
  // If enabled, when the text input state changes `[NSApp updateWindows]` is
  // called after a delay. This is done as `updateWindows` can be quite
  // costly, and if the text input state is changing rapidly there is no need to
-@@ -719,6 +736,14 @@ void SendVisibleTimeRequestToDelegatedFrameHost(
+@@ -725,6 +742,14 @@ void SendVisibleTimeRequestToDelegatedFrameHost(
  }
  
  gfx::Rect RenderWidgetHostViewMac::GetViewBounds() {
@@ -71,7 +71,7 @@ diff --git a/content/browser/renderer_host/render_widget_host_view_mac.mm b/cont
    return view_bounds_in_window_dip_ +
           window_frame_in_screen_dip_.OffsetFromOrigin();
  }
-@@ -1573,6 +1598,13 @@ void CombineTextNodesAndMakeCallback(SpeechCallback callback,
+@@ -1579,6 +1604,13 @@ void CombineTextNodesAndMakeCallback(SpeechCallback callback,
  }
  
  gfx::Rect RenderWidgetHostViewMac::GetBoundsInScreen() {

@@ -1,7 +1,7 @@
 export {};
 
 type Outbound =
-  | { type: "ardia-demo:ready" }
+  | { type: "ardia-demo:ready"; sidebarAddress: boolean }
   | { type: "ardia-demo:engaged" }
   | { type: "ardia-demo:error"; message?: string };
 
@@ -14,16 +14,14 @@ const DEFER_SCROLL_PX = 40;
 const DEFER_PRELOAD_MARGIN = "300px 0px";
 const SCROLL_IDLE_MS = 220;
 const HERO_WAIT_MS = 1200;
-const FALLBACK_TIMEOUT_MS = 25000;
+const WARM_IDLE_MS = 1500;
+const MODIFIER_KEYS = ["Meta", "Control", "Alt", "Shift", "CapsLock"];
 
 const root = document.querySelector<HTMLElement>("[data-demo]");
 const stage = root?.querySelector<HTMLElement>("[data-demo-stage]");
 const frame = stage?.querySelector<HTMLIFrameElement>(".demo-frame");
 const poster = root?.querySelector<HTMLElement>("[data-demo-poster]");
-const playButton = root?.querySelector<HTMLButtonElement>("[data-demo-play]");
-const video = root?.querySelector<HTMLVideoElement>("[data-demo-video]");
 const controls = document.querySelector<HTMLElement>("[data-demo-controls]");
-const videoToggle = controls?.querySelector<HTMLButtonElement>("[data-demo-video-toggle]");
 
 function minLogicalWidth(boxWidth: number) {
   const t = Math.min(1, Math.max(0, (boxWidth - PHONE_BOX_WIDTH) / (DESKTOP_BOX_WIDTH - PHONE_BOX_WIDTH)));
@@ -31,7 +29,9 @@ function minLogicalWidth(boxWidth: number) {
 }
 
 function fit(frameEl: HTMLIFrameElement, box: HTMLElement) {
-  const { width, height } = box.getBoundingClientRect();
+  const size = getComputedStyle(box);
+  const width = parseFloat(size.width);
+  const height = parseFloat(size.height);
   if (!width || !height) return;
   const logicalWidth = Math.max(width, minLogicalWidth(width));
   const scale = width / logicalWidth;
@@ -54,7 +54,37 @@ function restWhileFar(box: HTMLElement) {
   observer.observe(box);
 }
 
-function deferFrame(rootEl: HTMLElement, frameEl: HTMLIFrameElement, deferredSrc: string, onStart: () => void, onLoad: () => void) {
+async function warmCache(src: string) {
+  const connection = (navigator as Navigator & { connection?: { saveData?: boolean; effectiveType?: string } }).connection;
+  if (document.documentElement.dataset.device === "phone" || connection?.saveData || (connection?.effectiveType ?? "4g") !== "4g") return;
+  const page = new URL(src, location.href);
+  const html = await fetch(page, { priority: "low" }).then((response) => response.text());
+  const files = new Set([...html.matchAll(/"(\.\/[\w./-]+\.(?:js|wasm))"/g)].map(([, file]) => file!));
+  await Promise.all(
+    [...files].map(async (file) => {
+      const response = await fetch(new URL(file, page), { priority: "low" });
+      await response.body?.pipeTo(new WritableStream());
+    }),
+  );
+}
+
+function whenHeroSettles(run: () => void) {
+  const hero = document.querySelector<HTMLElement>("[data-meadow]");
+  const settled = () => !hero || hero.dataset.meadow === "ready" || hero.dataset.meadow === "failed";
+  const idle = () => ("requestIdleCallback" in window ? requestIdleCallback(run, { timeout: WARM_IDLE_MS }) : setTimeout(run, WARM_IDLE_MS));
+  if (settled()) {
+    idle();
+    return;
+  }
+  const observer = new MutationObserver(() => {
+    if (!settled()) return;
+    observer.disconnect();
+    idle();
+  });
+  observer.observe(hero!, { attributes: true, attributeFilter: ["data-meadow"] });
+}
+
+function deferFrame(rootEl: HTMLElement, frameEl: HTMLIFrameElement, deferredSrc: string, onLoad: () => void) {
   let started = false;
   let inView = false;
   let visibleObserver: IntersectionObserver | null = null;
@@ -79,7 +109,6 @@ function deferFrame(rootEl: HTMLElement, frameEl: HTMLIFrameElement, deferredSrc
     started = true;
     cleanup();
     delete frameEl.dataset.src;
-    onStart();
     frameEl.addEventListener("load", onLoad, { once: true });
     frameEl.src = deferredSrc;
   };
@@ -116,6 +145,10 @@ function deferFrame(rootEl: HTMLElement, frameEl: HTMLIFrameElement, deferredSrc
   };
 
   const onScroll = () => {
+    if (document.documentElement.hasAttribute("data-takeover")) {
+      if (inView && window.scrollY > 0 && rootEl.getBoundingClientRect().bottom > 0) loadNow();
+      return;
+    }
     lastScrollAt = performance.now();
     if (started) return;
     clearTimeout(scrollIdleTimer);
@@ -144,6 +177,7 @@ function deferFrame(rootEl: HTMLElement, frameEl: HTMLIFrameElement, deferredSrc
   visibleObserver = new IntersectionObserver(
     (entries) => {
       inView = entries[entries.length - 1]?.isIntersecting ?? false;
+      if (document.documentElement.hasAttribute("data-takeover") && window.scrollY === 0) return;
       if (inView) scheduleWhenIdle();
       else clearTimeout(scrollIdleTimer);
     },
@@ -156,34 +190,8 @@ function deferFrame(rootEl: HTMLElement, frameEl: HTMLIFrameElement, deferredSrc
   poster?.addEventListener("pointerdown", loadNow, { passive: true });
   poster?.addEventListener("pointerenter", onPointerEnter, { passive: true });
   if (location.hash === "#demo") loadNow();
-}
-
-function wireVideo(rootEl: HTMLElement) {
-  let showingVideo = false;
-
-  const openVideo = () => {
-    if (!video) return;
-    if (!video.src && video.dataset.src) video.src = video.dataset.src;
-    showingVideo = true;
-    rootEl.dataset.video = "";
-    video.hidden = false;
-    if (videoToggle) videoToggle.textContent = "Back to live demo";
-    void video.play();
-  };
-
-  const closeVideo = () => {
-    if (!video) return;
-    showingVideo = false;
-    delete rootEl.dataset.video;
-    video.pause();
-    video.hidden = true;
-    if (videoToggle) videoToggle.textContent = "Watch walkthrough";
-  };
-
-  playButton?.addEventListener("click", openVideo);
-  videoToggle?.addEventListener("click", () => {
-    if (showingVideo) closeVideo();
-    else openVideo();
+  whenHeroSettles(() => {
+    if (!started) warmCache(deferredSrc).catch(() => {});
   });
 }
 
@@ -191,45 +199,40 @@ function start(rootEl: HTMLElement, box: HTMLElement, frameEl: HTMLIFrameElement
   fit(frameEl, box);
   new ResizeObserver(() => fit(frameEl, box)).observe(box);
   restWhileFar(box);
-  wireVideo(rootEl);
 
-  let fallbackTimer = 0;
-
-  const showFallback = () => {
-    if (rootEl.dataset.live === "") return;
-    clearTimeout(fallbackTimer);
-    rootEl.dataset.fallback = "";
-    if (playButton) playButton.hidden = false;
+  const watchForFirstUse = (view: Window) => {
+    const markTried = (event: Event) => {
+      if (MODIFIER_KEYS.includes((event as KeyboardEvent).key)) return;
+      rootEl.setAttribute("data-tried", "");
+      for (const type of ["pointerup", "keydown"]) view.removeEventListener(type, markTried, true);
+    };
+    for (const type of ["pointerup", "keydown"]) view.addEventListener(type, markTried, true);
   };
 
-  const armFallback = () => {
-    if (fallbackTimer || rootEl.dataset.live === "") return;
-    fallbackTimer = window.setTimeout(showFallback, FALLBACK_TIMEOUT_MS);
-  };
-
-  const goLive = () => {
+  const goLive = (sidebarAddress: boolean) => {
     if (rootEl.dataset.live === "") return;
-    clearTimeout(fallbackTimer);
-    delete rootEl.dataset.fallback;
+    if (frameEl.contentWindow) watchForFirstUse(frameEl.contentWindow);
+    rootEl.toggleAttribute("data-toolbar", !sidebarAddress);
     rootEl.dataset.live = "";
-    if (playButton) playButton.hidden = true;
     poster?.setAttribute("inert", "");
+    box.removeAttribute("inert");
     if (controls) controls.hidden = false;
   };
 
   addEventListener("message", (event: MessageEvent<Outbound>) => {
     if (event.source !== frameEl.contentWindow || event.origin !== location.origin || !event.data || typeof event.data !== "object") return;
-    if (event.data.type === "ardia-demo:ready") goLive();
-    if (event.data.type === "ardia-demo:engaged") rootEl.setAttribute("data-engaged", "");
-    if (event.data.type === "ardia-demo:error") showFallback();
+    if (event.data.type === "ardia-demo:ready") goLive(event.data.sidebarAddress);
+    if (event.data.type === "ardia-demo:engaged") {
+      rootEl.setAttribute("data-engaged", "");
+      rootEl.dataset.hint = "Try Split View.";
+    }
   });
 
   const sayHello = () => frameEl.contentWindow?.postMessage({ type: "ardia-demo:hello" }, location.origin);
   const deferredSrc = frameEl.dataset.src;
   if (deferredSrc && !frameEl.getAttribute("src")) {
-    deferFrame(rootEl, frameEl, deferredSrc, armFallback, sayHello);
+    deferFrame(rootEl, frameEl, deferredSrc, sayHello);
   } else {
-    armFallback();
     frameEl.addEventListener("load", sayHello, { once: true });
     sayHello();
   }

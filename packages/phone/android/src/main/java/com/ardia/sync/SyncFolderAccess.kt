@@ -52,6 +52,8 @@ interface CoordinatedStorage {
     fun resume()
 
     fun cancelAll()
+
+    fun <T> recoveryRead(read: () -> T): T = read()
 }
 
 class SyncStorageTimedOut : IOException("the sync folder didn’t answer in time")

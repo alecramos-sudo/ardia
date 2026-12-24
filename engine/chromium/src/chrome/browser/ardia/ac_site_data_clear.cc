@@ -10,6 +10,7 @@
 #include "base/memory/weak_ptr.h"
 #include "base/scoped_observation.h"
 #include "base/task/sequenced_task_runner.h"
+#include "chrome/browser/ardia/ac_container_partitions.h"
 #include "chrome/browser/ardia/ac_engine.h"
 #include "chrome/browser/ardia/ac_storage_clears.h"
 #include "chrome/browser/browsing_data/chrome_browsing_data_remover_constants.h"
@@ -133,16 +134,20 @@ class SiteDataCleared : public content::BrowsingDataRemover::Observer {
 }
 }
 
-AC_PROFILE_CALL(ac_site_data_clear, ardia::OffTheRecord::kAllow) {
-  const GURL site = ardia::SiteOf(call.String("origin"));
-  if (!site.is_valid()) {
-    return call.TakeReply().Send(
+namespace ardia {
+namespace {
+
+void ClearSiteInDefaultPartition(Reply reply,
+                                 base::WeakPtr<Profile> weak_profile,
+                                 std::string domain) {
+  Profile* profile = weak_profile.get();
+  if (!profile) {
+    return reply.Send(
         base::DictValue().Set("cookies", false).Set("storage", false));
   }
-  const std::string domain = ardia::RegistrableDomainOf(site);
-  ardia::SiteClearFence fence(call.profile()->GetWeakPtr(), domain);
+  ardia::SiteClearFence fence(profile->GetWeakPtr(), domain);
   network::mojom::CookieManager* cookies =
-      call.profile()->GetDefaultStoragePartition()
+      profile->GetDefaultStoragePartition()
           ->GetCookieManagerForBrowserProcess();
   cookies->DeleteCookies(
       ardia::SiteFilter(domain)->BuildCookieDeletionFilter(),
@@ -213,6 +218,28 @@ AC_PROFILE_CALL(ac_site_data_clear, ardia::OffTheRecord::kAllow) {
                         std::move(reply), profile, domain, std::move(fence),
                         own));
           },
-          call.TakeReply(), call.profile()->GetWeakPtr(), domain,
+          std::move(reply), profile->GetWeakPtr(), domain,
           std::move(fence)));
+}
+
+}
+}
+
+AC_PROFILE_CALL(ac_site_data_clear, ardia::OffTheRecord::kAllow) {
+  const GURL site = ardia::SiteOf(call.String("origin"));
+  if (!site.is_valid()) {
+    return call.TakeReply().Send(
+        base::DictValue().Set("cookies", false).Set("storage", false));
+  }
+  std::string domain = ardia::RegistrableDomainOf(site);
+  base::WeakPtr<Profile> profile = call.profile()->GetWeakPtr();
+  if (!call.Bool("containers") || call.off_the_record()) {
+    return ardia::ClearSiteInDefaultPartition(call.TakeReply(), profile,
+                                              std::move(domain));
+  }
+  const std::string swept = domain;
+  ardia::ClearContainerPartitions(
+      call.profile(), ardia::kSiteDataTypes, base::Time(), swept,
+      base::BindOnce(&ardia::ClearSiteInDefaultPartition, call.TakeReply(),
+                     profile, std::move(domain)));
 }

@@ -1,13 +1,16 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { prepareApp } from "../lib/app-copy.mjs";
 import { launch } from "../lib/instance.mjs";
 import { CLAIM_FILE, checkAppPath, checkDataDir, claimScratch, frontPid, MAX_DATA_DIR_BYTES, P_TRANSLATED, parseArgs, processArch, sliceArchs } from "./macos-check.mjs";
+
+process.env.ARDIA_LSREGISTER = "/nonexistent/ardia-test-lsregister";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const scratch = mkdtempSync(join(tmpdir(), "test-lab-test-"));
@@ -138,28 +141,88 @@ test("launch() refuses a symlink that resolves into /Applications before it crea
   assert.throws(() => checkAppPath(link), /never an installed app/);
 });
 
-test("the release download lock serializes runs and frees itself when its holder is killed", async () => {
+test("the release download lock serializes runs, bounds waits, and frees itself when its holder is killed", async (t) => {
   const lock = join(scratch, "asset.lock");
-  const locked = (command) => spawn("bash", ["-c", `. "${join(here, "lib.sh")}"; with_file_lock "$1" bash -c "$2"`, "_", lock, command], { stdio: ["pipe", "pipe", "pipe"], detached: true });
-  const output = (child, stream, pattern) => new Promise((resolve, reject) => {
-    let text = "";
-    child[stream].on("data", (chunk) => { text += chunk; if (pattern.test(text)) resolve(text); });
-    child.on("close", () => (pattern.test(text) ? resolve(text) : reject(new Error(`${stream} never matched ${pattern}: ${text}`))));
-  });
-  const exited = (child) => new Promise((resolve) => child.on("exit", (code, signal) => resolve({ code, signal })));
-  const first = locked("echo held; read -r line");
-  await output(first, "stdout", /held/);
-  const second = locked("echo second");
-  await output(second, "stderr", /waiting for another run/);
-  first.stdin.end("go\n");
-  assert.deepEqual(await exited(first), { code: 0, signal: null });
-  assert.match(await output(second, "stdout", /second/), /second/);
-  const holder = locked("echo held; read -r line");
-  await output(holder, "stdout", /held/);
-  const waiter = locked("echo after-kill");
-  await output(waiter, "stderr", /waiting for another run/);
-  process.kill(-holder.pid, "SIGKILL");
-  assert.match(await output(waiter, "stdout", /after-kill/), /after-kill/);
+  const deadline = performance.now() + 30_000;
+  const runs = [];
+  const locked = (command, { input = "ignore", timeout = 20 } = {}) => {
+    const log = join(scratch, `lock-${runs.length}.log`);
+    const fd = openSync(log, "w");
+    try {
+      const child = spawn("bash", ["-c", '. "$1" && with_file_lock "$2" bash -c "$3"', "_", join(here, "lib.sh"), lock, command], {
+        stdio: [input, fd, fd],
+        detached: true,
+        env: { ...process.env, ARDIA_LAB_LOCK_TIMEOUT_SECONDS: String(timeout) },
+      });
+      const run = { child, log, error: null };
+      child.once("error", (error) => { run.error = error; });
+      runs.push(run);
+      return run;
+    } finally {
+      closeSync(fd);
+    }
+  };
+  const waitFor = async (run, pattern) => {
+    const { child, log } = run;
+    while (performance.now() < deadline) {
+      if (run.error) throw run.error;
+      const output = readFileSync(log, "utf8");
+      if (pattern?.test(output)) return output;
+      if (child.exitCode !== null || child.signalCode !== null) {
+        if (pattern) assert.match(output, pattern);
+        return output;
+      }
+      await delay(15, undefined, { signal: t.signal });
+    }
+    assert.fail(`timed out waiting for ${pattern ?? "lock command exit"}:\n${readFileSync(log, "utf8")}`);
+  };
+  const exited = async (run, code, signal = null) => {
+    const output = await waitFor(run);
+    assert.deepEqual([run.child.exitCode, run.child.signalCode], [code, signal], output);
+    return output;
+  };
+  const hold = () => locked("echo held; read -r line || :", { input: "pipe" });
+  try {
+    const first = hold();
+    await waitFor(first, /^held$/m);
+    const second = locked("echo second");
+    await waitFor(second, /for another run to finish/);
+    assert.doesNotMatch(readFileSync(second.log, "utf8"), /^second$/m);
+    first.child.stdin.destroy();
+    await exited(first, 0);
+    assert.match(await exited(second, 0), /^second$/m);
+
+    const holder = hold();
+    await waitFor(holder, /^held$/m);
+    const expired = await exited(locked("echo unexpected", { timeout: 1 }), 1);
+    assert.match(expired, /timed out after 1s waiting for asset\.lock/);
+    assert.doesNotMatch(expired, /^unexpected$/m);
+    for (const invalid of ["0", "1.5", "soon", "100000001"]) {
+      const rejected = await exited(locked("echo unexpected", { timeout: invalid }), 1);
+      assert.match(rejected, /ARDIA_LAB_LOCK_TIMEOUT_SECONDS must be whole seconds/);
+      assert.doesNotMatch(rejected, /^unexpected$/m);
+    }
+
+    const waiter = locked("echo after-kill");
+    await waitFor(waiter, /for another run to finish/);
+    process.kill(-holder.child.pid, "SIGKILL");
+    await exited(holder, null, "SIGKILL");
+    assert.match(await exited(waiter, 0), /^after-kill$/m);
+
+    assert.match(await exited(locked('yes | head -1 >/dev/null; echo "yes-status ${PIPESTATUS[0]}"'), 0), /^yes-status 141$/m);
+  } finally {
+    const errors = [];
+    for (const { child } of runs) {
+      child.stdin?.destroy();
+      if (!child.pid) continue;
+      try {
+        process.kill(-child.pid, "SIGKILL");
+      } catch (error) {
+        if (error.code !== "ESRCH") errors.push(error);
+      }
+    }
+    if (errors.length) throw new AggregateError(errors, "could not clean up lab lock process groups");
+  }
 });
 
 test("macos-check reads Rosetta translation, the front pid and lipo slices", () => {
@@ -196,6 +259,32 @@ test("run-linux.sh syncs the smoke scripts to the lab host and forwards the rele
   }
   assert.ok(args.includes("--require-ubo"));
   assert.ok(!args.includes("--host"));
+});
+
+test("every subset of scripts/ a lab script ships to a remote host can source test-lab/lib.sh", () => {
+  const repo = join(here, "../..");
+  const shipped = readdirSync(here)
+    .filter((name) => name.endsWith(".sh"))
+    .flatMap((name) => [...readFileSync(join(here, name), "utf8").matchAll(/tar -C "\$repo_root" -cf - ([^|]+)\|/g)].map((match) => ({ name, paths: match[1].trim().split(/\s+/) })))
+    .filter(({ paths }) => paths.some((path) => path === "scripts" || path === "scripts/test-lab"));
+  assert.ok(shipped.length >= 3, JSON.stringify(shipped));
+  for (const { name, paths } of shipped) {
+    const remote = mkdtempSync(join(scratch, "shipped-"));
+    const pack = spawnSync("bash", ["-c", 'tar -C "$1" -cf - "${@:3}" | tar -C "$2" -xf -', "_", repo, remote, ...paths], { encoding: "utf8" });
+    assert.equal(pack.status, 0, pack.stderr);
+    const source = spawnSync("bash", ["-euc", '. "$1/scripts/test-lab/lib.sh"; echo sourced', "_", remote], { encoding: "utf8" });
+    assert.equal(source.stdout.trim(), "sourced", `${name} ships ${paths.join(" ")}: ${source.stderr}`);
+  }
+});
+
+test("status.sh reports a remote host from the scripts it ships there", () => {
+  const bin = mkdtempSync(join(scratch, "status-ssh-"));
+  writeFileSync(join(bin, "ssh"), '#!/bin/bash\ncd "$(dirname "$0")" && HOME="$PWD" exec bash -c "${@: -1}"\n');
+  chmodSync(join(bin, "ssh"), 0o755);
+  const res = run("status.sh", ["lab-mac"], { PATH: `${bin}:${process.env.PATH}` });
+  assert.equal(res.status, 0, res.stderr);
+  assert.doesNotMatch(res.stdout, /"reachable":false/);
+  assert.ok(JSON.parse(res.stdout.trim().split("\n").at(-1)).host);
 });
 
 test("a hostile package name never reaches a remote shell as code", () => {
@@ -261,10 +350,67 @@ test("win11-vm.sh renders a complete autounattend.xml with escaped values", () =
   assert.equal((xml.match(/<settings /g) ?? []).length, 3);
 });
 
+test("win11-vm.sh run puts the current lab key on the unattend disc, and only when it changed", () => {
+  const root = mkdtempSync(join(scratch, "win-key-"));
+  const [bin, vm, key] = [join(root, "bin"), join(root, "vm"), join(root, "lab_key")];
+  mkdirSync(bin);
+  mkdirSync(join(vm, "unattend"), { recursive: true });
+  writeFileSync(join(vm, "disk.qcow2"), "");
+  writeFileSync(join(vm, "unattend/authorized_keys"), "ssh-ed25519 OLD vm-tests\n");
+  writeFileSync(`${key}.pub`, "ssh-ed25519 NEW ardia-test-lab-vm\n");
+  writeFileSync(join(bin, "hdiutil"), `#!/bin/sh\necho made >>"${root}/discs"\ntouch "${vm}/unattend.iso"\n`);
+  chmodSync(join(bin, "hdiutil"), 0o755);
+  const boot = () => run("win11-vm.sh", ["run"], { ARDIA_LAB_WIN_ROOT: root, ARDIA_LAB_WIN_DIR: vm, ARDIA_LAB_WIN_KEY: key, PATH: `${bin}:${process.env.PATH}` });
+  assert.match(boot().stderr, /if ssh is refused, run lab-ssh-key\.ps1/);
+  assert.equal(readFileSync(join(vm, "unattend/authorized_keys"), "utf8"), "ssh-ed25519 NEW ardia-test-lab-vm\n");
+  assert.equal(readFileSync(join(vm, "unattend/lab-ssh-key.ps1"), "utf8"), readFileSync(join(here, "win11/lab-ssh-key.ps1"), "utf8"));
+  assert.doesNotMatch(boot().stderr, /unattend disc now holds/);
+  assert.equal(readFileSync(join(root, "discs"), "utf8"), "made\n");
+  rmSync(join(vm, "unattend.iso"));
+  assert.match(boot().stderr, /unattend disc now holds/);
+  assert.equal(existsSync(join(vm, "unattend.iso")), true);
+  assert.match(readFileSync(join(here, "win11/lab-firstlogon.ps1"), "utf8"), /lab-ssh-key\.ps1/);
+});
+
 test("win11-vm.sh create refuses a missing or non-ARM64 ISO", () => {
   assert.match(run("win11-vm.sh", ["create", join(scratch, "none.iso")]).stderr, /download Windows 11 ARM64/);
   writeFileSync(join(scratch, "Win11_x64.iso"), "");
   assert.match(run("win11-vm.sh", ["create", join(scratch, "Win11_x64.iso")]).stderr, /doesn't look like an ARM64 ISO/);
+});
+
+test("neither VM starts when this Mac's build gate refuses it, and each asks only when it has to start one", () => {
+  const root = mkdtempSync(join(scratch, "gate-"));
+  const [bin, home, vm, calls] = [join(root, "bin"), join(root, "home"), join(root, "vm"), join(root, "calls")];
+  mkdirSync(bin);
+  mkdirSync(vm);
+  mkdirSync(join(home, ".config/ardia"), { recursive: true });
+  writeFileSync(join(vm, "disk.qcow2"), "");
+  const stub = (name, body) => writeFileSync(join(bin, name), `#!/bin/sh\necho "${name} $*" >>"${calls}"\n${body}\n`, { mode: 0o755 });
+  stub("tart", `case "$1" in list) [ "$2" = --quiet ] && echo ardia-linux-test || cat "${root}/list" ;; ip) exit 1 ;; esac`);
+  stub("qemu-system-aarch64", "");
+  const iso = join(root, "Win11_Arm64.iso");
+  writeFileSync(iso, "");
+  stub("hdiutil", "");
+  stub("curl", "exit 1");
+  const start = (script, command, state = "stopped") => {
+    writeFileSync(join(root, "list"), JSON.stringify([{ Name: "ardia-linux-test", State: state }]));
+    writeFileSync(calls, "");
+    const copy = join(root, script);
+    writeFileSync(copy, readFileSync(join(here, script), "utf8").replace('. "$(dirname "$0")/lib.sh"', `. "${join(here, "lib.sh")}"\nexport PATH="${bin}:$PATH"`));
+    const res = spawnSync("bash", [copy, ...command.split(" ")], { encoding: "utf8", timeout: 5000, env: { ...process.env, HOME: home, ARDIA_LAB_ROOT: root, ARDIA_LAB_WIN_ROOT: root, ARDIA_LAB_WIN_DIR: vm, ARDIA_LAB_LINUX_VM: "ardia-linux-test" } });
+    return { ...res, calls: readFileSync(calls, "utf8") };
+  };
+  const gate = join(home, ".config/ardia/build-gate");
+  writeFileSync(gate, `#!/bin/sh\necho "gate $1 $3" >>"${calls}"\necho "two builds run" >&2\nexit 75\n`, { mode: 0o755 });
+  for (const [script, command, name] of [["linux-vm.sh", "up", "a Tart VM"], ["win11-vm.sh", "run", "a Windows VM"], ["win11-vm.sh", "selftest", "a Windows VM"], ["win11-vm.sh", `create ${iso}`, "a Windows VM"]]) {
+    const refused = start(script, command);
+    assert.equal(refused.status, 75, `${script}: ${refused.stderr}`);
+    assert.match(refused.stderr, /two builds run/);
+    assert.deepEqual(refused.calls.match(/^gate .*$/gm), [`gate vm ${name}`]);
+    assert.doesNotMatch(refused.calls, /tart (run|clone)|qemu-system|hdiutil|curl/);
+    assert.deepEqual(readdirSync(vm), ["disk.qcow2"], "a refusal prepares nothing");
+  }
+  assert.doesNotMatch(start("linux-vm.sh", "up", "running").calls, /gate/);
 });
 
 test("the guest smoke runner and status script print usage", () => {
@@ -289,6 +435,103 @@ test("lab host aliases come from the caller, never from the repo", () => {
     const text = readFileSync(file, "utf8");
     assert.doesNotMatch(text, /\b100\.\d+\.\d+\.\d+\b|\b192\.168\.1\.\d+\b|\.ts\.net\b|(?<![\w-])mini2?(?![\w-])|\/Users\/(?!someone)\w+/i, `${file} names a personal host or home`);
   }
+});
+
+test("up adds this Mac's lab key to a Linux VM that takes no passwords, once, and keeps the keys already there", () => {
+  const root = mkdtempSync(join(scratch, "vm-key-"));
+  const [bin, guest, pins, calls, key] = ["bin", "guest", "known_hosts", "calls", "vm_ed25519"].map((name) => join(root, name));
+  for (const dir of [bin, join(guest, ".ssh"), pins]) mkdirSync(dir, { recursive: true });
+  writeFileSync(join(pins, "lab"), "lab ssh-ed25519 AAAA\n");
+  const keys = join(guest, ".ssh/authorized_keys");
+  writeFileSync(keys, "ssh-ed25519 OTHERMAC vm-tests");
+  const stub = (name, body) => writeFileSync(join(bin, name), `#!/bin/bash\necho "${name} $*" >>"${calls}"\n${body}\n`, { mode: 0o755 });
+  stub("tart", `case "$1" in list) [ "$2" = --quiet ] && echo lab || echo '[{"Name":"lab","State":"running"}]' ;; ip) echo 127.0.0.1 ;; exec) [ -z "$AGENT_DOWN" ] || { echo "no guest agent" >&2; exit 1; }; shift 2; exec "$@" ;; esac`);
+  stub("sudo", `[ "$1 $2 $3 $4" = "-n -H -u admin" ] || exit 9; shift 4; HOME="${guest}" exec "$@"`);
+  stub("ssh", `grep -v '^[[:space:]]*#' "${keys}" | grep -F -- "$(cut -d' ' -f1,2 "\${ARDIA_TEST_PUBLIC:-$2.pub}")" >/dev/null || exit 255`);
+  stub("sshpass", "exit 5");
+  stub("sleep", "");
+  const script = join(root, "linux-vm.sh");
+  writeFileSync(script, readFileSync(join(here, "linux-vm.sh"), "utf8").replace('. "$(dirname "$0")/lib.sh"', `. "${join(here, "lib.sh")}"\nexport PATH="${bin}:$PATH"`));
+  const up = (env = {}) => {
+    writeFileSync(calls, "");
+    const res = spawnSync("bash", [script, "up"], { encoding: "utf8", timeout: 20_000, env: { ...process.env, ARDIA_LAB_ROOT: root, ARDIA_LAB_VM_KEY: key, ARDIA_LAB_LINUX_VM: "lab", AGENT_DOWN: "", ...env } });
+    return { ...res, calls: readFileSync(calls, "utf8") };
+  };
+  const lines = () => readFileSync(keys, "utf8").trimEnd().split("\n");
+  const first = up();
+  assert.equal(first.status, 0, first.stderr);
+  const lab = readFileSync(`${key}.pub`, "utf8").trim();
+  assert.deepEqual(lines(), ["ssh-ed25519 OTHERMAC vm-tests", lab]);
+  assert.doesNotMatch(first.calls, /PRIVATE|sshpass/);
+  const again = up();
+  assert.equal(again.status, 0, again.stderr);
+  assert.doesNotMatch(again.calls, /tart exec/, "a guest that knows the key isn't touched");
+  for (const file of [key, `${key}.pub`]) rmSync(file);
+  assert.equal(up().status, 0, "a new key is added too");
+  assert.equal(lines().length, 3);
+  writeFileSync(keys, `ssh-ed25519 OTHERMAC vm-tests\n\t# ${readFileSync(`${key}.pub`, "utf8")}`);
+  assert.equal(up().status, 0, "a key that is only there as a comment is added");
+  assert.equal(lines().length, 3);
+  const lock = spawnSync("ssh-keygen", ["-q", "-p", "-P", "", "-N", "a passphrase", "-f", key], { encoding: "utf8" });
+  assert.equal(lock.status, 0, lock.stderr);
+  const kept = join(root, "kept.pub");
+  writeFileSync(kept, readFileSync(`${key}.pub`));
+  const agent = { ARDIA_TEST_PUBLIC: kept };
+  assert.equal(up(agent).status, 0, "a key with a passphrase that the guest accepts through ssh-agent");
+  writeFileSync(keys, "ssh-ed25519 OTHERMAC vm-tests\n");
+  assert.equal(up(agent).status, 0, "its public half comes from the .pub file");
+  assert.deepEqual(lines(), ["ssh-ed25519 OTHERMAC vm-tests", readFileSync(kept, "utf8").trim()]);
+  rmSync(`${key}.pub`);
+  const unasked = up({ ...agent, AGENT_DOWN: "1" });
+  assert.equal(unasked.status, 0, "nothing is read from a key the guest already accepts: " + unasked.stderr);
+  writeFileSync(keys, "ssh-ed25519 OTHERMAC vm-tests\n");
+  const unreadable = up(agent);
+  assert.equal(unreadable.status, 1);
+  assert.match(unreadable.stderr, /can't read the public half of that key/);
+  assert.doesNotMatch(unreadable.calls, /tart exec/);
+  rmSync(key);
+  const open = up();
+  assert.equal(open.status, 0, open.stderr);
+  rmSync(`${key}.pub`);
+  writeFileSync(keys, "ssh-ed25519 OTHERMAC vm-tests\n");
+  writeFileSync(kept, spawnSync("ssh-keygen", ["-y", "-f", key], { encoding: "utf8" }).stdout);
+  assert.equal(up(agent).status, 0, "without a .pub file the public half is derived");
+  assert.equal(lines().length, 2);
+  rmSync(key);
+  const down = up({ AGENT_DOWN: "1" });
+  assert.equal(down.status, 1);
+  assert.match(down.stderr, /doesn't accept .*vm_ed25519; the guest agent said: no guest agent/);
+  assert.equal(lines().length, 2);
+});
+
+test("neither VM ever gets a personal key, not even through a link", () => {
+  const root = mkdtempSync(join(scratch, "personal-"));
+  const [bin, vm, calls] = [join(root, "bin"), join(root, "vm"), join(root, "calls")];
+  mkdirSync(bin);
+  mkdirSync(join(vm, "unattend"), { recursive: true });
+  writeFileSync(join(vm, "disk.qcow2"), "");
+  writeFileSync(join(root, "id_ed25519"), "private");
+  writeFileSync(join(root, "id_ed25519.pub"), "ssh-ed25519 MINE me\n");
+  symlinkSync(join(root, "id_ed25519"), join(root, "vm_link"));
+  symlinkSync(join(root, "id_ed25519.pub"), join(root, "vm_link.pub"));
+  for (const name of ["tart", "qemu-system-aarch64", "hdiutil"]) writeFileSync(join(bin, name), `#!/bin/sh\necho "${name} $*" >>"${calls}"\n`, { mode: 0o755 });
+  writeFileSync(calls, "");
+  for (const [script, command, disc] of [["linux-vm.sh", "up"], ["win11-vm.sh", "prepare"], ["win11-vm.sh", "run"], ["win11-vm.sh", "run", true]]) {
+    if (disc) {
+      writeFileSync(join(vm, "unattend.iso"), "");
+      writeFileSync(join(vm, "unattend/authorized_keys"), readFileSync(join(root, "id_ed25519.pub")));
+      writeFileSync(join(vm, "unattend/lab-ssh-key.ps1"), readFileSync(join(here, "win11/lab-ssh-key.ps1")));
+    }
+    for (const key of ["id_ed25519", "vm_link"]) {
+      const copy = join(root, script);
+      writeFileSync(copy, readFileSync(join(here, script), "utf8").replace('. "$(dirname "$0")/lib.sh"', `. "${join(here, "lib.sh")}"\nexport PATH="${bin}:$PATH"`));
+      const res = spawnSync("bash", [copy, command], { encoding: "utf8", timeout: 20_000, env: { ...process.env, HOME: root, ARDIA_LAB_ROOT: root, ARDIA_LAB_WIN_ROOT: root, ARDIA_LAB_WIN_DIR: vm, ARDIA_LAB_VM_KEY: join(root, key), ARDIA_LAB_WIN_KEY: join(root, key), ARDIA_LAB_LINUX_VM: "lab" } });
+      assert.equal(res.status, 1, `${script} ${key}: ${res.stderr}`);
+      assert.match(res.stderr, /looks like a personal key/);
+      if (!disc) assert.deepEqual(readdirSync(join(vm, "unattend")), []);
+    }
+  }
+  assert.doesNotMatch(readFileSync(calls, "utf8"), /run|clone|qemu|hdiutil/);
 });
 
 test("Linux VM pins regenerated clone keys, quotes spaced paths, and keeps status read-only", async () => {

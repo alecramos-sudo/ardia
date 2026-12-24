@@ -8,6 +8,7 @@ use gpui::{
 };
 
 use crate::scale::{points, px};
+use crate::sidebar::motion_clock;
 
 pub const OVERSCAN: f32 = 240.0;
 pub const SMALL_LIST_ROWS: usize = 40;
@@ -39,62 +40,7 @@ impl VirtualItem {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Columns {
-    Fixed(usize),
-    Adaptive {
-        min_width: f32,
-        width: f32,
-        gap: f32,
-    },
-}
-
-impl Columns {
-    pub fn count(self) -> usize {
-        match self {
-            Columns::Fixed(n) => n.max(1),
-            Columns::Adaptive {
-                min_width,
-                width,
-                gap,
-            } => {
-                if min_width <= 0.0 {
-                    return 1;
-                }
-                (((width + gap) / (min_width + gap)).floor() as usize).max(1)
-            }
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Shape {
-    List {
-        gap: f32,
-    },
-    Grid {
-        columns: Columns,
-        row_height: f32,
-        column_gap: f32,
-        row_gap: f32,
-    },
-}
-
-impl Shape {
-    fn gap(self) -> f32 {
-        match self {
-            Shape::List { gap } => gap,
-            Shape::Grid { row_gap, .. } => row_gap,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Align {
-    Nearest,
-    Top,
-    Center,
-}
+pub use super::virtual_list_types::{Align, Columns, Shape};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Row {
@@ -332,6 +278,26 @@ fn owned_by(window: &str) -> HashSet<SharedString> {
             .map(|(key, _)| key.clone())
             .collect()
     })
+}
+
+const TAB_LISTS: [&str; 3] = ["history-page:", "bookmarks-tree:", "bookmarks-rows:"];
+
+fn listed_tab<'a>(key: &'a str, window: &str) -> Option<&'a str> {
+    TAB_LISTS
+        .iter()
+        .find_map(|prefix| key.strip_prefix(prefix))
+        .or_else(|| {
+            key.strip_prefix("downloads-page:")?
+                .strip_prefix(window)?
+                .strip_prefix(':')
+        })
+}
+
+pub(crate) fn forget_closed_tab_lists(window: &str, open: impl Fn(&str) -> bool) {
+    let closed = |key: &SharedString| listed_tab(key, window).is_some_and(|tab| !open(tab));
+    LISTS.with(|lists| lists.borrow_mut().retain(|key, _| !closed(key)));
+    HANDLES.with(|handles| handles.borrow_mut().retain(|key, _| !closed(key)));
+    OWNERS.with(|owners| owners.borrow_mut().retain(|key, _| !closed(key)));
 }
 
 pub(crate) fn forget_window(window: &str) {
@@ -584,6 +550,7 @@ pub struct VirtualList<'a> {
     small_list_rows: usize,
     viewport_hint: Option<f32>,
     scope: Option<SharedString>,
+    notify_owner: bool,
     empty: Option<Empty<'a>>,
 }
 
@@ -600,6 +567,7 @@ pub fn virtual_list<'a>(key: impl Into<SharedString>, scroll: &ScrollHandle) -> 
         small_list_rows: SMALL_LIST_ROWS,
         viewport_hint: None,
         scope: None,
+        notify_owner: false,
         empty: None,
     }
 }
@@ -671,6 +639,11 @@ impl<'a> VirtualList<'a> {
         self
     }
 
+    pub fn notify_owner(mut self) -> Self {
+        self.notify_owner = true;
+        self
+    }
+
     pub fn empty(mut self, empty: impl FnOnce() -> AnyElement + 'a) -> Self {
         self.empty = Some(Box::new(empty));
         self
@@ -689,6 +662,7 @@ impl<'a> VirtualList<'a> {
             small_list_rows,
             viewport_hint,
             scope,
+            notify_owner,
             empty,
         } = self;
         let mut memory = LISTS.with(|lists| lists.borrow_mut().remove(&key).unwrap_or_default());
@@ -697,7 +671,7 @@ impl<'a> VirtualList<'a> {
         m.scroll = Some(scroll.clone());
         m.viewport_hint = viewport_hint;
         m.scope = scope;
-        m.rendered_at = Some(std::time::Instant::now());
+        m.rendered_at = Some(motion_clock::now());
         if m.items.is_empty() {
             m.shown.clear();
             m.painted_all = true;
@@ -779,16 +753,15 @@ impl<'a> VirtualList<'a> {
                 }
             })
             .collect();
-        let tops: HashMap<SharedString, f32> = shown
-            .iter()
-            .flat_map(|&row| {
-                let r = &plan.rows[row];
-                r.items.clone().map(move |ix| (ix, r.top))
-            })
-            .map(|(ix, top)| (items[ix].key.clone(), top))
-            .collect();
+        std::mem::swap(&mut m.previous_tops, &mut m.tops);
+        m.tops.clear();
+        for &row in &shown {
+            let r = &plan.rows[row];
+            for item in &items[r.items.start..r.items.end] {
+                m.tops.insert(item.key.clone(), r.top);
+            }
+        }
         let gap = plan.gap;
-        m.previous_tops = std::mem::replace(&mut m.tops, tops);
         m.shown = shown;
         m.painted_all = everything;
         LISTS.with(|lists| lists.borrow_mut().insert(key.clone(), memory));
@@ -828,6 +801,7 @@ impl<'a> VirtualList<'a> {
             .flex_none()
             .gap(px(gap))
             .children(children)
+            .prepaint_listener_ignores_scroll(everything)
             .on_children_prepainted(move |bounds: Vec<Bounds<Pixels>>, window, _| {
                 let Some(first) = bounds.first() else {
                     return;
@@ -851,11 +825,14 @@ impl<'a> VirtualList<'a> {
                         }
                         if m.items.get(probe.index).is_some_and(|i| i.key == probe.key)
                             && let Some(slot) = m.measured.get_mut(probe.index)
+                            && slot.is_none_or(|(estimate, height)| {
+                                estimate != probe.estimate || (real - height).abs() > SETTLE_SLOP
+                            })
                         {
                             *slot = Some((probe.estimate, real));
                             m.plan_stale = true;
+                            settle = true;
                         }
-                        settle = true;
                     }
                     if !m.painted_all {
                         let viewport = points(view.size.height);
@@ -875,7 +852,12 @@ impl<'a> VirtualList<'a> {
                 });
                 if settle {
                     SETTLE_GENERATION.with(|g| g.set(g.get().wrapping_add(1)));
-                    window.on_next_frame(move |window, cx| redraw.run(window, cx));
+                    if notify_owner {
+                        let owner = window.current_view();
+                        window.on_next_frame(move |_, cx| cx.notify(owner));
+                    } else {
+                        window.on_next_frame(move |window, cx| redraw.run(window, cx));
+                    }
                 }
             })
             .into_any_element()
@@ -963,6 +945,33 @@ struct Probe {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lists_of_closed_page_tabs_are_forgotten_and_open_ones_kept() {
+        let keys = [
+            "history-page:tab-closed",
+            "bookmarks-tree:tab-closed",
+            "bookmarks-rows:tab-closed",
+            "downloads-page:window-1:tab-closed",
+            "history-page:tab-open",
+            "downloads-page:window-1:tab-open",
+            "downloads-page:window-1:tab:open",
+            "history-page:tab:open",
+            "downloads-page:window-2:tab-elsewhere",
+            "sidebar-rows:window-1:p",
+        ];
+        for key in keys {
+            with_memory(&SharedString::from(key), |_| {});
+            owned_scroll_handle(key, "window-1");
+        }
+        forget_closed_tab_lists("window-1", |tab| tab == "tab-open" || tab == "tab:open");
+        for key in keys {
+            let kept = keeps_key(|k| k == key);
+            assert_eq!(kept, !key.ends_with("tab-closed"), "{key}");
+        }
+        forget_window("window-1");
+        forget_window("window-2");
+    }
 
     fn rows(n: usize, h: f32) -> Vec<VirtualItem> {
         (0..n)
@@ -1140,6 +1149,37 @@ mod tests {
         assert_eq!(step("step-test", Some("b"), 1).as_deref(), Some("b"));
         assert_eq!(step("step-test", Some("a"), -1).as_deref(), Some("a"));
         forget("step-test");
+    }
+
+    struct MeasuredList(ScrollHandle);
+
+    impl gpui::Render for MeasuredList {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            _: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            virtual_list("measured-test", &self.0)
+                .notify_owner()
+                .items([VirtualItem::new("a", 24.), VirtualItem::new("b", 24.)])
+                .render(|_, _| div().flex_none().h(px(32.)).into_any_element())
+        }
+    }
+
+    #[gpui::test]
+    fn scoped_settle_reuses_unchanged_row_heights(cx: &mut gpui::TestAppContext) {
+        crate::scale::set(1.);
+        let (_, cx) = cx.add_window_view(|_, _| MeasuredList(ScrollHandle::new()));
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        cx.update(|window, cx| window.simulate_next_frame(cx));
+        cx.run_until_parked();
+        assert_eq!(item_top("measured-test", "b"), Some(32.));
+        let settled = settle_generation();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        assert_eq!(settle_generation(), settled);
+        forget("measured-test");
     }
 
     struct Long {

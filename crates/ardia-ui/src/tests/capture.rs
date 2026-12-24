@@ -1,13 +1,12 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use ardia_state::Action;
 use gpui::{
-    AppContext as _, Bounds, InputEvent as _, Modifiers, MouseButton, MouseUpEvent, Pixels, Point,
-    TestAppContext, VisualTestContext, point, px,
+    Bounds, InputEvent as _, Modifiers, MouseButton, MouseUpEvent, Pixels, Point, TestAppContext,
+    VisualTestContext, point, px,
 };
 
-use super::support::Browser;
+use super::support::{Browser, InWindow};
 use crate::host::UiHost;
 use crate::mock::HostCall;
 use crate::window::capture::{CaptureRect, CaptureShown};
@@ -36,6 +35,12 @@ pub(super) fn capture_calls(browser: &Browser) -> Vec<HostCall> {
             )
         })
         .collect()
+}
+
+pub(super) fn toggle_capture(browser: &Browser, cx: &mut TestAppContext) {
+    cx.update(|cx| crate::platform::set(crate::platform::Platform::Mac, cx));
+    browser.run(cx, "capture");
+    cx.update(|cx| crate::platform::set(crate::platform::Platform::current(), cx));
 }
 
 static NEXT_FRAME: AtomicU64 = AtomicU64::new(1);
@@ -85,7 +90,7 @@ pub(super) fn capture_up(browser: &Browser, cx: &mut TestAppContext) -> Bounds<P
 }
 
 pub(super) fn visual(browser: &Browser, cx: &mut TestAppContext) -> VisualTestContext {
-    VisualTestContext::from_window(browser.handle.into(), cx)
+    browser.visual(cx)
 }
 
 pub(super) fn drag(
@@ -104,12 +109,9 @@ pub(super) fn drag(
 }
 
 fn holds_keys(browser: &Browser, cx: &mut TestAppContext) -> bool {
-    browser
-        .handle
-        .update(cx, |view, window, _| {
-            view.capture.focus().is_focused(window)
-        })
-        .expect("the window is open")
+    browser.update(cx, |view, window, _| {
+        view.capture.focus().is_focused(window)
+    })
 }
 
 #[gpui::test]
@@ -117,7 +119,7 @@ fn the_capture_shortcut_asks_to_start_on_the_active_tab(cx: &mut TestAppContext)
     let browser = Browser::open(cx);
     let tab = browser.active();
     capture_calls(&browser);
-    browser.keys(cx, "shift-cmd-2");
+    toggle_capture(&browser, cx);
     assert_eq!(
         capture_calls(&browser),
         vec![HostCall::StartCapture {
@@ -138,9 +140,7 @@ fn a_drag_over_the_page_copies_that_area_in_page_points(cx: &mut TestAppContext)
     let mut visual = visual(&browser, cx);
     visual.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
     visual.simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
-    let selection = browser
-        .bounds(cx, "capture-selection")
-        .expect("the dragged area is drawn");
+    let selection = browser.drawn(cx, "capture-selection");
     assert_eq!(selection.size, gpui::size(px(200.0), px(100.0)));
     assert!(browser.bounds(cx, "capture-size").is_some());
     visual.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
@@ -219,7 +219,7 @@ fn escape_ends_capture_and_gives_the_keys_back(cx: &mut TestAppContext) {
 fn the_capture_shortcut_again_ends_capture(cx: &mut TestAppContext) {
     let browser = Browser::open(cx);
     capture_up(&browser, cx);
-    browser.keys(cx, "shift-cmd-2");
+    toggle_capture(&browser, cx);
     assert_eq!(
         capture_calls(&browser),
         vec![HostCall::EndCapture(browser.window.clone())]
@@ -281,9 +281,9 @@ fn switching_tabs_ends_capture(cx: &mut TestAppContext) {
     let browser = Browser::open(cx);
     let first = browser.active();
     let second = browser.new_tab(cx, "https://example.com/other");
-    browser.act(cx, Action::ActivateTab { tab: first });
+    browser.activate_tab(cx, &first);
     capture_up(&browser, cx);
-    browser.act(cx, Action::ActivateTab { tab: second });
+    browser.activate_tab(cx, &second);
     browser.redraw(cx);
     assert_eq!(
         capture_calls(&browser),
@@ -341,7 +341,7 @@ fn a_drag_copies_from_the_frame_it_was_drawn_over(cx: &mut TestAppContext) {
     let mut visual = visual(&browser, cx);
     visual.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
     visual.simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
-    cx.update_window(browser.handle.into(), |_, window, cx| {
+    cx.in_window(browser.handle.into(), |_, window, cx| {
         offer(
             &browser,
             (f32::from(pane.size.width), f32::from(pane.size.height)),
@@ -357,8 +357,7 @@ fn a_drag_copies_from_the_frame_it_was_drawn_over(cx: &mut TestAppContext) {
             .to_platform_input(),
             cx,
         );
-    })
-    .expect("the window is open");
+    });
     cx.run_until_parked();
     assert_eq!(
         capture_calls(&browser),

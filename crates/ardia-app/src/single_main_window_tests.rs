@@ -202,7 +202,11 @@ fn launch_open_and_relaunch_stay_in_single_main_while_private_stays_separate() {
         window: main.clone(),
     }));
 
-    engine.emit(EngineEvent::WindowRequested);
+    engine.emit(EngineEvent::WindowRequested {
+        private: false,
+        urls: Vec::new(),
+        activation: ardia_engine::LinkActivation::Normal,
+    });
     settle(&app);
     assert_eq!(main_windows(&app), vec![main.clone()]);
     assert!(app.take_effects().contains(&ShellEffect::FocusWindow {

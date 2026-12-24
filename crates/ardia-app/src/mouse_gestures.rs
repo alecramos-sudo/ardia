@@ -1,7 +1,7 @@
 pub mod strokes;
 
-#[cfg(target_os = "macos")]
-mod mac;
+use crate::platform::mouse_gestures as platform;
+
 #[cfg(test)]
 mod tests;
 
@@ -10,11 +10,12 @@ use std::sync::{OnceLock, Weak};
 
 use ardia_state::commands::Command;
 use ardia_state::windows::WindowKind;
-use ardia_state::{Action, BrowserState, TabId, WindowId};
+use ardia_state::{BrowserState, TabId, WindowId};
 use serde_json::{Value, json};
 
 use crate::control_scope::PerScope;
-use crate::coordinator::{AppCoordinator, ShellEffect};
+use crate::coordinator::AppCoordinator;
+pub use platform::{cancel, driving, shut_down};
 pub use strokes::{GestureAction, Point, Strokes};
 
 pub const LOST_RELEASE_SECONDS: f64 = 0.5;
@@ -117,7 +118,7 @@ struct Tracking {
 #[derive(Debug, Default)]
 pub struct Tracker {
     tracking: Option<Tracking>,
-    replays: Vec<(Kind, f64)>,
+    replays: ardia_engine::recent::Ring<(Kind, f64), 2>,
     outcome: Outcome,
 }
 
@@ -150,9 +151,9 @@ impl Tracker {
     pub fn lets_through(&mut self, kind: Kind, timestamp: f64) -> bool {
         self.replays
             .retain(|(_, queued)| (timestamp - queued).abs() <= STALE_REPLAY_SECONDS);
-        match self.replays.first() {
+        match self.replays.front() {
             Some(&(queued, at)) if queued == kind && at == timestamp => {
-                self.replays.remove(0);
+                self.replays.pop_front();
                 true
             }
             _ => false,
@@ -221,7 +222,9 @@ impl Tracker {
         }
         if !tracking.strokes.is_gesture() {
             self.outcome = Outcome::Menu;
-            self.replays = vec![(Kind::Down, tracking.timestamp), (Kind::Up, timestamp)];
+            self.replays.clear();
+            self.replays.push((Kind::Down, tracking.timestamp));
+            self.replays.push((Kind::Up, timestamp));
             return Release::Replay;
         }
         match tracking.strokes.action() {
@@ -335,58 +338,15 @@ pub fn tracker<R>(run: impl FnOnce(&mut Tracker) -> R) -> R {
     TRACKER.with(run)
 }
 
-fn coordinator() -> &'static OnceLock<Weak<AppCoordinator>> {
+pub(crate) fn coordinator() -> &'static OnceLock<Weak<AppCoordinator>> {
     static COORDINATOR: OnceLock<Weak<AppCoordinator>> = OnceLock::new();
     &COORDINATOR
 }
 
 pub fn install(coordinator_ref: Weak<AppCoordinator>) {
-    let first = coordinator().set(coordinator_ref).is_ok();
-    #[cfg(target_os = "macos")]
-    if first {
-        mac::install();
+    if coordinator().set(coordinator_ref).is_ok() {
+        platform::install();
     }
-    #[cfg(not(target_os = "macos"))]
-    let _ = first;
-}
-
-pub fn shut_down() {
-    #[cfg(target_os = "macos")]
-    {
-        if objc2::MainThreadMarker::new().is_some() {
-            mac::shut_down();
-        } else {
-            tracker(Tracker::clear);
-            crate::counted::main_queue::later_under(
-                crate::counted::token(),
-                std::time::Duration::ZERO,
-                mac::shut_down,
-            );
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
-    tracker(Tracker::clear);
-}
-
-pub fn cancel() {
-    #[cfg(target_os = "macos")]
-    {
-        if objc2::MainThreadMarker::new().is_some() {
-            mac::cancel();
-            return;
-        }
-    }
-    tracker(Tracker::cancel);
-}
-
-#[cfg(target_os = "macos")]
-pub fn driving<R>(run: impl FnOnce() -> R) -> R {
-    mac::driving(run)
-}
-
-#[cfg(not(target_os = "macos"))]
-pub fn driving<R>(run: impl FnOnce() -> R) -> R {
-    run()
 }
 
 pub fn test_report() -> Value {
@@ -400,10 +360,7 @@ pub fn test_report() -> Value {
                 .map(|site| json!({ "window": site.window.as_str(), "tab": site.tab.as_str() })),
         )
     });
-    #[cfg(target_os = "macos")]
-    let trail = mac::trail_report();
-    #[cfg(not(target_os = "macos"))]
-    let trail = Value::Null;
+    let trail = platform::trail_report();
     json!({
         "enabled": enabled(),
         "outcome": outcome,
@@ -423,49 +380,5 @@ impl AppCoordinator {
         if !on {
             cancel();
         }
-    }
-
-    pub(crate) fn run_mouse_gesture(&self, site: &Site, action: GestureAction) -> bool {
-        let state = self.store().snapshot();
-        let route = route(&state, &site.window, &site.tab, action.command);
-        match route {
-            Route::Drop => return false,
-            Route::Little => {
-                let (window, tab) = little_target(site, action.command);
-                if let Err(problem) = self.run_command_at(action.command, None, Some(window), tab) {
-                    log::debug!("a mouse gesture's {} didn't run: {problem}", action.command);
-                    return false;
-                }
-            }
-            Route::Regular { activate, targeted } => {
-                if activate
-                    && let Err(problem) = self.dispatch_action(Action::ActivateTab {
-                        tab: site.tab.clone(),
-                    })
-                {
-                    log::debug!("a mouse gesture couldn't select its pane: {problem}");
-                }
-                if action.command != "newTab" {
-                    if let Err(problem) = self.run_command_at(
-                        action.command,
-                        None,
-                        Some(site.window.clone()),
-                        targeted.then(|| site.tab.clone()),
-                    ) {
-                        log::debug!("a mouse gesture's {} didn't run: {problem}", action.command);
-                        return false;
-                    }
-                } else {
-                    self.effect(ShellEffect::RunCommand {
-                        window: site.window.clone(),
-                        window_number: None,
-                        command: action.command.to_owned(),
-                        mouse_flags: None,
-                    });
-                }
-            }
-        }
-        ardia_telemetry::counts::count(action.field);
-        true
     }
 }

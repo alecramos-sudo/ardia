@@ -1,14 +1,12 @@
-use gpui::{
-    AnyElement, FontWeight, IntoElement, ParentElement, SharedString, Styled, div, prelude::*,
-};
+use gpui::{AnyElement, IntoElement, ParentElement, SharedString, Styled, div, prelude::*};
 
 use crate::look::Palette;
 use crate::msg::Msg;
-use crate::primitives::controls::{MenuRow, PopUp, popover, separator};
+use crate::primitives::controls::PopUp;
 use crate::scale::px;
 use crate::settings::SettingsWindowView;
 use crate::settings::panes::{
-    GROUP_RADIUS, POPUP_HEIGHT, ROW_MIN_HEIGHT, ROW_PAD_X, ROW_PAD_Y, SECTION_TOP, menu_command,
+    FittedItem, ItemState, fitted_menu, fitted_menu_command, menu_trigger,
 };
 
 use super::COMMAND;
@@ -19,14 +17,6 @@ pub fn command(verb: &str, argument: &str) -> Msg {
     } else {
         format!("{COMMAND}{verb}:{argument}")
     }))
-}
-
-pub fn flash_fill(p: &Palette) -> gpui::Hsla {
-    if p.dark {
-        gpui::hsla(211.0 / 360.0, 1.0, 0.52, 0.22)
-    } else {
-        gpui::hsla(211.0 / 360.0, 1.0, 0.5, 0.16)
-    }
 }
 
 pub fn section_header(
@@ -45,46 +35,24 @@ pub fn section_header_with(
     description: Option<&'static str>,
     action: Option<AnyElement>,
 ) -> AnyElement {
+    use crate::primitives::list::{group_header_gap, group_header_title};
+    use crate::primitives::reveal_highlight::{RevealFit, reveal_highlight};
     let p = view.look.p;
-    let flashing = anchor.is_some_and(|id| view.flashing(id));
     let glow = anchor.map_or(0.0, |id| view.flash_glow(id));
-    div()
+    let header = group_header_title(&p, title, description.map(Into::into))
         .when_some(anchor, |this, id| {
             this.debug_selector(move || format!("setting:{id}"))
         })
-        .mt(px(SECTION_TOP))
-        .mb(px(6.))
-        .px(px(6.))
-        .rounded(px(GROUP_RADIUS))
-        .when(flashing, |this| this.bg(flash_fill(&p).opacity(glow)))
-        .flex()
-        .items_end()
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .text_size(px(crate::primitives::tokens::type_size::body()))
-                        .line_height(px(crate::primitives::tokens::line_height::body()))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(title),
-                )
-                .when_some(description, |this, detail| {
-                    this.child(
-                        div()
-                            .mt(px(4.))
-                            .text_size(px(crate::primitives::tokens::type_size::small()))
-                            .line_height(px(crate::primitives::tokens::line_height::body()))
-                            .text_color(p.text_secondary)
-                            .child(detail),
-                    )
-                }),
-        )
-        .children(action)
-        .into_any_element()
+        .children(action);
+    group_header_gap(div().child(reveal_highlight(
+        header,
+        RevealFit::Around {
+            corner: crate::primitives::tokens::radius::card(),
+        },
+        glow,
+        &p,
+    )))
+    .into_any_element()
 }
 
 pub struct RowSpec {
@@ -118,12 +86,14 @@ impl RowSpec {
         self
     }
 
-    pub fn title(mut self, title: impl Into<SharedString>) -> RowSpec {
+    pub fn title(self, title: impl Into<SharedString>) -> RowSpec {
+        self.title_verbatim(crate::i18n::shared(title.into()))
+    }
+
+    pub fn title_verbatim(mut self, title: impl Into<SharedString>) -> RowSpec {
         let title: SharedString = title.into();
         self.title = Some(
-            div()
-                .text_size(px(crate::primitives::tokens::type_size::body()))
-                .line_height(px(crate::primitives::tokens::line_height::body()))
+            crate::settings::panes::body_text()
                 .child(title)
                 .into_any_element(),
         );
@@ -147,48 +117,26 @@ impl RowSpec {
 
     pub fn render(self, view: &SettingsWindowView) -> AnyElement {
         let p = view.look.p;
-        let flashing = self.anchor.is_some_and(|id| view.flashing(id));
         let glow = self.anchor.map_or(0.0, |id| view.flash_glow(id));
         let selector = self.id.clone();
-        div()
-            .id(self.id)
-            .debug_selector(move || selector.to_string())
-            .min_h(px(ROW_MIN_HEIGHT))
-            .px(px(ROW_PAD_X))
-            .py(px(ROW_PAD_Y))
-            .flex()
-            .items_center()
-            .gap(px(12.))
-            .when(flashing, |this| this.bg(flash_fill(&p).opacity(glow)))
-            .children(self.icon)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .children(self.title)
-                    .when_some(self.description, |this, text| {
-                        this.child(
-                            div()
-                                .mt(px(2.))
-                                .text_size(px(crate::primitives::tokens::type_size::caption()))
-                                .line_height(px(crate::primitives::tokens::line_height::caption()))
-                                .text_color(p.text_secondary)
-                                .child(text),
-                        )
-                    }),
-            )
+        let row = crate::primitives::list::Row::new(self.id, &p)
+            .reveal(glow)
+            .when_some(self.icon, |this, icon| this.icon(icon))
+            .when_some(self.title, |this, title| this.title_element(title))
+            .when_some(self.description, |this, text| this.description(text))
             .when(!self.controls.is_empty(), |this| {
                 this.child(
                     div()
                         .flex_none()
                         .flex()
                         .items_center()
-                        .gap(px(8.))
+                        .gap(px(crate::primitives::tokens::space::M))
                         .children(self.controls),
                 )
-            })
+            });
+        div()
+            .debug_selector(move || selector.to_string())
+            .child(row)
             .into_any_element()
     }
 }
@@ -210,10 +158,26 @@ pub struct Choice {
     pub destructive: bool,
     pub verbatim: bool,
     pub icon: Option<crate::primitives::icons::Icon>,
+    pub swatch: Option<ardia_theme::RgbaColor>,
     pub msg: Msg,
 }
 
 impl Choice {
+    pub fn profile(
+        row: &crate::primitives::pop_up_menu::ProfileMenuRow<'_>,
+        checked: bool,
+        verb: &'static str,
+    ) -> Self {
+        let mut choice = Self::new(
+            row.title.to_owned(),
+            checked,
+            command(verb, row.id.as_str()),
+        )
+        .verbatim();
+        choice.swatch = Some(row.accent);
+        choice
+    }
+
     pub fn new(label: impl Into<SharedString>, checked: bool, msg: Msg) -> Choice {
         Choice {
             label: label.into(),
@@ -223,6 +187,7 @@ impl Choice {
             destructive: false,
             verbatim: false,
             icon: None,
+            swatch: None,
             msg,
         }
     }
@@ -254,40 +219,30 @@ pub fn menu_list(
     width: f32,
     items: Vec<Choice>,
 ) -> AnyElement {
-    let p = view.look.p;
-    let menu_id = SharedString::from(format!("popup-menu:{id}"));
-    let selector = menu_id.clone();
-    popover(menu_id, p.glass, width, &p)
-        .debug_selector(move || selector.to_string())
-        .children(items.into_iter().enumerate().flat_map(|(index, item)| {
-            let emit = view.emit.clone();
-            let msg = item.msg;
-            let mut out: Vec<AnyElement> = Vec::new();
-            if item.separator_before && index > 0 {
-                out.push(separator(&p).into_any_element());
-            }
-            let row_id = SharedString::from(format!("popup-item:{id}:{index}"));
-            let mut row = if item.verbatim {
-                MenuRow::raw(row_id, item.label, &p)
-            } else {
-                MenuRow::new(row_id, item.label, &p)
-            };
-            if let Some(glyph) = item.icon {
-                row = row.icon(glyph);
-            }
-            out.push(
-                row.checked(item.checked)
-                    .disabled(!item.enabled)
-                    .destructive(item.destructive)
-                    .on_click(move |_, window, cx| {
-                        emit.send(Msg::CloseOverlays, window, cx);
-                        emit.send(msg.clone(), window, cx);
-                    })
-                    .into_any_element(),
-            );
-            out
-        }))
-        .into_any_element()
+    let items = items
+        .into_iter()
+        .enumerate()
+        .map(|(index, item)| FittedItem {
+            id: SharedString::from(format!("popup-item:{id}:{index}")),
+            label: item.label,
+            checked: item.checked,
+            verbatim: item.verbatim,
+            msgs: vec![item.msg],
+            icon: item.icon,
+            swatch: item.swatch,
+            separated: item.separator_before,
+            state: ItemState {
+                disabled: !item.enabled,
+                destructive: item.destructive,
+            },
+            ..Default::default()
+        })
+        .collect();
+    fitted_menu(view, menu_id(id), width, items)
+}
+
+fn menu_id(id: &str) -> SharedString {
+    SharedString::from(format!("popup-menu:{id}"))
 }
 
 pub fn popup(
@@ -337,20 +292,28 @@ pub fn popup_styled(
             div().debug_selector(move || selector).child(
                 trigger
                     .label(match id {
+                        "auto:meetingAlert" => "Meeting alert",
+                        "auto:meetingAlertCondition" => "Show alerts",
                         "auto:countdown" => "Countdown to next meeting",
-                        "auto:fallbackGroup" => "Tab group",
+                        "auto:testApp" | "auto:ruleFrom" => "From",
+                        "auto:ruleKind" => "Links",
+                        "auto:ruleProfile" => "Open in",
+                        "auto:ruleOpen" | "auto:fallbackOpen" => "As",
+                        "auto:fallback" => "Links no rule catches",
+                        "auto:fallbackGroup" | "auto:ruleGroup" => "Tab group",
+                        "auto:appLinksProfile" => "Profile",
                         _ => "",
                     })
                     .min_width(min_width)
                     .native(native)
                     .disabled(disabled)
-                    .on_click(crate::primitives::pop_up_menu::opener(
+                    .on_popup(crate::primitives::pop_up_menu::popup_opener(
                         &view.host,
                         &view.emit,
                         items
                             .iter()
                             .map(|item| {
-                                let choice = if item.verbatim {
+                                let mut choice = if item.verbatim {
                                     crate::primitives::pop_up_menu::PopUpChoice::raw(
                                         item.label.clone(),
                                         item.checked,
@@ -363,26 +326,19 @@ pub fn popup_styled(
                                         vec![item.msg.clone()],
                                     )
                                 };
+                                choice.swatch = item.swatch;
                                 choice
                                     .separated(item.separator_before)
                                     .enabled(item.enabled)
                             })
                             .collect(),
-                        Msg::Command(menu_command(id)),
+                        Msg::Command(fitted_menu_command(id)),
                     )),
             ),
         )
+        .child(menu_trigger(view, menu_id(id), open))
         .when(open, |this| {
-            this.child(
-                gpui::deferred(
-                    div()
-                        .absolute()
-                        .top(px(POPUP_HEIGHT + 2.))
-                        .right_0()
-                        .child(menu_list(view, id, min_width.max(160.), items)),
-                )
-                .with_priority(2),
-            )
+            this.child(menu_list(view, id, min_width.max(160.), items))
         })
         .into_any_element()
 }
@@ -398,18 +354,8 @@ pub fn anchored_menu(
     div()
         .relative()
         .child(trigger)
-        .when(open, |this| {
-            this.child(
-                gpui::deferred(
-                    div()
-                        .absolute()
-                        .top(px(26.))
-                        .right_0()
-                        .child(menu_list(view, id, width, items)),
-                )
-                .with_priority(2),
-            )
-        })
+        .child(menu_trigger(view, menu_id(id), open))
+        .when(open, |this| this.child(menu_list(view, id, width, items)))
         .into_any_element()
 }
 
@@ -418,25 +364,16 @@ pub fn field(
     input: &gpui::Entity<crate::primitives::text_input::TextInput>,
     selector: &'static str,
 ) -> AnyElement {
-    crate::primitives::controls::field_box(&view.look.p)
+    crate::primitives::controls::text_field(input, &view.look.p, false)
         .debug_selector(move || selector.into())
         .w_full()
-        .h(px(22.))
-        .child(div().flex_1().min_w_0().child(input.clone()))
         .into_any_element()
 }
 
 pub fn form_field(view: &SettingsWindowView, label: &'static str, body: AnyElement) -> AnyElement {
     let p = view.look.p;
     div()
-        .child(
-            div()
-                .mt(px(12.))
-                .mb(px(4.))
-                .text_size(px(crate::primitives::tokens::type_size::caption()))
-                .text_color(p.text_secondary)
-                .child(label),
-        )
+        .child(crate::primitives::sheets::sheet_label(&p).child(crate::i18n::t(label)))
         .child(body)
         .into_any_element()
 }

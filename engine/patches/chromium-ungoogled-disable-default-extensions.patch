@@ -15,7 +15,7 @@ installs). No Chrome Web Store hosted app and no in-app payments app among the d
  #endif  // BUILDFLAG(ENABLE_WEBUI_NTP)
 --- a/chrome/browser/extensions/component_loader.cc
 +++ b/chrome/browser/extensions/component_loader.cc
-@@ -633,13 +633,6 @@
+@@ -641,13 +641,6 @@
      return;
    }
  #endif

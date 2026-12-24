@@ -1,16 +1,16 @@
-use std::time::Duration;
-
 use ardia_state::TabId;
-use gpui::AppContext as _;
-use gpui::{Bounds, Pixels, Quad, TestAppContext, VisualTestContext};
+use ardia_state::settings::SettingsPatch;
+use gpui::{Bounds, Pixels, Quad, TestAppContext, px, size};
 
-use super::support::Browser;
+use super::motion_check::{scroll_at, visual, with_win};
+use super::support::{Browser, FRAME, InWindow, MacGlass, SteppedClock, apply_settings, setting};
+use crate::UiHost as _;
+use crate::mock::HostCall;
 use crate::omnibox::Variant;
 use crate::omnibox::motion::{self, CURRENT, Drive, MORPH, Spec};
 use crate::primitives::tokens::Curve;
 use crate::sidebar::motion_clock;
 
-const FRAME: Duration = Duration::from_micros(16_667);
 const SETTLE: usize = 6;
 const PT: f32 = 0.5;
 const ALPHA: f32 = 0.02;
@@ -112,8 +112,16 @@ fn painted_panel(quads: &[Quad], layout: Bounds<Pixels>, scale: f32) -> Option<P
             let centred =
                 (left + width / 2.0 - cx).abs() < 2.0 && (top + height / 2.0 - cy).abs() < 2.0;
             let sized = width >= lw * 0.9 && width <= lw + 1.0;
-            let visible = quad.bounds.intersect(&quad.content_mask.bounds);
-            (alpha > 0.0 && quad.corner_radii.top_left.0 > 0.0 && centred && sized).then_some(
+            if !centred || !sized {
+                return None;
+            }
+            let visible = quads
+                .iter()
+                .filter(|p| p.order == quad.order && p.bounds == quad.bounds)
+                .filter(|p| p.background == quad.background && p.corner_radii == quad.corner_radii)
+                .map(|p| p.bounds.intersect(&p.content_mask.bounds))
+                .reduce(|a, b| a.join(&b))?;
+            (alpha > 0.0 && quad.corner_radii.top_left.0 > 0.0 && !visible.is_empty()).then_some(
                 Painted {
                     alpha,
                     left,
@@ -129,14 +137,12 @@ fn painted_panel(quads: &[Quad], layout: Bounds<Pixels>, scale: f32) -> Option<P
 }
 
 fn capture(browser: &Browser, cx: &mut TestAppContext) -> Shot {
-    let (quads, scale) = cx
-        .update_window(browser.handle.into(), |_, window, cx| {
-            window.refresh();
-            window.draw(cx).clear(cx);
-            (window.painted_quads(), window.scale_factor())
-        })
-        .expect("the window is open");
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+    let (quads, scale) = cx.in_window(browser.handle.into(), |_, window, cx| {
+        window.refresh();
+        window.draw(cx).clear(cx);
+        (window.painted_quads(), window.scale_factor())
+    });
+    let mut visual = browser.visual(cx);
     let layout = visual.debug_bounds("command-panel");
     let field = visual.debug_bounds("command-field");
     let viewport = visual
@@ -773,6 +779,401 @@ search_cases! {
 }
 
 #[gpui::test]
+fn short_command_bars_keep_the_field_selection_and_actions_in_view(cx: &mut TestAppContext) {
+    let _clock = SteppedClock::start();
+    for case in SEARCH_CASES {
+        let browser = stage(cx, case.opener);
+        resize(&browser, cx, 800., 400.);
+        browser.keys(cx, case.opener.keys());
+        browser.typed(cx, "site");
+        browser.keys(cx, "pagedown");
+        let shot = roll(&browser, cx, 12).pop().unwrap();
+        assert_eq!(shot.variant, case.opener.variant());
+        assert_eq!(shot.rows, 8);
+        let surface = shot.painted.unwrap();
+        assert!(surface.top >= 0. && surface.top + surface.height <= 400.);
+        assert!((surface.visible_height - surface.height).abs() <= PT);
+        let viewport = browser.bounds(cx, "command-suggestions-viewport").unwrap();
+        let field = shot.field.unwrap();
+        assert!(field.top() >= px(0.) && field.bottom() <= viewport.top());
+        let tab = last_tab(&browser, cx);
+        assert_eq!(browser.view(cx, |v| v.panel.selected_index()), 7);
+        visible_row(&browser, cx, "suggestion-7");
+        if shot.variant == Variant::Dropdown {
+            browser.keys(cx, "enter");
+        } else {
+            let go = browser.bounds(cx, "command-go").unwrap();
+            assert!(go.top() >= viewport.bottom() && go.bottom() <= px(400.));
+            browser.click_at(cx, go.center());
+        }
+        assert_eq!(browser.active(), tab);
+    }
+}
+
+fn settle_panel(browser: &Browser, cx: &mut TestAppContext) {
+    for _ in 0..budget(MORPH.resize).max(budget(MORPH.open)) {
+        step(cx);
+    }
+    browser.redraw(cx);
+}
+
+fn resize(browser: &Browser, cx: &mut TestAppContext, width: f32, height: f32) {
+    cx.simulate_window_resize(browser.handle.into(), size(px(width), px(height)));
+    cx.run_until_parked();
+    browser.redraw(cx);
+}
+
+fn last_tab(browser: &Browser, cx: &mut TestAppContext) -> TabId {
+    browser.view(cx, |v| match v.panel.result.items.last() {
+        Some(ardia_state::omnibox::suggest::Suggestion::Page {
+            tab_id: Some(tab), ..
+        }) => tab.clone(),
+        other => panic!("expected a matching tab, got {other:?}"),
+    })
+}
+
+fn visible_row(browser: &Browser, cx: &mut TestAppContext, name: &'static str) -> Bounds<Pixels> {
+    let viewport = browser.bounds(cx, "command-suggestions-viewport").unwrap();
+    let row = browser.bounds(cx, name).unwrap();
+    assert!(row.size.width > px(0.));
+    assert_eq!(row.size.height, crate::scale::px(36.));
+    assert_eq!(row.intersect(&viewport), row, "{name} in {viewport:?}");
+    row
+}
+
+fn wheel(browser: &Browser, cx: &mut TestAppContext, target: &'static str, delta: f32) {
+    let at = browser.bounds(cx, target).unwrap().center();
+    scroll_at(browser, cx, at, 1, 0., delta);
+    cx.run_until_parked();
+    browser.redraw(cx);
+}
+
+#[gpui::test]
+fn short_command_bar_respects_wheel_scrolling_until_keys_or_resize(cx: &mut TestAppContext) {
+    let browser = stage(cx, Opener::CentredBar);
+    resize(&browser, cx, 800., 400.);
+    browser.keys(cx, "cmd-l");
+    browser.typed(cx, "site");
+    let tab = last_tab(&browser, cx);
+    let first = visible_row(&browser, cx, "suggestion-0");
+    browser.keys(cx, "up");
+    visible_row(&browser, cx, "suggestion-7");
+    wheel(&browser, cx, "command-suggestions-viewport", 400.);
+    super::omnibox_hooks::answer_engine(&browser, cx, r#"["site",["site"]]"#);
+    browser.redraw(cx);
+    assert_eq!(browser.view(cx, |v| v.panel.selected_index()), 7);
+    assert_eq!(visible_row(&browser, cx, "suggestion-0"), first);
+    browser.keys(cx, "pagedown");
+    visible_row(&browser, cx, "suggestion-7");
+    resize(&browser, cx, 800., 760.);
+    let top = visible_row(&browser, cx, "suggestion-0");
+    let bottom = visible_row(&browser, cx, "suggestion-7");
+    assert_eq!(bottom.top() - top.top(), px(280.));
+    resize(&browser, cx, 800., 400.);
+    visible_row(&browser, cx, "suggestion-7");
+    browser.keys(cx, "cmd-a");
+    browser.typed(cx, "site");
+    assert_eq!(browser.view(cx, |v| v.panel.selected_index()), 0);
+    assert_eq!(visible_row(&browser, cx, "suggestion-0"), first);
+    browser.keys(cx, "pagedown");
+    browser.keys(cx, "pageup");
+    assert_eq!(visible_row(&browser, cx, "suggestion-0"), first);
+    wheel(&browser, cx, "command-suggestions-viewport", -400.);
+    visible_row(&browser, cx, "suggestion-7");
+    browser.keys(cx, "cmd-a");
+    browser.typed(cx, "sit");
+    assert_eq!(visible_row(&browser, cx, "suggestion-0"), first);
+    browser.typed(cx, "e");
+    assert_eq!(last_tab(&browser, cx), tab);
+    wheel(&browser, cx, "command-suggestions-viewport", -400.);
+    let last = visible_row(&browser, cx, "suggestion-7");
+    assert_eq!(browser.view(cx, |v| v.panel.selected_index()), 0);
+    super::omnibox_hooks::answer_engine(&browser, cx, r#"["site",["site"]]"#);
+    browser.redraw(cx);
+    assert_eq!(visible_row(&browser, cx, "suggestion-7"), last);
+    browser.click_at(cx, last.center());
+    assert_eq!(browser.active(), tab);
+}
+
+#[gpui::test]
+fn short_command_bar_keeps_incognito_text_readable_and_scrollable(cx: &mut TestAppContext) {
+    let _clock = SteppedClock::start();
+    for (bookmarks, compact) in [("never", false), ("always", true), ("always", false)] {
+        let browser = Browser::open_kind(cx, ardia_state::windows::WindowKind::Incognito, |_| {});
+        let profile = super::support::profile_of(&browser).incognito_original();
+        crate::pages::bookmarks::edits::add_folder_to_bar(browser.host.store(), &profile, "Work")
+            .unwrap();
+        visual(&browser, cx).simulate_scale_factor_change(2.);
+        let settings = SettingsPatch::new()
+            .set("tabLayout", "top")
+            .set("compactToolbar", compact)
+            .set("bookmarksBar", bookmarks)
+            .set("interfaceScale", 1.5);
+        apply_settings(&browser, cx, settings);
+        resize(&browser, cx, 800., 400.);
+        browser.keys(cx, "cmd-t");
+        browser.settle_strip(cx);
+        let bookmarks_shown = browser.bounds(cx, "bookmarks-bar").is_some();
+        assert_eq!(bookmarks_shown, bookmarks == "always");
+        assert_eq!(browser.state().settings.compact_toolbar, compact);
+        let bounds = |cx: &mut TestAppContext, name| browser.bounds(cx, name).unwrap();
+        let bar = bounds(cx, "command-panel");
+        assert!(bar.bottom() <= px(400.));
+        let page_top = bounds(cx, "new-tab-page").top();
+        let heading = bounds(cx, "ntp-incognito-heading");
+        assert!(heading.top() >= page_top);
+        assert!(heading.bottom() <= bar.top());
+        let title = bounds(cx, "ntp-incognito-title");
+        let blurb = bounds(cx, "ntp-incognito-blurb");
+        assert!(title.top() >= heading.top() && title.bottom() <= heading.bottom());
+        assert!(title.size.height >= crate::scale::px(22.));
+        assert!(blurb.size.height >= crate::scale::px(36.) && blurb.bottom() > heading.bottom());
+        let read_to_end = |cx: &mut TestAppContext| {
+            wheel(&browser, cx, "ntp-incognito-heading", -400.);
+            let end = bounds(cx, "ntp-incognito-blurb");
+            assert!(end.bottom() <= heading.bottom());
+            assert!(end.intersect(&heading).size.height >= crate::scale::px(18.));
+        };
+        read_to_end(cx);
+        assert_eq!(bounds(cx, "command-panel"), bar);
+        browser.typed(cx, "site");
+        settle_panel(&browser, cx);
+        if bookmarks_shown {
+            assert!(browser.bounds(cx, "ntp-incognito-heading").is_none());
+            assert_eq!(bounds(cx, "command-panel").top(), page_top);
+        } else {
+            assert_eq!(bounds(cx, "ntp-incognito-heading"), heading);
+        }
+        assert!(browser.view(cx, |v| v.panel.selected == Some(0) && v.panel.go_enabled()));
+        visible_row(&browser, cx, "suggestion-0");
+        footer_targets(&browser, cx);
+        browser.keys(cx, "cmd-a backspace");
+        settle_panel(&browser, cx);
+        assert_eq!(bounds(cx, "command-panel"), bar);
+        assert_eq!(bounds(cx, "ntp-incognito-heading"), heading);
+        wheel(&browser, cx, "ntp-incognito-heading", 400.);
+        assert_eq!(bounds(cx, "ntp-incognito-title"), title);
+        read_to_end(cx);
+        setting(&browser, cx, "interfaceScale", 1.0);
+    }
+}
+
+#[gpui::test]
+fn short_command_bar_on_a_scaled_new_tab_has_room_for_a_result(cx: &mut TestAppContext) {
+    let _clock = SteppedClock::start();
+    let browser = stage(cx, Opener::NewTabHero);
+    setting(&browser, cx, "interfaceScale", 1.5);
+    resize(&browser, cx, 500., 400.);
+    assert_eq!(crate::scale::current(), 1.5);
+    browser.keys(cx, "cmd-t");
+    let empty = browser.bounds(cx, "command-panel").unwrap();
+    assert_eq!(empty.top(), browser.bounds(cx, "ntp-bar").unwrap().top());
+    assert!(empty.bottom() <= px(400.));
+    assert!(!browser.view(cx, |v| v.panel.go_enabled()));
+    browser.typed(cx, "site");
+    settle_panel(&browser, cx);
+    browser.keys(cx, "pagedown");
+    visible_row(&browser, cx, "suggestion-7");
+    assert!(browser.view(cx, |v| v.panel.go_enabled()));
+    let panel = browser.bounds(cx, "command-panel").unwrap();
+    assert_eq!(panel.top(), empty.top());
+    let tab = last_tab(&browser, cx);
+    let [_, _, go] = footer_targets(&browser, cx);
+    assert!(go.bottom() <= px(400.));
+    assert!(browser.bounds(cx, "command-go-label").is_some());
+    browser.click_at(cx, go.center());
+    assert_eq!(browser.active(), tab);
+    setting(&browser, cx, "interfaceScale", 1.0);
+}
+
+fn footer_targets(browser: &Browser, cx: &mut TestAppContext) -> [Bounds<Pixels>; 3] {
+    let viewport = with_win(browser, cx, |w, _| w.viewport_size());
+    let window = Bounds::new(Default::default(), viewport);
+    let panel = browser.bounds(cx, "command-panel").unwrap();
+    let go = browser.bounds(cx, "command-go").unwrap();
+    assert_eq!(go.intersect(&panel).intersect(&window), go);
+    let body = browser.bounds(cx, "command-body").unwrap();
+    let body = body.intersect(&panel).intersect(&window);
+    let field = browser.bounds(cx, "command-field").unwrap();
+    assert!(field.size.width > px(0.) && field.size.height > px(0.));
+    assert_eq!(field.intersect(&body), field);
+    let add = browser.bounds(cx, "command-add").unwrap();
+    let mic = browser.bounds(cx, "command-mic").unwrap();
+    for target in [add, mic, go] {
+        assert_eq!(target.intersect(&body), target);
+        let minimum = crate::scale::px(30.) - px(0.5);
+        assert!(target.size.width >= minimum && target.size.height >= minimum);
+    }
+    assert!(add.right() < mic.left() && mic.right() < go.left());
+    [add, mic, go]
+}
+
+#[gpui::test]
+fn short_command_bar_footer_clicks_reach_each_action_after_resize(cx: &mut TestAppContext) {
+    use Opener::*;
+
+    let _clock = SteppedClock::start();
+    for (opener, scale, layout, address, minimal, hide) in [
+        (CentredBar, 1.25, "sidebar", "toolbar", true, false),
+        (ToolbarField, 1.5, "sidebar", "toolbar", false, true),
+        (ToolbarField, 1.5, "top", "toolbar", false, false),
+        (ToolbarField, 1.5, "sidebar", "toolbar", false, false),
+        (NewTabHero, 1.5, "sidebar", "toolbar", false, false),
+        (NewTabHero, 1.5, "sidebar", "sidebar", false, false),
+    ] {
+        let browser = stage(cx, opener);
+        let settings = SettingsPatch::new()
+            .set("interfaceScale", scale)
+            .set("tabLayout", layout)
+            .set("addressBar", address)
+            .set("minimalismMode", minimal);
+        apply_settings(&browser, cx, settings);
+        if hide {
+            browser.keys(cx, "cmd-s");
+            motion_clock::advance(std::time::Duration::from_secs(1));
+            browser.redraw(cx);
+        }
+        resize(&browser, cx, 500., 460.);
+        let open = |cx: &mut TestAppContext| {
+            if opener == CentredBar {
+                let tab = browser.new_tab(cx, "");
+                browser.act(cx, ardia_state::Action::ActivateTab { tab });
+            }
+            if opener == ToolbarField && layout == "top" {
+                browser.click(cx, "url-field");
+            } else {
+                browser.keys(cx, opener.keys());
+            }
+            browser.typed(cx, "qv7");
+            let shot = roll(&browser, cx, 12).pop().unwrap();
+            assert_eq!(shot.variant, opener.variant());
+        };
+        open(cx);
+        footer_targets(&browser, cx);
+        resize(&browser, cx, 1280., 820.);
+        footer_targets(&browser, cx);
+        let [_, wide, _] = [
+            "command-add-label",
+            "command-go-label",
+            "command-go-trailing",
+        ]
+        .map(|id| browser.bounds(cx, id).unwrap());
+        resize(&browser, cx, 500., 400.);
+        let [add, mic, go] = footer_targets(&browser, cx);
+        if let Some(label) = browser.bounds(cx, "command-go-label") {
+            assert_eq!(go.intersect(&label), label);
+        } else {
+            let key = browser.bounds(cx, "command-go-trailing").unwrap();
+            assert_eq!(go.intersect(&key), key);
+            let gap = go.left() - mic.right();
+            let room = mic.left() - add.right() + go.size.width;
+            let label_only = crate::primitives::controls::bar_pill_width(
+                crate::scale::points(wide.size.width),
+                false,
+                false,
+            );
+            assert!(room < crate::scale::px(label_only) + gap * 3. + crate::scale::px(2.));
+        }
+        let url = browser.view(cx, |v| v.panel.chosen().unwrap().url().unwrap().to_owned());
+        assert!(url.contains("qv7"));
+        let tab = browser.active();
+        browser.host.take_calls();
+        browser.click_at(cx, mic.center());
+        assert!(browser.host.take_calls().contains(&HostCall::Dictate));
+        browser.click_at(cx, go.center());
+        assert!(browser.host.calls().into_iter().any(|call| matches!(
+            call, HostCall::Navigate { tab: t, input, .. } if t == tab && input == url
+        )));
+        roll(&browser, cx, 12);
+        open(cx);
+        let [add, _, _] = footer_targets(&browser, cx);
+        browser.click_at(cx, add.center());
+        assert!(browser.view(cx, |v| v.panel.add_menu.is_some()));
+        setting(&browser, cx, "interfaceScale", 1.0);
+    }
+}
+
+#[gpui::test]
+fn short_command_bar_clears_the_caption_buttons(cx: &mut TestAppContext) {
+    use super::corner_plate_overlays::{Drawn, desktops};
+    use ardia_state::shortcuts::Platform;
+    for (_, platform, buttons) in desktops().into_iter().filter(|d| d.1 == Platform::Linux) {
+        let _drawn = Drawn::on(platform, buttons);
+        let _clock = SteppedClock::start();
+        let browser = stage(cx, Opener::ToolbarField);
+        let settings = SettingsPatch::new()
+            .set("interfaceScale", 1.5)
+            .set("interfaceStyle", "classic")
+            .set("sidebarSide", "right")
+            .set("sidebarWidth", 190.)
+            .set("windowButtons", "native")
+            .set("pageFrame", 9);
+        apply_settings(&browser, cx, settings);
+        let decorations = gpui::Decorations::Client {
+            tiling: gpui::Tiling::default(),
+        };
+        cx.simulate_window_decorations_change(browser.handle.into(), decorations);
+        let open = |cx: &mut TestAppContext| {
+            browser.keys(cx, "cmd-l");
+            browser.typed(cx, "site");
+            browser.keys(cx, "pagedown");
+        };
+        let beside = buttons.unwrap().right == [None; 3];
+        let check = |cx: &mut TestAppContext, w, h, beside: bool| {
+            let shots = roll(&browser, cx, 12);
+            let corner = browser
+                .bounds(cx, "caption-corner-plate")
+                .or_else(|| browser.bounds(cx, "caption-corner"))
+                .unwrap();
+            for panel in shots.iter().filter_map(|shot| shot.layout) {
+                assert!(panel.right() <= corner.left() || panel.top() >= corner.bottom());
+            }
+            let shot = shots.last().unwrap();
+            assert_eq!(shot.variant, Variant::Panel);
+            let panel = shot.layout.unwrap();
+            assert!(panel.left() >= px(0.) && panel.right() <= px(w) && panel.bottom() <= px(h));
+            assert_eq!(panel.right() <= corner.left(), beside);
+            let row = visible_row(&browser, cx, "suggestion-7");
+            assert!(row.top() >= shot.field.unwrap().bottom() && row.intersect(&panel) == row);
+            assert_eq!(browser.view(cx, |v| v.panel.selected_index()), 7);
+            let [add, mic, go] = footer_targets(&browser, cx);
+            assert!(row.bottom() <= go.top());
+            (row, [add, mic, go])
+        };
+        resize(&browser, cx, 500., 460.);
+        assert!(browser.view(cx, |v| !v.look.glass && v.chrome_layout().unwrap().trailing));
+        open(cx);
+        let tab = last_tab(&browser, cx);
+        check(cx, 500., 460., beside);
+        resize(&browser, cx, 1280., 820.);
+        check(cx, 1280., 820., true);
+        resize(&browser, cx, 500., 400.);
+        check(cx, 500., 400., beside);
+        setting(&browser, cx, "interfaceScale", 1.0);
+        check(cx, 500., 400., true);
+        setting(&browser, cx, "interfaceScale", 1.5);
+        let (_, [_, mic, go]) = check(cx, 500., 400., beside);
+        browser.click_at(cx, mic.center());
+        assert!(browser.host.take_calls().contains(&HostCall::Dictate));
+        browser.click_at(cx, go.center());
+        assert_eq!(browser.active(), tab);
+        roll(&browser, cx, 12);
+        setting(&browser, cx, "compactToolbar", true);
+        open(cx);
+        let (row, _) = check(cx, 500., 400., beside);
+        let selected = last_tab(&browser, cx);
+        browser.click_at(cx, row.center());
+        assert_eq!(browser.active(), selected);
+        roll(&browser, cx, 12);
+        open(cx);
+        let (_, [add, _, _]) = check(cx, 500., 400., beside);
+        browser.click_at(cx, add.center());
+        assert!(browser.view(cx, |v| v.panel.add_menu.is_some()));
+        setting(&browser, cx, "interfaceScale", 1.0);
+    }
+}
+
+#[gpui::test]
 fn dismissing_the_centered_bar_clears_the_previous_dropdown(cx: &mut TestAppContext) {
     let browser = stage(cx, Opener::SidebarField);
     browser.act(
@@ -800,15 +1201,12 @@ fn dismissing_the_centered_bar_clears_the_previous_dropdown(cx: &mut TestAppCont
 
     browser.keys(cx, "cmd-l");
     assert!(roll(&browser, cx, SETTLE).last().unwrap().painted.is_some());
-    browser
-        .handle
-        .update(cx, |view, window, cx| {
-            view.run_command("newTab", window, cx);
-            assert_eq!(view.panel.variant, Variant::Floating);
-            view.run_command("closeTab", window, cx);
-            assert!(!view.panel.is_open());
-        })
-        .unwrap();
+    browser.update(cx, |view, window, cx| {
+        view.run_command("newTab", window, cx);
+        assert_eq!(view.panel.variant, Variant::Floating);
+        view.run_command("closeTab", window, cx);
+        assert!(!view.panel.is_open());
+    });
     let closed = roll(&browser, cx, 8);
     motion_clock::run_freely();
     assert!(closed.iter().all(|frame| frame.painted.is_none()));
@@ -847,6 +1245,230 @@ fn the_checker_catches_an_overshoot_a_jump_and_a_dropped_frame() {
     .check(10);
     assert!(
         out.iter().any(|v| v.what.contains("dropped frame")),
+        "{out:?}"
+    );
+}
+
+const ROW_TEXTS: [&str; 4] = ["", "zqxj", "site3", "site"];
+
+#[derive(Debug)]
+struct ListFrame {
+    panel: f32,
+    viewport: Option<f32>,
+    drawn_rows: usize,
+    glass: Option<Bounds<Pixels>>,
+    outline: Option<Bounds<Pixels>>,
+}
+
+fn list_frame(browser: &Browser, cx: &mut TestAppContext) -> ListFrame {
+    cx.in_window(browser.handle.into(), |_, window, cx| {
+        window.refresh();
+        window.draw(cx).clear(cx);
+        let scale = window.scale_factor();
+        let outline = window.debug_bounds("command-panel");
+        let viewport = window
+            .debug_bounds("command-suggestions-viewport")
+            .map(|b| f32::from(b.size.height));
+        let drawn_rows = (0..32)
+            .filter(|i| window.debug_bounds(&format!("suggestion-{i}")).is_some())
+            .count();
+        let glass = outline.and_then(|outline| {
+            window
+                .rendered_scene()
+                .flatten_groups()
+                .liquid_glass_regions
+                .iter()
+                .map(|region| {
+                    let b = region.bounds;
+                    Bounds::new(
+                        gpui::point(px(b.origin.x.0 / scale), px(b.origin.y.0 / scale)),
+                        size(px(b.size.width.0 / scale), px(b.size.height.0 / scale)),
+                    )
+                })
+                .filter(|region| region.contains(&outline.center()))
+                .max_by(|a, b| {
+                    let area =
+                        |r: &Bounds<Pixels>| f32::from(r.size.height) * f32::from(r.size.width);
+                    area(a).total_cmp(&area(b))
+                })
+        });
+        ListFrame {
+            panel: outline.map_or(0.0, |b| f32::from(b.size.height)),
+            viewport,
+            drawn_rows,
+            glass,
+            outline,
+        }
+    })
+}
+
+fn enter_text(browser: &Browser, cx: &mut TestAppContext, text: &str) {
+    if text.is_empty() {
+        browser.keys(cx, "cmd-a backspace");
+    } else {
+        browser.keys(cx, "cmd-a");
+        browser.typed(cx, text);
+    }
+}
+
+fn list_violations(label: &str, variant: Variant, rest: f32, frames: &[ListFrame]) -> Vec<String> {
+    let pitch = crate::omnibox::view::ROW_HEIGHT + 2.0 * crate::omnibox::view::ROW_GAP_Y;
+    let below = crate::omnibox::view::list_below(variant);
+    let mut out = Vec::new();
+    for (n, frame) in frames.iter().enumerate() {
+        match frame.viewport {
+            Some(height) => {
+                let painted = frame.drawn_rows as f32 * pitch + below;
+                if height > painted + PT {
+                    out.push(format!(
+                        "{label} frame {n}: the list shows {height:.2}pt but only {} rows ({painted:.2}pt) are painted in it",
+                        frame.drawn_rows
+                    ));
+                }
+                if height <= 0.0 {
+                    out.push(format!("{label} frame {n}: an empty list is laid out"));
+                }
+            }
+            None if (frame.panel - rest).abs() > 0.01 => out.push(format!(
+                "{label} frame {n}: with no list the bar is {:.2}pt, at rest it is {rest:.2}pt",
+                frame.panel
+            )),
+            None => {}
+        }
+        if let (Some(glass), Some(outline)) = (frame.glass, frame.outline) {
+            let gap = [
+                f32::from(glass.top() - outline.top()),
+                f32::from(glass.bottom() - outline.bottom()),
+                f32::from(glass.left() - outline.left()),
+                f32::from(glass.right() - outline.right()),
+            ];
+            if gap.iter().any(|g| g.abs() > PT) {
+                out.push(format!(
+                    "{label} frame {n}: the glass {glass:?} does not cover the bar {outline:?}"
+                ));
+            }
+        }
+    }
+    out
+}
+
+#[gpui::test]
+fn every_row_count_change_keeps_the_bar_on_its_painted_rows(cx: &mut TestAppContext) {
+    let _clock = SteppedClock::start();
+    let mut found = Vec::new();
+    for opener in [
+        Opener::ToolbarField,
+        Opener::NewTabHero,
+        Opener::SidebarField,
+    ] {
+        let browser = stage(cx, opener);
+        browser.visual(cx).composite_mac_glass(true);
+        crate::look::note_liquid_glass_available(true);
+        browser.patch(cx, SettingsPatch::new().set("interfaceStyle", "glass"));
+        browser.keys(cx, opener.keys());
+        roll(&browser, cx, 20);
+        let rest = list_frame(&browser, cx);
+        assert!(
+            rest.viewport.is_none() && rest.panel > 0.0,
+            "{opener:?} {rest:?}"
+        );
+        assert!(rest.glass.is_some(), "{opener:?}: the bar has native glass");
+        let mut counts = std::collections::BTreeSet::new();
+        for from in ROW_TEXTS {
+            for to in ROW_TEXTS {
+                enter_text(&browser, cx, from);
+                roll(&browser, cx, 12);
+                let before = list_frame(&browser, cx).drawn_rows;
+                enter_text(&browser, cx, to);
+                let mut frames = vec![list_frame(&browser, cx)];
+                for _ in 0..12 {
+                    step(cx);
+                    frames.push(list_frame(&browser, cx));
+                }
+                let after = browser.view(cx, |v| v.panel.result.items.len());
+                counts.insert(after);
+                let label =
+                    format!("[{opener:?} {from:?} ({before} rows) -> {to:?} ({after} rows)]");
+                found.extend(list_violations(
+                    &label,
+                    opener.variant(),
+                    rest.panel,
+                    &frames,
+                ));
+                if before == 0
+                    && let Some(height) = frames[0].viewport
+                {
+                    found.push(format!(
+                        "{label} frame 0: a list opening from no rows is already {height:.2}pt tall"
+                    ));
+                }
+                if frames.last().is_some_and(|f| f.drawn_rows != after) {
+                    found.push(format!(
+                        "{label}: settled with {} rows drawn",
+                        frames[12].drawn_rows
+                    ));
+                }
+            }
+        }
+        assert!(
+            counts.len() >= 3,
+            "{opener:?}: the texts reach only {counts:?} row counts"
+        );
+        browser.update(cx, |_, window, _| window.remove_window());
+    }
+    assert!(
+        found.is_empty(),
+        "{} violation(s):\n{}",
+        found.len(),
+        found.join("\n")
+    );
+}
+
+#[test]
+fn the_list_checker_catches_unpainted_glass_a_padded_empty_list_and_a_lagging_plate() {
+    let bar = |top: f32, height: f32| {
+        Some(Bounds::new(
+            gpui::point(px(0.), px(top)),
+            size(px(600.), px(height)),
+        ))
+    };
+    let frames = [
+        ListFrame {
+            panel: 400.0,
+            viewport: Some(287.0),
+            drawn_rows: 0,
+            glass: bar(0.0, 400.0),
+            outline: bar(0.0, 400.0),
+        },
+        ListFrame {
+            panel: 115.0,
+            viewport: None,
+            drawn_rows: 0,
+            glass: bar(0.0, 115.0),
+            outline: bar(0.0, 115.0),
+        },
+        ListFrame {
+            panel: 200.0,
+            viewport: Some(80.0),
+            drawn_rows: 2,
+            glass: bar(0.0, 160.0),
+            outline: bar(0.0, 200.0),
+        },
+    ];
+    let out = list_violations("synthetic", Variant::Hero, 113.0, &frames);
+    assert!(
+        out.iter()
+            .any(|v| v.contains("frame 0") && v.contains("only 0 rows")),
+        "{out:?}"
+    );
+    assert!(
+        out.iter()
+            .any(|v| v.contains("frame 1") && v.contains("at rest")),
+        "{out:?}"
+    );
+    assert!(
+        out.iter()
+            .any(|v| v.contains("frame 2") && v.contains("glass")),
         "{out:?}"
     );
 }

@@ -8,7 +8,9 @@ pub const STYLE_WORKER_FILE: &str = "ardia_bridge/styles.js";
 pub const STYLE_PORT: &str = "ardia-plugin-styles";
 pub const STYLE_KEY: &str = "__ardiaPluginStyles";
 pub const STYLE_CHECK_MS: u32 = 1000;
-pub const FRAME_HANDLER: &str = "ardiaPluginFrames";
+pub use ardia_webkit::plugin_bridge::{
+    BRIDGE_SIGNAL, FRAME_HANDLER, FRAME_SIGNAL, frame_register_js,
+};
 
 fn literal(value: &Value) -> String {
     serde_json::to_string(value)
@@ -156,17 +158,7 @@ pub fn worker_js(styles: &[LiveStyle]) -> String {
     )
 }
 
-pub const FRAME_SIGNAL: &str = "frame";
-pub const BRIDGE_SIGNAL: &str = "bridge";
 pub const BRIDGE_FLAG: &str = "__ardiaPluginBridgeFrame";
-
-pub fn frame_register_js() -> String {
-    format!(
-        "(() => {{\n  const handlers = globalThis.webkit && globalThis.webkit.messageHandlers;\n  const port = handlers && handlers[{handler}];\n  if (port) port.postMessage({signal}).catch(() => {{}});\n}})();\n",
-        handler = text(FRAME_HANDLER),
-        signal = text(FRAME_SIGNAL),
-    )
-}
 
 pub fn bridge_register_js() -> String {
     format!(

@@ -224,11 +224,14 @@ using RepeatingClosure = std::function<void()>;
     stub("base/functional/bind.h", `#pragma once
 #include <functional>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 #include "base/functional/callback_forward.h"
 namespace base {
 template <typename Fn, typename... Args>
 OnceClosure BindOnce(Fn fn, Args&&... args) {
+  static_assert((!std::is_same_v<std::decay_t<Args>, const void*> && ...),
+                "A queued task must not retain the DevTools session address");
   auto bound = std::make_shared<std::tuple<std::decay_t<Args>...>>(std::forward<Args>(args)...);
   return [fn, bound]() mutable {
     std::apply([&](auto&... unpacked) { fn(std::move(unpacked)...); }, *bound);
@@ -314,15 +317,24 @@ namespace ardiacore { inline bool TestFlag(std::string_view) { return false; } }
 `);
     stub("chrome/browser/ardia/ac_cli_token_policy.h", `#pragma once
 namespace content { class DevToolsAgentHostClient; }
-namespace ardia { inline bool IsTokenClient(content::DevToolsAgentHostClient*) { return false; } }
+namespace ardia { inline bool IsTokenClient(content::DevToolsAgentHostClient*) { return true; } }
 `);
     stub("content/public/browser/browser_task_traits.h", `#pragma once
 `);
     stub("content/public/browser/browser_thread.h", `#pragma once
+#include <cassert>
+#include <queue>
 #include "base/functional/callback_forward.h"
 namespace content {
 struct TaskRunner {
-  void PostTask(int, base::OnceClosure cb) { if (cb) cb(); }
+  std::queue<base::OnceClosure> tasks;
+  void PostTask(int, base::OnceClosure cb) { tasks.push(std::move(cb)); }
+  void RunNext() {
+    assert(!tasks.empty());
+    auto task = std::move(tasks.front());
+    tasks.pop();
+    task();
+  }
 };
 inline TaskRunner* GetUIThreadTaskRunner(int) {
   static TaskRunner runner;
@@ -420,6 +432,9 @@ class WebContents {
 #include "ardia/core/ac_content_hooks.h"
 #include "base/auto_reset.h"
 #include "chrome/browser/ardia/ac_cli_visible_tabs.h"
+#include "content/public/browser/browser_thread.h"
+#include "content/public/browser/devtools_agent_host.h"
+#include "content/public/browser/devtools_agent_host_client.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/browser/web_contents_user_data.h"
 
@@ -525,8 +540,43 @@ ${enterFullscreenBranch}
   content::WebContents* exclusive_access_tab_ = nullptr;
 };
 
+void TestSessionDetachBeforeHold() {
+  struct Client : content::DevToolsAgentHostClient {
+    std::string GetTypeForMetrics() override { return "RemoteDebugger"; }
+  } client;
+  struct Host : content::DevToolsAgentHost {
+    content::WebContentsImpl tab;
+    content::WebContents* GetWebContents() override { return &tab; }
+  } host;
+  auto* runner = content::GetUIThreadTaskRunner(0);
+  int session = 0;
+  g_ardia_devtools_session_attached(&client, &host, &session);
+  g_ardia_devtools_session_detached(&session);
+  g_ardia_devtools_session_attached(&client, &host, &session);
+  runner->RunNext();
+  assert(!host.tab.IsBeingVisiblyCaptured());
+  runner->RunNext();
+  assert(host.tab.IsBeingVisiblyCaptured());
+  g_ardia_devtools_session_detached(&session);
+  runner->RunNext();
+  assert(!host.tab.IsBeingVisiblyCaptured());
+  host.tab.on_capturer_change_ = [&](content::WebContents*) {
+    if (host.tab.IsBeingVisiblyCaptured()) g_ardia_devtools_session_detached(&session);
+  };
+  g_ardia_devtools_session_attached(&client, &host, &session);
+  runner->RunNext();
+  assert(!host.tab.IsBeingVisiblyCaptured());
+  {
+    Host closed;
+    g_ardia_devtools_session_attached(&client, &closed, &session);
+  }
+  runner->RunNext();
+  assert(runner->tasks.empty());
+}
+
 int main() {
   ardia::InstallCliVisibleTabs();
+  TestSessionDetachBeforeHold();
 
   assert(!content::ArdiaIsVisiblyCapturedByOthers(nullptr));
   assert(!ardia::KeepTabVisible(nullptr));

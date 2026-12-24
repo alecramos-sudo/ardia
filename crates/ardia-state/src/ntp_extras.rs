@@ -40,7 +40,6 @@ pub struct ReleaseNoteItem {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReleaseNotes {
     pub version: &'static str,
-    pub date: &'static str,
     pub title: &'static str,
     pub summary: &'static str,
     pub items: &'static [ReleaseNoteItem],
@@ -52,7 +51,6 @@ const fn item(title: &'static str, body: &'static str) -> ReleaseNoteItem {
 
 pub const RELEASE_NOTES: &[ReleaseNotes] = &[ReleaseNotes {
     version: "1.0",
-    date: "September 2026",
     title: "Hello, Ardia",
     summary: "The first release: a calm, fast browser that keeps your tabs, your pages and your focus in one place.",
     items: &[
@@ -599,15 +597,6 @@ pub fn load_ntp_extras_with_update(
         extras: inspected.extras,
         updated: inspected.release_notes.updated && saved,
     }
-}
-
-pub fn load_ntp_extras(
-    dir: &DataDir,
-    app_version: &str,
-    has_saved_session: bool,
-    now: Millis,
-) -> NtpExtras {
-    load_ntp_extras_with_update(dir, app_version, has_saved_session, now).extras
 }
 
 pub fn persist_change(

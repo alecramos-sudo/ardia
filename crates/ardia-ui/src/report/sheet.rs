@@ -1,11 +1,9 @@
 use std::sync::Arc;
-use std::time::Duration;
 
 use ardia_state::WindowId;
 use gpui::{
-    Animation, AnimationExt, AnyElement, Context, Entity, FontWeight, Hsla, IntoElement,
-    MouseButton, ParentElement, Render, SharedString, Styled, Subscription, Window, deferred, div,
-    prelude::*,
+    AnyElement, Context, Entity, FontWeight, Hsla, IntoElement, ParentElement, Render,
+    SharedString, Styled, Subscription, Window, deferred, div, prelude::*,
 };
 
 use crate::host::UiHost;
@@ -13,8 +11,13 @@ use crate::icon_picker::symbols::{SymbolWeight, symbol};
 use crate::look::{Look, Palette};
 use crate::msg::Msg;
 use crate::primitives::a11y::{Accessible, Role};
-use crate::primitives::controls::{ButtonKind, Checkbox, PushButton, Segmented};
-use crate::primitives::text_input::{InputEvent, InputStyle, TextInput, focus_input};
+use crate::primitives::controls::{ButtonKind, Checkbox, PushButton, Segmented, text_field};
+use crate::primitives::presence::{Presence, Present};
+use crate::primitives::text_input::{
+    InputEvent, InputStyle, TextInput, focus_input, multiline_text_field,
+};
+use crate::primitives::tokens::SheetSize;
+use crate::primitives::tokens::typography::TextRole;
 use crate::scale::px;
 
 use super::state::{
@@ -24,13 +27,10 @@ use super::{
     DraftField, FOOTER_NOTE, ReportKind, attached_summary, draft_problems, events_label,
     field_problem, format_bytes, short_address, title_counter, tokens, watch_end_date,
 };
+use crate::primitives::shapes::Divider;
+use crate::primitives::tokens::space;
 
-pub const WIDTH: f32 = 560.0;
-pub const SENT_WIDTH: f32 = 480.0;
-pub const PAD: f32 = 20.0;
-pub const FIELD_HEIGHT: f32 = 24.0;
-pub const DESCRIPTION_HEIGHT: f32 = 96.0;
-pub const APPEAR_MS: u64 = 150;
+pub const PAD: f32 = ardia_theme::tokens::space::XXL;
 pub const MAX_HEIGHT_SHARE: f32 = 0.9;
 
 pub fn sheet_max_height(window_height: f32) -> f32 {
@@ -109,17 +109,7 @@ pub struct ReportSheetView {
     _inputs: Vec<Subscription>,
     synced: bool,
     player: Option<(String, gpui::NativeView)>,
-}
-
-fn style(p: &Palette) -> InputStyle {
-    InputStyle {
-        text: p.text,
-        placeholder: p.placeholder,
-        caret: p.caret,
-        selection: p.selection,
-        font_size: crate::primitives::tokens::type_size::body(),
-        weight: gpui::FontWeight::NORMAL,
-    }
+    presence: Presence<Arc<ReportView>>,
 }
 
 impl ReportSheetView {
@@ -198,6 +188,7 @@ impl ReportSheetView {
             _inputs: subs,
             synced: false,
             player: None,
+            presence: Presence::default(),
         }
     }
 
@@ -209,7 +200,7 @@ impl ReportSheetView {
         cx: &mut Context<Self>,
     ) {
         for input in [&self.title, &self.description, &self.contact] {
-            input.update(cx, |i, cx| i.set_style(style(p), cx));
+            input.update(cx, |i, cx| i.set_style(InputStyle::palette(p), cx));
         }
         if self.synced {
             return;
@@ -225,36 +216,10 @@ impl ReportSheetView {
         focus_input(&self.title, window, cx);
     }
 
-    fn field(input: &Entity<TextInput>, p: &Palette, invalid: bool, height: f32) -> AnyElement {
-        div()
-            .h(px(height))
-            .px(px(8.))
-            .rounded(px(4.))
-            .bg(p.field)
-            .border(px(1.))
-            .border_color(if invalid {
-                p.destructive
-            } else {
-                p.field_border
-            })
-            .flex()
-            .when(height > FIELD_HEIGHT, |d| d.items_start().py(px(6.)))
-            .when(height <= FIELD_HEIGHT, |d| d.items_center())
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .when(height > FIELD_HEIGHT, |d| d.h_full())
-                    .child(input.clone()),
-            )
-            .into_any_element()
-    }
-
     fn hint(text: Option<String>, p: &Palette) -> Option<AnyElement> {
         text.map(|t| {
-            div()
-                .text_size(px(crate::primitives::tokens::type_size::small()))
-                .font_weight(FontWeight::MEDIUM)
+            TextRole::SupportingEmphasis
+                .apply(div())
                 .text_color(p.destructive)
                 .child(t)
                 .into_any_element()
@@ -284,21 +249,21 @@ impl ReportSheetView {
         let header = div()
             .flex()
             .items_center()
-            .gap(px(12.))
+            .gap(px(space::L))
             .child(
-                div()
+                TextRole::Title
+                    .apply(div())
                     .flex_1()
-                    .text_size(px(crate::primitives::tokens::type_size::title()))
-                    .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.text)
                     .child(crate::i18n::t("Report a Problem")),
             )
             .child(
                 kinds
                     .iter()
-                    .fold(Segmented::new("report-kind", selected, p), |s, k| {
-                        s.option(k.title(), None)
-                    })
+                    .fold(
+                        Segmented::new("report-kind", selected, p).label("Report a Problem"),
+                        |s, k| s.option(k.title(), None),
+                    )
                     .on_select(move |i, _, _| {
                         if let Some(kind) = ReportKind::ALL.get(i) {
                             host.report_command(ReportCommand::SetKind(*kind));
@@ -306,29 +271,13 @@ impl ReportSheetView {
                     }),
             )
             .child(
-                div()
-                    .id("report-close")
-                    .size(px(22.))
-                    .rounded_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .hover(move |s| s.bg(p.toolbar_hover))
-                    .on_click(emit(ReportCommand::Close))
-                    .child(symbol(
-                        self.host.as_ref(),
-                        "xmark",
-                        9.,
-                        14.,
-                        SymbolWeight::Semibold,
-                        p.text_secondary,
-                    )),
+                crate::primitives::controls::CloseButton::new("report-close", p)
+                    .on_click(emit(ReportCommand::Close)),
             );
         let label = |text: &'static str| {
-            div()
+            TextRole::BodyEmphasis
+                .apply(div())
                 .flex_1()
-                .font_weight(FontWeight::MEDIUM)
-                .text_size(px(crate::primitives::tokens::type_size::body()))
                 .text_color(p.text_secondary)
                 .child(text)
         };
@@ -337,11 +286,11 @@ impl ReportSheetView {
             .flex_col()
             .child(
                 div()
-                    .mt(px(16.))
-                    .mb(px(6.))
+                    .mt(px(space::XL))
+                    .mb(px(space::S))
                     .flex()
                     .items_baseline()
-                    .gap(px(8.))
+                    .gap(px(space::M))
                     .child(label("Title"))
                     .children(Self::hint(hint_of(DraftField::Title), p))
                     .child(
@@ -365,27 +314,25 @@ impl ReportSheetView {
                             .child(format!("{}/{}", counter.count, counter.max)),
                     ),
             )
-            .child(Self::field(
+            .child(text_field(
                 &self.title,
                 p,
                 counter.full || hint_of(DraftField::Title).is_some(),
-                FIELD_HEIGHT,
             ))
             .child(
                 div()
-                    .mt(px(12.))
-                    .mb(px(6.))
+                    .mt(px(space::L))
+                    .mb(px(space::S))
                     .flex()
                     .items_baseline()
-                    .gap(px(8.))
+                    .gap(px(space::M))
                     .child(label("What happened?"))
                     .children(Self::hint(hint_of(DraftField::Description), p)),
             )
-            .child(Self::field(
+            .child(multiline_text_field(
                 &self.description,
                 p,
                 hint_of(DraftField::Description).is_some(),
-                DESCRIPTION_HEIGHT,
             ));
         let rows = attached_rows(view);
         let summary = attached_summary(
@@ -393,24 +340,15 @@ impl ReportSheetView {
             view.local_events.unwrap_or(0),
             view.page_address.is_some(),
         );
-        let attached = div()
-            .mt(px(12.))
-            .rounded(px(12.))
-            .bg(p.group_box)
-            .border(px(1.))
-            .border_color(p.group_stroke)
+        let attached = crate::primitives::list::group_box(p)
+            .mt(px(space::L))
             .overflow_hidden()
             .child(
-                div()
-                    .id("report-attached")
-                    .a11y_button(format!("Attached: {summary}. Preview"))
-                    .aria_expanded(view.attached_open)
-                    .h(px(34.))
-                    .px(px(12.))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .hover(move |s| s.bg(p.row_hover))
+                crate::primitives::list::ListRow::new("report-attached", p)
+                    .label(format!("Attached: {summary}. Preview"))
+                    .expanded(view.attached_open)
+                    .height(34.)
+                    .padding(space::L, 0.)
                     .on_click(emit(ReportCommand::SetAttachedOpen(!view.attached_open)))
                     .child(symbol(
                         self.host.as_ref(),
@@ -436,9 +374,8 @@ impl ReportSheetView {
                             .child(summary),
                     )
                     .child(
-                        div()
-                            .text_size(px(crate::primitives::tokens::type_size::body()))
-                            .font_weight(FontWeight::MEDIUM)
+                        TextRole::BodyEmphasis
+                            .apply(div())
                             .text_color(p.form_accent)
                             .child(crate::i18n::t("Preview")),
                     )
@@ -456,15 +393,14 @@ impl ReportSheetView {
                     )),
             )
             .when(view.attached_open, |d| {
-                d.child(div().h(px(1.)).bg(p.divider)).child(
+                d.child(Divider::horizontal(p).thick()).child(
                     div()
-                        .px(px(12.))
-                        .py(px(8.))
+                        .px(px(space::L))
+                        .py(px(space::M))
                         .child(
-                            div()
-                                .mb(px(4.))
-                                .text_size(px(crate::primitives::tokens::type_size::small()))
-                                .font_weight(FontWeight::SEMIBOLD)
+                            TextRole::SupportingStrong
+                                .apply(div())
+                                .mb(px(space::XS))
                                 .text_color(p.text_secondary)
                                 .child(crate::i18n::t("Sent with this report")),
                         )
@@ -475,7 +411,7 @@ impl ReportSheetView {
                                 .h(px(26.))
                                 .flex()
                                 .items_center()
-                                .gap(px(8.))
+                                .gap(px(space::M))
                                 .child(
                                     Checkbox::new(
                                         SharedString::from(format!("attach:{}", row.title)),
@@ -508,76 +444,68 @@ impl ReportSheetView {
                                 )
                         }))
                         .child(
-                            div()
-                                .id("report-preview-link")
-                                .mt(px(6.))
-                                .text_size(px(crate::primitives::tokens::type_size::body()))
-                                .text_color(p.accent)
-                                .cursor_pointer()
-                                .on_click(emit(ReportCommand::SetPreview(true)))
-                                .child(crate::i18n::t("Preview everything that's sent")),
+                            div().mt(px(space::S)).child(
+                                PushButton::new(
+                                    "report-preview-link",
+                                    "Preview everything that's sent",
+                                    p,
+                                )
+                                .kind(ButtonKind::Link)
+                                .on_click(emit(ReportCommand::SetPreview(true))),
+                            ),
                         ),
                 )
             });
         let watch = (!view.sharing).then(|| {
             let host = Arc::clone(&self.host);
-            div()
-                .mt(px(12.))
-                .flex()
-                .items_start()
-                .gap(px(8.))
-                .child(
-                    Checkbox::new("report-watch", view.draft.watch, "", p).on_toggle(
-                        move |on, _, _| host.report_command(ReportCommand::SetWatch(on)),
-                    ),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .flex()
-                        .flex_col()
-                        .child(div().text_size(px(crate::primitives::tokens::type_size::body())).text_color(p.text).child(
-                            "Help confirm the fix: share crash reports and usage for 14 days",
-                        ))
-                        .child(div().text_size(px(crate::primitives::tokens::type_size::small())).text_color(p.text_secondary).child(
-                            format!(
-                                "Turns itself off on {}.",
-                                format_day(watch_end_date(chrono::Utc::now().timestamp_millis()))
-                            ),
-                        )),
-                )
+            Checkbox::new(
+                "report-watch",
+                view.draft.watch,
+                "Help confirm the fix: share crash reports and usage for 14 days",
+                p,
+            )
+            .on_toggle(move |on, _, _| host.report_command(ReportCommand::SetWatch(on)))
+            .with_detail(
+                div()
+                    .text_size(px(crate::primitives::tokens::type_size::small()))
+                    .line_height(px(crate::primitives::tokens::line_height::body()))
+                    .text_color(p.text_secondary)
+                    .child(format!(
+                        "Turns itself off on {}.",
+                        format_day(watch_end_date(chrono::Utc::now().timestamp_millis()))
+                    )),
+            )
+            .mt(px(space::L))
         });
         let contact = div()
-            .mt(px(12.))
+            .mt(px(space::L))
             .flex()
             .items_center()
-            .gap(px(12.))
+            .gap(px(space::L))
             .child(
-                div()
+                TextRole::BodyEmphasis
+                    .apply(div())
                     .w(px(tokens::LABEL_WIDTH))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_size(px(crate::primitives::tokens::type_size::body()))
                     .text_color(p.text_secondary)
                     .child(crate::i18n::t("Contact")),
             )
-            .child(div().flex_1().child(Self::field(
+            .child(div().flex_1().child(text_field(
                 &self.contact,
                 p,
                 hint_of(DraftField::Contact).is_some(),
-                FIELD_HEIGHT,
             )))
             .children(Self::hint(hint_of(DraftField::Contact), p));
         let footer = div()
-            .mt(px(16.))
+            .mt(px(space::XL))
             .flex()
             .items_center()
-            .gap(px(8.))
+            .gap(px(space::M))
             .child(
                 div().flex_1().min_w_0().child(match &view.upload {
                     u if u.busy() => div()
                         .flex()
                         .flex_col()
-                        .gap(px(4.))
+                        .gap(px(space::XS))
                         .child(
                             div()
                                 .text_size(px(crate::primitives::tokens::type_size::small()))
@@ -599,9 +527,8 @@ impl ReportSheetView {
                         .text_color(p.destructive)
                         .child(message.clone())
                         .into_any_element(),
-                    _ => div()
-                        .text_size(px(crate::primitives::tokens::type_size::caption()))
-                        .line_height(px(crate::primitives::tokens::line_height::caption()))
+                    _ => TextRole::Caption
+                        .apply(div())
                         .text_color(p.text_secondary)
                         .child(FOOTER_NOTE)
                         .into_any_element(),
@@ -642,29 +569,25 @@ impl ReportSheetView {
         div()
             .flex()
             .flex_col()
-            .child(div().text_size(px(crate::primitives::tokens::type_size::title())).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(crate::i18n::t("What's sent")))
+            .child(TextRole::Title.apply(div()).text_color(p.text).child(crate::i18n::t("What's sent")))
             .child(
                 div()
-                    .mt(px(6.))
+                    .mt(px(space::S))
                     .text_size(px(crate::primitives::tokens::type_size::small()))
                     .line_height(px(crate::primitives::tokens::line_height::body()))
                     .text_color(p.text_secondary)
                     .child(crate::i18n::t("Exactly what leaves your Mac when you press Send. Only the title, description, kind and version go to the public GitHub issue.")),
             )
             .child(
-                div()
+                crate::primitives::list::group_well(p)
                     .id("report-preview")
-                    .mt(px(16.))
+                    .mt(px(space::XL))
                     .h(px(tokens::PREVIEW_HEIGHT))
                     .overflow_y_scroll()
-                    .rounded(px(8.))
-                    .bg(p.group_box)
-                    .border(px(1.))
-                    .border_color(p.group_stroke)
-                    .p(px(12.))
-                    .child(div().text_size(px(crate::primitives::tokens::type_size::small())).font_weight(FontWeight::SEMIBOLD).text_color(p.text_secondary).child(crate::i18n::t("Report")))
+                    .p(px(space::L))
+                    .child(TextRole::SupportingStrong.apply(div()).text_color(p.text_secondary).child(crate::i18n::t("Report")))
                     .child(div().text_size(px(crate::primitives::tokens::type_size::small())).font_family(crate::look::mono_font()).text_color(p.text).child(view.payload_preview.clone().unwrap_or_else(|| "…".into())))
-                    .child(div().mt(px(12.)).text_size(px(crate::primitives::tokens::type_size::small())).font_weight(FontWeight::SEMIBOLD).text_color(p.text_secondary).child(crate::i18n::t("Files")))
+                    .child(TextRole::SupportingStrong.apply(div()).mt(px(space::L)).text_color(p.text_secondary).child(crate::i18n::t("Files")))
                     .map(|d| {
                         if view.files.is_empty() {
                             d.child(div().text_size(px(crate::primitives::tokens::type_size::small())).text_color(p.text_secondary).child(crate::i18n::t("None")))
@@ -672,7 +595,7 @@ impl ReportSheetView {
                             d.children(view.files.iter().map(|f| {
                                 div()
                                     .flex()
-                                    .gap(px(8.))
+                                    .gap(px(space::M))
                                     .child(div().text_size(px(crate::primitives::tokens::type_size::small())).font_family(crate::look::mono_font()).text_color(p.text).child(f.name.clone()))
                                     .child(div().text_size(px(crate::primitives::tokens::type_size::small())).text_color(p.text_secondary).child(format_bytes(f.bytes)))
                             }))
@@ -681,7 +604,7 @@ impl ReportSheetView {
             )
             .child(
                 div()
-                    .mt(px(16.))
+                    .mt(px(space::XL))
                     .flex()
                     .child(div().flex_1())
                     .child(PushButton::new("report-back", "Back", p).on_click(move |_, _, _| host.report_command(ReportCommand::SetPreview(false)))),
@@ -718,32 +641,21 @@ impl ReportSheetView {
                             .justify_center()
                             .child(symbol(self.host.as_ref(), "checkmark", tokens::SENT_GLYPH, tokens::SENT_ICON, SymbolWeight::Bold, p.on_accent)),
                     )
-                    .child(div().mt(px(12.)).text_size(px(crate::primitives::tokens::type_size::large())).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(format!("Sent · {}", sent.id)))
-                    .child(div().mt(px(4.)).text_size(px(crate::primitives::tokens::type_size::body())).text_color(p.text_secondary).child(crate::i18n::t("Thanks. Every report gets read and tracked.")))
+                    .child(TextRole::Heading.apply(div()).mt(px(space::L)).text_color(p.text).child(format!("Sent · {}", sent.id)))
+                    .child(div().mt(px(space::XS)).text_size(px(crate::primitives::tokens::type_size::body())).text_color(p.text_secondary).child(crate::i18n::t("Thanks. Every report gets read and tracked.")))
                     .when(sent.issue_url.is_some(), |d| {
                         d.child(
-                            div()
-                                .id("report-view-issue")
-                                .mt(px(4.))
-                                .text_size(px(crate::primitives::tokens::type_size::body()))
-                                .text_color(p.accent)
-                                .cursor_pointer()
-                                .on_click(move |_, _, _| host.report_command(ReportCommand::ViewIssue))
-                                .child(super::sent_link_title(sent.issue_number)),
+                            div().mt(px(space::XS)).child(PushButton::new("report-view-issue",super::sent_link_title(sent.issue_number),p).kind(ButtonKind::Link).on_click(move |_, _, _| host.report_command(ReportCommand::ViewIssue))),
                         )
                     }),
             )
             .child(
-                div()
-                    .mt(px(16.))
-                    .p(px(12.))
-                    .rounded(px(12.))
-                    .bg(p.group_box)
-                    .border(px(1.))
-                    .border_color(p.group_stroke)
+                crate::primitives::list::group_box(p)
+                    .mt(px(space::XL))
+                    .p(px(space::L))
                     .flex()
                     .items_center()
-                    .gap(px(12.))
+                    .gap(px(space::L))
                     .child(
                         div()
                             .size(px(tokens::AVATAR))
@@ -773,7 +685,7 @@ impl ReportSheetView {
             .when_some(sent.watch_until, |d, until| {
                 d.child(
                     div()
-                        .mt(px(12.))
+                        .mt(px(space::L))
                         .text_center()
                         .text_size(px(crate::primitives::tokens::type_size::small()))
                         .text_color(p.text_secondary)
@@ -786,7 +698,7 @@ impl ReportSheetView {
             })
             .child(
                 div()
-                    .mt(px(16.))
+                    .mt(px(space::XL))
                     .flex()
                     .justify_center()
                     .child(PushButton::new("report-done", "Done", p).kind(ButtonKind::Primary).on_click(move |_, _, _| finish.report_command(ReportCommand::Finish))),
@@ -797,80 +709,64 @@ impl ReportSheetView {
 
 impl Render for ReportSheetView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(view) = self
+        let wanted = self
             .host
             .report()
-            .filter(|v| v.window.as_ref() == Some(&self.window_id))
-        else {
+            .filter(|v| v.window.as_ref() == Some(&self.window_id));
+        if wanted.is_none() {
             self.synced = false;
             self.sync_player(None, window, cx);
-            return div().into_any_element();
-        };
-        if view.recording.hides_sheet() {
+        }
+        if wanted.as_ref().is_some_and(|v| v.recording.hides_sheet()) {
             self.sync_player(None, window, cx);
+            self.presence = Presence::default();
             return div().into_any_element();
         }
-        let watched = view
-            .recording
-            .recorded()
-            .filter(|_| view.watching && !view.preview && view.sent.is_none())
-            .map(|r| r.path.clone());
-        self.sync_player(watched, window, cx);
+        let now = crate::sidebar::motion_clock::now_in(cx);
+        let still = crate::sidebar::motion_clock::still();
+        let Some(Present {
+            item: view,
+            showing,
+        }) = self.presence.update(wanted.as_ref(), now, still)
+        else {
+            return div().into_any_element();
+        };
+        if self.presence.running(now) {
+            window.request_animation_frame();
+        }
         let state = self.host.store().snapshot();
         let p = Look::new(&state, self.window_id.as_str(), window.appearance()).p;
-        self.sync(&view, &p, window, cx);
-        let (width, body) = match (&view.sent, view.preview) {
-            (Some(sent), _) => (SENT_WIDTH, self.sent(sent, &p)),
-            (None, true) => (WIDTH, self.preview(&view, &p)),
-            (None, false) => (WIDTH, self.form(&view, &p, cx)),
+        if !showing.leaving {
+            let watched = view
+                .recording
+                .recorded()
+                .filter(|_| view.watching && !view.preview && view.sent.is_none())
+                .map(|r| r.path.clone());
+            self.sync_player(watched, window, cx);
+            self.sync(&view, &p, window, cx);
+        }
+        let (size, body) = match (&view.sent, view.preview) {
+            (Some(sent), _) => (SheetSize::L, self.sent(sent, &p)),
+            (None, true) => (SheetSize::Xl, self.preview(&view, &p)),
+            (None, false) => (SheetSize::Xl, self.form(&view, &p, cx)),
         };
         let max_height = sheet_max_height(crate::scale::points(window.viewport_size().height));
-        let host = Arc::clone(&self.host);
         let escape = Arc::clone(&self.host);
         deferred(
-            crate::primitives::sheets::SheetFocus::new(
-                "report-scrim",
-                div()
-                    .id("report-scrim")
-                    .absolute()
-                    .inset_0()
-                    .bg(p.scrim)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .occlude()
-                    .on_mouse_down(MouseButton::Left, move |_, _, _| {
-                        host.report_command(ReportCommand::Close)
-                    })
-                    .child(
-                        crate::primitives::sheets::panel_surface(
-                            &p,
-                            crate::primitives::tokens::radius::sheet(),
-                            crate::primitives::tokens::shadow::DIALOG,
-                        )
-                        .id("report-sheet")
-                        .debug_selector(|| "report-sheet".into())
-                        .w(px(width))
-                        .max_h(px(max_height))
-                        .p(px(PAD))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(
-                            div()
-                                .id("report-sheet-scroll")
-                                .max_h(px(max_height - PAD * 2.0))
-                                .overflow_y_scroll()
-                                .child(body),
-                        )
-                        .opacity_group()
-                        .with_animation(
-                            "report-appear",
-                            Animation::new(Duration::from_millis(APPEAR_MS))
-                                .with_easing(|t| crate::primitives::tokens::Curve::Enter.ease(t)),
-                            |d, t| d.opacity(t),
-                        ),
+            crate::primitives::sheets::Dialog::sheet("report-sheet", size, &p)
+                .selector("report-sheet")
+                .showing(showing)
+                .pad(0.)
+                .on_dismiss(move |_, _| escape.report_command(ReportCommand::Close))
+                .child(
+                    div().py(px(PAD)).child(
+                        div()
+                            .id("report-sheet-scroll")
+                            .max_h(px(max_height - PAD * 2.0))
+                            .overflow_y_scroll()
+                            .child(div().px(px(PAD)).child(body)),
                     ),
-            )
-            .on_dismiss(move |_, _| escape.report_command(ReportCommand::Close)),
+                ),
         )
         .with_priority(3)
         .into_any_element()
@@ -916,5 +812,47 @@ mod tests {
         assert_eq!(send_title(&UploadState::Creating), "Sending…");
         assert_eq!(send_title(&UploadState::Idle), "Send");
         assert!(!format_day(0).is_empty());
+    }
+
+    #[gpui::test]
+    fn the_report_sheet_eases_out_and_lets_presses_through(cx: &mut gpui::TestAppContext) {
+        use crate::tests::support::{Browser, SteppedClock};
+        let _clock = SteppedClock::start();
+        let browser = Browser::open(cx);
+        let step = std::time::Duration::from_millis(8);
+        let tick = |cx: &mut gpui::TestAppContext| {
+            crate::sidebar::motion_clock::advance(step);
+            cx.executor().advance_clock(step);
+            browser.redraw(cx);
+            browser.bounds(cx, "report-sheet").is_some()
+        };
+        browser.host.set_report(Some(ReportView {
+            window: Some(browser.window.clone()),
+            ..Default::default()
+        }));
+        browser.redraw(cx);
+        for _ in 0..30 {
+            assert!(tick(cx));
+        }
+        let resting = std::time::Duration::from_secs(2);
+        crate::sidebar::motion_clock::advance(resting);
+        cx.executor().advance_clock(resting);
+        browser.host.set_report(None);
+        browser.redraw(cx);
+        assert!(
+            browser.bounds(cx, "report-sheet").is_some(),
+            "the sheet is still on screen the frame it closes"
+        );
+        let page = browser.drawn(cx, "page");
+        let before = browser.host.calls().len();
+        browser.click_at(cx, page.center());
+        assert!(
+            !browser.host.calls()[before..]
+                .iter()
+                .any(|call| matches!(call, crate::mock::HostCall::Report(_))),
+            "the leaving sheet took the press"
+        );
+        let frames = (1..=20).take_while(|_| tick(cx)).count();
+        assert!(frames <= 13, "it leaves over about 100ms: {frames}");
     }
 }

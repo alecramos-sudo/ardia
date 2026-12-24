@@ -13,6 +13,35 @@ class PageMediaPublisherTest {
 
     private fun hello(token: String) = PageMediaScript.PREFIX + """{"type":"hello","token":"$token"}"""
 
+    @Test
+    fun fullscreenControlsStopWhenTheVideoIsRemovedDespiteCompetingMedia() {
+        for ((fullscreen, video) in listOf(false to false, true to false, false to true)) {
+            for (owner in listOf("player", "other")) {
+                val bench = Bench()
+                val page = bench.publisher("page")
+                fun heard(body: String, reply: String = "player") = page.heard(PageMediaScript.PREFIX + body, reply, page.currentGeneration)
+                heard("""{"type":"media","token":"frame123","state":"playing","playback":1,"position":5,"duration":900,"isFullscreen":true,"hasVideo":true}""")
+                assertNotNull(page.videoClock())
+                assertTrue(page.fullscreenCommand("seek", 42.0))
+                val seek = org.json.JSONObject(bench.posted.last().third.removePrefix(PageMediaScript.PREFIX))
+                assertEquals("player", bench.posted.last().second)
+                assertEquals("frame123", seek.getString("token"))
+                assertEquals("fullscreen:seek", seek.getString("name"))
+                assertEquals(1, seek.getInt("stamp"))
+                assertEquals(42, seek.getInt("seconds"))
+                heard("""{"type":"media","token":"frame123","state":"none"}""")
+                val token = if (owner == "player") "frame123" else "audio123"
+                heard("""{"type":"media","token":"$token","state":"playing","playback":2,"position":10,"duration":900,"isFullscreen":$fullscreen,"hasVideo":$video}""", owner)
+                val before = bench.posted.size
+                assertFalse(page.fullscreenCommand("seek", 42.0))
+                assertEquals(before, bench.posted.size)
+                assertNull(page.videoClock())
+                assertTrue(page.command("seek", 42.0))
+                assertEquals(owner, bench.posted.last().second)
+            }
+        }
+    }
+
     private class Bench {
         var now = 0L
         var emitFails = false

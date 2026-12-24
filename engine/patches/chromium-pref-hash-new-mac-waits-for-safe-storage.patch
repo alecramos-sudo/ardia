@@ -42,7 +42,7 @@ there.
 
 --- a/services/preferences/tracked/pref_hash_filter.h
 +++ b/services/preferences/tracked/pref_hash_filter.h
-@@ -197,7 +197,29 @@
+@@ -194,7 +194,29 @@
    // complete.
    void UpdateTrackedPreferencesResetListInPrefStore(
        const base::DictValue& pref_store_contents_at_load);
@@ -72,7 +72,7 @@ there.
    // Callback to be invoked only once (and subsequently reset) on the next
    // FilterOnLoad event. It will be allowed to modify the |prefs| handed to
    // FilterOnLoad before handing them back to this PrefHashFilter.
-@@ -247,6 +269,8 @@
+@@ -241,6 +263,8 @@
    raw_ptr<PrefService> pref_service_ = nullptr;
  
    const bool encrypted_hashing_enabled_;
@@ -241,7 +241,7 @@ there.
    // For base::UmaHistogramExactLinear, number of tracked histograms must 100 or
    // below.
    CHECK_LE(reporting_ids_count_, 100u);
-@@ -282,6 +396,13 @@
+@@ -276,6 +390,13 @@
    PrefFilter::OnWriteCallbackPair callback_pair =
        GetOnWriteSynchronousCallbacks(pref_store_contents);
  
@@ -255,7 +255,7 @@ there.
    if (!changed_paths_.empty()) {
      DictionaryHashStoreContents dictionary_contents(pref_store_contents);
      std::unique_ptr<PrefHashStoreTransaction> hash_store_transaction(
-@@ -346,6 +467,17 @@
+@@ -340,6 +461,17 @@
    DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
    std::set<std::string> reset_paths;
    bool did_reset = false;
@@ -273,7 +273,7 @@ there.
  
    // Perform the initial synchronous validation pass (without the encryptor).
    // This validates the super MAC and all individual preference MACs.
-@@ -374,11 +506,26 @@
+@@ -368,11 +500,26 @@
          prefs_altered = true;
        }
      }
@@ -300,7 +300,7 @@ there.
    if (did_reset) {
      pref_store_contents.SetByDottedPath(
          user_prefs::kPreferenceResetTime,
-@@ -394,6 +541,12 @@
+@@ -388,6 +535,12 @@
      }
    }
    reset_on_load_observer_.reset();
@@ -313,7 +313,7 @@ there.
  
    // If encrypted hashing is on, post a deferred task to re-validate with the
    // encryptor once it's available. Pass a clone of the pref store contents
-@@ -417,15 +570,6 @@
+@@ -411,15 +564,6 @@
      }
    }
  
@@ -329,7 +329,7 @@ there.
    // Immediately call the callback with the original pref_store_contents to
    // allow startup to proceed without waiting for the encryptor.
    std::move(post_filter_on_load_callback)
-@@ -508,6 +652,8 @@
+@@ -497,6 +641,8 @@
      UpdateTrackedPreferencesResetListInPrefStore(pref_store_contents_at_load);
    }
  
@@ -338,7 +338,7 @@ there.
    // This is the final validation pass. Log metrics if we haven't already.
    MaybeRecordTrackedPreferenceResetCount(pref_store_contents_at_load);
  
-@@ -544,6 +690,327 @@
+@@ -532,6 +678,327 @@
    }
  }
  

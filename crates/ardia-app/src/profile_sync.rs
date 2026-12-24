@@ -1,42 +1,16 @@
 use ardia_state::actions::ProfilePatch;
+#[cfg(test)]
 use ardia_state::sync::SyncDoc;
 use ardia_state::{Action, ProfileId};
+#[cfg(test)]
 use serde_json::Value;
 
 use crate::coordinator::AppCoordinator;
 use crate::sync_engine::ui_bridge::{ChoiceAck, SyncChoice, choose_then};
 
-const RETIRE: &str = "retire";
-const TABS_RETIRE: &str = "tabsRetire";
-
-pub fn mark_profile_synced(doc: &mut SyncDoc, profile: &ProfileId, on: bool) -> bool {
-    let Some(link) = doc.profiles.get_mut(profile.as_str()) else {
-        return false;
-    };
-    link.enabled = on;
-    if on {
-        link.extra.remove(RETIRE);
-    } else {
-        link.extra.insert(RETIRE.to_owned(), Value::Bool(true));
-    }
-    true
-}
-
-pub fn mark_open_tabs_synced(doc: &mut SyncDoc, profile: &ProfileId, on: bool) -> bool {
-    let enabled = doc.enabled;
-    let Some(link) = doc.profiles.get_mut(profile.as_str()) else {
-        return false;
-    };
-    if on {
-        link.extra.remove(TABS_RETIRE).is_some()
-    } else if enabled {
-        link.extra
-            .insert(TABS_RETIRE.to_owned(), Value::Bool(true))
-            .is_none()
-    } else {
-        false
-    }
-}
+#[cfg(test)]
+use ardia_sync::profile_sync::{RETIRE, TABS_RETIRE};
+pub use ardia_sync::profile_sync::{mark_open_tabs_synced, mark_profile_synced};
 
 impl AppCoordinator {
     pub(crate) fn write_profile_synced(&self, profile: ProfileId, on: bool) {
@@ -84,25 +58,7 @@ fn keep_profile_tabs_pref(store: &ardia_state::BrowserStore, profile: &ProfileId
     }
 }
 
-pub fn haptic_alignment() {
-    #[cfg(target_os = "macos")]
-    {
-        use objc2::msg_send;
-        use objc2::runtime::{AnyClass, AnyObject};
-        const ALIGNMENT: isize = 1;
-        const NOW: usize = 1;
-        let Some(class) = AnyClass::get(c"NSHapticFeedbackManager") else {
-            return;
-        };
-        let performer: *mut AnyObject = unsafe { msg_send![class, defaultPerformer] };
-        if performer.is_null() {
-            return;
-        }
-        let _: () = unsafe {
-            msg_send![performer, performFeedbackPattern: ALIGNMENT, performanceTime: NOW]
-        };
-    }
-}
+pub use crate::native_ui::platform::haptic_alignment;
 
 #[cfg(test)]
 mod tests {
@@ -137,13 +93,7 @@ mod tests {
     fn an_open_tabs_choice_moves_the_profile_the_cycle_reads_and_answers_from_its_commit() {
         let _quiet = crate::telemetry::test_client::quiet_unless_counting();
         let _scope = crate::control_scope::ControlScope::isolated();
-        let store = std::sync::Arc::new(ardia_state::BrowserStore::in_memory(
-            ardia_state::BrowserState::from_session(
-                ardia_state::persistence::session::SessionData::fresh(
-                    ardia_state::persistence::session::LoadOptions::default(),
-                ),
-                1_795_000_000_000,
-            ),
+        let store = std::sync::Arc::new(crate::test_fixtures::fresh_store(
             ardia_state::ids::IdGen::with_launch("open-tabs-refused"),
         ));
         let engine: std::sync::Arc<dyn ardia_engine::BrowserEngine> =

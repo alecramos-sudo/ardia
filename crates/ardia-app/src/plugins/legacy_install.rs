@@ -2,7 +2,9 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use super::os_fs::{FileLock, TryLock, process_live_since};
+#[cfg(unix)]
+use super::os_fs::process_live_since;
+use super::os_fs::{FileLock, TryLock};
 
 pub const KNOWN_ROOTS: [&str; 2] = [
     "Library/Application Support/Ardia/CLI",
@@ -388,26 +390,8 @@ mod os {
     }
 
     pub(super) fn swap_pointer(root: &Root, name: &str, target: &Path) -> bool {
-        let dir = root.as_raw_fd();
-        if stat_at(dir, name).is_some_and(|info| !is_type(&info, libc::S_IFLNK)) {
-            return false;
-        }
-        let temporary = format!(".{name}.{}-{}", std::process::id(), rand_tag());
-        let (Some(temp), Some(final_name), Ok(target)) = (
-            c_name(&temporary),
-            c_name(name),
-            CString::new(target.as_os_str().as_bytes()),
-        ) else {
-            return false;
-        };
-        if unsafe { libc::symlinkat(target.as_ptr(), dir, temp.as_ptr()) } != 0 {
-            return false;
-        }
-        if unsafe { libc::renameat(dir, temp.as_ptr(), dir, final_name.as_ptr()) } != 0 {
-            unsafe { libc::unlinkat(dir, temp.as_ptr(), 0) };
-            return false;
-        }
-        true
+        use crate::plugins::os_fs::{Swapped, pointer};
+        pointer::replace_at(root, name, target.as_os_str().as_bytes(), None, || {}) == Swapped::Done
     }
 
     pub(super) fn has_owned_launcher(root: &Root, version: &str, program: &str) -> bool {
@@ -421,7 +405,7 @@ mod os {
     }
 
     fn entries_at(dir: RawFd) -> Vec<String> {
-        let copy = unsafe { libc::dup(dir) };
+        let copy = crate::posix::listing_copy(dir);
         if copy < 0 {
             return Vec::new();
         }
@@ -430,7 +414,6 @@ mod os {
             unsafe { libc::close(copy) };
             return Vec::new();
         }
-        unsafe { libc::rewinddir(stream) };
         let mut names = Vec::new();
         loop {
             let entry = unsafe { libc::readdir(stream) };
@@ -558,4 +541,4 @@ mod os {
 }
 
 #[cfg(all(test, unix))]
-mod tests;
+pub(crate) mod tests;

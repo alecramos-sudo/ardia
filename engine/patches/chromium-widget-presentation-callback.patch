@@ -1,6 +1,6 @@
 --- a/content/public/browser/render_widget_host.h
 +++ b/content/public/browser/render_widget_host.h
-@@ -403,6 +403,10 @@
+@@ -413,6 +413,10 @@
    // completion and false otherwise when the widget is destroyed.
    using VisualStateCallback = base::OnceCallback<void(bool)>;
    virtual void InsertVisualStateCallback(VisualStateCallback callback) {}
@@ -13,7 +13,7 @@
    virtual void SetHungRendererDelay(const base::TimeDelta& delay) = 0;
 --- a/content/browser/renderer_host/render_widget_host_impl.h
 +++ b/content/browser/renderer_host/render_widget_host_impl.h
-@@ -350,6 +350,8 @@
+@@ -352,6 +352,8 @@
        const gfx::Point& point,
        const ui::mojom::MenuSourceType source_type) override;
    void InsertVisualStateCallback(VisualStateCallback callback) override;
@@ -24,7 +24,7 @@
 
 --- a/content/browser/renderer_host/render_widget_host_impl.cc
 +++ b/content/browser/renderer_host/render_widget_host_impl.cc
-@@ -4633,6 +4633,16 @@
+@@ -4689,6 +4689,16 @@
    CHECK(blink_widget_);
 
    blink_widget_->ForceRedraw(base::DoNothing());

@@ -9,6 +9,13 @@ use crate::{
 };
 use std::mem;
 
+#[derive(Default, PartialEq)]
+pub(crate) enum ScenePurpose {
+    #[default]
+    Draw,
+    RowRecording,
+}
+
 /// Room to sort a scene's primitives in, kept from one frame to the next so
 /// that a frame does not allocate megabytes to put what it drew in order.
 #[derive(Default)]
@@ -111,7 +118,86 @@ fn sort_by_draw_order<T: Clone>(
             *next += 1;
         }
     }
-    gather(items, order, gathered);
+    gather(items, order.iter().copied(), gathered);
+}
+
+struct SpriteRange {
+    min_order: u64,
+    min_tile: u64,
+    width: u64,
+    size: usize,
+}
+
+#[inline]
+fn pack_sprite_keys<T>(
+    items: &[T],
+    keys: &mut Vec<u64>,
+    key: &impl Fn(&T) -> (DrawOrder, u32, u32),
+) -> Option<SpriteRange> {
+    keys.clear();
+    keys.reserve(items.len());
+    let (_, first_texture, first_tile) = key(&items[0]);
+    let mut texture_id_differences = 0;
+    let mut texture_tile_offset_differences = 0;
+    let mut min_tile = u32::MAX;
+    let mut max_tile = 0;
+    let mut min_order = u32::MAX;
+    let mut max_order = 0;
+    for (index, item) in items.iter().enumerate() {
+        let (draw_order, texture, tile) = key(item);
+        if draw_order >= 1 << 8 || texture >= 1 << 16 || tile >= 1 << 24 {
+            return None;
+        }
+        texture_id_differences |= texture ^ first_texture;
+        texture_tile_offset_differences |= (texture + first_tile) ^ (tile + first_texture);
+        min_tile = min_tile.min(tile);
+        max_tile = max_tile.max(tile);
+        min_order = min_order.min(draw_order);
+        max_order = max_order.max(draw_order);
+        keys.push(
+            (u64::from(draw_order) << 56)
+                | (u64::from(texture) << 40)
+                | (u64::from(tile) << 16)
+                | index as u64,
+        );
+    }
+    let width = u64::from(max_tile - min_tile + 1);
+    let size = u64::from(max_order - min_order + 1) * width;
+    let tile_order_preserves_texture_order =
+        texture_id_differences == 0 || texture_tile_offset_differences == 0;
+    if keys.len() < 1024 || !tile_order_preserves_texture_order || size > 8192 {
+        return None;
+    }
+    Some(SpriteRange {
+        min_order: u64::from(min_order),
+        min_tile: u64::from(min_tile),
+        width,
+        size: size as usize,
+    })
+}
+
+fn sprite_order(keys: &[u64], range: SpriteRange, counts: &mut Vec<u32>, order: &mut Vec<u32>) {
+    let rank = |k: u64| {
+        (((k >> 56) - range.min_order) * range.width + ((k >> 16) & 0xff_ffff) - range.min_tile)
+            as usize
+    };
+    counts.clear();
+    counts.resize(range.size, 0);
+    for &k in keys {
+        counts[rank(k)] += 1;
+    }
+    let mut start = 0;
+    for n in counts.iter_mut() {
+        let next = start + *n;
+        *n = start;
+        start = next;
+    }
+    order.resize(keys.len(), 0);
+    for &k in keys {
+        let n = &mut counts[rank(k)];
+        order[*n as usize] = k as u16 as u32;
+        *n += 1;
+    }
 }
 
 /// Puts sprites in draw order, those of one draw order grouped by the atlas
@@ -122,6 +208,7 @@ fn sort_by_draw_order<T: Clone>(
 /// integer, so the sort compares integers lying next to each other rather
 /// than reaching into a sprite for its key on every comparison. Sprites
 /// already in that order are left as they are.
+#[inline(never)]
 fn sort_sprites<T: Clone>(
     items: &mut Vec<T>,
     permutation: &mut Permutation,
@@ -132,8 +219,88 @@ fn sort_sprites<T: Clone>(
         return;
     }
     let Permutation {
-        order, wide_keys, ..
+        keys,
+        wide_keys,
+        counts,
+        order,
     } = permutation;
+    if items.len() <= usize::from(u16::MAX) + 1 {
+        let range = pack_sprite_keys(items, keys, &key);
+        if keys.len() == items.len() {
+            if !keys.is_sorted() {
+                if let Some(range) = range {
+                    sprite_order(keys, range, counts, order);
+                    gather(items, order.iter().copied(), gathered);
+                    return;
+                }
+                keys.sort_unstable();
+                gather(
+                    items,
+                    keys.iter().map(|&key| u32::from(key as u16)),
+                    gathered,
+                );
+            }
+            return;
+        }
+    }
+    let mut previous = key(&items[0]);
+    let mut min_texture = previous.1;
+    let mut max_texture = previous.1;
+    let mut max_tile = previous.2;
+    let mut max_order = previous.0;
+    let mut sorted = true;
+    for item in &items[1..] {
+        let next = key(item);
+        sorted &= previous <= next;
+        min_texture = min_texture.min(next.1);
+        max_texture = max_texture.max(next.1);
+        max_tile = max_tile.max(next.2);
+        max_order = max_order.max(next.0);
+        previous = next;
+    }
+    if sorted {
+        return;
+    }
+    let textures = max_texture - min_texture;
+    let limit = items.len().saturating_mul(MAX_ORDERS_PER_PRIMITIVE);
+    if textures <= 1 && max_tile as usize <= limit && max_order as usize <= limit / 2 {
+        let slots = textures + 1;
+        let batches = (max_order as usize + 1) * slots as usize;
+        counts.clear();
+        counts.resize(batches + max_tile as usize + 1, 0);
+        let (by_batch, by_tile) = counts.split_at_mut(batches);
+        for item in items.iter() {
+            let (draw_order, texture, tile) = key(item);
+            by_tile[tile as usize] += 1;
+            by_batch[(draw_order * slots + (texture - min_texture)) as usize] += 1;
+        }
+        for counts in [&mut *by_tile, &mut *by_batch] {
+            let mut sum = 0;
+            for next in counts {
+                let count = *next;
+                *next = sum;
+                sum += count;
+            }
+        }
+        keys.clear();
+        keys.resize(items.len(), 0);
+        for (index, item) in items.iter().enumerate() {
+            let (draw_order, texture, tile) = key(item);
+            let next = &mut by_tile[tile as usize];
+            let batch = draw_order * slots + (texture - min_texture);
+            keys[*next as usize] = (u64::from(batch) << 32) | index as u64;
+            *next += 1;
+        }
+        order.clear();
+        order.resize(items.len(), 0);
+        for &item in keys.iter() {
+            let next = &mut by_batch[(item >> 32) as usize];
+            order[*next as usize] = item as u32;
+            *next += 1;
+        }
+        gather(items, order.iter().copied(), gathered);
+        return;
+    }
     wide_keys.clear();
     wide_keys.extend(items.iter().enumerate().map(|(index, item)| {
         let (draw_order, texture, tile) = key(item);
@@ -142,13 +309,8 @@ fn sort_sprites<T: Clone>(
             | (u128::from(tile) << 32)
             | index as u128
     }));
-    if wide_keys.is_sorted() {
-        return;
-    }
     wide_keys.sort_unstable();
-    order.clear();
-    order.extend(wide_keys.iter().map(|&key| key as u32));
-    gather(items, order, gathered);
+    gather(items, wide_keys.iter().map(|&key| key as u32), gathered);
 }
 
 /// Puts the item at `order[i]` at place `i`.
@@ -156,9 +318,9 @@ fn sort_sprites<T: Clone>(
 /// Sorting indices and then gathering once moves each item a single time,
 /// where sorting the items themselves moves them as often as the sort needs
 /// to compare them — and these items are 112 to 168 bytes each.
-fn gather<T: Clone>(items: &mut Vec<T>, order: &[u32], gathered: &mut Vec<T>) {
+fn gather<T: Clone>(items: &mut Vec<T>, order: impl Iterator<Item = u32>, gathered: &mut Vec<T>) {
     gathered.clear();
-    gathered.extend(order.iter().map(|&index| items[index as usize].clone()));
+    gathered.extend(order.map(|index| items[index as usize].clone()));
     mem::swap(items, gathered);
 }
 
@@ -192,7 +354,9 @@ impl Scene {
                 crate::PaintOperation::VisualEffect(region) => {
                     lines.push(format!("visual effect {:?}", region.bounds))
                 }
-                crate::PaintOperation::StartGroup(alpha) => lines.push(format!("group {alpha}")),
+                crate::PaintOperation::StartGroup(style) => {
+                    lines.push(format!("group {}", style.alpha))
+                }
                 crate::PaintOperation::EndGroup => lines.push("end group".into()),
                 crate::PaintOperation::Primitive(..) => {}
             }
@@ -274,6 +438,10 @@ pub(crate) fn sort_in_drawing_order(scene: &mut Scene) {
     sort_sprites!(polychrome_sprites);
     sort!(surfaces, |surface: &PaintSurface| surface.order);
 }
+
+#[cfg(test)]
+#[path = "tests/sprite_sort.rs"]
+mod sprite_sort_tests;
 
 #[cfg(test)]
 mod tests {
@@ -463,18 +631,60 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(11);
         let mut permutation = Permutation::default();
         let mut gathered = Vec::new();
-        for case in cases(&mut rng) {
+        let order = u32::from(u8::MAX);
+        let texture = u32::from(u16::MAX);
+        let tile = (1 << 24) - 1;
+        let limits = [
+            (65536, order, texture, tile),
+            (65537, order, texture, tile),
+            (32, order + 1, 0, 0),
+            (32, order, texture + 1, 0),
+            (32, order, texture, tile + 1),
+        ]
+        .into_iter()
+        .map(|(len, last_order, last_texture, last_tile)| {
+            let mut items: Vec<_> = (0..len)
+                .map(|painted| Item {
+                    order,
+                    texture,
+                    tile: if painted % 2 == 0 { tile } else { 0 },
+                    painted,
+                })
+                .collect();
+            items[len - 1] = Item {
+                order: last_order,
+                texture: last_texture,
+                tile: last_tile,
+                painted: len - 1,
+            };
+            items
+        });
+        let key = |item: &Item| (item.order, item.texture, item.tile);
+        for mut case in cases(&mut rng).into_iter().chain(limits) {
             let mut expected = case.clone();
-            expected.sort_by_key(|item| (item.order, item.texture, item.tile));
-            let mut sorted = case.clone();
-            sort_sprites(&mut sorted, &mut permutation, &mut gathered, |item| {
-                (item.order, item.texture, item.tile)
-            });
-            assert_eq!(sorted, expected, "sorting {case:?}");
-            sort_sprites(&mut sorted, &mut permutation, &mut gathered, |item| {
-                (item.order, item.texture, item.tile)
-            });
-            assert_eq!(sorted, expected, "sorting {case:?} again");
+            expected.sort_by_key(key);
+            for _ in 0..2 {
+                sort_sprites(&mut case, &mut permutation, &mut gathered, key);
+                assert_eq!(case, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn dense_sprite_sort_preserves_tile_order_and_stability() {
+        let mut rng = StdRng::seed_from_u64(42);
+        for textures in 1..=2 {
+            let mut sorted = items(&mut rng, 1000, 17);
+            for item in &mut sorted {
+                item.texture = u32::MAX - item.texture % textures;
+            }
+            let key = |item: &Item| (item.order, item.texture, item.tile);
+            let mut expected = sorted.clone();
+            expected.sort_by_key(key);
+            let mut permutation = Permutation::default();
+            sort_sprites(&mut sorted, &mut permutation, &mut Vec::new(), key);
+            assert_eq!(sorted, expected);
+            assert!(permutation.wide_keys.is_empty());
         }
     }
 
@@ -556,6 +766,7 @@ pub(crate) fn end_quad_pieces(scene: &mut Scene) {
 }
 
 /// Keeps `primitive` as a piece while pieces are collected, or hands it back.
+#[inline]
 pub(crate) fn quad_piece(
     scene: &mut Scene,
     primitive: crate::scene::Primitive,
@@ -600,9 +811,17 @@ fn quad_clipped_bounds(quad: &Quad) -> crate::Bounds<crate::ScaledPixels> {
 
 /// [`insert_quad_pieces`] with each piece's clipped bounds worked out once.
 fn insert_bounded_pieces(scene: &mut Scene, pieces: &[(Quad, crate::Bounds<crate::ScaledPixels>)]) {
-    if pieces.len() < 2 || !scene.fast_top_level() {
+    if !scene.fast_top_level() {
         for (piece, _) in pieces {
             scene.insert_primitive(*piece);
+        }
+        return;
+    }
+    if let [(piece, bounds)] = pieces {
+        if !bounds.is_empty() {
+            let index = scene.paint_operations.len();
+            let order = crate::fast::beyond_window::bands::order(scene, *bounds, index);
+            scene.fast_push_quad(*piece, order);
         }
         return;
     }
@@ -637,6 +856,12 @@ pub(crate) struct QuadRun {
 }
 
 impl QuadRun {
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.pieces.is_empty()
+    }
+
+    #[inline]
     pub(crate) fn len(&self) -> usize {
         self.pieces
             .iter()
@@ -677,9 +902,53 @@ pub(crate) fn replay_flat_layer(
     operations: &[crate::scene::PaintOperation],
 ) -> Option<usize> {
     use crate::scene::{PaintOperation, Primitive};
+    if scene.fast_purpose == ScenePurpose::RowRecording {
+        return None;
+    }
     let PaintOperation::StartLayer(layer_bounds) = operations.first()? else {
         return None;
     };
+    if let [
+        _,
+        PaintOperation::Primitive(
+            first @ (Primitive::MonochromeSprite(_) | Primitive::SubpixelSprite(_)),
+        ),
+        rest @ ..,
+    ] = operations
+    {
+        let short = match rest {
+            [PaintOperation::EndLayer, ..] => Some(None),
+            [
+                PaintOperation::Primitive(
+                    second @ (Primitive::MonochromeSprite(_) | Primitive::SubpixelSprite(_)),
+                ),
+                PaintOperation::EndLayer,
+                ..,
+            ] => Some(Some(second)),
+            _ => None,
+        };
+        if let Some(second) = short {
+            let first_bounds = first.clipped_bounds();
+            let second_bounds = second.map(Primitive::clipped_bounds);
+            if !first_bounds.is_empty() && !second_bounds.is_some_and(|bounds| bounds.is_empty()) {
+                let bounds = second_bounds.map_or(first_bounds, |other| first_bounds.join(&other));
+                scene
+                    .paint_operations
+                    .push(PaintOperation::StartLayer(*layer_bounds));
+                let order = crate::fast::beyond_window::bands::order(
+                    scene,
+                    bounds,
+                    scene.paint_operations.len(),
+                );
+                scene.fast_push_painted(first, order);
+                if let Some(second) = second {
+                    scene.fast_push_painted(second, order);
+                }
+                scene.paint_operations.push(PaintOperation::EndLayer);
+                return Some(3 + usize::from(second.is_some()));
+            }
+        }
+    }
     let mut union = None::<crate::Bounds<crate::ScaledPixels>>;
     let mut end = None;
     // What painting clipped away, which is rare.
@@ -695,7 +964,7 @@ pub(crate) fn replay_flat_layer(
                     clipped_away.push(index);
                 } else {
                     union = Some(match union {
-                        Some(union) => union.join(&bounds),
+                        Some(union) => union.union(&bounds),
                         None => bounds,
                     });
                 }
@@ -729,4 +998,35 @@ pub(crate) fn replay_flat_layer(
     }
     scene.paint_operations.push(PaintOperation::EndLayer);
     Some(end + 1)
+}
+
+#[inline]
+pub(crate) fn push_layer_primitive(scene: &mut Scene, index: usize, order: DrawOrder) {
+    use crate::scene::{PaintOperation, Primitive};
+    let PaintOperation::Primitive(primitive) = &mut scene.paint_operations[index] else {
+        return;
+    };
+    match primitive {
+        Primitive::Quad(quad) => {
+            quad.order = order;
+            scene.quads.push(*quad);
+        }
+        Primitive::PolychromeSprite(sprite) => {
+            sprite.order = order;
+            scene.polychrome_sprites.push(*sprite);
+        }
+        Primitive::MonochromeSprite(sprite) => {
+            sprite.order = order;
+            scene.monochrome_sprites.push(*sprite);
+        }
+        Primitive::SubpixelSprite(sprite) => {
+            sprite.order = order;
+            scene.subpixel_sprites.push(*sprite);
+        }
+        _ => {
+            set_draw_order(primitive, order);
+            let primitive = primitive.clone();
+            scene.push_primitive(primitive, order);
+        }
+    }
 }

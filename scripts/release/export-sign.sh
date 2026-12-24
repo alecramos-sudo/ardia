@@ -17,40 +17,5 @@ app_entitlements="$root/crates/ardia-app/resources/release/Ardia.entitlements"
 grants_browser_passkeys "$provisioning_profile" && app_entitlements="$root/crates/ardia-app/resources/release/Ardia-ICloudPasskeys.entitlements"
 echo "==> Export (Developer ID, $(basename "$provisioning_profile"), $(basename "$app_entitlements"))"
 "$root/scripts/lib/export-developer-id.sh" "$archive/Products/Applications/Ardia.app" "$app" "$provisioning_profile" \
-  "$app_entitlements" "$identity" "$bundle_id" > "$dist/export.log" 2>&1 || { cat "$dist/export.log" >&2; exit 1; }
+  "$app_entitlements" "$identity" "$bundle_id" "$dist" > "$dist/export.log" 2>&1 || { cat "$dist/export.log" >&2; exit 1; }
 [ "$(lipo -archs "$app/Contents/MacOS/Ardia")" = "$arch" ] || die "the app's executable is $(lipo -archs "$app/Contents/MacOS/Ardia"), not $arch"
-
-echo "==> Official plugins (fetched on Install; the app carries only the pin and the program registry)"
-plist="$app/Contents/Info.plist"
-[ ! -e "$app/Contents/Resources/Plugins" ] || die "the export bundles plugins; official plugins are fetched on Install"
-/usr/libexec/PlistBuddy -c "Delete :ArdiaBuiltInPlugins" "$plist" 2>/dev/null || true
-signed_pin="$(python3 -I "$root/scripts/release/official-plugins.py" signed-pin)" || die "the official plugins' pin couldn't be read"
-plutil -replace ArdiaOfficialPlugins -json "$signed_pin" "$plist" || die "couldn't write ArdiaOfficialPlugins into Info.plist"
-registry="$(python3 -I "$root/scripts/release/official-plugins.py" registry)" || die "the pin's program registry couldn't be made"
-plutil -replace ArdiaProgramRegistry -json "$registry" "$plist" || die "couldn't write ArdiaProgramRegistry into Info.plist"
-
-echo "==> Licenses"
-licenses="$app/Contents/Resources/Licenses"
-mkdir -p "$licenses"
-cp "$root"/LICENSE* "$root/NOTICE" "$licenses/"
-
-echo "==> Sign Chrome's framework"
-entitlements_dir="$ardiacore/scripts/signing"
-fw="$app/Contents/Frameworks/Chromium Framework.framework"
-fwv="$(cd "$fw/Versions/Current" && pwd -P)" || die "no Chromium Framework.framework in the export"
-"$ardiacore/scripts/strip-engine.sh" "$app" "$dist/symbols"
-"$ardiacore/scripts/prune-bundle.sh" "$app"
-for lib in "$fwv"/Libraries/*.dylib; do sign_as "$identity" "$lib"; done
-for helper in "$fwv"/Helpers/*.app; do
-  case "$(basename "$helper")" in
-    *"Renderer).app") sign_as "$identity" --options restrict,kill,runtime --entitlements "$entitlements_dir/renderer.entitlements" "$helper" ;;
-    *"GPU).app") sign_as "$identity" --options restrict,kill,runtime --entitlements "$entitlements_dir/gpu.entitlements" "$helper" ;;
-    *) sign_as "$identity" --options restrict,library,kill,runtime "$helper" ;;
-  esac
-done
-sign_as "$identity" --options restrict,library,kill,runtime "$fwv/Helpers/chrome_crashpad_handler"
-sign_as "$identity" --options restrict,library,kill,runtime "$fwv/Helpers/app_mode_loader"
-[ -e "$fwv/Helpers/web_app_shortcut_copier" ] && sign_as "$identity" --options restrict,library,kill,runtime \
-  --identifier "$bundle_id.web_app_shortcut_copier" "$fwv/Helpers/web_app_shortcut_copier"
-sign_as "$identity" "$fw"
-sign_as "$identity" --preserve-metadata=entitlements,requirements,flags,runtime "$app"

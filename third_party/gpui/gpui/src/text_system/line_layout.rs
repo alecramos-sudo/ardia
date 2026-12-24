@@ -3,8 +3,7 @@ use collections::{FxHashMap, FxHashSet};
 use itertools::Itertools;
 use smallvec::SmallVec;
 use std::{
-    borrow::Borrow,
-    cell::RefCell,
+    cell::{Cell, RefCell},
     hash::{Hash, Hasher},
     ops::Range,
     sync::{
@@ -16,7 +15,7 @@ use std::{
 use super::LineWrapper;
 
 /// A laid out and styled line of text
-#[derive(Default, Debug)]
+#[derive(Clone, Default, Debug)]
 pub struct LineLayout {
     /// The font size for this line
     pub font_size: Pixels,
@@ -144,18 +143,19 @@ impl LineLayout {
         let mut right_runs = Vec::new();
 
         for run in &self.runs {
-            let split_pos = run.glyphs.partition_point(|g| g.index < byte_index);
+            let (left_glyphs, right_glyphs): (Vec<ShapedGlyph>, Vec<ShapedGlyph>) =
+                run.glyphs.iter().cloned().partition(|g| g.index < byte_index);
 
-            if split_pos > 0 {
+            if !left_glyphs.is_empty() {
                 left_runs.push(ShapedRun {
                     font_id: run.font_id,
-                    glyphs: run.glyphs[..split_pos].to_vec(),
+                    glyphs: left_glyphs,
                 });
             }
 
-            if split_pos < run.glyphs.len() {
-                let right_glyphs = run.glyphs[split_pos..]
-                    .iter()
+            if !right_glyphs.is_empty() {
+                let right_glyphs = right_glyphs
+                    .into_iter()
                     .map(|g| ShapedGlyph {
                         id: g.id,
                         position: point(g.position.x - x_offset, g.position.y),
@@ -191,6 +191,7 @@ impl LineLayout {
         (left, right)
     }
 
+    #[cfg(test)]
     pub(crate) fn compute_wrap_boundaries(
         &self,
         text: &str,
@@ -198,6 +199,122 @@ impl LineLayout {
         max_lines: Option<usize>,
         scratch: &mut WrapScratch,
     ) -> SmallVec<[WrapBoundary; 1]> {
+        let cell = RefCell::new(std::mem::take(scratch));
+        let (boundaries, _) =
+            self.compute_wrap_boundaries_checked(text, wrap_width, max_lines, &cell);
+        *scratch = cell.into_inner();
+        boundaries
+    }
+
+    pub(crate) fn compute_wrap_boundaries_checked(
+        &self,
+        text: &str,
+        wrap_width: Pixels,
+        max_lines: Option<usize>,
+        scratch: &RefCell<WrapScratch>,
+    ) -> (SmallVec<[WrapBoundary; 1]>, bool) {
+        if self.width <= wrap_width || max_lines.is_some_and(|count| count <= 1) {
+            return (SmallVec::new(), true);
+        }
+        if let [run] = self.runs.as_slice()
+            && let Some(boundaries) = super::ascii_fast::compute_wrap_boundaries_ascii(
+                &run.glyphs,
+                self.width,
+                text.as_bytes(),
+                wrap_width,
+                max_lines,
+            )
+        {
+            return (boundaries, true);
+        }
+        let mut is_ltr_ordered = true;
+        let mut prev_ix = 0usize;
+        let mut seen_any = false;
+        'order: for run in &self.runs {
+            for glyph in &run.glyphs {
+                if seen_any && glyph.index < prev_ix {
+                    is_ltr_ordered = false;
+                    break 'order;
+                }
+                prev_ix = glyph.index;
+                seen_any = true;
+            }
+        }
+        if is_ltr_ordered {
+            let mut boundaries = SmallVec::new();
+            let mut breaks = LineWrapper::break_indices(text).peekable();
+            let mut has_segment = false;
+            let mut pending_break = false;
+            let mut last_candidate_ix = None;
+            let mut last_candidate_x = px(0.);
+            let mut last_boundary = WrapBoundary {
+                run_ix: 0,
+                glyph_ix: 0,
+            };
+            let mut last_boundary_x = px(0.);
+            let mut glyphs = self
+                .runs
+                .iter()
+                .enumerate()
+                .flat_map(move |(run_ix, run)| {
+                    run.glyphs.iter().enumerate().map(move |(glyph_ix, glyph)| {
+                        (
+                            WrapBoundary { run_ix, glyph_ix },
+                            glyph.index,
+                            glyph.position.x,
+                        )
+                    })
+                })
+                .dedup_by(|(_, previous_index, ..), (_, index, ..)| previous_index == index)
+                .peekable();
+
+            while let Some((boundary, index, x)) = glyphs.next() {
+                while breaks.next_if(|break_ix| *break_ix < index).is_some() {}
+                if breaks.next_if_eq(&index).is_some() {
+                    pending_break = true;
+                }
+
+                let byte = text.as_bytes()[index];
+                if byte == b'\n' {
+                    continue;
+                }
+
+                if byte != b' ' {
+                    if has_segment {
+                        if pending_break {
+                            last_candidate_ix = Some(boundary);
+                            last_candidate_x = x;
+                            pending_break = false;
+                        }
+                    } else {
+                        has_segment = true;
+                        pending_break = false;
+                    }
+                }
+
+                let next_x = glyphs.peek().map_or(self.width, |(_, _, x)| *x);
+                let width = next_x - last_boundary_x;
+
+                if width > wrap_width && boundary > last_boundary {
+                    if let Some(max_lines) = max_lines
+                        && boundaries.len() >= max_lines.saturating_sub(1)
+                    {
+                        break;
+                    }
+
+                    if let Some(last_candidate_ix) = last_candidate_ix.take() {
+                        last_boundary = last_candidate_ix;
+                        last_boundary_x = last_candidate_x;
+                    } else {
+                        last_boundary = boundary;
+                        last_boundary_x = x;
+                    }
+                    boundaries.push(last_boundary);
+                }
+            }
+
+            return (boundaries, false);
+        }
         let mut boundaries = SmallVec::new();
         let mut current_segment: Option<Range<usize>> = None;
         let mut last_candidate_ix = None;
@@ -209,10 +326,11 @@ impl LineLayout {
         let mut last_boundary_x = px(0.);
         // Shaping can combine characters across a line break opportunity, so we ignore those
         // break opportunities that would separate them.
+        let mut scratch_guard = scratch.borrow_mut();
         let WrapScratch {
             glyph_indices,
             break_indices,
-        } = scratch;
+        } = &mut *scratch_guard;
         glyph_indices.clear();
         glyph_indices.extend(
             self.runs
@@ -288,7 +406,7 @@ impl LineLayout {
             }
         }
 
-        boundaries
+        (boundaries, false)
     }
 }
 
@@ -481,7 +599,7 @@ pub(crate) struct LineLayoutCache {
     /// Advances when [`TextSystem::add_fonts`] successfully changes the font database.
     font_generation: Arc<AtomicUsize>,
     /// Records the generation represented by both frame caches.
-    cached_font_generation: AtomicUsize,
+    cached_font_generation: Cell<usize>,
     pub(crate) shaping: crate::fast::text::LineShaping,
 }
 
@@ -497,10 +615,13 @@ struct LineLayoutCacheState {
     current_frame: FrameCache,
 }
 
+type LayoutMap<T> = FxHashMap<u64, SmallVec<[(Arc<CacheKey>, Arc<T>); 1]>>;
+
 #[derive(Default)]
 pub(crate) struct FrameCache {
-    pub(crate) lines: FxHashMap<Arc<CacheKey>, Arc<LineLayout>>,
-    pub(crate) wrapped_lines: FxHashMap<Arc<CacheKey>, Arc<WrappedLineLayout>>,
+    pub(crate) generation: usize,
+    pub(crate) lines: LayoutMap<LineLayout>,
+    pub(crate) wrapped_lines: LayoutMap<WrappedLineLayout>,
     pub(crate) used_lines: Vec<Arc<CacheKey>>,
     pub(crate) used_wrapped_lines: Vec<Arc<CacheKey>>,
 }
@@ -524,7 +645,7 @@ impl LineLayoutCache {
             wrap_scratch: RefCell::default(),
             platform_text_system,
             font_generation,
-            cached_font_generation: AtomicUsize::new(cached_font_generation),
+            cached_font_generation: Cell::new(cached_font_generation),
             shaping: crate::fast::text::LineShaping::default(),
         }
     }
@@ -554,18 +675,16 @@ impl LineLayoutCache {
         } = &mut *state;
 
         for key in &previous_frame.used_lines[range.start.lines_index..range.end.lines_index] {
-            if let Some((key, line)) = previous_frame.lines.remove_entry(key) {
-                current_frame.lines.insert(key, line);
-            }
+            key.last_used
+                .store(current_frame.generation, Ordering::Relaxed);
             current_frame.used_lines.push(key.clone());
         }
 
         for key in &previous_frame.used_wrapped_lines
             [range.start.wrapped_lines_index..range.end.wrapped_lines_index]
         {
-            if let Some((key, line)) = previous_frame.wrapped_lines.remove_entry(key) {
-                current_frame.wrapped_lines.insert(key, line);
-            }
+            key.last_used
+                .store(current_frame.generation, Ordering::Relaxed);
             current_frame.used_wrapped_lines.push(key.clone());
         }
     }
@@ -589,9 +708,55 @@ impl LineLayoutCache {
             previous_frame,
             current_frame,
         } = &mut *self.state.borrow_mut();
-        crate::fast::text::carry_over_line_layouts(previous_frame, current_frame);
+        crate::fast::text::carry_over_line_layouts(previous_frame, current_frame, &self.shaping);
     }
 
+    pub(crate) fn trim_idle_memory(&self) {
+        let mut state = self.state.borrow_mut();
+        let LineLayoutCacheState {
+            previous_frame,
+            current_frame,
+        } = &mut *state;
+        trim_oversized_map(&mut previous_frame.lines);
+        trim_oversized_map(&mut previous_frame.wrapped_lines);
+        trim_oversized_vec(&mut previous_frame.used_lines);
+        trim_oversized_vec(&mut previous_frame.used_wrapped_lines);
+        trim_oversized_map(&mut current_frame.lines);
+        trim_oversized_map(&mut current_frame.wrapped_lines);
+        trim_oversized_vec(&mut current_frame.used_lines);
+        trim_oversized_vec(&mut current_frame.used_wrapped_lines);
+        let scratch = &mut *self.wrap_scratch.borrow_mut();
+        if scratch.glyph_indices.capacity() > 256 {
+            scratch.glyph_indices = FxHashSet::default();
+        } else {
+            scratch.glyph_indices.clear();
+        }
+        if scratch.break_indices.capacity() > 256 {
+            scratch.break_indices = Vec::new();
+        } else {
+            scratch.break_indices.clear();
+        }
+    }
+}
+
+fn trim_oversized_vec<T>(vec: &mut Vec<T>) {
+    let keep = vec.len().max(128) * 2;
+    if vec.capacity() > keep * 2 {
+        vec.shrink_to(keep);
+    }
+}
+
+fn trim_oversized_map<K, V>(map: &mut FxHashMap<K, V>)
+where
+    K: Eq + std::hash::Hash,
+{
+    let keep = map.len().max(128) * 2;
+    if map.capacity() > keep * 2 {
+        map.shrink_to(keep);
+    }
+}
+
+impl LineLayoutCache {
     pub fn layout_wrapped_line<Text>(
         &self,
         text: Text,
@@ -605,74 +770,67 @@ impl LineLayoutCache {
         SharedString: From<Text>,
     {
         let _font_generation = self.clear_if_font_generation_changed();
-        let key = &CacheKeyRef {
-            text: text.as_ref(),
-            font_size,
-            runs,
+        let mut state = self.state.borrow_mut();
+        let frame = &mut state.current_frame;
+        let shape_hash = crate::fast::text::RecentShapes::hash(text.as_ref(), font_size, runs);
+        let options = LayoutOptions {
             wrap_width,
             max_lines,
             force_width: None,
-        } as &dyn AsCacheKeyRef;
-
-        let state = self.state.borrow();
-        if let Some(layout) = state.current_frame.wrapped_lines.get(key) {
+        };
+        let hash = options.hash_with(shape_hash);
+        if let Some(bucket) = frame.wrapped_lines.get(&hash)
+            && let Some((key, layout)) = bucket
+                .iter()
+                .find(|(key, _)| key.matches(text.as_ref(), font_size, runs, options))
+        {
+            key.record(frame.generation, &mut frame.used_wrapped_lines);
             return layout.clone();
         }
-        drop(state);
-
-        let mut state = self.state.borrow_mut();
-        let previous_frame_entry = state.previous_frame.wrapped_lines.remove_entry(key);
-        if let Some((key, layout)) = previous_frame_entry {
-            state
-                .current_frame
-                .wrapped_lines
-                .insert(key.clone(), layout.clone());
-            state.current_frame.used_wrapped_lines.push(key);
-            layout
+        let text = SharedString::from(text);
+        let unwrapped_layout =
+            self.layout_in_frame::<&SharedString>(frame, &text, font_size, runs, None, shape_hash);
+        let (wrap_boundaries, known_ascii) = if let Some(width) = wrap_width {
+            unwrapped_layout.compute_wrap_boundaries_checked(
+                &text,
+                width,
+                max_lines,
+                &self.wrap_scratch,
+            )
         } else {
-            drop(state);
-            let text = SharedString::from(text);
-            let unwrapped_layout = self.layout_line::<&SharedString>(&text, font_size, runs, None);
-            let wrap_boundaries = if let Some(wrap_width) = wrap_width {
-                unwrapped_layout.compute_wrap_boundaries(
-                    text.as_ref(),
+            (SmallVec::new(), true)
+        };
+        let (unwrapped_layout, wrap_boundaries) =
+            if known_ascii || wrap_boundaries.is_empty() || text.is_ascii() {
+                (unwrapped_layout, wrap_boundaries)
+            } else {
+                crate::fast::bidi_wrap::wrap_in_reading_order(
+                    unwrapped_layout,
+                    wrap_boundaries,
+                    &text,
                     wrap_width,
                     max_lines,
-                    &mut self.wrap_scratch.borrow_mut(),
                 )
-            } else {
-                SmallVec::new()
             };
-            let (unwrapped_layout, wrap_boundaries) = crate::fast::bidi_wrap::wrap_in_reading_order(
-                unwrapped_layout,
-                wrap_boundaries,
-                text.as_ref(),
-                wrap_width,
-                max_lines,
-            );
-            let layout = Arc::new(WrappedLineLayout {
-                unwrapped_layout,
-                wrap_boundaries,
-                wrap_width,
-            });
-            let key = Arc::new(CacheKey {
-                text,
-                font_size,
-                runs: SmallVec::from(runs),
-                wrap_width,
-                max_lines,
-                force_width: None,
-            });
-
-            let mut state = self.state.borrow_mut();
-            state
-                .current_frame
-                .wrapped_lines
-                .insert(key.clone(), layout.clone());
-            state.current_frame.used_wrapped_lines.push(key);
-
-            layout
-        }
+        let layout = Arc::new(WrappedLineLayout {
+            unwrapped_layout,
+            wrap_boundaries,
+            wrap_width,
+        });
+        let key = Arc::new(CacheKey {
+            last_used: AtomicUsize::new(frame.generation),
+            text,
+            font_size,
+            runs: SmallVec::from(runs),
+            options,
+        });
+        frame
+            .wrapped_lines
+            .entry(hash)
+            .or_default()
+            .push((key.clone(), layout.clone()));
+        frame.used_wrapped_lines.push(key);
+        layout
     }
 
     pub fn layout_line<Text>(
@@ -686,69 +844,83 @@ impl LineLayoutCache {
         Text: AsRef<str>,
         SharedString: From<Text>,
     {
-        let _font_generation = self.clear_if_font_generation_changed();
-        let key = &CacheKeyRef {
-            text: text.as_ref(),
+        self.clear_if_font_generation_changed();
+        let hash = crate::fast::text::RecentShapes::hash(text.as_ref(), font_size, runs);
+        self.layout_in_frame(
+            &mut self.state.borrow_mut().current_frame,
+            text,
             font_size,
             runs,
+            force_width,
+            hash,
+        )
+    }
+
+    fn layout_in_frame<Text>(
+        &self,
+        frame: &mut FrameCache,
+        text: Text,
+        font_size: Pixels,
+        runs: &[FontRun],
+        force_width: Option<Pixels>,
+        shape_hash: u64,
+    ) -> Arc<LineLayout>
+    where
+        Text: AsRef<str>,
+        SharedString: From<Text>,
+    {
+        let options = LayoutOptions {
             wrap_width: None,
             max_lines: None,
             force_width,
-        } as &dyn AsCacheKeyRef;
-
-        let state = self.state.borrow();
-        if let Some(layout) = state.current_frame.lines.get(key) {
+        };
+        let hash = if force_width.is_some() {
+            options.hash_with(shape_hash)
+        } else {
+            shape_hash
+        };
+        if let Some(bucket) = frame.lines.get(&hash)
+            && let Some((key, layout)) = bucket
+                .iter()
+                .find(|(key, _)| key.matches(text.as_ref(), font_size, runs, options))
+        {
+            key.record(frame.generation, &mut frame.used_lines);
             return layout.clone();
         }
-        drop(state);
-
-        let mut state = self.state.borrow_mut();
-        let LineLayoutCacheState {
-            previous_frame,
-            current_frame,
-        } = &mut *state;
-        if let Some((key, layout)) = previous_frame.lines.remove_entry(key) {
-            current_frame.lines.insert(key.clone(), layout.clone());
-            current_frame.used_lines.push(key);
-            layout
-        } else {
-            let text = SharedString::from(text);
-            let mut layout = crate::fast::text::shape_line(self, &text, font_size, runs);
-
-            if let Some(force_width) = force_width {
-                apply_force_width_to_layout(&mut layout, force_width);
-            }
-
-            let key = Arc::new(CacheKey {
-                text,
-                font_size,
-                runs: SmallVec::from(runs),
-                wrap_width: None,
-                max_lines: None,
-                force_width,
-            });
-            let layout = Arc::new(layout);
-            current_frame.lines.insert(key.clone(), layout.clone());
-            current_frame.used_lines.push(key);
-            layout
+        let text = SharedString::from(text);
+        let mut layout = self.shaping.shape_line(
+            &*self.platform_text_system,
+            shape_hash,
+            &text,
+            font_size,
+            runs,
+        );
+        if let Some(width) = force_width {
+            apply_force_width_to_layout(Arc::make_mut(&mut layout), width);
         }
+        let key = Arc::new(CacheKey {
+            last_used: AtomicUsize::new(frame.generation),
+            text,
+            font_size,
+            runs: SmallVec::from(runs),
+            options,
+        });
+        frame
+            .lines
+            .entry(hash)
+            .or_default()
+            .push((key.clone(), layout.clone()));
+        frame.used_lines.push(key);
+        layout
     }
 
     fn clear_if_font_generation_changed(&self) -> usize {
         let font_generation = self.font_generation.load(Ordering::Acquire)
             + crate::text_system::font_weight_map_generation();
-        if self.cached_font_generation.load(Ordering::Acquire) == font_generation {
-            return font_generation;
+        if self.cached_font_generation.get() != font_generation {
+            *self.state.borrow_mut() = LineLayoutCacheState::default();
+            self.cached_font_generation.set(font_generation);
         }
-
-        let mut state = self.state.borrow_mut();
-        if self.cached_font_generation.load(Ordering::Acquire) == font_generation {
-            return font_generation;
-        }
-
-        *state = LineLayoutCacheState::default();
-        self.cached_font_generation
-            .store(font_generation, Ordering::Release);
         font_generation
     }
 }
@@ -791,78 +963,49 @@ pub struct FontRun {
     pub font_id: FontId,
 }
 
-trait AsCacheKeyRef {
-    fn as_cache_key_ref(&self) -> CacheKeyRef<'_>;
-}
-
-#[derive(Clone, Debug, Eq)]
 pub(crate) struct CacheKey {
+    pub(crate) last_used: AtomicUsize,
     text: SharedString,
     font_size: Pixels,
     runs: SmallVec<[FontRun; 1]>,
-    wrap_width: Option<Pixels>,
-    max_lines: Option<usize>,
-    force_width: Option<Pixels>,
+    options: LayoutOptions,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash)]
-struct CacheKeyRef<'a> {
-    text: &'a str,
-    font_size: Pixels,
-    runs: &'a [FontRun],
+struct LayoutOptions {
     wrap_width: Option<Pixels>,
     max_lines: Option<usize>,
     force_width: Option<Pixels>,
 }
 
-impl PartialEq for dyn AsCacheKeyRef + '_ {
-    fn eq(&self, other: &dyn AsCacheKeyRef) -> bool {
-        self.as_cache_key_ref() == other.as_cache_key_ref()
+impl LayoutOptions {
+    fn hash_with(self, shape_hash: u64) -> u64 {
+        let mut hasher = collections::FxHasher::default();
+        hasher.write_u64(shape_hash);
+        self.hash(&mut hasher);
+        hasher.finish()
     }
 }
 
-impl Eq for dyn AsCacheKeyRef + '_ {}
-
-impl Hash for dyn AsCacheKeyRef + '_ {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.as_cache_key_ref().hash(state)
+impl CacheKey {
+    fn matches(
+        &self,
+        text: &str,
+        font_size: Pixels,
+        runs: &[FontRun],
+        options: LayoutOptions,
+    ) -> bool {
+        self.font_size == font_size
+            && self.options == options
+            && self.runs.as_slice() == runs
+            && &*self.text == text
     }
-}
 
-impl AsCacheKeyRef for CacheKey {
-    fn as_cache_key_ref(&self) -> CacheKeyRef<'_> {
-        CacheKeyRef {
-            text: &self.text,
-            font_size: self.font_size,
-            runs: self.runs.as_slice(),
-            wrap_width: self.wrap_width,
-            max_lines: self.max_lines,
-            force_width: self.force_width,
+    fn record(self: &Arc<Self>, generation: usize, used: &mut Vec<Arc<Self>>) {
+        if self.last_used.load(Ordering::Relaxed) != generation {
+            self.last_used.store(generation, Ordering::Relaxed);
+            used.push(self.clone());
         }
-    }
-}
-
-impl PartialEq for CacheKey {
-    fn eq(&self, other: &Self) -> bool {
-        self.as_cache_key_ref().eq(&other.as_cache_key_ref())
-    }
-}
-
-impl Hash for CacheKey {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.as_cache_key_ref().hash(state);
-    }
-}
-
-impl<'a> Borrow<dyn AsCacheKeyRef + 'a> for Arc<CacheKey> {
-    fn borrow(&self) -> &(dyn AsCacheKeyRef + 'a) {
-        self.as_ref() as &dyn AsCacheKeyRef
-    }
-}
-
-impl AsCacheKeyRef for CacheKeyRef<'_> {
-    fn as_cache_key_ref(&self) -> CacheKeyRef<'_> {
-        *self
     }
 }
 
@@ -885,7 +1028,7 @@ mod tests {
 
         text_system.shape_line(text.clone(), px(14.), &runs, None);
         let state = text_system.line_layout_cache.state.borrow();
-        let (key, _) = state.current_frame.lines.iter().next().unwrap();
+        let (key, _) = &state.current_frame.lines.values().next().unwrap()[0];
         assert_eq!(key.text.as_ptr(), text.as_ptr());
     }
 
@@ -913,7 +1056,43 @@ mod tests {
         }
 
         assert!(Arc::ptr_eq(&shape("held"), &held));
+        *text_system.line_layout_cache.shaping.recent.borrow_mut() = Default::default();
         assert!(dropped.upgrade().is_none());
+    }
+
+    #[test]
+    fn force_width_leaves_the_shared_shape_untouched() {
+        let cache = LineLayoutCache::new(Arc::new(NoopTextSystem::new()), Arc::default());
+        let runs = [FontRun {
+            len: 3,
+            font_id: FontId(0),
+        }];
+        let original = cache.layout_line("abc", px(14.), &runs, None);
+        let positions = glyph_x_positions(&original);
+        let forced = cache.layout_line("abc", px(14.), &runs, Some(px(4.)));
+        assert!(!Arc::ptr_eq(&forced, &original));
+        assert_eq!(glyph_x_positions(&original), positions);
+        assert!(Arc::ptr_eq(
+            &cache.layout_line("abc", px(14.), &runs, None),
+            &original
+        ));
+    }
+
+    #[test]
+    fn recent_shapes_reuse_the_glyph_storage_after_frame_eviction() {
+        let cache = LineLayoutCache::new(Arc::new(NoopTextSystem::new()), Arc::default());
+        let runs = [FontRun {
+            len: 3,
+            font_id: FontId(0),
+        }];
+        let layout = cache.layout_line("abc", px(14.), &runs, None);
+        let weak = Arc::downgrade(&layout);
+        drop(layout);
+        cache.finish_frame();
+        cache.finish_frame();
+        assert!(cache.state.borrow().current_frame.lines.is_empty());
+        let again = cache.layout_line("abc", px(14.), &runs, None);
+        assert!(Arc::ptr_eq(&again, &weak.upgrade().unwrap()));
     }
 
     fn glyph_at(x: f32, index: usize) -> ShapedGlyph {

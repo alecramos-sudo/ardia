@@ -1,8 +1,9 @@
 import pathlib
 import shutil
-import subprocess
 import tempfile
 import unittest
+
+from sanitized_scenarios import build_and_run
 
 
 TESTS = pathlib.Path(__file__).resolve().parent
@@ -12,43 +13,10 @@ TRACK_B_STUBS = TESTS / "cli_agentic_track_b" / "stubs"
 TRACK_C_STUBS = TESTS / "cli_track_c"
 ARDIACORE = ROOT.parents[4] / "ardiacore" / "src"
 
-SANITIZED = [
-    "clang++",
-    "-std=c++20",
-    "-Wall",
-    "-Wextra",
-    "-Werror",
-    "-Wno-unused-parameter",
-    "-Wno-unused-private-field",
-    "-g",
-    "-O2",
-    "-fsanitize=address,undefined",
-    "-fno-sanitize-recover=all",
-    "-fno-omit-frame-pointer",
-]
-
-
 @unittest.skipUnless(shutil.which("clang++"), "clang++ is required")
 class CliTrackCTests(unittest.TestCase):
     def run_binary(self, sources, includes, expected_line):
-        with tempfile.TemporaryDirectory(prefix="ardia-cli-track-c-") as directory:
-            executable = pathlib.Path(directory) / "scenarios"
-            flags = [flag for inc in includes for flag in ("-I", str(inc))]
-            compiled = subprocess.run(
-                [*SANITIZED, *flags, *map(str, sources), "-o", str(executable)],
-                capture_output=True,
-                text=True,
-                timeout=180,
-            )
-            self.assertEqual(compiled.returncode, 0, compiled.stderr)
-            result = subprocess.run(
-                [str(executable)],
-                capture_output=True,
-                text=True,
-                timeout=60,
-            )
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertIn(expected_line, result.stdout)
+        build_and_run(self, sources, includes, expected_line)
 
     def test_mojo_snapshot_and_hit_probe_parity_and_fallback(self):
         self.run_binary(
@@ -74,6 +42,123 @@ class CliTrackCTests(unittest.TestCase):
             "track c interceptor scenarios passed",
         )
 
+    def test_mac_close_uses_the_browser_dialog_until_the_user_answers(self):
+        delegate = (ARDIACORE / "ardia/core/ac_web_contents_delegate.mm").read_text()
+        signature = "ACWebContentsDelegate::GetJavaScriptDialogManager("
+        method = ""
+        if signature in delegate:
+            start = delegate.index(signature)
+            method = delegate[start:delegate.index("\n}", start) + 2].replace("ACWebContentsDelegate::", "")
+            method = "content::JavaScriptDialogManager* " + method
+        patch = (ROOT.parents[4] / "patches/chromium-agent-tab-interceptors.patch").read_text()
+        hook = patch.split("BrowserWebContentsDelegate::GetJavaScriptDialogManager(", 1)[1]
+        hook = hook.split("   if (content::JavaScriptDialogManager* interceptor", 1)[0]
+        routing = "\n".join(line[1:] for line in hook.splitlines() if line.startswith("+"))
+        dispatch = ""
+        if "  delegate_->RunBeforeUnloadConfirm(" in patch:
+            hunk = patch.split("  delegate_->RunBeforeUnloadConfirm(", 1)[0].rsplit("@@", 1)[1]
+            dispatch = "\n".join(line[1:] for line in hunk.splitlines() if line.startswith("+"))
+        with tempfile.TemporaryDirectory() as directory:
+            scenario = pathlib.Path(directory) / "close.cc"
+            scenario.write_text("""
+#include <cassert>
+#include <iostream>
+namespace content {
+struct JavaScriptDialogManager {} agent, browser;
+struct WebContents;
+}
+struct TabBridge {
+  bool asking = false;
+  bool asking_before_leaving() const { return asking; }
+  static TabBridge* FromWebContents(content::WebContents* tab);
+};
+struct content::WebContents {
+  TabBridge bridge;
+  static WebContents* FromRenderFrameHost(WebContents* frame) { return frame; }
+};
+TabBridge* TabBridge::FromWebContents(content::WebContents* tab) { return &tab->bridge; }
+namespace javascript_dialogs {
+struct AppModalDialogController {
+  content::WebContents* tab;
+  bool is_before_unload_dialog() const { return true; }
+  auto* web_contents() const { return tab; }
+};
+struct AppModalDialogQueue {
+  AppModalDialogController* active = nullptr;
+  static AppModalDialogQueue* GetInstance() {
+    static AppModalDialogQueue queue;
+    return &queue;
+  }
+  auto* active_dialog() { return active; }
+};
+struct TabModalDialogManager {
+  static auto* FromWebContents(content::WebContents*) { return &content::browser; }
+};
+}
+namespace base {
+template<class T> struct AutoReset {
+  T* slot;
+  T previous;
+  AutoReset(T* target, T value) : slot(target), previous(*target) { *slot = value; }
+  ~AutoReset() { *slot = previous; }
+};
+}
+auto g_ardia_agent_javascript_dialog_manager = +[](content::WebContents*) { return &content::agent; };
+content::WebContents* g_ardia_window_close_dialog = nullptr;
+struct BrowserWebContentsDelegate {
+  bool closing = false;
+  bool is_attempting_to_close_browser() const { return closing; }
+  BrowserWebContentsDelegate* unload_controller_ = this;
+  auto* GetJavaScriptDialogManager(content::WebContents* source) {
+""" + routing + """
+    return &content::browser;
+  }
+};
+struct ACWebContentsDelegate : BrowserWebContentsDelegate {
+""" + method + """
+};
+struct Frame : content::WebContents {
+  bool unload_ack_is_for_navigation_ = false;
+  template<class Show> void Confirm(Frame* beforeunload_initiator, Show show) {
+    using content::WebContents;
+""" + dispatch + """
+    show();
+  }
+};
+int main() {
+  ACWebContentsDelegate delegate;
+  Frame tab, other;
+  auto manager = [&] { return delegate.GetJavaScriptDialogManager(&tab); };
+  assert(manager() == &content::agent);
+  tab.bridge.asking = true;
+  assert(manager() == &content::browser);
+  assert(delegate.GetJavaScriptDialogManager(&other) == &content::agent);
+  tab.bridge.asking = false;
+  assert(manager() == &content::agent);
+  tab.Confirm(&tab, [&] { assert(manager() == &content::agent); });
+  javascript_dialogs::AppModalDialogController dialog{&tab};
+  auto* queue = javascript_dialogs::AppModalDialogQueue::GetInstance();
+  delegate.closing = true;
+  assert(manager() == &content::agent);
+  tab.Confirm(&tab, [&] {
+    assert(manager() == &content::browser);
+    assert(delegate.GetJavaScriptDialogManager(&other) == &content::agent);
+    queue->active = &dialog;
+  });
+  assert(manager() == &content::browser);
+  assert(delegate.GetJavaScriptDialogManager(&other) == &content::agent);
+  queue->active = nullptr;
+  assert(manager() == &content::agent);
+  tab.unload_ack_is_for_navigation_ = true;
+  tab.Confirm(&tab, [&] { assert(manager() == &content::agent); });
+  tab.Confirm(nullptr, [&] { assert(manager() == &content::agent); });
+  delegate.closing = false;
+  assert(manager() == &content::agent);
+  std::cout << "close passed";
+}
+""")
+            self.run_binary([scenario], [], "close passed")
+
     def test_cross_platform_wiring_and_native_hooks(self):
         signals = (ROOT / "ac_cli_page_signals.cc").read_text()
         policy = (ROOT / "ac_cli_token_policy.cc").read_text()
@@ -94,6 +179,20 @@ class CliTrackCTests(unittest.TestCase):
         ):
             self.assertIn(hook, linux_host)
             self.assertLess(linux_host.index(hook), gpui_return)
+
+        win_main = (
+            ROOT.parents[4].parent / "scripts" / "windows" / "engine" / "src" / "ardia" / "win" / "main.cc"
+        ).read_text()
+        for hook in (
+            "ardia::InstallCliTabInterceptors();",
+            "ardia::InstallCliVisibleTabs();",
+            "ardia::InstallCliConsoleRing();",
+            "ardia::InstallCliNetworkRing();",
+            "g_ardia_will_create_subresource_url_loader_factory =",
+        ):
+            self.assertIn(hook, win_main)
+        for shared_cli in ("ac_cli_ops.cc", "ac_cli_owned_tabs.cc", "ac_cli_page_signals.cc"):
+            self.assertNotIn("BUILDFLAG(IS_WIN)", (ROOT / shared_cli).read_text())
 
         perm_calls = (ROOT / "ac_cli_tab_interceptors_calls.cc").read_text()
         for symbol in (

@@ -4,7 +4,9 @@ use std::time::Instant;
 use ardia_state::tabs::Tab;
 use ardia_state::{ProfileId, TabId};
 use ardia_theme::IconTheme;
-use gpui::Image;
+use ardia_ui::primitives::favicon::{Favicon, PinnedFace, tab_favicon_of};
+use futures::channel::oneshot;
+use gpui::{Image, RenderImage};
 
 use crate::coordinator::AppCoordinator;
 use crate::favicons::{self, DiskJob, DiskResult, IconEntry, IconRequest};
@@ -13,7 +15,12 @@ use ardia_engine::FetchedIcon;
 const ARTWORK_PIXELS: u32 = 512;
 
 impl AppCoordinator {
-    pub fn favicon_image(&self, profile: &ProfileId, url: &str, page: &str) -> Option<Arc<Image>> {
+    pub fn favicon_image(
+        &self,
+        profile: &ProfileId,
+        url: &str,
+        page: &str,
+    ) -> Option<Arc<RenderImage>> {
         if profile.is_incognito() || !favicons::is_remote(url) {
             return None;
         }
@@ -53,18 +60,18 @@ impl AppCoordinator {
             .want(tab, url, Instant::now());
         if let Some(lookup) = lookup {
             let tab = tab.clone();
-            self.post(move |coordinator| coordinator.fetch_artwork(&tab, lookup));
+            self.post(move |coordinator| coordinator.fetch_tab_artwork(&tab, lookup));
         }
         image
     }
 
-    fn fetch_artwork(&self, tab: &TabId, lookup: crate::media::ArtworkLookup) {
+    fn fetch_tab_artwork(&self, tab: &TabId, lookup: crate::media::ArtworkLookup) {
         let listed = self.store.snapshot().tab(tab.as_str()).cloned();
         let engine = self.engine();
         let (Some(engine), Some(listed)) =
             (engine, listed.filter(|t| !t.profile_id.is_incognito()))
         else {
-            return self.artwork_arrived(tab, lookup.generation, None);
+            return self.tab_artwork_arrived(tab, lookup.generation, None);
         };
         let me = self.weak();
         let tab = tab.clone();
@@ -76,7 +83,7 @@ impl AppCoordinator {
             self.spawn(async move {
                 let image = reply.await.ok().flatten();
                 if let Some(me) = me.upgrade() {
-                    me.artwork_arrived(
+                    me.tab_artwork_arrived(
                         &tab,
                         generation,
                         image.as_ref().and_then(favicons::artwork_image),
@@ -86,13 +93,13 @@ impl AppCoordinator {
             return;
         }
         let Some(profile) = self.engine_profile(&listed.profile_id) else {
-            return self.artwork_arrived(&tab, generation, None);
+            return self.tab_artwork_arrived(&tab, generation, None);
         };
         let reply = engine.fetch_icon(profile, &lookup.url, &listed.url, ARTWORK_PIXELS);
         self.spawn(async move {
             let icon = reply.await.ok().flatten();
             if let Some(me) = me.upgrade() {
-                me.artwork_arrived(
+                me.tab_artwork_arrived(
                     &tab,
                     generation,
                     icon.as_ref().and_then(favicons::artwork_from),
@@ -101,7 +108,7 @@ impl AppCoordinator {
         });
     }
 
-    fn artwork_arrived(&self, tab: &TabId, generation: u64, image: Option<Arc<Image>>) {
+    fn tab_artwork_arrived(&self, tab: &TabId, generation: u64, image: Option<Arc<Image>>) {
         let (stored, next) =
             self.bridge
                 .lock()
@@ -110,7 +117,7 @@ impl AppCoordinator {
                 .done(tab, generation, image, Instant::now());
         if let Some(next) = next {
             let tab = tab.clone();
-            self.post(move |coordinator| coordinator.fetch_artwork(&tab, next));
+            self.post(move |coordinator| coordinator.fetch_tab_artwork(&tab, next));
         }
         if stored {
             for window in self.store.snapshot().window_order.iter() {
@@ -118,6 +125,14 @@ impl AppCoordinator {
             }
             self.wake();
         }
+    }
+
+    pub fn favicon_revision(&self) -> u64 {
+        let bridge = self.bridge.lock();
+        bridge
+            .icons
+            .revision()
+            .wrapping_add(bridge.page_icons_revision)
     }
 
     pub fn favicon_inker(&self, url: &str) -> Option<ardia_ui::primitives::favicon::FaviconInker> {
@@ -141,12 +156,28 @@ impl AppCoordinator {
         self.bridge.lock().icons.get(url).map(|entry| entry.theme)
     }
 
+    pub(crate) fn data_icon_ready(&self, uri: &str, theme: IconTheme) {
+        let tabs: Vec<_> = self
+            .bridge
+            .lock()
+            .tab_icons
+            .iter()
+            .filter(|(_, icon)| icon.url.as_deref() == Some(uri))
+            .map(|(tab, _)| tab.clone())
+            .collect();
+        for tab in tabs {
+            self.set_icon_theme(&tab, Some(theme));
+        }
+    }
+
     pub(crate) fn data_icon_theme(&self, url: &str) -> IconTheme {
         let key = favicons::DataIconThemes::key(url);
         if let Some(theme) = self.bridge.lock().data_icon_themes.get(key) {
             return theme;
         }
-        let theme = favicons::theme_for_data_url(url);
+        let Some(theme) = ardia_ui::primitives::favicon::cached_data_theme(url) else {
+            return IconTheme::Default;
+        };
         self.bridge.lock().data_icon_themes.remember(key, theme);
         theme
     }
@@ -165,36 +196,53 @@ impl AppCoordinator {
         }
     }
 
-    pub(crate) fn resting_icon_theme(&self, tab: &Tab) -> Option<IconTheme> {
+    pub(crate) fn resting_icon_theme(
+        &self,
+        tab: &Tab,
+        face: Option<&PinnedFace>,
+    ) -> Option<IconTheme> {
         if let Some(theme) = self.custom_icon_theme(tab) {
             return Some(theme);
         }
         if tab.profile_id.is_incognito() {
             return None;
         }
-        use ardia_ui::primitives::favicon::{Favicon, tab_favicon_of};
-        match tab_favicon_of(tab) {
+        if face.map_or_else(|| tab.favicon_cleared(), |face| face.icon.is_none()) {
+            return None;
+        }
+        let (favicon, icon, page, live) = match face {
+            Some(face) => (
+                face.favicon.clone(),
+                face.icon.as_deref(),
+                face.page.as_str(),
+                true,
+            ),
+            None => (
+                tab_favicon_of(tab),
+                tab.favicon.as_deref(),
+                tab.url.as_str(),
+                tab.has_live_favicon(),
+            ),
+        };
+        match favicon {
             Favicon::Symbol(_) | Favicon::Emoji(_) | Favicon::NewTab | Favicon::Template { .. } => {
                 None
             }
-            Favicon::Image(_) => tab
-                .favicon
-                .as_deref()
+            Favicon::Image(_) => icon
                 .map(str::trim)
                 .filter(|url| url.starts_with("data:"))
                 .map(|url| self.data_icon_theme(url)),
             Favicon::Remote { url, .. } => {
                 let downloaded = || self.cached_icon_theme(url.as_ref());
-                if tab.live.engine_tab_id.is_some()
-                    && let Some(theme) = downloaded()
-                {
+                if live && let Some(theme) = downloaded() {
                     return Some(theme);
                 }
-                self.page_icon_theme(&tab.profile_id, &tab.url)
+                self.page_icon_theme_at(&tab.profile_id, page, &url)
                     .or_else(downloaded)
+                    .or_else(|| self.page_icon_theme(&tab.profile_id, page))
             }
             Favicon::Site(_) | Favicon::Letter(_) | Favicon::Glyph(_) => {
-                self.page_icon_theme(&tab.profile_id, &tab.url)
+                self.page_icon_theme(&tab.profile_id, page)
             }
         }
     }
@@ -216,6 +264,24 @@ impl AppCoordinator {
         }
         self.load_stored_icon(profile, url);
         IconRequest::Started
+    }
+
+    pub(crate) fn refresh_icon(&self, profile: &ProfileId, url: &str, page: &str) -> IconRequest {
+        if profile.is_incognito() || !favicons::is_remote(url) {
+            return IconRequest::FailedRecently;
+        }
+        let request = {
+            let mut bridge = self.bridge.lock();
+            let request = bridge.icons.begin_refresh(profile, url, Instant::now());
+            if request == IconRequest::Started {
+                bridge.icons.note_page(url, page);
+            }
+            request
+        };
+        if request == IconRequest::Started {
+            self.fetch_remote_icon(profile, url);
+        }
+        request
     }
 
     fn load_stored_icon(&self, profile: &ProfileId, url: &str) {
@@ -284,12 +350,21 @@ impl AppCoordinator {
         }
         match self.icon_disk.as_ref() {
             Some(disk) => {
-                let job = match icon {
-                    FetchedIcon::Pixels(image) => DiskJob::StorePixels {
+                let may_store = self.bridge.lock().icons.may_store(&url);
+                let job = match (icon, may_store) {
+                    (FetchedIcon::Pixels(image), true) => DiskJob::StorePixels {
                         url: url.clone(),
                         image,
                     },
-                    FetchedIcon::Encoded(bytes) => DiskJob::Store {
+                    (FetchedIcon::Pixels(image), false) => DiskJob::DecodePixels {
+                        url: url.clone(),
+                        image,
+                    },
+                    (FetchedIcon::Encoded(bytes), true) => DiskJob::Store {
+                        url: url.clone(),
+                        bytes,
+                    },
+                    (FetchedIcon::Encoded(bytes), false) => DiskJob::Decode {
                         url: url.clone(),
                         bytes,
                     },
@@ -302,6 +377,34 @@ impl AppCoordinator {
         }
     }
 
+    pub(crate) fn clear_stored_icons(&self) -> oneshot::Receiver<bool> {
+        self.clear_icon_files(None)
+    }
+
+    pub(crate) fn clear_unlisted_icons(&self) -> oneshot::Receiver<bool> {
+        self.clear_icon_files(Some(self.store.snapshot()))
+    }
+
+    pub(crate) async fn unlisted_icons_cleared(me: std::sync::Weak<Self>) -> bool {
+        let Some(cleared) = me.upgrade().map(|me| me.clear_unlisted_icons()) else {
+            return false;
+        };
+        cleared.await.unwrap_or(false)
+    }
+
+    fn clear_icon_files(
+        &self,
+        listed: Option<Arc<ardia_state::BrowserState>>,
+    ) -> oneshot::Receiver<bool> {
+        self.bridge.lock().icons.keep_waiting_off_disk();
+        if let Some(disk) = self.icon_disk.as_ref() {
+            return disk.clear(listed);
+        }
+        let (answer, cleared) = oneshot::channel();
+        let _ = answer.send(self.config().favicon_dir.is_none());
+        cleared
+    }
+
     pub(crate) fn disk_icon_result(&self, result: DiskResult) {
         match result {
             DiskResult::Hit { url, entry } => self.icon_settled(&url, Some(entry)),
@@ -312,34 +415,59 @@ impl AppCoordinator {
         }
     }
 
+    pub(crate) fn apply_settled_icon_theme(&self, tab: &TabId, downloaded: Option<IconTheme>) {
+        let theme = downloaded.unwrap_or_else(|| {
+            self.store
+                .snapshot()
+                .tab(tab.as_str())
+                .and_then(|listed| self.page_icon_theme(&listed.profile_id, &listed.url))
+                .unwrap_or(IconTheme::Default)
+        });
+        self.set_icon_theme(tab, Some(theme));
+    }
+
     fn icon_settled(&self, url: &str, entry: Option<IconEntry>) {
-        let settled = entry.as_ref().map(|entry| entry.theme);
         let state = self.store.snapshot();
-        let tabs: Vec<TabId> = {
+        let (settled, refresh, tabs) = {
             let mut bridge = self.bridge.lock();
-            bridge.icons.settle(url, entry, Instant::now());
-            bridge
-                .icon_urls
+            let refresh = bridge.icons.settle(url, entry, Instant::now());
+            let settled = bridge.icons.get(url).map(|entry| entry.theme);
+            let tabs: Vec<TabId> = bridge
+                .tab_icons
                 .iter()
-                .filter(|(tab, wanted)| {
-                    wanted.as_str() == url
+                .filter(|(tab, icon)| {
+                    icon.url.as_deref() == Some(url)
                         && state
                             .tab(tab.as_str())
                             .is_some_and(|listed| !listed.profile_id.is_incognito())
                 })
                 .map(|(tab, _)| tab.clone())
-                .collect()
+                .collect();
+            (settled, refresh, tabs)
         };
-        let fallback_default = (!favicons::is_data_url(url)).then_some(IconTheme::Default);
         for tab in &tabs {
-            let theme = settled.or_else(|| {
-                state
-                    .tab(tab.as_str())
-                    .and_then(|listed| self.page_icon_theme(&listed.profile_id, &listed.url))
-                    .or(fallback_default)
-            });
-            self.set_icon_theme(tab, theme);
+            self.recheck_missing_page_icon(tab, None);
+            self.apply_settled_icon_theme(tab, settled);
         }
+        if let Some(profile) = refresh
+            && let Some(first) = tabs.first()
+        {
+            let page = self
+                .bridge
+                .lock()
+                .tab_icons
+                .get(first)
+                .and_then(|icon| icon.page.clone())
+                .unwrap_or_default();
+            self.refresh_icon(&profile, url, &page);
+        }
+        self.refresh_favicon_windows();
+    }
+
+    pub(crate) fn refresh_favicon_windows(&self) {
+        self.touch(ardia_state::WindowId::new(
+            ardia_ui::little_search::WINDOW_ID,
+        ));
         for window in self.store.snapshot().window_order.iter() {
             self.touch(window.clone());
         }
@@ -348,13 +476,16 @@ impl AppCoordinator {
 }
 
 #[cfg(test)]
-mod tests {
+mod shared_host_tests;
+
+#[cfg(test)]
+pub(crate) mod tests {
     use super::*;
     use crate::favicons::tests::{data_url, png};
     use ardia_state::actions::{Action, NewTab};
     use ardia_ui::host::UiHost;
 
-    fn coordinator_with_tab(url: &str) -> (Arc<AppCoordinator>, TabId) {
+    pub(crate) fn coordinator_with_tab(url: &str) -> (Arc<AppCoordinator>, TabId) {
         let store = Arc::new(ardia_state::BrowserStore::in_memory(
             ardia_ui::mock::fresh_state(),
             ardia_state::ids::IdGen::with_launch("icon-loader"),
@@ -400,7 +531,7 @@ mod tests {
         }
     }
 
-    fn set_favicon(app: &AppCoordinator, tab: &TabId, url: &str) {
+    pub(crate) fn set_favicon(app: &AppCoordinator, tab: &TabId, url: &str) {
         app.store
             .dispatch(Action::UpdatePage {
                 tab: tab.clone(),
@@ -410,6 +541,25 @@ mod tests {
                 },
             })
             .unwrap();
+    }
+
+    #[test]
+    fn downloaded_icons_repaint_both_browser_and_little_search_once_per_batch() {
+        let (app, _) = coordinator_with_tab("https://mail.example/");
+        let little = ardia_state::WindowId::new(ardia_ui::little_search::WINDOW_ID);
+        let state = app.store.snapshot();
+        assert!(!state.window_order.contains(&little));
+        for name in ["a", "b"] {
+            app.icon_settled(
+                &format!("https://{name}.example/icon.png"),
+                Some(entry(colourful)),
+            );
+        }
+        let repaint = app.pump().repaint;
+        assert_eq!(repaint.len(), state.window_order.len() + 1);
+        assert!(repaint.contains(&little));
+        assert!(state.window_order.iter().all(|id| repaint.contains(id)));
+        assert!(app.pump().repaint.is_empty());
     }
 
     #[test]
@@ -445,6 +595,47 @@ mod tests {
         assert!(
             matches!(app.icon_theme_for(tab), Some(IconTheme::Template { .. })),
             "an unloaded tab draws its page icon, so it takes that icon's theme"
+        );
+    }
+
+    #[test]
+    fn a_top_app_on_a_sign_in_host_keeps_its_pinned_sites_theme() {
+        let calendar_icon = "https://calendar.google.com/favicon.ico";
+        let sign_in_icon = "https://accounts.google.com/favicon.ico";
+        let (app, tab) = coordinator_with_tab("https://calendar.google.com/");
+        app.store
+            .dispatch(Action::SetPin {
+                tab: tab.clone(),
+                pin: Some(ardia_state::model::TabPin::TILE),
+            })
+            .unwrap();
+        app.bridge
+            .lock()
+            .icons
+            .settle(calendar_icon, Some(entry(colourful)), Instant::now());
+        app.bridge.lock().icons.settle(
+            sign_in_icon,
+            Some(entry(|_| [20, 20, 20, 255])),
+            Instant::now(),
+        );
+        set_favicon(&app, &tab, calendar_icon);
+        assert!(matches!(
+            app.icon_theme_for(tab.clone()),
+            Some(IconTheme::Blur { .. })
+        ));
+        app.store
+            .dispatch(Action::UpdatePage {
+                tab: tab.clone(),
+                update: ardia_state::actions::PageUpdate {
+                    url: Some("https://accounts.google.com/v3/signin/identifier".into()),
+                    ..ardia_state::actions::PageUpdate::default()
+                },
+            })
+            .unwrap();
+        set_favicon(&app, &tab, sign_in_icon);
+        assert!(
+            matches!(app.icon_theme_for(tab), Some(IconTheme::Blur { .. })),
+            "the tile draws the pinned site's icon, so its ring keeps that icon's theme"
         );
     }
 
@@ -552,6 +743,7 @@ mod tests {
             "a custom emoji icon does not borrow the page icon's ring"
         );
         let custom_flat = data_url(&png(16, 16, |_, _| [220, 20, 20, 255]));
+        ardia_ui::primitives::favicon::prime_data_uri(&custom_flat);
         app.store
             .dispatch(Action::SetTabIcon {
                 tab: tab.clone(),
@@ -562,5 +754,162 @@ mod tests {
             matches!(app.icon_theme_for(tab), Some(IconTheme::Template { .. })),
             "a custom data icon takes its own theme"
         );
+    }
+
+    pub(crate) struct StoredIcons {
+        pub(crate) app: Arc<AppCoordinator>,
+        pub(crate) engine: Arc<ardia_engine::MockBrowserEngine>,
+        dir: tempfile::TempDir,
+        pub(crate) profile: ProfileId,
+    }
+
+    impl StoredIcons {
+        pub(crate) fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let engine = Arc::new(ardia_engine::MockBrowserEngine::started());
+            let app = AppCoordinator::new(
+                Arc::new(crate::test_fixtures::fresh_store(
+                    ardia_state::ids::IdGen::with_launch("stored-icons"),
+                )),
+                engine.clone(),
+                crate::coordinator::CoordinatorConfig {
+                    scratch: true,
+                    favicon_dir: Some(dir.path().join("Favicons")),
+                    ..Default::default()
+                },
+            );
+            app.set_waker(|| {});
+            app.start();
+            let profile = app.store.snapshot().profile_order[0].clone();
+            let world = Self {
+                app,
+                engine,
+                dir,
+                profile,
+            };
+            world.wait_for("the profile loads", || {
+                world.app.engine_profile(&world.profile)
+            });
+            world
+        }
+
+        pub(crate) fn wait_for<T>(&self, what: &str, mut ready: impl FnMut() -> Option<T>) -> T {
+            let deadline = Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                self.app.pump();
+                self.app.poll_parked();
+                if let Some(found) = ready() {
+                    return found;
+                }
+                assert!(Instant::now() < deadline, "{what}");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+
+        pub(crate) fn begin(&self, url: &str) {
+            let begun = self.app.bridge.lock().icons.begin(url, Instant::now());
+            assert_eq!(begun, IconRequest::Started);
+        }
+
+        pub(crate) fn arrive(&self, url: &str) {
+            let bytes = png(8, 8, |x, _| colourful(x * 4));
+            self.app
+                .icon_arrived(url.to_owned(), Some(FetchedIcon::Encoded(bytes)));
+            self.wait_for("the icon shows", || {
+                self.app.favicon_image(&self.profile, url, "")
+            });
+        }
+
+        pub(crate) fn folder(&self) -> std::path::PathBuf {
+            self.dir.path().join("Favicons")
+        }
+
+        pub(crate) fn stored(&self, url: &str) -> bool {
+            self.folder().join(favicons::disk_name(url)).exists()
+        }
+
+        fn clear(&self, history: bool) -> bool {
+            let request = ardia_ui::ClearBrowsingData {
+                history,
+                site_data: !history,
+                since: Some(1),
+                started_at: 2,
+            };
+            let mut answer = self
+                .app
+                .clear_browsing_data_for(self.profile.clone(), request);
+            self.wait_for("the clear answers", || answer.try_recv().unwrap())
+        }
+    }
+
+    #[test]
+    fn clearing_history_or_site_data_empties_the_stored_icons() {
+        let world = StoredIcons::new();
+        for history in [true, false] {
+            let url = format!("https://seen.example/{history}.png");
+            world.begin(&url);
+            world.arrive(&url);
+            assert!(world.stored(&url));
+            assert!(world.clear(history));
+            assert!(!world.stored(&url), "history: {history}");
+            assert!(world.app.favicon_image(&world.profile, &url, "").is_some());
+        }
+    }
+
+    #[test]
+    fn an_icon_still_loading_when_data_is_cleared_shows_but_is_never_stored() {
+        let world = StoredIcons::new();
+        let (url, later) = ("https://slow.example/i.png", "https://later.example/i.png");
+        world.begin(url);
+        assert!(world.clear(true));
+        world.arrive(url);
+        assert!(!world.stored(url), "the late icon isn't written back");
+        world.begin(later);
+        world.arrive(later);
+        assert!(world.stored(later), "icons asked for afterwards are stored");
+    }
+
+    #[test]
+    fn a_refresh_waiting_behind_a_cleared_fetch_is_not_stored_either() {
+        let mut icons = favicons::IconCache::default();
+        let (profile, url) = (ProfileId::default_profile(), "https://live.example/i.png");
+        let now = Instant::now();
+        icons.begin(url, now);
+        icons.begin_refresh(&profile, url, now);
+        icons.keep_waiting_off_disk();
+        assert!(icons.settle(url, Some(entry(colourful)), now).is_some());
+        icons.begin_refresh(&profile, url, now);
+        assert!(!icons.may_store(url));
+        assert!(icons.settle(url, Some(entry(colourful)), now).is_none());
+        assert!(icons.may_store(url));
+    }
+
+    #[test]
+    fn a_clear_that_cannot_empty_the_stored_icons_says_so() {
+        let world = StoredIcons::new();
+        let folder = world.dir.path().join("Favicons");
+        std::fs::write(&folder, b"not a folder").unwrap();
+        assert!(!world.clear(true));
+        std::fs::remove_file(&folder).unwrap();
+        assert!(world.clear(true), "trying again works");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stored_icon_that_cannot_be_deleted_fails_the_clear() {
+        use std::os::unix::fs::PermissionsExt;
+        let world = StoredIcons::new();
+        let url = "https://stuck.example/i.png";
+        world.begin(url);
+        world.arrive(url);
+        let folder = world.dir.path().join("Favicons");
+        let mode = |bits| {
+            std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(bits)).unwrap();
+        };
+        mode(0o500);
+        let cleared = world.clear(false);
+        mode(0o700);
+        assert!(!cleared && world.stored(url));
+        assert!(world.clear(false) && !world.stored(url));
     }
 }

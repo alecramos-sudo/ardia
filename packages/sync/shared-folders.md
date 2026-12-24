@@ -126,29 +126,13 @@ Mac adds the shared folder once.
 
 | Concern | Where |
 | --- | --- |
-| Directory read, coordinated writes, placeholders | `packages/sync/ios/Core/SharedFolderDirectory.swift` |
-| FSEvents watcher | `packages/sync/ios/SharedFolderWatcher.swift` |
-| Expo module `ArdiaSharedFolders` (`location`, `read`, `apply`, `create`, `watch`, event `onChange`) | `packages/sync/ios/SharedFoldersModule.swift`, types in `packages/sync/src/sharedFolders.ts` |
-| JS bindings | `apps/browser/src/platform/sharedFolders.ts` |
-| Webloc format | `apps/browser/src/lib/webloc.ts` |
-| Tree types, file names, order file | `state/sharedFolders/tree.ts` |
-| Three-way merge, order | `state/sharedFolders/merge.ts` |
-| Identities across the whole folder (moves between subfolders) | `state/sharedFolders/identities.ts` |
-| File operations and the next base | `state/sharedFolders/plan.ts` |
-| Directory listing → links | `state/sharedFolders/remote.ts` |
-| Store → links | `state/sharedFolders/local.ts` |
-| Links → store | `state/sharedFolders/applyFolder.ts` |
-| Rounds, triggers, where a folder lives | `state/sharedFolders/engine.ts` |
-| Bindings and sync state (`shared-folders.json`) | `state/sharedFolders/store.ts` |
-| Share Folder…, Add Shared Folder…, the removal confirm | `state/sharedFolders/actions.ts`, `menu.ts`; wired in `state/sidebar/groupMenu.ts` and `sidebarMenu.ts` |
-| Header glyph | `components/sidebar/SharedFolderMark.tsx`, `state/sharedFolders/hooks.ts` |
-| Share picker for a directory | `packages/shell/ios/SharePicker.swift` (a `file://` URL is shared as itself) |
+| Directory read, coordinated writes, placeholders, link files | `crates/ardia-app/src/shared_folders.rs` (`shared_folders/windows.rs` on Windows) |
+| Tree entries, three-way merge, order, file operations | `crates/ardia-state/src/shared_folders.rs` |
+| Swift reference of the directory side | `packages/sync/ios/Core/SharedFolderDirectory.swift` |
 
-Tests: `lib/webloc.test.mjs`, `state/sharedFolders/merge.test.mjs` (two Macs over a fake directory: adds, renames,
-deletes, order, placeholders, subfolders, convergence, swaps, same-name adds, guarded deletes, unlistable folders),
-`applyFolder.test.mjs` (the store side), `engine.test.mjs` (the session is saved before the base) and, for the native
-side, `packages/sync/tests/SharedFolderDirectoryTests.swift` (symlinks, guarded deletes, exclusive creates, moves,
-unlistable folders, size caps; `swift test --filter SharedFolderDirectoryTests` in `packages/sync`).
+Tests: the unit tests in both Rust files and, for the Swift reference, `packages/sync/tests/SharedFolderDirectoryTests.swift`
+and `SharedFolderRaceTests.swift` (symlinks, guarded deletes, exclusive creates, moves, unlistable folders, size caps;
+`swift test --filter SharedFolder` in `packages/sync`).
 
 ## Testing it
 

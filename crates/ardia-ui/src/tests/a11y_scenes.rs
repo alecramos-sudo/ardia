@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use ardia_state::model::{TabLayout, TabPin};
 use ardia_state::settings::SettingsPatch;
@@ -10,11 +10,12 @@ use gpui::{
     AnyWindowHandle, SharedString, TestAppContext, VisualTestContext, WindowHandle, point, px,
 };
 
-use super::support::Browser;
+use super::support::{AnyWindow, Browser, OpenWindow, SteppedClock};
 use crate::mock::MockUiHost;
 use crate::msg::Msg;
 use crate::settings::SettingsWindowView;
 use crate::settings::rows::Pane;
+use crate::sidebar::motion_clock;
 use crate::{UiHost, bind_global_keybindings, open_settings_window};
 
 #[derive(Clone, Debug)]
@@ -25,20 +26,15 @@ pub struct Node {
 }
 
 pub fn tree(cx: &mut TestAppContext, window: AnyWindowHandle) -> Vec<Node> {
-    window
-        .update(cx, |_, window, _| window.activate_a11y_for_tests())
-        .expect("the window is open");
+    window.with_view(cx, |_, window, _| window.activate_a11y_for_tests());
+    cx.run_until_parked();
+    window.with_view(cx, |_, window, cx| {
+        window.refresh();
+        cx.refresh_windows();
+    });
     cx.run_until_parked();
     window
-        .update(cx, |_, window, cx| {
-            window.refresh();
-            cx.refresh_windows();
-        })
-        .expect("the window is open");
-    cx.run_until_parked();
-    window
-        .update(cx, |_, window, _| window.a11y_tree_for_tests())
-        .expect("the window is open")
+        .with_view(cx, |_, window, _| window.a11y_tree_for_tests())
         .expect("an accessibility tree once assistive technology is active")
         .nodes
         .iter()
@@ -63,24 +59,36 @@ pub fn titled(browser: &Browser, cx: &mut TestAppContext, url: &str, title: &str
 }
 
 pub fn send(browser: &Browser, cx: &mut TestAppContext, msg: Msg) {
-    browser
-        .handle
-        .update(cx, |view, window, cx| view.handle(msg, window, cx))
-        .expect("the window is open");
+    browser.update(cx, |view, window, cx| view.handle(msg, window, cx));
     cx.run_until_parked();
 }
 
 pub fn frames(browser: &Browser, cx: &mut TestAppContext, for_ms: u64) {
-    let until = Instant::now() + Duration::from_millis(for_ms);
-    while Instant::now() < until {
-        std::thread::sleep(Duration::from_millis(16));
-        cx.executor().advance_clock(Duration::from_millis(16));
-        browser
-            .handle
-            .update(cx, |_, window, cx| window.simulate_next_frame(cx))
-            .expect("open");
-        VisualTestContext::from_window(browser.handle.into(), cx).run_until_parked();
+    const FRAME_MS: u64 = 16;
+    assert!(
+        motion_clock::stepped(),
+        "hold a SteppedClock across the scene"
+    );
+    let frame = Duration::from_millis(FRAME_MS);
+    for _ in 0..for_ms.div_ceil(FRAME_MS).max(1) {
+        motion_clock::advance(frame);
+        cx.executor().advance_clock(frame);
+        browser.update(cx, |_, window, cx| window.simulate_next_frame(cx));
+        cx.run_until_parked();
     }
+}
+
+#[gpui::test]
+fn consecutive_frame_batches_advance_both_clocks_together(cx: &mut TestAppContext) {
+    let _clock = SteppedClock::start();
+    let browser = Browser::open(cx);
+    let start = motion_clock::now();
+    let executor_start = cx.executor().now();
+    frames(&browser, cx, 17);
+    frames(&browser, cx, 16);
+    let elapsed = Duration::from_millis(48);
+    assert_eq!(motion_clock::now(), start + elapsed);
+    assert_eq!(cx.executor().now(), executor_start + elapsed);
 }
 
 pub fn click(cx: &mut TestAppContext, window: AnyWindowHandle, selector: &'static str) {
@@ -94,44 +102,29 @@ pub fn click(cx: &mut TestAppContext, window: AnyWindowHandle, selector: &'stati
 }
 
 pub fn sidebar(cx: &mut TestAppContext) -> Vec<Node> {
+    let _clock = SteppedClock::start();
     let browser = Browser::open(cx);
     let tile = titled(&browser, cx, "https://tile.example", "Tile Page");
-    browser.act(
-        cx,
-        Action::SetPin {
-            tab: tile,
-            pin: Some(TabPin::TILE),
-        },
-    );
+    browser.set_pin(cx, &tile, Some(TabPin::TILE));
     let first = titled(&browser, cx, "https://one.example", "First Page");
     let second = titled(&browser, cx, "https://two.example", "Second Page");
-    browser.act(
-        cx,
-        Action::CreateGroup {
-            tabs: vec![first, second],
-            name: "Kyrra".into(),
-        },
-    );
+    browser.create_group(cx, vec![first, second], "Kyrra");
     let loud = titled(&browser, cx, "https://loud.example", "Loud Page");
-    browser.act(
+    browser.update_page(
         cx,
-        Action::UpdatePage {
-            tab: loud,
-            update: ardia_state::PageUpdate {
-                audible: Some(true),
-                ..Default::default()
-            },
+        &loud,
+        ardia_state::PageUpdate {
+            audible: Some(true),
+            ..Default::default()
         },
     );
     let third = titled(&browser, cx, "https://three.example", "Third Page");
-    browser.act(
+    browser.update_page(
         cx,
-        Action::UpdatePage {
-            tab: third,
-            update: ardia_state::PageUpdate {
-                loading: Some(true),
-                ..Default::default()
-            },
+        &third,
+        ardia_state::PageUpdate {
+            loading: Some(true),
+            ..Default::default()
         },
     );
     frames(&browser, cx, 400);
@@ -141,13 +134,7 @@ pub fn sidebar(cx: &mut TestAppContext) -> Vec<Node> {
 pub fn away(cx: &mut TestAppContext) -> Vec<Node> {
     let browser = Browser::open(cx);
     let tab = titled(&browser, cx, "https://home.example/start", "Home Page");
-    browser.act(
-        cx,
-        Action::SetPin {
-            tab: tab.clone(),
-            pin: Some(TabPin::Row),
-        },
-    );
+    browser.set_pin(cx, &tab, Some(TabPin::Row));
     browser.act(
         cx,
         Action::UpdatePage {
@@ -166,14 +153,7 @@ pub fn away(cx: &mut TestAppContext) -> Vec<Node> {
 pub fn peek(cx: &mut TestAppContext) -> Vec<Node> {
     let browser = Browser::open(cx);
     let source = browser.active();
-    browser.act(
-        cx,
-        Action::OpenPeek {
-            window: browser.window.clone(),
-            url: "https://peek.example/page".into(),
-            source: Some(source),
-        },
-    );
+    browser.open_peek(cx, "https://peek.example/page", Some(source));
     browser.open_peek_fully(cx);
     tree(cx, browser.handle.into())
 }
@@ -181,13 +161,7 @@ pub fn peek(cx: &mut TestAppContext) -> Vec<Node> {
 pub fn tile_letters(cx: &mut TestAppContext) -> Vec<Node> {
     let browser = Browser::open(cx);
     let tab = browser.active();
-    browser.act(
-        cx,
-        Action::SetPin {
-            tab: tab.clone(),
-            pin: Some(TabPin::TILE),
-        },
-    );
+    browser.set_pin(cx, &tab, Some(TabPin::TILE));
     send(&browser, cx, Msg::TileLetters(Some(tab)));
     browser.redraw(cx);
     tree(cx, browser.handle.into())
@@ -195,20 +169,8 @@ pub fn tile_letters(cx: &mut TestAppContext) -> Vec<Node> {
 
 pub fn strip(cx: &mut TestAppContext) -> Vec<Node> {
     let browser = Browser::open(cx);
-    browser.act(
-        cx,
-        Action::SetTabLayout {
-            window: Some(browser.window.clone()),
-            layout: TabLayout::Top,
-        },
-    );
-    browser.act(
-        cx,
-        Action::UpdateSettings {
-            patch: SettingsPatch::new().set("tabStripMode", "simple"),
-            from_sync: false,
-        },
-    );
+    browser.set_tab_layout(cx, TabLayout::Top);
+    browser.patch(cx, SettingsPatch::new().set("tabStripMode", "simple"));
     for i in 0..40 {
         browser
             .host
@@ -231,15 +193,12 @@ pub fn strip(cx: &mut TestAppContext) -> Vec<Node> {
 pub fn engine(cx: &mut TestAppContext) -> Vec<Node> {
     let browser = Browser::open_with(cx, |host| host.set_webkit(true, false, false));
     browser.new_tab(cx, "https://app.example/inbox");
-    browser.act(
+    browser.patch(
         cx,
-        Action::UpdateSettings {
-            patch: SettingsPatch::new().set(
-                "websiteEngines",
-                serde_json::json!({ "https://app.example": "webkit" }),
-            ),
-            from_sync: false,
-        },
+        SettingsPatch::new().set(
+            "websiteEngines",
+            serde_json::json!({ "https://app.example": "webkit" }),
+        ),
     );
     browser.redraw(cx);
     tree(cx, browser.handle.into())
@@ -281,19 +240,15 @@ pub fn settings_command(
     command: &str,
 ) {
     let command = SharedString::from(command.to_owned());
-    handle
-        .update(cx, |view, window, cx| {
-            view.handle(Msg::Command(command), window, cx)
-        })
-        .expect("open");
+    handle.with_view(cx, |view, window, cx| {
+        view.handle(Msg::Command(command), window, cx)
+    });
     cx.run_until_parked();
 }
 
 pub fn pane(cx: &mut TestAppContext, pane: Pane, prepare: impl FnOnce(&MockUiHost)) -> Vec<Node> {
     let (_, handle) = settings_window(cx, prepare);
-    handle
-        .update(cx, |view, _, cx| view.select(pane, cx))
-        .expect("open");
+    handle.with_view(cx, |view, _, cx| view.select(pane, cx));
     cx.run_until_parked();
     tree(cx, handle.into())
 }
@@ -332,7 +287,6 @@ pub fn live_folders(cx: &mut TestAppContext) -> Vec<Node> {
     use crate::sidebar::live_folders::rows::{
         ErrorKind, FetchState, FolderData, FolderKind, LiveSource, Section, Status,
     };
-    use crate::sidebar::live_folders::{LiveFeed, publish};
     let browser = Browser::open(cx);
     let tab = titled(&browser, cx, "https://github.com/o/r/pull/9", "PR 9");
     browser.act(
@@ -370,26 +324,18 @@ pub fn live_folders(cx: &mut TestAppContext) -> Vec<Node> {
         }),
         ..FolderData::default()
     };
-    publish(LiveFeed {
-        folders: vec![(folder(FolderKind::PullRequests), data)],
-    });
+    browser
+        .host
+        .set_live_folder(folder(FolderKind::PullRequests), data);
     browser.redraw(cx);
-    let nodes = tree(cx, browser.handle.into());
-    publish(LiveFeed::default());
-    nodes
+    tree(cx, browser.handle.into())
 }
 
 pub fn shared_folder(cx: &mut TestAppContext) -> Vec<Node> {
     let browser = Browser::open(cx);
     let first = titled(&browser, cx, "https://one.example", "First Page");
     let second = titled(&browser, cx, "https://two.example", "Second Page");
-    browser.act(
-        cx,
-        Action::CreateGroup {
-            tabs: vec![first, second],
-            name: "Shared".into(),
-        },
-    );
+    browser.create_group(cx, vec![first, second], "Shared");
     let state = browser.state();
     let group = state
         .groups
@@ -397,14 +343,12 @@ pub fn shared_folder(cx: &mut TestAppContext) -> Vec<Node> {
         .find(|g| g.name == "Shared")
         .expect("the group")
         .clone();
-    browser.act(
+    browser.update_group(
         cx,
-        Action::UpdateGroup {
-            group: group.id.clone(),
-            patch: ardia_state::actions::GroupPatch {
-                pinned: Some(true),
-                ..Default::default()
-            },
+        &group.id,
+        ardia_state::actions::GroupPatch {
+            pinned: Some(true),
+            ..Default::default()
         },
     );
     let group = browser
@@ -431,20 +375,16 @@ pub fn shared_folder(cx: &mut TestAppContext) -> Vec<Node> {
 }
 
 pub fn hover_card(cx: &mut TestAppContext) -> Vec<Node> {
+    let _clock = SteppedClock::start();
     let browser = Browser::open(cx);
     let sleeper = browser.new_tab(cx, "https://sleep.example/");
     browser.new_tab(cx, "https://awake.example/");
-    browser.act(
-        cx,
-        Action::SleepTabs {
-            tabs: vec![sleeper.clone()],
-        },
-    );
+    browser.sleep_tabs(cx, vec![sleeper.clone()]);
     browser.settle_rows(cx);
     let selector: &'static str =
         Box::leak(format!("tab-row:{}", sleeper.as_str()).into_boxed_str());
-    let row = browser.bounds(cx, selector).expect("the row");
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+    let row = browser.drawn(cx, selector);
+    let mut visual = browser.visual(cx);
     visual.simulate_mouse_move(row.center(), None, gpui::Modifiers::none());
     visual.run_until_parked();
     visual.simulate_mouse_move(
@@ -482,13 +422,13 @@ pub fn player(cx: &mut TestAppContext, live: bool) -> Vec<Node> {
     let browser = Browser::open(cx);
     let first = browser.active();
     let music = browser.new_tab(cx, "https://music.example.com/play");
-    browser.act(cx, Action::ActivateTab { tab: music.clone() });
+    browser.activate_tab(cx, &music);
     browser.host.set_now_playing(
         &music,
         Some(now_playing(if live { None } else { Some(240.0) })),
         crate::media::mini_player::now_ms(),
     );
-    browser.act(cx, Action::ActivateTab { tab: first });
+    browser.activate_tab(cx, &first);
     browser.redraw(cx);
     tree(cx, browser.handle.into())
 }
@@ -559,13 +499,7 @@ pub fn bookmarks(cx: &mut TestAppContext, open_folder: bool) -> Vec<Node> {
         "https://inside.example/",
     )
     .expect("added");
-    browser.act(
-        cx,
-        Action::UpdateSettings {
-            patch: SettingsPatch::new().set("bookmarksBar", "always"),
-            from_sync: false,
-        },
-    );
+    browser.patch(cx, SettingsPatch::new().set("bookmarksBar", "always"));
     browser.redraw(cx);
     if open_folder {
         browser.click(cx, "bookmarks-bar-item:Work");
@@ -586,6 +520,7 @@ pub fn report(cx: &mut TestAppContext) -> Vec<Node> {
 }
 
 pub fn icon_picker(cx: &mut TestAppContext) -> Vec<Node> {
+    let _clock = SteppedClock::start();
     let browser = Browser::open(cx);
     let profile = browser
         .state()
@@ -606,6 +541,7 @@ pub fn icon_picker(cx: &mut TestAppContext) -> Vec<Node> {
 }
 
 pub fn ntp_extras(cx: &mut TestAppContext, notes_open: bool) -> Vec<Node> {
+    let _clock = SteppedClock::start();
     let browser = Browser::open_with(cx, |host| {
         host.stage(|staged| {
             staged.ntp_extras = Some(ardia_state::ntp_extras::NtpExtras {
@@ -630,6 +566,7 @@ pub fn ntp_extras(cx: &mut TestAppContext, notes_open: bool) -> Vec<Node> {
 }
 
 pub fn control_pill(cx: &mut TestAppContext) -> Vec<Node> {
+    let _clock = SteppedClock::start();
     let browser = Browser::open_with(cx, |host| {
         host.stage(|staged| {
             staged.program_control = Some(crate::window::page_overlays::ProgramControl {
@@ -644,6 +581,7 @@ pub fn control_pill(cx: &mut TestAppContext) -> Vec<Node> {
 }
 
 pub fn new_tab_notice(cx: &mut TestAppContext) -> Vec<Node> {
+    let _clock = SteppedClock::start();
     let browser = Browser::open(cx);
     let opened = browser
         .host
@@ -664,7 +602,7 @@ pub fn new_tab_notice(cx: &mut TestAppContext) -> Vec<Node> {
         cx,
         Action::PushToast {
             window: browser.window.clone(),
-            toast: crate::popovers::toast::new_tab_toast(&opened, ardia_state::store::now_ms()),
+            toast: crate::popovers::toast::new_tab_toast(&opened, motion_clock::now_ms()),
         },
     );
     frames(&browser, cx, 400);
@@ -674,15 +612,12 @@ pub fn new_tab_notice(cx: &mut TestAppContext) -> Vec<Node> {
 pub fn developer_bar(cx: &mut TestAppContext) -> Vec<Node> {
     let browser = Browser::open(cx);
     browser.new_tab(cx, "http://localhost:3000/");
-    browser.act(
+    browser.patch(
         cx,
-        Action::UpdateSettings {
-            patch: SettingsPatch::new().set(
-                "developerModeSites",
-                serde_json::json!({ "localhost:3000": true, "localhost": true }),
-            ),
-            from_sync: false,
-        },
+        SettingsPatch::new().set(
+            "developerModeSites",
+            serde_json::json!({ "localhost:3000": true, "localhost": true }),
+        ),
     );
     browser.redraw(cx);
     tree(cx, browser.handle.into())

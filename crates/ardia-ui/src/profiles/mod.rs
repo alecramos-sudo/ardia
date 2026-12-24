@@ -17,10 +17,9 @@ use crate::primitives::theme_bridge::hsla;
 use crate::scale::px;
 
 pub mod tokens {
-    pub const STACK_RING_DARK: u32 = 0x0000_0059;
-    pub const STACK_RING_LIGHT: u32 = 0xFFFF_FFFF;
-    pub const BADGE_EDGE: u32 = 0x0000_001F;
-    pub const UNKNOWN_SWATCH: u32 = 0x8888_88FF;
+    pub use ardia_theme::tokens::system::{
+        BADGE_EDGE, STACK_RING_DARK, STACK_RING_LIGHT, UNKNOWN_SWATCH,
+    };
     pub const SHARE_ROW_HEIGHT: f32 = 32.0;
     pub const BADGE_INITIAL_SCALE: f32 = 0.425;
     pub const BADGE_EMOJI_SCALE: f32 = 0.55;
@@ -28,7 +27,6 @@ pub mod tokens {
     pub const BADGE_EDGE_MIN: f32 = 22.0;
     pub const HOLD_PLATE_DOT: f32 = 16.0;
     pub const HOLD_PLATE_ICON: f32 = 22.0;
-    pub const HOLD_PLATE_RADIUS: f32 = 6.0;
 }
 
 pub const PROFILE_SYMBOLS: &[PickerSymbol] = &[
@@ -151,14 +149,14 @@ pub fn badge_initial(name: &str) -> String {
         .map_or_else(|| "?".to_owned(), |c| c.to_uppercase().collect())
 }
 
-pub fn hold_plate(icon: bool, cell: f32, dark: bool) -> AnyElement {
-    let fill: gpui::Hsla = if dark {
-        gpui::white().opacity(0.1)
-    } else {
-        gpui::black().opacity(0.1)
-    };
+pub fn hold_plate(icon: bool, cell: f32, p: &crate::look::Palette) -> AnyElement {
+    let fill = p.toolbar_pressed;
     let (width, height, corner) = if icon {
-        (cell, tokens::HOLD_PLATE_ICON, tokens::HOLD_PLATE_RADIUS)
+        (
+            cell,
+            tokens::HOLD_PLATE_ICON,
+            ardia_theme::tokens::radius::control().min(cell / 2.),
+        )
     } else {
         (
             tokens::HOLD_PLATE_DOT,
@@ -190,10 +188,40 @@ pub fn badge_edge(size: f32) -> f32 {
     }
 }
 
+pub fn badge_initial_font_size(side: f32, pixels_per_point: f32) -> f32 {
+    crate::primitives::cap_letter::cap_snapped_font_size(
+        side * tokens::BADGE_INITIAL_SCALE,
+        side,
+        pixels_per_point,
+    )
+}
+
+#[derive(IntoElement)]
+struct BadgeInitial {
+    letter: SharedString,
+    side: f32,
+}
+
+impl RenderOnce for BadgeInitial {
+    fn render(self, window: &mut gpui::Window, _: &mut gpui::App) -> impl IntoElement {
+        let pixels_per_point = window.scale_factor() * crate::scale::current();
+        crate::primitives::cap_letter::cap_centered_letter(
+            self.letter,
+            self.side,
+            crate::primitives::cap_letter::InitialGlyph {
+                font_size: badge_initial_font_size(self.side, pixels_per_point),
+                shift_x: 0.0,
+            },
+            FontWeight::SEMIBOLD,
+            hsla(ardia_theme::tokens::system::BADGE_INK),
+        )
+    }
+}
+
 pub fn profile_badge(host: &dyn UiHost, profile: &Profile, size: f32) -> AnyElement {
     let swatch = hsla(ardia_theme::profile_accent(profile.look()));
     let edge = badge_edge(size);
-    let white = gpui::white();
+    let white = hsla(ardia_theme::tokens::system::BADGE_INK);
     let body = match (
         icon_symbol(profile.icon.as_deref()),
         profile.icon.as_deref(),
@@ -212,12 +240,11 @@ pub fn profile_badge(host: &dyn UiHost, profile: &Profile, size: f32) -> AnyElem
             .text_color(white)
             .child(SharedString::from(emoji.to_owned()))
             .into_any_element(),
-        (None, None) => div()
-            .text_size(px(size * tokens::BADGE_INITIAL_SCALE))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(white)
-            .child(SharedString::from(badge_initial(&profile.name)))
-            .into_any_element(),
+        (None, None) => BadgeInitial {
+            letter: SharedString::from(badge_initial(&profile.name)),
+            side: size,
+        }
+        .into_any_element(),
     };
     div()
         .flex_none()
@@ -242,20 +269,29 @@ mod tests {
     #[test]
     fn every_space_symbol_draws_its_own_bundled_glyph_without_system_symbols() {
         for symbol in PROFILE_SYMBOLS {
-            let glyph = crate::icon_picker::symbols::fallback_icon(symbol.name)
-                .unwrap_or_else(|| panic!("{} has no bundled glyph", symbol.name));
-            assert_eq!(glyph.symbol_name(), symbol.name);
-            let tree = usvg::Tree::from_str(glyph.svg(), &usvg::Options::default())
-                .unwrap_or_else(|error| panic!("{}: {error}", symbol.name));
-            let mut pixmap = resvg::tiny_skia::Pixmap::new(32, 32).unwrap();
-            resvg::render(
-                &tree,
-                resvg::tiny_skia::Transform::from_scale(2.0, 2.0),
-                &mut pixmap.as_mut(),
-            );
-            let inked = pixmap.pixels().iter().filter(|px| px.alpha() > 0).count();
-            assert!(inked > 32 * 32 / 20, "{} draws {inked} px", symbol.name);
+            crate::icon_picker::symbols::assert_draws_own_bundled_glyph(symbol.name);
         }
+    }
+
+    #[test]
+    fn badge_initials_center_their_cap_on_whole_pixels_at_every_density() {
+        use crate::primitives::cap_letter::CAP_HEIGHT;
+        for side in [16.0_f32, 20.0, 24.0, 26.0] {
+            for pixels_per_point in [1.0_f32, 2.0, 3.0] {
+                let box_pixels = side * pixels_per_point;
+                let cap_pixels =
+                    badge_initial_font_size(side, pixels_per_point) * CAP_HEIGHT * pixels_per_point;
+                let margin = (box_pixels - cap_pixels) / 2.0;
+                assert!(
+                    (margin - margin.round()).abs() < 1e-3,
+                    "{side}pt at {pixels_per_point}x leaves a {margin}px cap margin"
+                );
+            }
+        }
+        assert_eq!(
+            badge_initial_font_size(16.0, 1.1),
+            16.0 * tokens::BADGE_INITIAL_SCALE
+        );
     }
 
     #[test]

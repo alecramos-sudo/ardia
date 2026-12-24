@@ -4,10 +4,9 @@ use std::time::{Duration, Instant};
 use ardia_app::{AppCoordinator, CoordinatorConfig};
 use ardia_engine::mock::MockCall;
 use ardia_engine::{BrowserEngine, MockBrowserEngine};
-use ardia_state::ids::IdGen;
-use ardia_state::persistence::session::{LoadOptions, SessionData};
-use ardia_state::{BrowserState, BrowserStore};
 use serde_json::json;
+
+use crate::common::fresh_store;
 
 fn coordinator(engine: Arc<MockBrowserEngine>, dir: &std::path::Path) -> Arc<AppCoordinator> {
     coordinator_as(engine, dir, false)
@@ -19,13 +18,7 @@ fn coordinator_as(
     scratch: bool,
 ) -> Arc<AppCoordinator> {
     let shared: Arc<dyn BrowserEngine> = engine;
-    let store = Arc::new(BrowserStore::in_memory(
-        BrowserState::from_session(
-            SessionData::fresh(LoadOptions::default()),
-            1_795_000_000_000,
-        ),
-        IdGen::with_launch("downloads"),
-    ));
+    let store = Arc::new(fresh_store("downloads"));
     let config = CoordinatorConfig {
         data_dir: Some(dir.to_path_buf()),
         scratch,
@@ -231,13 +224,7 @@ fn listed_engine_downloads_stay_newest_first_when_newest_arrived_before_listing(
         ] }))
     });
     let shared: Arc<dyn BrowserEngine> = engine;
-    let store = Arc::new(BrowserStore::in_memory(
-        BrowserState::from_session(
-            SessionData::fresh(LoadOptions::default()),
-            1_795_000_000_000,
-        ),
-        IdGen::with_launch("downloads"),
-    ));
+    let store = Arc::new(fresh_store("downloads"));
     let live: ardia_state::downloads::Download = serde_json::from_value(json!({
         "id": "newest",
         "url": "https://files.example/newest.pdf",

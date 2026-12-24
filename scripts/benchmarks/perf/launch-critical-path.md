@@ -331,9 +331,10 @@ for the launches after it, and all of the gap is before JS (JS to window is ~150
   helps by itself.
 - **Shipped:** `UpdatePrewarm` also runs the staged copy when Sparkle shows a staged update (`showReady`, a resumed
   alert) and holds the Install choice until that run ends (15 s at most), so every Install and Relaunch gets it, and
-  a resumed one re-runs it (an already-evaluated copy takes ~60 ms). The run is recorded and the next `perf_launch`
-  says `update_prewarm` (`done`, `failed`, `none`) and `update_prewarm_ago`, which tells field launches with and
-  without it apart.
+  a resumed one re-runs it once the last run is over 10 minutes old (`STALE_AFTER`; an already-evaluated copy takes
+  ~60 ms). Background checks and the Install choice itself still reuse a completed run of the same copy. The run is
+  recorded and the next `perf_launch` says `update_prewarm` (`done`, `failed`, `none`) and `update_prewarm_ago`, which
+  tells field launches with and without it apart.
 - **What stays the OS's:** a copy nothing ran before (a DMG install, a manual copy) pays the evaluation once, 2 to 5 s
   here and more on a loaded Mac; a cold first launch adds the page cache. A run killed at quit (the user quits while it
   runs) leaves the rest to the first launch.
@@ -390,6 +391,8 @@ when the app didn't reach it:
 | Field | Stamped | Reads as |
 |---|---|---|
 | `main_ms` | first statement of `main.swift`, before `LaunchConfig` and `LegacyMigration` | the OS's time before our code runs |
+| `premain_ms` | GPUI: first line of `ardia_app::run` (`mark_main_entry`), read as now minus the OS's process start time (macOS `proc_pidinfo`, Linux `/proc/self/stat` on `CLOCK_BOOTTIME`, Windows `GetProcessTimes`); null in the engine-hosted app | the OS loading, mapping and signature-checking the app and every library it links before `main()` |
+| `premain_offcpu_ms` | same moment: `premain_ms` less the process's user + system CPU time then, never below 0 | of that, the time spent waiting (page-ins, `amfid`) rather than running; a cold stall like #8222's 1.9 to 3.1 s is almost all off-CPU |
 | `startup_ms` | after `ardia_host::PrepareStartup` in `runWithArgc` | `startup_ms - main_ms`: migration, launch config, data directory |
 | `chromium_ms` | just before `ArdiaCoreEngine runWithArgc:` | `chromium_ms - startup_ms`: the rest of our setup |
 | `appkit_will_finish_ms` | `NSApplicationWillFinishLaunching` | `appkit_will_finish_ms - chromium_ms`: Chromium reaching AppKit's launch |
@@ -406,3 +409,25 @@ How to read a slow launch once these ship (nightly first, since stable builds ca
 prewarm); when `startup_ms - main_ms`, `chromium_ms - startup_ms` or `engine_ms - chromium_ms` holds the 5 to 10 s, that
 stretch is the one to optimise. A high `load_1m` with `launched_hidden` true points at a Mac still busy logging in. In a
 lab release build run hidden, `main_ms` should be a few tens of ms and `engine_ms` ~150 ms, as in the table above.
+`premain_ms` with a large `premain_offcpu_ms` on a `cold` launch is the OS paging in and signature-checking the
+executable and what it loads before `main()`. On mini2 (#8222, a 155 MB dev-profile executable) a first launch from a
+new path took 1.7 to 2.1 s, nearly all off-CPU, with or without `-weak_library` Chromium Framework; that load added
+about 10 ms of CPU warm.
+
+That stall is Gatekeeper, not dyld (#8235, M4 mini). The first `exec` of any binary in a bundle macOS hasn't seen
+(a new path or inodes: an install, a Sparkle update, a `--fresh-copy` clone) makes `syspolicyd` run `GK performScan`
+over the whole bundle before the process reaches `main()`, even for a binary that links none of it. Its cost grows
+with the bundle's bytes, Mach-O or not: a 33 KB probe stalls ~90 ms alone and ~2.4 s beside the 323 MB Chromium
+Framework, and a lone executable costs ~8.5 ms per MB. How far the scan goes depends on the signature. The notarized
+release (stapled ticket) passes in ~1.1 s (`GK evaluateScanResult: 3` in `log show --predicate 'process ==
+"syspolicyd"'`). An ad hoc or re-signed copy, which is what `native-bench --fresh-copy` launches, matches no policy
+(-67018) and is also handed to XProtect's `AnalysisService`, for 2.9 to 3.3 s. So `--fresh-copy` overstates what
+people see after an update by about 2 s; compare its cold rows only with each other. What we control is the bundle's
+size. The Apple Silicon release executable carried 8.8 MB of DWARF `__eh_frame`, because rustc asks for asynchronous
+unwind tables and LLVM gives a function with Rust's personality no compact unwind entry; `build-gpui-macos.sh
+--release` now asks for both, which took the stripped executable from 88.8 to 79.4 MB and the median cold
+`--fresh-copy` pre-main from 2800 to 2689 ms (10 interleaved rounds, warm unchanged), and `gpui-archive.sh` refuses
+an arm64 archive whose `__eh_frame` grows past 1 MiB again. The 323 MB Chromium Framework is most of what is left. Two checks stop that shipping: `scripts/release/gpui-premain-dylibs.mjs`
+(run by `build-gpui-macos.sh` and `launch-check.sh`) refuses an executable that makes dyld load anything outside the OS
+before `main()`, and the quick nightly gate judges `launch → before main()`, acmark's process start → libraries loaded
+(`native-bench --fresh-copy` measures it cold).

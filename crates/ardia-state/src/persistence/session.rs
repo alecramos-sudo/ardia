@@ -1,11 +1,13 @@
 use crate::closed::{ClosedGroup, ClosedLists, ClosedTab, ClosedWindow, ParkedPins};
 use crate::groups::{FOLDER_LOOKS, TabGroup, bounded_folder_looks};
-use crate::ids::{GroupId, ProfileId, SplitId, TabId, WindowId};
+use crate::ids::{ContainerId, GroupId, ProfileId, SplitId, TabId, WindowId};
 use crate::json::Fields;
 use crate::model::Millis;
-use crate::persistence::migrations::{ROW_KEYS, SESSION_VERSION, listed_rows, migrate_session};
+use crate::persistence::migrations::{
+    ROW_KEYS, SESSION_VERSION, WRITTEN_SESSION_VERSION, listed_rows, migrate_session,
+};
 use crate::persistence::{DataDir, JsonProblem, Limits, PersistError, guard, version_field};
-use crate::profiles::Profile;
+use crate::profiles::{Profile, ProfileDataToDelete};
 use crate::settings::{Settings, SettingsMeta, with_retired_defaults};
 use crate::splits::SplitView;
 use crate::tabs::Tab;
@@ -14,6 +16,8 @@ use indexmap::IndexMap;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 use std::collections::HashSet;
+
+mod unchanged;
 
 pub const SESSION: &str = "session.json";
 const RECOVERY_SESSION: &str = "session-recovery.json";
@@ -24,10 +28,11 @@ pub const DAILY_BACKUPS_KEPT: usize = 7;
 pub const MIGRATION_BACKUPS_KEPT: usize = 3;
 pub const BACKUP_EVERY_MS: Millis = 24 * 60 * 60 * 1000;
 const TRANSIENT_KEYS: [&str; 3] = ["launchTab", "launchBackdrop", "linkProfile"];
-const KNOWN_KEYS: [&str; 23] = [
+const KNOWN_KEYS: [&str; 24] = [
     "profiles",
     "profileOrder",
     "orphanedProfileData",
+    "profileDataToDelete",
     "settings",
     "settingsMeta",
     "windows",
@@ -59,6 +64,7 @@ pub struct SessionData {
     pub profiles: IndexMap<ProfileId, Profile>,
     pub profile_order: Vec<ProfileId>,
     pub orphaned_profile_data: Vec<String>,
+    pub data_to_delete: Vec<ProfileDataToDelete>,
     pub settings: Settings,
     pub settings_meta: SettingsMeta,
     pub windows: IndexMap<WindowId, BrowserWindow>,
@@ -115,7 +121,19 @@ pub struct LoadReport {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LoadOptions {
     pub restore_session: Option<bool>,
+    pub restore_tabs_unloaded: Option<bool>,
     pub retired_defaults_wait_for_sync: bool,
+}
+
+impl LoadOptions {
+    fn apply_launch_choice(self, data: &mut SessionData) {
+        if let Some(restore) = self.restore_session {
+            data.settings.restore_session = restore;
+        }
+        if let Some(unloaded) = self.restore_tabs_unloaded {
+            data.settings.restore_tabs_unloaded = unloaded;
+        }
+    }
 }
 
 fn whole_session(doc: &Map<String, Value>) -> bool {
@@ -307,10 +325,23 @@ pub fn session_from_doc(mut doc: Map<String, Value>, options: LoadOptions) -> (S
             None => dropped += 1,
         }
     }
-    let tabs: Vec<Tab> = rows(&mut doc, "tabs", Tab::row_is_valid, &mut dropped);
+    let owned_container = |profile: &ProfileId, container: &mut Option<ContainerId>| {
+        let listed = container.as_ref().is_none_or(|container| {
+            profiles
+                .get(profile)
+                .is_some_and(|owner| owner.container(container).is_some())
+        });
+        if !listed {
+            *container = None;
+        }
+    };
+    let mut tabs: Vec<Tab> = rows(&mut doc, "tabs", Tab::row_is_valid, &mut dropped);
+    for tab in &mut tabs {
+        owned_container(&tab.profile_id, &mut tab.container_id);
+    }
     let groups: Vec<TabGroup> = rows(&mut doc, "groups", TabGroup::row_is_valid, &mut dropped);
     let splits: Vec<SplitView> = rows(&mut doc, "splits", SplitView::row_is_valid, &mut dropped);
-    let closed = ClosedLists {
+    let mut closed = ClosedLists {
         tabs: rows(
             &mut doc,
             "closedTabs",
@@ -345,11 +376,18 @@ pub fn session_from_doc(mut doc: Map<String, Value>, options: LoadOptions) -> (S
     };
     let parked_raw = object(&mut doc, "parkedPins");
     let parked_listed = parked_raw.len();
-    let parked_pins: IndexMap<ProfileId, ParkedPins> = parked_raw
+    let mut parked_pins: IndexMap<ProfileId, ParkedPins> = parked_raw
         .into_iter()
         .filter(|(p, park)| crate::ids::is_own_id(p) && ParkedPins::row_is_valid(park))
         .filter_map(|(p, park)| Some((ProfileId::new(p), serde_json::from_value(park).ok()?)))
         .collect();
+    for snapshot in closed.snapshots_mut().chain(
+        parked_pins
+            .values_mut()
+            .flat_map(|park| park.tabs.iter_mut().map(|parked| &mut parked.snapshot)),
+    ) {
+        owned_container(&snapshot.profile_id, &mut snapshot.container_id);
+    }
     dropped += parked_listed - parked_pins.len();
     let keyed = |listed: usize, kept: usize, dropped: &mut usize| *dropped += listed - kept;
     let windows_listed = windows.len();
@@ -373,6 +411,7 @@ pub fn session_from_doc(mut doc: Map<String, Value>, options: LoadOptions) -> (S
         orphaned_profile_data: crate::json::strings(
             doc.shift_remove("orphanedProfileData").as_ref(),
         ),
+        data_to_delete: ProfileDataToDelete::rows(doc.shift_remove("profileDataToDelete")),
         settings,
         settings_meta,
         windows,
@@ -536,9 +575,7 @@ pub fn load<T>(
     };
     let prepared = |doc: Map<String, Value>| {
         let (mut data, dropped) = session_from_doc(doc, options);
-        if let Some(restore) = options.restore_session {
-            data.settings.restore_session = restore;
-        }
+        options.apply_launch_choice(&mut data);
         let realigned = if data.settings.restore_session {
             data.windows_against_auto_hide_tabs
         } else {
@@ -582,7 +619,7 @@ pub fn load<T>(
         report.dropped_rows = lost;
         report.windows_realigned_to_auto_hide_tabs = realigned;
         files.keep_aside |= lost > 0;
-        if from < SESSION_VERSION {
+        if from < WRITTEN_SESSION_VERSION {
             files.premigration = Some(original_text(&bytes)).filter(|t| !t.is_empty());
         }
         return Loaded {
@@ -646,7 +683,9 @@ pub fn load<T>(
             };
         }
     }
-    let (value, _) = hydrate(SessionData::fresh(options));
+    let mut data = SessionData::fresh(options);
+    options.apply_launch_choice(&mut data);
+    let (value, _) = hydrate(data);
     Loaded {
         value,
         report,
@@ -666,6 +705,7 @@ pub struct SessionFiles {
     recovering: bool,
     premigration: Option<String>,
     next_daily_check: Millis,
+    written: crate::persistence::written::Written,
 }
 
 impl SessionFiles {
@@ -681,6 +721,7 @@ impl SessionFiles {
             recovering: false,
             premigration: None,
             next_daily_check: 0,
+            written: Default::default(),
         }
     }
 
@@ -764,15 +805,6 @@ impl SessionFiles {
         }
     }
 
-    pub fn write_session(&mut self, json: &str, now: Millis) -> Result<(), PersistError> {
-        self.write_session_with(
-            json,
-            now,
-            |dir, target, at| dir.keep_aside(target, at),
-            |dir, target, bytes| dir.write_atomic(target, bytes),
-        )
-    }
-
     fn write_session_with<F, W>(
         &mut self,
         json: &str,
@@ -811,6 +843,7 @@ impl SessionFiles {
             self.prune(MIGRATION_BACKUP, MIGRATION_BACKUPS_KEPT, &name, now);
         }
         write_primary(&self.dir, &self.target, json.as_bytes())?;
+        self.written.wrote(json.as_bytes());
         if self.target == SESSION && self.recovery_present {
             if self.keep_recovery_aside && keep_aside(&self.dir, RECOVERY_SESSION, now).is_ok() {
                 self.keep_recovery_aside = false;
@@ -880,6 +913,31 @@ mod tests {
     }
 
     #[test]
+    fn an_unchanged_session_is_not_written_again_until_its_bytes_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = DataDir::new(dir.path());
+        let path = dir.path().join(SESSION);
+        let mut files = SessionFiles::new(data_dir.clone(), SESSION.to_owned());
+        assert!(files.write_session("{\"a\":1}", NOW).unwrap());
+        std::fs::write(&path, b"left alone").unwrap();
+        assert!(!files.write_session("{\"a\":1}", NOW).unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), b"left alone");
+        assert!(files.write_session("{\"a\":2}", NOW).unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), b"{\"a\":2}");
+        files.premigration = Some("{}".into());
+        assert!(
+            files.write_session("{\"a\":2}", NOW).unwrap(),
+            "a pending migration backup still writes"
+        );
+        assert!(data_dir.fence().close(std::time::Duration::from_secs(1)));
+        assert!(
+            files.write_session("{\"a\":2}", NOW).is_err(),
+            "a closed folder still refuses the save instead of reporting it written"
+        );
+        assert!(!files.holds("{\"a\":2}"));
+    }
+
+    #[test]
     fn the_windows_smoke_seed_keeps_control_on_and_every_row() {
         let dir = tempfile::tempdir().unwrap();
         let data_dir = DataDir::new(dir.path());
@@ -903,7 +961,7 @@ mod tests {
 
     fn sample() -> Value {
         json!({
-            "version": 11,
+            "version": 12,
             "profiles": {"default": {"id": "default", "name": "Personal", "color": "plum", "icon": null, "createdAt": 0}},
             "profileOrder": ["default", "__proto__"],
             "settings": {"pageFrame": 4, "futureSetting": 1},
@@ -924,6 +982,102 @@ mod tests {
                 "f4": "not a row"
             }
         })
+    }
+
+    #[test]
+    fn session_budget_keeps_tabs_when_pinned_icons_would_break_restore() {
+        use std::sync::Arc;
+        let mut doc = whole(&["https://login.example/", "https://new.example/"]);
+        let tab = &mut doc["tabs"][0];
+        tab["pin"] = json!({"as":"tile"});
+        tab["pinnedUrl"] = json!("https://mail.example/");
+        tab["reopenAtPinnedUrl"] = json!(false);
+        tab["favicon"] = json!("https://login.example/icon");
+        tab["pinnedFavicon"] = json!({"host":"mail.example","icon":"https://cdn.example/mail.ico"});
+        doc["padding"] = json!("");
+        let (data, _) = session_from_doc(doc.as_object().unwrap().clone(), LoadOptions::default());
+        let mut state = crate::BrowserState::from_session(data, NOW);
+        let limit = Limits::SESSION.max_bytes;
+        let padding = limit + 32 - state.session_json().len();
+        Arc::make_mut(&mut state.persisted)
+            .extra
+            .insert("padding".into(), json!("x".repeat(padding)));
+        let saved = state.session_json();
+        let dir = tempfile::tempdir().unwrap();
+        let dir = DataDir::new(dir.path());
+        SessionFiles::new(dir.clone(), SESSION.into())
+            .save(&saved, NOW)
+            .unwrap();
+        let (loaded, report, _) = load_plain(&dir);
+        assert_eq!(report.source, SessionSource::Primary, "{report:?}");
+        assert!(loaded.tabs.contains_key("t2"));
+        assert!(loaded.tabs["t1"].pinned_favicon.is_none());
+        assert!(state.tabs["t1"].pinned_favicon.is_some());
+        assert_eq!(
+            loaded.tabs["t1"].favicon.as_deref(),
+            Some("https://login.example/icon")
+        );
+    }
+
+    #[test]
+    fn session_budget_keeps_daily_backup_readable_at_envelope_edge() {
+        use std::sync::Arc;
+        let mut doc = whole(&["https://login.example/", "https://new.example/"]);
+        let tab = &mut doc["tabs"][0];
+        tab["pin"] = json!({"as":"tile"});
+        tab["pinnedUrl"] = json!("https://mail.example/");
+        tab["favicon"] = json!("https://login.example/icon");
+        tab["pinnedFavicon"] = json!({"host":"mail.example","icon":"https://cdn.example/mail.ico"});
+        doc["padding"] = json!("");
+        let (data, _) = session_from_doc(doc.as_object().unwrap().clone(), LoadOptions::default());
+        let mut state = crate::BrowserState::from_session(data, NOW);
+        let padding = Limits::SESSION.max_bytes - 10 - state.session_json().len();
+        Arc::make_mut(&mut state.persisted)
+            .extra
+            .insert("padding".into(), json!("x".repeat(padding)));
+        let saved = state.session_json();
+        let dir = tempfile::tempdir().unwrap();
+        let dir = DataDir::new(dir.path());
+        SessionFiles::new(dir.clone(), SESSION.into())
+            .save(&saved, NOW)
+            .unwrap();
+        let backups = dir.list(DAILY_BACKUP);
+        assert_eq!(backups.len(), 1);
+        assert!(backup_session(&dir, &backups[0]).is_some());
+    }
+
+    #[test]
+    fn pinned_favicon_caps_oversized_icons_while_keeping_explicit_clears() {
+        use crate::tabs::{MAX_PINNED_FAVICON_BYTES, PinnedFavicon};
+        let mut doc = whole(&["https://mail.example/"]);
+        let huge = format!(
+            "data:image/png;base64,{}",
+            "A".repeat(MAX_PINNED_FAVICON_BYTES)
+        );
+        doc["tabs"][0]["pin"] = json!({"as":"tile"});
+        doc["tabs"][0]["pinnedUrl"] = json!("https://mail.example/");
+        doc["tabs"][0]["pinnedFavicon"] = json!({"host":"mail.example","icon":huge});
+        let (data, _) = session_from_doc(doc.as_object().unwrap().clone(), LoadOptions::default());
+        assert!(data.tabs["t1"].pinned_favicon.is_none());
+
+        let mut tab = data.tabs["t1"].clone();
+        tab.favicon = Some("https://mail.example/old.ico".into());
+        tab.remember_pinned_favicon();
+        assert!(tab.pinned_favicon.is_some());
+        tab.favicon = Some(huge);
+        tab.remember_pinned_favicon();
+        assert!(tab.pinned_favicon.is_none());
+
+        doc["tabs"][0]["pinnedFavicon"] = json!({"host":"mail.example","icon":null});
+        let (cleared, _) =
+            session_from_doc(doc.as_object().unwrap().clone(), LoadOptions::default());
+        assert_eq!(
+            cleared.tabs["t1"].pinned_favicon.as_deref(),
+            Some(&PinnedFavicon {
+                host: "mail.example".into(),
+                icon: None,
+            })
+        );
     }
 
     #[test]
@@ -1033,7 +1187,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let data_dir = DataDir::new(dir.path());
         data_dir
-            .write_atomic(SESSION, b"{\"version\": 12, \"windows\": []}")
+            .write_atomic(SESSION, b"{\"version\": 13, \"windows\": []}")
             .unwrap();
         let (_, report, mut files) = load_plain(&data_dir);
         assert!(report.newer_build);
@@ -1041,7 +1195,7 @@ mod tests {
         files.save("{\"version\":11}", NOW).unwrap();
         assert_eq!(
             data_dir.read(SESSION, 1000).unwrap().unwrap(),
-            b"{\"version\": 12, \"windows\": []}"
+            b"{\"version\": 13, \"windows\": []}"
         );
         assert!(data_dir.exists(&older_build_document()));
     }
@@ -1122,7 +1276,7 @@ mod tests {
     fn a_broken_older_build_session_is_kept_aside_before_it_is_replaced() {
         let dir = tempfile::tempdir().unwrap();
         let data_dir = DataDir::new(dir.path());
-        let newer = b"{\"version\": 12.0, \"windows\": []}";
+        let newer = b"{\"version\": 13.0, \"windows\": []}";
         data_dir.write_atomic(SESSION, newer).unwrap();
         data_dir
             .write_atomic(&older_build_document(), b"{\"version\":")
@@ -1130,11 +1284,11 @@ mod tests {
         let (_, report, mut files) = load_plain(&data_dir);
         assert!(
             report.newer_build,
-            "an integral 12.0 is still a newer build"
+            "an integral 13.0 is still a newer build"
         );
         assert_eq!(report.problem, Some("invalid"));
         files.save("{\"version\":11}", NOW).unwrap();
-        let asides = data_dir.list("session-older-build-v11-unreadable-");
+        let asides = data_dir.list("session-older-build-v12-unreadable-");
         assert_eq!(asides.len(), 1);
         assert_eq!(
             data_dir.read(&asides[0], 100).unwrap().unwrap(),
@@ -1166,7 +1320,7 @@ mod tests {
         assert!(report.dropped_rows > 0);
         assert!(files.keeps_aside());
         files.save("{\"version\":11}", NOW).unwrap();
-        let asides = data_dir.list("session-older-build-v11-unreadable-");
+        let asides = data_dir.list("session-older-build-v12-unreadable-");
         assert_eq!(
             data_dir.read(&asides[0], 1 << 20).unwrap().unwrap(),
             partial.as_bytes()

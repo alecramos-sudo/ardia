@@ -58,6 +58,7 @@ internal object PageShortcuts {
     fun destination(address: String, documentAddress: String?): String? {
         if (!BrowserUrl.isWeb(address) || documentAddress == null || address.any { it !in '!'..'~' }) return null
         val host = BrowserUrl.rawHost(address) ?: return null
+        if (!PhoneSystemLinks.fitsLink(SystemLink.Open(address).uri)) return null
         return address.takeIf { host == BrowserUrl.rawHost(documentAddress) }
     }
 
@@ -71,7 +72,8 @@ internal object PageShortcuts {
             .setIntent(
                 Intent(Intent.ACTION_VIEW, Uri.parse(SystemLink.Open(target).uri))
                     .setPackage(context.packageName)
-                    .putExtra(PhoneSystemLinks.SOURCE_EXTRA, "shortcut"),
+                    .putExtra(PhoneSystemLinks.SOURCE_EXTRA, "shortcut")
+                    .putExtra(LinkKey.EXTRA, LinkKey.of(context)),
             )
             .build()
     }

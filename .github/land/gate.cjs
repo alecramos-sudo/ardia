@@ -1,24 +1,35 @@
+const uiSurface = require("./ui-surface.cjs");
+
 const GATE = "Land gate";
 const GATE_WORKFLOW = "Land";
 const ACTIONS_APP = "github-actions";
 const ANCHOR_WORKFLOW = "Conventions";
+const MERGE_CHECK = { workflow: "Merge check", job: "rule tests on today's main" };
+const DRAFT_RUN = " (draft)";
 const ANCHOR_EVENT = "pull_request";
+const ANCHOR_VOUCH_JOB = "gate";
 const RETIRED_WORKFLOWS = new Map([["Linked issue", "pull_request_target"]]);
 const ISSUE_EXEMPT_BOTS = new Set(["dependabot"]);
 const TRUSTED = "vouch:trusted";
-const GREPTILE_APP = "greptile-apps";
-const GREPTILE_CHECK = "Greptile Review";
+const CODEX_APP = "chatgpt-codex-connector";
+const CODEX_WAIVED = "codex-waived";
+const CODEX_UNFINISHED = "Codex hasn't finished reviewing this head";
+const CODEX_STATE = /<!--\s*codex-review-state:v1\s+(\{[\s\S]*?\})\s*-->/;
+const CODEX_SILENCE_MS = 15 * 60 * 1000;
+const CODEX_RUNNING = new Set(["queued", "pending", "running", "in_progress", "started"]);
+const ADVISORY_REVIEW_APPS = new Set(["coderabbitai", "greptile-apps"]);
+const ADVISORY_REVIEW_STATUSES = new Set(["CodeRabbit"]);
+const COMMENT_PAGE = 50;
 const HOLD = "hold";
 const LAND = "land";
-const GREPTILE_WAIVED = "greptile-waived";
-const VISUAL_PROOF_WAIVED = "visual-proof-waived";
+const UI_APPROVED = "ui-approved";
 const UNVOUCHED = "vouch:unvouched";
 const DENOUNCED = "vouch:denounced";
 const LABEL_SPECS = [
   { name: LAND, color: "0e8a16", description: "The author says this PR is done: the Land gate may pass and auto-merge may land it" },
   { name: HOLD, color: "d93f0b", description: "Don't merge yet: the Land gate fails while this label is on" },
-  { name: GREPTILE_WAIVED, color: "ededed", description: "Land without a Greptile review of the head" },
-  { name: VISUAL_PROOF_WAIVED, color: "ededed", description: "Land a change to UI files without before/after screenshots or a video" },
+  { name: CODEX_WAIVED, color: "ededed", description: "Land without a passing Codex review of the head" },
+  { name: UI_APPROVED, color: "5319e7", description: "UI approved by a human contributor or maintainer. Agents need an explicit request in chat." },
 ];
 const FAILED_CONCLUSIONS = new Set(["FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE", "STALE"]);
 const FAILED_STATES = new Set(["FAILURE", "ERROR"]);
@@ -40,6 +51,8 @@ const GATE_UNCONFIRMED = "The Land gate hasn't written this verdict on the head 
 const NO_PROOF = "Missing before/after visual proof for UI changes";
 const ONE_SIDE = "Only one screenshot for UI changes";
 const PROOF_UNCHECKED = "Couldn't check whether it changes UI files";
+const UI_SURFACE_NEEDS_APPROVAL = uiSurface.UI_SURFACE_NEEDS_APPROVAL;
+const UI_SURFACE_UNCHECKED = "Couldn't check whether it changes UI surfaces";
 const UNPAGED = "GitHub said more changed files follow but gave no cursor that reaches them";
 const FILE_PAGE = 100;
 const FILE_PAGES = 10;
@@ -48,10 +61,11 @@ const UI_AREAS = [
   { prefix: "crates/ardia-ui/src/", kinds: /\.rs$/ },
   { prefix: "crates/ardia-theme/src/", kinds: /\.rs$/ },
   { prefix: "apps/browser/src/components/", kinds: /\.(?:[cm]?[jt]sx?|css|svg|png)$/ },
-  { prefix: "apps/phone/src/", kinds: /\.[cm]?[jt]sx?$/ },
-  { prefix: "apps/phone/assets/", kinds: /\.(?:png|jpe?g|webp|gif|svg|ttf|otf)$/ },
-  { prefix: "apps/phone/ios/", kinds: /\.(?:swift|storyboard|xib|png|jpe?g|webp|svg)$/ },
-  { prefix: "apps/phone/android/", kinds: /\.(?:kt|java|png|jpe?g|webp|svg)$|\/res(?:-system)?\/(?:layout|drawable|values|color|anim|menu|navigation|mipmap|font)[^/]*\/[^/]+\.xml$/ },
+  { prefix: "packages/phone/src/materialSchemes.ts", kinds: /\.ts$/ },
+  { prefix: "packages/phone/android/", kinds: /^packages\/phone\/android\/(?:ardia-design\/src\/main\/java\/.+\.kt|(?:ardia-design\/src\/main\/res|res-launcher|res-system)\/(?:layout|drawable|values|color|anim|menu|navigation|mipmap|font)[^/]*\/[^/]+\.xml)$/ },
+  { prefix: "packages/shaders/src/", kinds: /\.[cm]?[jt]sx?$/, skip: /^packages\/shaders\/src\/generated\// },
+  { prefix: "packages/shaders/assets/", kinds: /\.(?:html|png|jpe?g|webp|gif|avif|svg)$/ },
+  { prefix: "packages/shaders/windows/", kinds: /\.(?:[cm]?[jt]sx?|html|png|jpe?g|webp|gif|avif|svg)$/ },
   { prefix: "apps/site/src/", kinds: /\.(?:astro|[cm]?[jt]sx?|css|svg|png|jpe?g|webp|gif|avif|woff2?|ttf|otf)$/, skip: /^apps\/site\/src\/(?:content\/release-notes\/|pages\/.*\.(?:txt|xml)\.ts$)/ },
 ];
 const TEST_PATH = /(?:^|\/)(?:tests?|__tests__|__snapshots__|androidTest)\/|(?:^|\/)tests\.rs$|\.(?:test|spec)\.[^/]+$|_tests?\.rs$|Tests?\.(?:swift|kt|java)$/;
@@ -73,6 +87,12 @@ const REVIEW_BOT_ASSETS = /^\/(?:coderabbit|greptile)/i;
 const BUTTON_HOSTS = new Set(["vercel.com", "www.vercel.com"]);
 const SWEEP_DAYS = 3;
 const DAY_MS = 24 * 60 * 60 * 1000;
+const MINUTE_MS = 60 * 1000;
+const PASS_EVERY_MS = MINUTE_MS;
+const PASS_WINDOW_MS = 20 * MINUTE_MS;
+const PASS_OVERLAP_MS = 2 * MINUTE_MS;
+const PASS_LIMIT_MS = 50 * MINUTE_MS;
+const SILENCE_LIMIT_MS = 2 * MINUTE_MS;
 const STATE_ORDER = { success: 0, pending: 1, failure: 2 };
 
 const CONTEXT_FIELDS = `
@@ -89,7 +109,9 @@ const ISSUE_FIELDS = `baseRefName baseRefOid body author { __typename login } ba
 
 const VISUAL_FIELDS = `bodyHTML files(first: ${FILE_PAGE}) { totalCount pageInfo { hasNextPage endCursor } nodes { path } }`;
 
-const FACT_FIELDS = `${ISSUE_FIELDS} ${VISUAL_FIELDS}`;
+const CODEX_FIELDS = `comments(first: ${COMMENT_PAGE}) { totalCount nodes { author { __typename login } body createdAt updatedAt } }`;
+
+const FACT_FIELDS = `${ISSUE_FIELDS} ${VISUAL_FIELDS} ${CODEX_FIELDS}`;
 
 const PULL_FIELDS = `
   number state isDraft headRefOid updatedAt ${FACT_FIELDS}
@@ -109,6 +131,15 @@ const SWEEP_QUERY = `query($owner: String!, $name: String!, $cursor: String, $af
   }
 }`;
 
+const QUEUE_QUERY = `query($owner: String!, $name: String!, $cursor: String, $after: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequests(states: OPEN, labels: ["${LAND}"], first: ${SWEEP_PAGE}, after: $cursor, orderBy: { field: UPDATED_AT, direction: DESC }) {
+      pageInfo { hasNextPage endCursor }
+      nodes { ${PULL_FIELDS} }
+    }
+  }
+}`;
+
 const LIST_QUERY = `query($owner: String!, $name: String!, $cursor: String) {
   repository(owner: $owner, name: $name) {
     pullRequests(states: OPEN, first: ${LIST_PAGE}, after: $cursor) {
@@ -122,11 +153,49 @@ const FILES_QUERY = `query($owner: String!, $name: String!, $number: Int!, $afte
   repository(owner: $owner, name: $name) { pullRequest(number: $number) { headRefOid baseRefOid files(first: ${FILE_PAGE}, after: $after) { totalCount pageInfo { hasNextPage endCursor } nodes { path } } } }
 }`;
 
+const PULL_REVISIONS_QUERY = `query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) { pullRequest(number: $number) { headRefOid baseRefOid } }
+}`;
+
 const HEAD_PULLS_QUERY = `query($owner: String!, $name: String!, $sha: GitObjectID!) {
   repository(owner: $owner, name: $name) {
     object(oid: $sha) { ... on Commit { associatedPullRequests(first: 50) { nodes { number state headRefOid } } } }
   }
 }`;
+
+const IP_ALLOW_LIST = /\bIP allow list enabled\b/;
+const IP_ALLOW_LIST_TOLERANT = Symbol("ipAllowListTolerant");
+const HIDDEN_PATHS_SHOWN = 5;
+const HIDDEN_FILES = "GitHub hid some of its changed files";
+
+function isIpAllowListError(item) {
+  return Boolean(item) && item.type === "FORBIDDEN" && IP_ALLOW_LIST.test(String(item.message || ""));
+}
+
+function ipAllowListData(error) {
+  const errors = error && Array.isArray(error.errors) ? error.errors : [];
+  if (!errors.length || !error.data || typeof error.data !== "object" || !errors.every(isIpAllowListError)) return null;
+  const paths = [...new Set(errors.map((item) => (Array.isArray(item.path) && item.path.length ? item.path.join(".") : "?")))];
+  const shown = paths.slice(0, HIDDEN_PATHS_SHOWN).join(", ") + (paths.length > HIDDEN_PATHS_SHOWN ? `, and ${paths.length - HIDDEN_PATHS_SHOWN} more` : "");
+  return { data: error.data, warning: `GitHub hid ${errors.length} field(s) behind another organization's IP allow list and returned the rest: ${shown}` };
+}
+
+function tolerateIpAllowList(github, warn) {
+  if (github[IP_ALLOW_LIST_TOLERANT]) return github;
+  const tolerant = Object.create(github);
+  tolerant[IP_ALLOW_LIST_TOLERANT] = true;
+  tolerant.graphql = async (query, variables) => {
+    try {
+      return await github.graphql(query, variables);
+    } catch (error) {
+      const partial = ipAllowListData(error);
+      if (!partial) throw error;
+      if (warn) warn(partial.warning);
+      return partial.data;
+    }
+  };
+  return tolerant;
+}
 
 function normalizeContext(node) {
   if (!node) return null;
@@ -182,7 +251,22 @@ function label(context) {
   return context.workflow ? `${context.workflow} / ${context.name}` : context.name;
 }
 
+function draftSuites(contexts) {
+  return new Set(contexts.filter((context) => context && context.kind === "check" && context.app === ACTIONS_APP && context.suiteId && context.name.endsWith(DRAFT_RUN)).map((context) => context.suiteId));
+}
+
+function runKey(run) {
+  return `${run.workflow}\u0000${run.event}`;
+}
+
+function withoutReplacedDrafts(contexts) {
+  const drafts = draftSuites(contexts);
+  const ready = new Set(contexts.filter((context) => context && context.kind === "check" && context.workflow && !drafts.has(context.suiteId)).map(runKey));
+  return contexts.filter((context) => !context || context.kind !== "check" || !drafts.has(context.suiteId) || !ready.has(runKey(context)));
+}
+
 function latestContexts(contexts) {
+  contexts = withoutReplacedDrafts(contexts);
   const newestSuite = new Map();
   for (const context of contexts) {
     if (!context || context.kind !== "check" || context.app !== ACTIONS_APP || !context.workflow) continue;
@@ -203,7 +287,8 @@ function latestContexts(contexts) {
       latest.push(group[group.length - 1]);
       continue;
     }
-    const newest = group.reduce((best, context) => (context.id > best.id ? context : best));
+    const counted = group.filter((context) => context.conclusion !== "SKIPPED" || !group.some((other) => other.event !== context.event && other.conclusion !== "SKIPPED"));
+    const newest = counted.reduce((best, context) => (context.id > best.id ? context : best));
     latest.push(...group.filter((context) => context === newest || (newest.suiteId && context.suiteId === newest.suiteId)));
   }
   return latest;
@@ -576,7 +661,6 @@ function isVisualExempt(node) {
 
 function visualFacts(node) {
   if (isVisualExempt(node)) return { state: "exempt" };
-  if (labelNames(node).includes(VISUAL_PROOF_WAIVED)) return { state: "waived" };
   if (!node || typeof node.bodyHTML !== "string") return { state: "unknown", detail: "its rendered description wasn't read" };
   const repoName = (node.baseRepository && node.baseRepository.nameWithOwner) || "";
   const proof = visualProof(node.bodyHTML, repoName);
@@ -586,6 +670,7 @@ function visualFacts(node) {
   const info = files.pageInfo;
   const ui = uiFiles(files.nodes);
   if (ui.length) return { state: proof, files: ui.slice(0, NAMED_FILES), more: Boolean(info && info.hasNextPage) || ui.length > NAMED_FILES };
+  if (!files.nodes.every(Boolean)) return { state: "unknown", detail: HIDDEN_FILES };
   const count = files.nodes.length;
   const total = Number.isInteger(files.totalCount) ? files.totalCount : null;
   if (!info) return total !== null && total <= count ? { state: "unneeded" } : { state: "unknown", detail: "its changed files past the first page weren't listed" };
@@ -618,7 +703,6 @@ function storeVisual(cache, key, entry) {
 async function resolveVisual(github, repo, pull, visualCache) {
   if (!pull || !pull.visual || pull.visual.state !== "lookup") return pull;
   if (isVisualExempt(pull)) return { ...pull, visual: { state: "exempt" } };
-  if (labelNames(pull).includes(VISUAL_PROOF_WAIVED)) return { ...pull, visual: { state: "waived" } };
   if (!shouldPageVisual(pull)) return { ...pull, visual: { state: "unknown", detail: "its changed files past the first page wait until it is vouched and ready to land" } };
   const { proof } = pull.visual;
   const baseOid = pull.baseOid || pull.baseRefOid || "";
@@ -647,6 +731,7 @@ async function resolveVisual(github, repo, pull, visualCache) {
         storeVisual(visualCache, cacheKey, { state: "ui", files: listed, more: true });
         return { ...pull, visual: { state: proof, files: listed, more: true } };
       }
+      if (!files.nodes.every(Boolean)) return { ...pull, visual: { state: "unknown", detail: HIDDEN_FILES } };
       count += files.nodes.length;
       const info = files.pageInfo;
       if (!info) return { ...pull, visual: { state: "unknown", detail: "a page of its changed files came back without paging info" } };
@@ -667,37 +752,199 @@ async function resolveVisual(github, repo, pull, visualCache) {
   return { ...pull, visual: { state: "unknown", detail } };
 }
 
-async function resolveFacts(github, repo, pull, issueCache, visualCache) {
-  return resolveVisual(github, repo, await resolveIssue(github, repo, pull, issueCache), visualCache);
+async function resolveFacts(github, repo, pull, issueCache, visualCache, uiSurfaceCache) {
+  const withIssue = await resolveIssue(github, repo, pull, issueCache);
+  const withVisual = await resolveVisual(github, repo, withIssue, visualCache);
+  return resolveUiSurface(github, repo, withVisual, uiSurfaceCache);
+}
+
+function uiSurfaceFacts(node) {
+  if (isVisualExempt(node)) return { state: "exempt" };
+  if (labelNames(node).includes(UI_APPROVED)) return { state: "approved" };
+  const files = node && node.files;
+  if (!files || !Array.isArray(files.nodes)) return { state: "unknown", detail: "its changed files weren't read" };
+  if (files.nodes.some((file) => file && uiSurface.isDesktopUiSurfaceFile(file.path))) return { state: "lookup" };
+  if (!files.nodes.every(Boolean)) return { state: "unknown", detail: HIDDEN_FILES };
+  const count = files.nodes.length;
+  const total = Number.isInteger(files.totalCount) ? files.totalCount : null;
+  const info = files.pageInfo;
+  if (!info) return total !== null && total <= count ? { state: "unneeded" } : { state: "unknown", detail: "its changed files past the first page weren't listed" };
+  if (!info.hasNextPage) return total === null || count >= total ? { state: "unneeded" } : { state: "unknown", detail: "GitHub returned fewer changed files than it counted" };
+  if (typeof info.endCursor !== "string" || !info.endCursor) return { state: "unknown", detail: UNPAGED };
+  return { state: "lookup" };
+}
+
+function cachedUiSurface(cache, key) {
+  if (!cache || !key) return null;
+  const entry = cache instanceof Map ? cache.get(key) : Object.hasOwn(cache, key) ? cache[key] : null;
+  if (!entry) return null;
+  if (entry.state === "clean" || entry.state === "unneeded") return { state: entry.state };
+  if (entry.state === "needs_approval") return { state: "needs_approval", files: entry.files || [], more: Boolean(entry.more), signals: entry.signals || [] };
+  if (entry.state === "overLimit" || entry.state === "truncated") return { state: "unknown", detail: entry.detail };
+  return null;
+}
+
+async function resolveUiSurface(github, repo, pull, uiSurfaceCache) {
+  if (!pull || !pull.uiSurface || pull.uiSurface.state !== "lookup") return pull;
+  if (isVisualExempt(pull)) return { ...pull, uiSurface: { state: "exempt" } };
+  if (labelNames(pull).includes(UI_APPROVED)) return { ...pull, uiSurface: { state: "approved" } };
+  if (!shouldPageVisual(pull)) return { ...pull, uiSurface: { state: "unknown", detail: "its UI surface check waits until it is vouched and ready to land" } };
+  const baseOid = pull.baseOid || pull.baseRefOid || "";
+  const cacheKey = pull.head && baseOid ? `${pull.number}:${pull.head}:${baseOid}` : "";
+  const hit = cachedUiSurface(uiSurfaceCache, cacheKey);
+  if (hit) return { ...pull, uiSurface: hit };
+  if (!github || typeof github.paginate !== "function" || !github.rest || !github.rest.pulls || typeof github.rest.pulls.listFiles !== "function") {
+    return { ...pull, uiSurface: { state: "unknown", detail: "GitHub's pull request files API wasn't available" } };
+  }
+  let pages = 0;
+  let overLimit = false;
+  let files;
+  try {
+    files = await github.paginate(
+      github.rest.pulls.listFiles,
+      { owner: repo.owner, repo: repo.repo, pull_number: pull.number, per_page: FILE_PAGE },
+      (response, done) => {
+        pages += 1;
+        const data = Array.isArray(response && response.data) ? response.data : [];
+        const link = response && response.headers && typeof response.headers.link === "string" ? response.headers.link : "";
+        const hasNext = link ? /rel="next"/.test(link) : data.length >= FILE_PAGE;
+        if (pages >= FILE_PAGES && hasNext) {
+          overLimit = true;
+          done();
+        }
+        return data;
+      },
+    );
+  } catch (error) {
+    return { ...pull, uiSurface: { state: "unknown", detail: String((error && error.message) || error).slice(0, 200) } };
+  }
+  if (!Array.isArray(files)) return { ...pull, uiSurface: { state: "unknown", detail: "its changed files weren't read" } };
+  let verified = false;
+  if (typeof github.graphql === "function") {
+    let current;
+    try {
+      const data = await github.graphql(PULL_REVISIONS_QUERY, { owner: repo.owner, name: repo.repo, number: pull.number });
+      current = data && data.repository && data.repository.pullRequest;
+    } catch (error) {
+      return { ...pull, uiSurface: { state: "unknown", detail: String((error && error.message) || error).slice(0, 200) } };
+    }
+    if (!current || (pull.head && current.headRefOid !== pull.head) || (baseOid && current.baseRefOid !== baseOid)) {
+      return { ...pull, uiSurface: { state: "unknown", detail: "its head or base moved while its UI diff was read" } };
+    }
+    verified = true;
+  }
+  const cacheTarget = verified ? cacheKey : "";
+  const result = uiSurface.analyzeFiles(files);
+  if (result.state === "needs_approval") {
+    const listed = result.files.slice(0, NAMED_FILES);
+    const entry = { state: "needs_approval", files: listed, more: result.files.length > NAMED_FILES, signals: result.signals };
+    storeVisual(uiSurfaceCache, cacheTarget, entry);
+    return { ...pull, uiSurface: entry };
+  }
+  if (result.state === "unknown") {
+    storeVisual(uiSurfaceCache, cacheTarget, { state: "truncated", detail: result.detail });
+    return { ...pull, uiSurface: { state: "unknown", detail: result.detail } };
+  }
+  if (overLimit) {
+    const detail = `it changes more than ${FILE_PAGE * FILE_PAGES} files`;
+    storeVisual(uiSurfaceCache, cacheTarget, { state: "overLimit", detail });
+    return { ...pull, uiSurface: { state: "unknown", detail } };
+  }
+  storeVisual(uiSurfaceCache, cacheTarget, { state: result.state });
+  return { ...pull, uiSurface: { state: result.state } };
+}
+
+function uiSurfaceReason(surface) {
+  if (surface && ["approved", "clean", "unneeded", "exempt"].includes(surface.state)) return {};
+  if (!surface || surface.state === "unknown" || surface.state === "lookup") {
+    const detail = surface && surface.state === "unknown" ? surface.detail : "its UI diff wasn't inspected";
+    return { wait: `${UI_SURFACE_UNCHECKED}: ${detail}` };
+  }
+  const named = (surface.files || []).map(safeCode).join(", ");
+  const where = named ? ` in ${named}${surface.more ? " and more" : ""}` : "";
+  const signals = (surface.signals || []).length ? ` (${surface.signals.join(", ")})` : "";
+  return { fail: `${UI_SURFACE_NEEDS_APPROVAL} (\`${UI_APPROVED}\` label): adds or moves visible UI chrome or Settings controls${where}${signals} — a bug-fix issue or label never waives UI design review. ${uiSurface.UI_APPROVAL_GUIDANCE}` };
 }
 
 function safeCode(text) {
   return `\`${String(text).replace(/[\r\n\t\x00-\x1f\x7f`]/g, " ")}\``;
 }
 
-function visualReason(visual, waived) {
-  if (waived || (visual && ["shown", "unneeded", "exempt", "waived"].includes(visual.state))) return {};
-  const waiver = `add \`${VISUAL_PROOF_WAIVED}\``;
+function isCodex(comment) {
+  return Boolean(comment && comment.author) && comment.author.__typename === "Bot" && comment.author.login === CODEX_APP;
+}
+
+function codexReviewOf(comment) {
+  if (!isCodex(comment)) return null;
+  const marker = CODEX_STATE.exec(String(comment.body || ""));
+  if (!marker) return null;
+  try {
+    const review = JSON.parse(marker[1]).code_review;
+    return review && typeof review === "object" ? review : null;
+  } catch {
+    return null;
+  }
+}
+
+function codexFacts(node, now = Date.now()) {
+  const comments = node && node.comments;
+  if (!comments || !Array.isArray(comments.nodes)) return null;
+  const head = node.headRefOid;
+  const reviews = comments.nodes.map(codexReviewOf).filter(Boolean);
+  const current = reviews.filter((review) => review.commit_sha === head);
+  const review = current[current.length - 1] || reviews[reviews.length - 1] || null;
+  const complete = comments.nodes.every(Boolean) && (comments.totalCount === undefined || comments.totalCount <= comments.nodes.length);
+  const spoke = comments.nodes.filter(isCodex).map((comment) => Date.parse(comment.updatedAt || comment.createdAt || ""));
+  return { head, review, complete, silent: complete && spoke.length > 0 && now - Math.max(...spoke) >= CODEX_SILENCE_MS };
+}
+
+function codexReason(codex) {
+  const ask = `comment \`@codex review\`, or add \`${CODEX_WAIVED}\` to land without it`;
+  const review = codex && codex.review;
+  if (!review || !review.commit_sha || !review.status) {
+    const unread = codex && !codex.complete ? `: its review summary wasn't in the first ${COMMENT_PAGE} comments` : !codex ? ": its comments couldn't be read" : "";
+    return { wait: `${CODEX_UNFINISHED}${unread} (${ask})` };
+  }
+  if (review.commit_sha !== codex.head) return { wait: `${CODEX_UNFINISHED}: its last review was of ${safeCode(String(review.commit_sha).slice(0, 9))} (${ask})` };
+  if (CODEX_RUNNING.has(review.status)) {
+    const stuck = codex.silent ? `, but Codex has said nothing for over ${CODEX_SILENCE_MS / 60_000} minutes, so it may be stuck (${ask})` : "";
+    return { wait: `${CODEX_UNFINISHED}: its review is ${safeCode(review.status)}${stuck}` };
+  }
+  if (review.status !== "completed") return { fail: `Codex's review of this head ended ${safeCode(review.status)}: ${ask}` };
+  if (review.has_unresolved_findings === true) return { fail: `Codex left unresolved findings on this head: fix and resolve them, ${ask}` };
+  if (review.has_unresolved_findings === false || review.has_any_findings === false) return {};
+  return { wait: `${CODEX_UNFINISHED}: its review didn't say whether its findings are resolved (${ask})` };
+}
+
+function isAdvisoryReview(context) {
+  return context.kind === "check" ? ADVISORY_REVIEW_APPS.has(context.app) : ADVISORY_REVIEW_STATUSES.has(context.name);
+}
+
+function visualReason(visual) {
+  if (visual && ["shown", "unneeded", "exempt"].includes(visual.state)) return {};
   if (!visual || visual.state === "unknown" || visual.state === "lookup") {
     const detail = visual && visual.state === "unknown" ? visual.detail : "its changed files past the first page weren't read";
-    return { wait: `${PROOF_UNCHECKED}: ${detail} (attach a video/screenshots in the PR body, or ${waiver})` };
+    return { wait: `${PROOF_UNCHECKED}: ${detail} (attach a before/after video or screenshots in the PR body)` };
   }
   const named = (visual.files || []).map(safeCode).join(", ");
   const changes = named ? `: it changes ${named}${visual.more ? " and more" : ""}` : "";
-  if (visual.state === "single") return { fail: `${ONE_SIDE}: show before and after with a second screenshot, a video, or Before/After labels in the PR body, or ${waiver}${changes}` };
-  return { fail: `${NO_PROOF} (attach a video/screenshots in the PR body or ${waiver})${changes}` };
+  if (visual.state === "single") return { fail: `${ONE_SIDE}: show before and after with a second screenshot, a video, or Before/After labels in the PR body${changes}` };
+  return { fail: `${NO_PROOF} (attach a before/after video or screenshots in the PR body)${changes}` };
 }
 
-function evaluate({ isDraft = false, labels = [], contexts = [], suites = [], complete = true, labelsComplete = true, suitesComplete = true, issue = null, visual = null }) {
+function evaluate({ isDraft = false, labels = [], contexts = [], suites = [], complete = true, labelsComplete = true, suitesComplete = true, issue = null, visual = null, uiSurface: surface = null, codex = null }) {
   const names = new Set(labels);
   const failures = [];
   const waits = [];
   const closes = issueReason(issue);
   if (closes.fail) failures.push(closes.fail);
   if (closes.wait) waits.push(closes.wait);
-  const shows = visualReason(visual, names.has(VISUAL_PROOF_WAIVED));
+  const shows = visualReason(visual);
   if (shows.fail) failures.push(shows.fail);
   if (shows.wait) waits.push(shows.wait);
+  const uiSignOff = uiSurfaceReason(surface);
+  if (uiSignOff.fail) failures.push(uiSignOff.fail);
+  if (uiSignOff.wait) waits.push(uiSignOff.wait);
   if (names.has(HOLD)) failures.push(`On hold: remove the \`${HOLD}\` label to land`);
   if (!names.has(LAND)) failures.push(`Not in the merge queue: its author adds the \`${LAND}\` label (\`scripts/agent/land <pr>\`) once it's done`);
   if (names.has(DENOUNCED)) failures.push("The author is denounced");
@@ -708,9 +955,7 @@ function evaluate({ isDraft = false, labels = [], contexts = [], suites = [], co
   if (!labelsComplete) waits.push(`More than ${LABEL_PAGE} labels, so a hold could be missed`);
   if (!suitesComplete) waits.push(`More than ${SUITE_PAGE} check suites and the rest couldn't be read`);
 
-  const waived = names.has(GREPTILE_WAIVED);
-  const isGreptile = (context) => context.kind === "check" && context.app === GREPTILE_APP && context.name === GREPTILE_CHECK;
-  const latest = latestContexts(contexts).filter((context) => !(waived && isGreptile(context)));
+  const latest = latestContexts(contexts).filter((context) => !isAdvisoryReview(context));
   const failed = new Set();
   const running = new Set();
   for (const context of latest) {
@@ -720,7 +965,8 @@ function evaluate({ isDraft = false, labels = [], contexts = [], suites = [], co
     } else if (FAILED_STATES.has(context.state)) failed.add(label(context));
     else if (PENDING_STATES.has(context.state)) running.add(label(context));
   }
-  const actionSuites = suites.filter((suite) => suite && suite.app === ACTIONS_APP && suite.hasRun && !isOwnWorkflow(suite) && !isRetired(suite));
+  const drafts = draftSuites(contexts);
+  const actionSuites = suites.filter((suite) => suite && suite.app === ACTIONS_APP && suite.hasRun && !isOwnWorkflow(suite) && !isRetired(suite) && !drafts.has(suite.id));
   const newestSuites = new Map();
   for (const suite of actionSuites) {
     const key = `${suite.workflow}\u0000${suite.event}`;
@@ -733,22 +979,27 @@ function evaluate({ isDraft = false, labels = [], contexts = [], suites = [], co
     if (suite.conclusion === "STARTUP_FAILURE") failed.add(`${workflow} didn't start (${suite.runId ? `run ${suite.runId}: ` : ""}a workflow file error or an Actions policy stops a run before its jobs)`);
     else if (!latest.some((context) => context.kind === "check" && context.suiteId === suite.id)) failed.add(`${workflow} (no jobs ran)`);
   }
+  if (!isDraft) {
+    const started = new Set(actionSuites.map(runKey));
+    const onlyDraft = new Set(latest.filter((context) => drafts.has(context.suiteId) && !started.has(runKey(context))).map((context) => context.workflow));
+    if (onlyDraft.size) waits.push(`Ran only as a draft: ${[...onlyDraft].sort().join(", ")} (push again if no new run starts)`);
+  }
   const runningWorkflows = new Set(latest.filter((context) => context.kind === "check" && context.status !== "COMPLETED").map((context) => context.workflow));
   for (const suite of unfinished) if (!runningWorkflows.has(suite.workflow)) running.add(`${suite.workflow || "a workflow"} (starting)`);
   if (failed.size) failures.push(`Failed: ${[...failed].sort().join(", ")}`);
   if (running.size) waits.push(`Running: ${[...running].sort().join(", ")}`);
 
-  const anchor = latest.filter((context) => context.kind === "check" && context.app === ACTIONS_APP && context.workflow === ANCHOR_WORKFLOW && context.event === ANCHOR_EVENT);
+  const anchor = latest.filter((context) => context.kind === "check" && context.app === ACTIONS_APP && context.workflow === ANCHOR_WORKFLOW && context.event === ANCHOR_EVENT && context.name !== ANCHOR_VOUCH_JOB);
   if (!anchor.length) waits.push(`${ANCHOR_WORKFLOW} hasn't started on this head (a fork's workflows wait for a maintainer's approval)`);
   else if (anchor.every((context) => context.status === "COMPLETED") && !anchor.some((context) => context.conclusion === "SUCCESS")) failures.push(`${ANCHOR_WORKFLOW} didn't run on this head`);
 
-  if (!waived) {
-    const greptile = latest.filter(isGreptile);
-    if (!greptile.length) waits.push(`Greptile hasn't reviewed this head (add \`${GREPTILE_WAIVED}\` to land without it)`);
-    else if (greptile.every((context) => context.status === "COMPLETED") && !greptile.every((context) => context.conclusion === "SUCCESS")) {
-      const conclusion = greptile.map((context) => context.conclusion || "no result").join(", ").toLowerCase();
-      failures.push(`Greptile's review ended ${conclusion}: ask it to review again, or add \`${GREPTILE_WAIVED}\``);
-    }
+  const merged = latest.some((context) => context.kind === "check" && context.app === ACTIONS_APP && context.workflow === MERGE_CHECK.workflow && context.event === ANCHOR_EVENT && context.name === MERGE_CHECK.job && context.conclusion !== "SKIPPED");
+  if (names.has(LAND) && !merged) waits.push(`${MERGE_CHECK.workflow} hasn't tested this head (if it doesn't start, resolve any merge conflict and update the branch from \`main\` or push a new commit — re-adding \`${LAND}\` won't refresh an older test merge)`);
+
+  if (!names.has(CODEX_WAIVED)) {
+    const reviewed = codexReason(codex);
+    if (reviewed.fail) failures.push(reviewed.fail);
+    if (reviewed.wait) waits.push(reviewed.wait);
   }
 
   const state = failures.length ? "failure" : waits.length ? "pending" : "success";
@@ -784,7 +1035,7 @@ function gateTitle(verdict) {
 }
 
 function gateSummary(verdict) {
-  if (verdict.state === "success") return "Every check passed, it closes an issue, any UI change shows its proof, Greptile reviewed this head and nothing holds it. Auto-merge lands it once its conversations are resolved.";
+  if (verdict.state === "success") return "Every check passed, it closes an issue, any UI change shows its proof, Codex reviewed this head and nothing holds it. Auto-merge lands it once its conversations are resolved.";
   return verdict.reasons.map((reason) => `- ${reason}`).join("\n");
 }
 
@@ -795,7 +1046,7 @@ function gatePlan(verdict, previous) {
   if (previous) {
     const previousStatus = previous.status === "COMPLETED" ? "completed" : "in_progress";
     const previousConclusion = previous.conclusion ? previous.conclusion.toLowerCase() : null;
-    if (previousStatus === status && previousConclusion === conclusion && previous.title === title) return { action: "none", title };
+    if (previousStatus === status && previousConclusion === conclusion && previous.title === title) return { action: "none", status, title };
     if (previousStatus === "in_progress") return { action: "update", id: previous.id, status, conclusion, title };
   }
   return { action: "create", status, conclusion, title };
@@ -815,14 +1066,16 @@ function toPull(node, contexts, complete) {
     isDraft: node.isDraft,
     head: node.headRefOid,
     baseOid: node.baseRefOid || "",
-    labels: node.labels.nodes.map((labelNode) => labelNode.name),
-    labelsComplete: node.labels.totalCount === undefined || node.labels.totalCount <= node.labels.nodes.length,
+    labels: node.labels.nodes.filter(Boolean).map((labelNode) => labelNode.name),
+    labelsComplete: node.labels.nodes.every(Boolean) && (node.labels.totalCount === undefined || node.labels.totalCount <= node.labels.nodes.length),
     suites: suites.nodes.map(normalizeSuite).filter(Boolean),
-    suitesComplete: suites.totalCount === undefined || suites.totalCount <= suites.nodes.length,
+    suitesComplete: suites.nodes.every(Boolean) && (suites.totalCount === undefined || suites.totalCount <= suites.nodes.length),
     contexts: contexts.filter(Boolean),
-    complete,
+    complete: complete && contexts.every(Boolean),
     issue: issueFacts(node),
     visual: visualFacts(node),
+    uiSurface: uiSurfaceFacts(node),
+    codex: codexFacts(node),
   };
 }
 
@@ -836,8 +1089,8 @@ function pullFromSweepNode(node) {
   return toPull(node, connection.nodes.map(normalizeContext), true);
 }
 
-async function readPull(github, repo, number, issueCache, visualCache) {
-  return resolveFacts(github, repo, await readPullContexts(github, repo, number), issueCache, visualCache);
+async function readPull(github, repo, number, issueCache, visualCache, uiSurfaceCache) {
+  return resolveFacts(github, repo, await readPullContexts(github, repo, number), issueCache, visualCache, uiSurfaceCache);
 }
 
 async function readPullContexts(github, repo, number) {
@@ -850,7 +1103,10 @@ async function readPullContexts(github, repo, number) {
     if (!node) return null;
     if (pull && (node.headRefOid !== pull.headRefOid || (pull.baseRefOid && node.baseRefOid !== pull.baseRefOid))) {
       const moved = toPull(pull, contexts, false);
-      if (pull.baseRefOid && node.baseRefOid !== pull.baseRefOid) moved.visual = { state: "unknown", detail: "its base moved while its checks were read" };
+      if (pull.baseRefOid && node.baseRefOid !== pull.baseRefOid) {
+        moved.visual = { state: "unknown", detail: "its base moved while its checks were read" };
+        moved.uiSurface = { state: "unknown", detail: "its base moved while its checks were read" };
+      }
       return moved;
     }
     pull = pull || node;
@@ -886,8 +1142,14 @@ async function writeGate(github, repo, sha, contexts, verdict, core, label) {
 async function openPullsAtHead(github, repo, sha) {
   if (!/^[0-9a-f]{40}$/.test(sha || "")) return [];
   const data = await github.graphql(HEAD_PULLS_QUERY, { owner: repo.owner, name: repo.repo, sha });
-  const commit = data && data.repository && data.repository.object;
-  const nodes = (commit && commit.associatedPullRequests && commit.associatedPullRequests.nodes) || [];
+  const repository = data && data.repository;
+  if (!repository) throw new Error("GitHub hid the pull requests on this head");
+  const commit = repository.object;
+  if (!commit) return [];
+  const connection = commit.associatedPullRequests;
+  if (!connection || !Array.isArray(connection.nodes)) throw new Error("GitHub hid the pull requests on this head");
+  const nodes = connection.nodes;
+  if (!nodes.every(Boolean)) throw new Error("GitHub hid a pull request on this head");
   return nodes.filter((node) => node && node.state === "OPEN" && node.headRefOid === sha).map((node) => node.number);
 }
 
@@ -925,85 +1187,176 @@ function listedNumbers(listed, sha) {
   return (listed || []).filter((item) => item && item.head && item.head.sha === sha).map((item) => item.number);
 }
 
-async function sweep(github, repo, core, { now = Date.now(), dispatch }) {
-  const since = now - SWEEP_DAYS * DAY_MS;
-  const dispatched = [];
+function pullRequestsOf(data) {
+  const connection = data && data.repository && data.repository.pullRequests;
+  if (!connection || !Array.isArray(connection.nodes) || !connection.pageInfo) throw new Error("GitHub returned no repository pull requests");
+  return connection;
+}
+
+async function sweep(github, repo, core, { now = Date.now(), since = now - SWEEP_DAYS * DAY_MS, autoMerge = true, write }) {
+  const changed = [];
   const failed = [];
   const seenHeads = new Set();
+  let waiting = false;
+  const issueCache = new Map();
+  const visualCache = new Map();
+  const uiSurfaceCache = new Map();
   const send = async (sha, label, numbers) => {
     try {
-      await dispatch(sha, numbers);
-      dispatched.push(sha);
-      if (core) core.info(`${label} ${sha.slice(0, 9)}: verdict changed, gating it in its own run`);
+      const plan = await write(sha, numbers);
+      if (plan && plan.status === "in_progress") waiting = true;
+      if (!plan || plan.action !== "none") changed.push(sha);
     } catch (error) {
       failed.push(`${label}: ${error.message}`);
     }
   };
-  const issueCache = new Map();
-  const visualCache = new Map();
   const unchanged = async (pull) => {
     if (!pull) return false;
-    const resolved = await resolveFacts(github, repo, pull, issueCache, visualCache);
-    return gatePlan(evaluate(resolved), latestGateRun(resolved.contexts)).action === "none";
+    const resolved = await resolveFacts(github, repo, pull, issueCache, visualCache, uiSurfaceCache);
+    const verdict = evaluate(resolved);
+    if (gatePlan(verdict, latestGateRun(resolved.contexts)).action !== "none") return false;
+    if (verdict.state === "pending") waiting = true;
+    return true;
   };
-  let cursor = null;
-  const byHead = new Map();
-  for (let page = 0; page < 50; page += 1) {
-    const data = await github.graphql(SWEEP_QUERY, { owner: repo.owner, name: repo.repo, cursor, after: null });
-    const connection = data.repository.pullRequests;
-    let older = false;
-    for (const node of connection.nodes) {
-      if (Date.parse(node.updatedAt) < since) {
-        older = true;
-        break;
-      }
-      if (!byHead.has(node.headRefOid)) byHead.set(node.headRefOid, []);
-      byHead.get(node.headRefOid).push(node);
+  const unchangedOrUnread = async (number, read) => {
+    try {
+      return await unchanged(await read());
+    } catch (error) {
+      if (core) core.warning(`#${number} couldn't be read (${error.message}), so the gate reads it again`);
+      return false;
     }
-    if (older || !connection.pageInfo.hasNextPage) break;
-    cursor = connection.pageInfo.endCursor;
-  }
-  for (const [sha, nodes] of byHead) {
-    seenHeads.add(sha);
-    const pulls = nodes.map(pullFromSweepNode);
-    if (pulls.length === 1 && (await unchanged(pulls[0]))) continue;
-    await send(sha, `#${nodes.map((node) => node.number).join(",")}`, nodes.map((node) => node.number));
-  }
-  cursor = null;
-  for (let page = 0; page < 20; page += 1) {
-    const data = await github.graphql(LIST_QUERY, { owner: repo.owner, name: repo.repo, cursor });
-    const connection = data.repository.pullRequests;
-    for (const node of connection.nodes) {
-      if (!node.autoMergeRequest || seenHeads.has(node.headRefOid)) continue;
-      seenHeads.add(node.headRefOid);
-      try {
-        if (await unchanged(await readPull(github, repo, node.number, issueCache, visualCache))) continue;
-      } catch (error) {
-        if (core) core.warning(`#${node.number} couldn't be read (${error.message}), so its own run reads it again`);
+  };
+  const byHead = new Map();
+  const collect = async (query, oldest) => {
+    let cursor = null;
+    for (let page = 0; page < 50; page += 1) {
+      const connection = pullRequestsOf(await github.graphql(query, { owner: repo.owner, name: repo.repo, cursor, after: null }));
+      for (const node of connection.nodes) {
+        if (!node) continue;
+        if (Date.parse(node.updatedAt) < oldest) return;
+        if (!byHead.has(node.headRefOid)) byHead.set(node.headRefOid, new Map());
+        byHead.get(node.headRefOid).set(node.number, node);
       }
+      if (!connection.pageInfo.hasNextPage) return;
+      cursor = connection.pageInfo.endCursor;
+    }
+  };
+  await collect(QUEUE_QUERY, -Infinity);
+  await collect(SWEEP_QUERY, since);
+  for (const [sha, found] of byHead) {
+    seenHeads.add(sha);
+    const nodes = [...found.values()];
+    const [node] = nodes;
+    const read = async () => pullFromSweepNode(node) || readPullContexts(github, repo, node.number);
+    if (nodes.length === 1 && (await unchangedOrUnread(node.number, read))) continue;
+    await send(sha, `#${nodes.map(({ number }) => number).join(",")}`, nodes.map(({ number }) => number));
+  }
+  let cursor = null;
+  for (let page = 0; autoMerge && page < 20; page += 1) {
+    const connection = pullRequestsOf(await github.graphql(LIST_QUERY, { owner: repo.owner, name: repo.repo, cursor }));
+    for (const node of connection.nodes) {
+      if (!node || !node.autoMergeRequest || seenHeads.has(node.headRefOid)) continue;
+      seenHeads.add(node.headRefOid);
+      if (await unchangedOrUnread(node.number, () => readPullContexts(github, repo, node.number))) continue;
       await send(node.headRefOid, `#${node.number}`, [node.number]);
     }
     if (!connection.pageInfo.hasNextPage) break;
     cursor = connection.pageInfo.endCursor;
   }
   if (failed.length) throw new Error(`The sweep couldn't check ${failed.length} head(s): ${failed.join("; ")}`);
-  return dispatched;
+  return { changed, waiting };
+}
+
+function endRunAfter(ms) {
+  const timer = setTimeout(() => {
+    console.log(`::error::GitHub answered nothing for ${ms / MINUTE_MS} minutes, so this run ends and the next one reads everything again`);
+    process.exit(1);
+  }, ms);
+  return () => clearTimeout(timer);
+}
+
+async function serve({ github, context, core, sha = "", numbers = "", watchdog = endRunAfter, now = Date.now, sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)) }) {
+  github = tolerateIpAllowList(github, (message) => core && core.warning(message));
+  let stop = null;
+  const arm = () => {
+    if (stop) stop();
+    stop = watchdog(SILENCE_LIMIT_MS);
+  };
+  const disarm = () => {
+    if (stop) stop();
+    stop = null;
+  };
+  github.hook.after("request", () => {
+    if (stop) arm();
+  });
+  const repo = context.repo;
+  requireTarget(sha, numbers);
+  const started = now();
+  const everything = !sha && Boolean(eventTargets(context.eventName, context.payload).sweep);
+  let eventFailure = null;
+  let failure = null;
+  if (!everything) {
+    arm();
+    try {
+      await run({ github, context, core, sha, numbers });
+    } catch (error) {
+      eventFailure = error;
+    } finally {
+      disarm();
+    }
+  }
+  const write = (head, known) => gateHead(github, repo, head, known, core);
+  let since = Math.min(started, eventTime(context.payload) || started) - PASS_WINDOW_MS;
+  let full = everything;
+  for (;;) {
+    const at = now();
+    let settled = false;
+    arm();
+    try {
+      const { changed, waiting } = await sweep(github, repo, core, { now: at, since: full ? at - SWEEP_DAYS * DAY_MS : since, autoMerge: full, write });
+      settled = !changed.length && !waiting;
+      since = at - PASS_OVERLAP_MS;
+      failure = null;
+      full = false;
+    } catch (error) {
+      failure = error;
+      if (core) core.warning(error.message);
+    } finally {
+      disarm();
+    }
+    const age = now() - started;
+    if (age >= PASS_LIMIT_MS || (settled && age >= PASS_EVERY_MS)) break;
+    await sleep(PASS_EVERY_MS);
+  }
+  if (eventFailure || failure) throw eventFailure || failure;
+}
+
+function eventTime(payload) {
+  const { workflow_run: run, check_run: check, comment, pull_request: pull } = payload;
+  return Date.parse((run && run.updated_at) || (check && check.completed_at) || (comment && comment.updated_at) || (pull && pull.updated_at) || "") || 0;
 }
 
 function eventTargets(eventName, payload) {
   if (eventName === "pull_request_target") return { sha: payload.pull_request.head.sha, numbers: [payload.pull_request.number] };
   if (eventName === "workflow_run") return { sha: payload.workflow_run.head_sha, numbers: listedNumbers(payload.workflow_run.pull_requests, payload.workflow_run.head_sha) };
   if (eventName === "check_run") return { sha: payload.check_run.head_sha, numbers: listedNumbers(payload.check_run.pull_requests, payload.check_run.head_sha) };
+  if (eventName === "issue_comment") return { pull: payload.issue && payload.issue.pull_request ? payload.issue.number : null };
   return { sweep: true };
 }
 
 async function ensureLabels(github, repo) {
   for (const spec of LABEL_SPECS) {
+    const label = { owner: repo.owner, repo: repo.repo, name: spec.name };
+    let current;
     try {
-      await github.rest.issues.getLabel({ owner: repo.owner, repo: repo.repo, name: spec.name });
+      current = await github.rest.issues.getLabel(label);
     } catch (error) {
       if (error.status !== 404) throw error;
       await github.rest.issues.createLabel({ owner: repo.owner, repo: repo.repo, ...spec });
+      continue;
+    }
+    if (spec.name === UI_APPROVED && current.data.description !== spec.description) {
+      await github.rest.issues.updateLabel({ ...label, description: spec.description });
     }
   }
 }
@@ -1014,21 +1367,33 @@ function parseNumbers(text) {
   return text.split(",").map(Number);
 }
 
+function requireTarget(sha, numbers) {
+  if (sha && !/^[0-9a-f]{40}$/.test(sha)) throw new Error(`"${sha.slice(0, 60)}" isn't a commit id`);
+  parseNumbers(numbers);
+}
+
+async function labels({ github, context }) {
+  await ensureLabels(github, context.repo);
+}
+
 async function run({ github, context, core, sha = "", numbers = "" }) {
+  github = tolerateIpAllowList(github, (message) => core && core.warning(message));
   const repo = context.repo;
+  requireTarget(sha, numbers);
   if (sha) {
-    if (!/^[0-9a-f]{40}$/.test(sha)) throw new Error(`"${sha.slice(0, 60)}" isn't a commit id`);
     await gateHead(github, repo, sha, parseNumbers(numbers), core);
     return;
   }
   const target = eventTargets(context.eventName, context.payload);
-  if (target.sweep) {
-    const ref = (context.payload.repository && context.payload.repository.default_branch) || "main";
-    const dispatch = (head, known = []) => github.rest.actions.createWorkflowDispatch({ owner: repo.owner, repo: repo.repo, workflow_id: "land.yml", ref, inputs: { sha: head, numbers: known.slice(0, 20).join(",") } });
-    await ensureLabels(github, repo);
-    await sweep(github, repo, core, { dispatch });
+  if ("pull" in target) {
+    if (!target.pull) return;
+    const data = await github.graphql(PULL_REVISIONS_QUERY, { owner: repo.owner, name: repo.repo, number: target.pull });
+    const node = data && data.repository && data.repository.pullRequest;
+    if (!node || !node.headRefOid) return;
+    await gateHead(github, repo, node.headRefOid, [target.pull], core);
     return;
   }
+  if (target.sweep) throw new Error("A scheduled run has no head of its own: serve it");
   await gateHead(github, repo, target.sha, target.numbers, core);
 }
 
@@ -1036,15 +1401,20 @@ module.exports = {
   GATE,
   GATE_WORKFLOW,
   ANCHOR_WORKFLOW,
+  MERGE_CHECK,
+  ANCHOR_VOUCH_JOB,
+  DRAFT_RUN,
   HEAD_UNREAD,
   GATE_UNCONFIRMED,
   confirmedVerdict,
-  GREPTILE_APP,
-  GREPTILE_CHECK,
+  CODEX_APP,
+  CODEX_UNFINISHED,
   HOLD,
   LAND,
-  GREPTILE_WAIVED,
-  VISUAL_PROOF_WAIVED,
+  CODEX_WAIVED,
+  UI_APPROVED,
+  UI_SURFACE_NEEDS_APPROVAL,
+  UI_SURFACE_UNCHECKED,
   LABEL_SPECS,
   SWEEP_DAYS,
   CONTEXT_FIELDS,
@@ -1052,6 +1422,11 @@ module.exports = {
   ISSUE_FIELDS,
   VISUAL_FIELDS,
   FACT_FIELDS,
+  CODEX_FIELDS,
+  COMMENT_PAGE,
+  isIpAllowListError,
+  tolerateIpAllowList,
+  pullRequestsOf,
   closingIssueNumbers,
   issueFacts,
   resolveIssue,
@@ -1059,6 +1434,9 @@ module.exports = {
   visualProof,
   visualFacts,
   resolveVisual,
+  uiSurfaceFacts,
+  codexFacts,
+  resolveUiSurface,
   resolveFacts,
   normalizeContext,
   normalizeSuite,
@@ -1078,5 +1456,11 @@ module.exports = {
   gateHead,
   gatePull,
   sweep,
+  serve,
+  labels,
   run,
+  PASS_EVERY_MS,
+  PASS_WINDOW_MS,
+  PASS_LIMIT_MS,
+  SILENCE_LIMIT_MS,
 };

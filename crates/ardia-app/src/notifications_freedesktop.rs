@@ -2,7 +2,6 @@ use std::collections::VecDeque;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use futures::channel::{mpsc as async_mpsc, oneshot};
@@ -11,21 +10,22 @@ use oo7::zbus;
 use oo7::zbus::zvariant::{Structure, Value};
 use parking_lot::{Condvar, Mutex};
 
+#[cfg(test)]
+use super::MAX_PENDING;
+use super::has_pending_capacity;
 use super::{
     IconPosted, NotificationResponse, Notifier, PostCancellation, PostDone, PostReport, Responder,
     RichNotification,
 };
+pub use super::{MAX_BODY_BYTES, MAX_TITLE_BYTES, cut, shown_body};
 
 pub const DESTINATION: &str = "org.freedesktop.Notifications";
 pub const PATH: &str = "/org/freedesktop/Notifications";
 pub const INTERFACE: &str = "org.freedesktop.Notifications";
 pub const MAX_TRACKED: usize = 64;
 pub const MAX_EARLY: usize = 16;
-pub const MAX_TITLE_BYTES: usize = 1024;
-pub const MAX_BODY_BYTES: usize = 4096;
 const EVICTION_WAIT: Duration = Duration::from_millis(250);
 const WITHDRAWAL_SHUTDOWN_WAIT: Duration = Duration::from_millis(200);
-const MAX_PENDING: usize = 16;
 const CLOSED_BY_USER: u32 = 2;
 const CALL_WAIT: Duration = Duration::from_secs(5);
 const PORTAL_DESTINATION: &str = "org.freedesktop.portal.Desktop";
@@ -43,19 +43,7 @@ fn dbus_text(text: &str, max: usize) -> String {
 }
 
 fn desktop_entry() -> String {
-    let id = crate::system_setup::desktop_id(std::env::var("FLATPAK_ID").ok().as_deref());
-    id.strip_suffix(".desktop").unwrap_or(&id).to_owned()
-}
-
-pub fn cut(text: &str, max: usize) -> String {
-    if text.len() <= max {
-        return text.to_owned();
-    }
-    let mut end = max;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text[..end].to_owned()
+    ardia_ui::window::WindowClass::Main.app_id()
 }
 
 pub fn escaped(text: &str) -> String {
@@ -81,15 +69,6 @@ pub fn escaped(text: &str) -> String {
         out.push_str(entity);
     }
     out
-}
-
-pub fn shown_body(note: &RichNotification) -> String {
-    let body = match note.subtitle.as_deref().filter(|s| !s.is_empty()) {
-        Some(subtitle) if note.body.is_empty() => subtitle.to_owned(),
-        Some(subtitle) => format!("{subtitle}\n{}", note.body),
-        None => note.body.clone(),
-    };
-    cut(&body, MAX_BODY_BYTES)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -504,7 +483,7 @@ struct JobQueue {
 impl JobQueue {
     fn push(&self, post: Job) {
         let mut pending = self.pending.lock();
-        if pending.posts.len() == MAX_PENDING {
+        if !has_pending_capacity(pending.posts.len()) {
             drop(pending);
             post.rejected();
         } else {
@@ -569,7 +548,7 @@ impl JobQueue {
             }
             return;
         }
-        if pending.closed || pending.posts.len() == MAX_PENDING {
+        if pending.closed || !has_pending_capacity(pending.posts.len()) {
             drop(pending);
             job.rejected();
         } else {
@@ -1894,9 +1873,11 @@ impl Notifier for DesktopNotifications {
 #[cfg(test)]
 mod tests {
     use super::Backend::{Desktop, Portal};
+    use crate::platform::private_bus::PrivateBus;
     use oo7::zbus::zvariant::OwnedValue;
 
     use super::*;
+    use std::sync::mpsc;
 
     const TIMEOUT_WAIT: Duration = Duration::from_secs(7);
     const SHORT_WAIT: Duration = Duration::from_secs(2);
@@ -1928,38 +1909,6 @@ mod tests {
         Close(u32),
         Portal(String),
         RemovePortal(String),
-    }
-
-    struct PrivateBus {
-        daemon: std::process::Child,
-        address: String,
-    }
-
-    impl PrivateBus {
-        fn start() -> Self {
-            use std::io::BufRead;
-            let mut daemon = std::process::Command::new("dbus-daemon")
-                .args(["--session", "--nofork", "--print-address=1"])
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .expect("dbus-daemon starts a private bus for this test");
-            let mut address = String::new();
-            std::io::BufReader::new(daemon.stdout.take().unwrap())
-                .read_line(&mut address)
-                .expect("the private bus prints its address");
-            Self {
-                daemon,
-                address: address.trim().to_owned(),
-            }
-        }
-    }
-
-    impl Drop for PrivateBus {
-        fn drop(&mut self) {
-            let _ = self.daemon.kill();
-            let _ = self.daemon.wait();
-        }
     }
 
     struct Rx(mpsc::Receiver<Heard>);
@@ -2418,7 +2367,9 @@ mod tests {
                 Some("RemoveNotification") => {
                     let (id,): (String,) = message.body().deserialize()?;
                     let _ = heard.send(Heard::RemovePortal(id));
-                    if std::mem::take(&mut hold_next_close) {
+                    if hold_all_closes {
+                        held_closes.push_back(message.clone());
+                    } else if std::mem::take(&mut hold_next_close) {
                         deferred_close = Some(message.clone());
                     } else if failed_closes > 0 {
                         failed_closes -= 1;
@@ -2440,6 +2391,11 @@ mod tests {
                         "SlowNextPortalRemoval" => slow_portal_remove = true,
                         "FinishOneClose" => {
                             if let Some(msg) = held_closes.pop_front() {
+                                conn.reply(&msg.header(), &()).await?;
+                            }
+                        }
+                        "FinishHeldCloses" => {
+                            while let Some(msg) = held_closes.pop_front() {
                                 conn.reply(&msg.header(), &()).await?;
                             }
                         }
@@ -3098,26 +3054,42 @@ mod tests {
                 .tracked(inactive)
                 .replacement_needs_withdrawal_slot("replace");
             assert!(needs);
-            if inactive == Portal {
-                env.call(Portal, "SlowNextPortalRemoval");
-            }
+            env.call(inactive, "HoldAllCloses");
             let report = env.report(&note("replace"));
-            match (inactive, env.heard.recv()) {
-                (Desktop, Heard::Close(s)) if s >= 2000 => {}
-                (Portal, Heard::RemovePortal(_)) => {}
-                other => panic!("unexpected withdrawal event: {other:?}"),
+            for _ in 0..MAX_TRACKED {
+                match (inactive, env.heard.recv()) {
+                    (Desktop, Heard::Close(s)) if s >= 2000 => {}
+                    (Portal, Heard::RemovePortal(id)) if id != portal_id(1200) => {}
+                    other => panic!("unexpected withdrawal event: {other:?}"),
+                }
             }
+            assert_eq!(env.tracked(inactive).server_of("replace"), Some(1200));
+            assert!(env.heard.empty());
+            env.call(inactive, "FinishOneClose");
             assert!(!recv(&report).failed);
             let server = env.tracked(active).server_of("replace");
-            let replaced = if active == Desktop {
-                server == Some(42)
-            } else {
-                server.is_some()
-            };
-            assert!(replaced);
-            let t = env.tracked(inactive);
-            assert!(t.withdrawals.len() < MAX_TRACKED);
-            assert_eq!(t.server_of("replace"), None);
+            match active {
+                Desktop => {
+                    env.heard.notify();
+                    assert_eq!(server, Some(42));
+                }
+                Portal => assert_eq!(server.map(portal_id), Some(env.heard.portal())),
+            }
+            {
+                let t = env.tracked(inactive);
+                assert_eq!(t.server_of("replace"), None);
+                assert_eq!(t.withdrawals.len(), MAX_TRACKED);
+                assert_eq!(
+                    t.withdrawals.get(&1200).map(String::as_str),
+                    Some("replace")
+                );
+            }
+            env.call(inactive, "FinishHeldCloses");
+            match inactive {
+                Desktop => env.heard.close(1200),
+                Portal => env.heard.remove_portal(&portal_id(1200)),
+            }
+            assert_eq!(env.tracked(inactive).closing_servers(None), [1200]);
         }
     }
 

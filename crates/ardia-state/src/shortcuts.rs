@@ -4,6 +4,10 @@ use indexmap::IndexMap;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
+#[cfg(test)]
+mod shipped_keys;
+mod text_fields;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Platform {
     Mac,
@@ -13,12 +17,10 @@ pub enum Platform {
 
 impl Platform {
     pub const fn current() -> Self {
-        if cfg!(target_os = "macos") {
-            Platform::Mac
-        } else if cfg!(target_os = "windows") {
-            Platform::Windows
-        } else {
-            Platform::Linux
+        match ardia_platform::OsKind::current() {
+            ardia_platform::OsKind::Mac => Self::Mac,
+            ardia_platform::OsKind::Windows => Self::Windows,
+            ardia_platform::OsKind::Linux => Self::Linux,
         }
     }
 
@@ -130,7 +132,7 @@ impl Key {
         Some(key)
     }
 
-    fn from_appkit(text: &str) -> Option<Key> {
+    pub fn from_appkit(text: &str) -> Option<Key> {
         let mut chars = text.chars();
         let c = chars.next()?;
         if chars.next().is_some() {
@@ -419,19 +421,17 @@ fn parsed(keys: &[&str]) -> Vec<Shortcut> {
 }
 
 fn platform_keys(id: &str, mac: &'static [&'static str], platform: Platform) -> Vec<Shortcut> {
-    if !platform.is_mac()
-        && let Some((_, keys)) = DESKTOP_KEYS.iter().find(|(desktop, _)| *desktop == id)
-    {
-        return parsed(keys);
+    match DESKTOP_KEYS.iter().find(|(desktop, _)| *desktop == id) {
+        Some((_, keys)) if !platform.is_mac() => parsed(keys),
+        _ => parsed(mac),
     }
-    parsed(mac)
 }
 
 pub const PROFILE_SHORTCUTS: usize = 9;
 
 pub fn default_sources(platform: Platform, profiles: &[ProfileId]) -> Vec<ShortcutSource> {
     let mut sources = Vec::with_capacity(COMMANDS.len() + profiles.len() * 2);
-    for spec in COMMANDS {
+    for spec in COMMANDS.iter().filter(|spec| spec.offered_on(platform)) {
         let id = spec.command.id();
         sources.push(ShortcutSource {
             id: id.to_owned(),
@@ -440,10 +440,9 @@ pub fn default_sources(platform: Platform, profiles: &[ProfileId]) -> Vec<Shortc
         });
         for variant in spec.variants {
             let id = format!("{}:{}", spec.command.id(), variant.arg);
-            let keys = platform_keys(&id, variant.keys, platform);
             sources.push(ShortcutSource {
+                keys: platform_keys(&id, variant.keys, platform),
                 id,
-                keys,
                 fixed: false,
             });
         }
@@ -943,6 +942,38 @@ mod tests {
         );
     }
 
+    #[test]
+    fn desktop_browser_shortcuts_leave_ctrl_y_free_for_redo() {
+        for platform in [Platform::Linux, Platform::Windows] {
+            let map = ShortcutMap::resolve(&default_sources(platform, &[]), &IndexMap::new());
+            for (keys, command) in [
+                ("⌘H", "showHistory"),
+                ("⌘U", "viewSource"),
+                ("⇧⌘⌦", "clearBrowsingData"),
+                ("⇧⌘O", "manageBookmarks"),
+                ("F3", "findNext"),
+                ("⇧F3", "findPrevious"),
+                ("⌘G", "findNext"),
+                ("⇧⌘G", "findPrevious"),
+            ] {
+                assert_eq!(
+                    map.command_for(&glyph(keys)),
+                    Some(command),
+                    "{keys} on {platform:?}"
+                );
+            }
+            assert_eq!(
+                map.command_for(&glyph("⌘Y")),
+                None,
+                "Ctrl+Y stays redo on {platform:?}"
+            );
+            assert_eq!(map.hint("showHistory", platform).as_deref(), Some("Ctrl+H"));
+        }
+        let mac = ShortcutMap::resolve(&default_sources(Platform::Mac, &[]), &IndexMap::new());
+        assert_eq!(mac.command_for(&glyph("⌘Y")), Some("showHistory"));
+        assert_eq!(mac.command_for(&glyph("⌘H")), Some("std:hide:"));
+    }
+
     fn norwegian() -> ShiftLayer {
         ShiftLayer::from_keys([
             ('1', '!'),
@@ -1103,7 +1134,70 @@ mod tests {
                 .as_deref(),
             Some("Alt+1")
         );
-        assert!(map.bindings("std:hide:").is_empty());
+        assert_eq!(map.bindings_for("std:hide:"), None);
+    }
+
+    #[test]
+    fn a_command_its_platform_refuses_holds_no_key_and_takes_none() {
+        for platform in crate::platform::Platform::ALL {
+            let sources = default_sources(platform, &[]);
+            let mut overrides = IndexMap::new();
+            for command in Command::ALL {
+                if command.refusal_on(platform).is_some() {
+                    set_override(&mut overrides, command.id(), Some(&glyph("⌘T")));
+                }
+            }
+            let map = ShortcutMap::resolve(&sources, &overrides);
+            assert_eq!(map.command_for(&glyph("⌘T")), Some("newTab"));
+            for command in Command::ALL {
+                assert_eq!(
+                    map.bindings_for(command.id()).is_some(),
+                    command.refusal_on(platform).is_none(),
+                    "{platform:?} {command:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn desktop_defaults_keep_every_mac_shortcut_and_move_tabs_like_other_browsers() {
+        let labels = |platform: Platform, id: &str| -> Vec<String> {
+            default_sources(platform, &[])
+                .into_iter()
+                .find(|source| source.id == id)
+                .unwrap_or_else(|| panic!("{id}"))
+                .keys
+                .iter()
+                .map(|key| key.format(platform))
+                .collect()
+        };
+        for platform in [Platform::Linux, Platform::Windows] {
+            let mac_key = if platform == Platform::Windows {
+                "Win"
+            } else {
+                "Super"
+            };
+            assert_eq!(labels(platform, "moveTabDown"), ["Ctrl+Shift+PgDn"]);
+            assert_eq!(labels(platform, "moveTabUp"), ["Ctrl+Shift+PgUp"]);
+            let map = ShortcutMap::resolve(&default_sources(platform, &[]), &IndexMap::new());
+            assert!(map.conflicts("moveTabDown").is_empty());
+            assert!(map.conflicts("moveTabUp").is_empty());
+            for id in [
+                "focusNextPane",
+                "focusPreviousPane",
+                "toggleMinimalism",
+                "newGroupWithTabs",
+                "closeTabGroup",
+            ] {
+                let held = labels(platform, id);
+                assert!(
+                    held.iter().any(|label| label.contains(mac_key)),
+                    "{platform:?} {id}: {held:?}"
+                );
+            }
+        }
+        assert_eq!(labels(Platform::Mac, "moveTabDown"), ["⌃⇧⇟"]);
+        assert_eq!(labels(Platform::Mac, "toggleMinimalism"), ["⌃⌘M"]);
     }
 
     #[test]
@@ -1120,6 +1214,139 @@ mod tests {
         for (_, keys) in DESKTOP_KEYS {
             for key in *keys {
                 assert!(Shortcut::parse_glyphs(key).is_some(), "{key}");
+            }
+        }
+    }
+
+    fn bound_to(query: &str, platform: Platform) -> Vec<String> {
+        let wanted = Shortcut::parse_search(query, platform)
+            .unwrap_or_else(|| panic!("{query} reads as keys on {platform:?}"));
+        default_sources(platform, &[])
+            .into_iter()
+            .filter(|source| source.keys.contains(&wanted))
+            .map(|source| source.id)
+            .collect()
+    }
+
+    #[test]
+    fn typed_combos_search_for_the_keys_they_name_on_a_mac() {
+        for query in [
+            "cmd+option+n",
+            "cmd+opt+n",
+            "Cmd+Option+N",
+            "cmd + alt + n",
+            "cmd option n",
+            "command option n",
+            "⌥⌘N",
+        ] {
+            assert_eq!(
+                bound_to(query, Platform::Mac),
+                ["newLittleArdia"],
+                "{query}"
+            );
+        }
+        for query in ["ctrl+tab", "ctrl tab", "control tab", "⌃⇥"] {
+            assert_eq!(
+                bound_to(query, Platform::Mac),
+                ["tabSwitcher:forward"],
+                "{query}"
+            );
+        }
+        assert_eq!(
+            bound_to("ctrl+shift+tab", Platform::Mac),
+            ["tabSwitcher:backward"]
+        );
+        assert!(bound_to("cmd+shift+]", Platform::Mac).contains(&"nextTab".to_owned()));
+        assert_eq!(
+            Shortcut::parse_search("cmd shift+n", Platform::Mac),
+            Shortcut::parse_combo("cmd+shift+n", Platform::Mac)
+        );
+        assert_eq!(
+            Shortcut::parse_search("cmd +", Platform::Mac),
+            Some(glyph("⌘+"))
+        );
+        assert_eq!(
+            Shortcut::parse_search("f5", Platform::Mac),
+            Some(Shortcut::new(Key::Function(5), Modifiers::NONE))
+        );
+        assert_eq!(
+            Shortcut::parse_search("F5", Platform::Mac),
+            Some(Shortcut::new(Key::Function(5), Modifiers::NONE))
+        );
+    }
+
+    #[test]
+    fn typed_combos_search_for_the_keys_they_name_on_windows_and_linux() {
+        for platform in [Platform::Windows, Platform::Linux] {
+            for query in ["ctrl+alt+n", "ctrl alt n", "cmd+option+n"] {
+                assert_eq!(bound_to(query, platform), ["newLittleArdia"], "{query}");
+            }
+            for query in ["alt+left", "alt left"] {
+                assert_eq!(bound_to(query, platform), ["back"], "{query}");
+            }
+            assert_eq!(bound_to("ctrl+tab", platform), ["tabSwitcher:forward"]);
+            assert_eq!(
+                bound_to("ctrl shift tab", platform),
+                ["tabSwitcher:backward"]
+            );
+            assert!(bound_to("f5", platform).contains(&"reload".to_owned()));
+        }
+    }
+
+    #[test]
+    fn every_default_shortcut_label_searches_for_its_own_keys() {
+        for platform in [Platform::Mac, Platform::Windows, Platform::Linux] {
+            for key in default_sources(platform, &[ProfileId::new("work")])
+                .iter()
+                .flat_map(|source| source.keys.iter())
+                .filter(|key| {
+                    key.modifiers != Modifiers::NONE || matches!(key.key, Key::Function(_))
+                })
+            {
+                let label = key.format(platform);
+                assert_eq!(
+                    Shortcut::parse_search(&label, platform),
+                    Some(*key),
+                    "{label} on {platform:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn plain_words_and_bare_keys_stay_text_searches() {
+        for platform in [Platform::Mac, Platform::Windows, Platform::Linux] {
+            for query in [
+                "",
+                "   ",
+                "n",
+                "t",
+                "c",
+                "N",
+                ",",
+                "⇥",
+                "Space",
+                "tab",
+                "left",
+                "home",
+                "delete",
+                "shift",
+                "cmd",
+                "new tab",
+                "copy url",
+                "tab switcher",
+                "shift tab switcher",
+                "option n x",
+                "cmd+",
+                "c++",
+                "hyper+x",
+                "new+tab",
+            ] {
+                assert_eq!(
+                    Shortcut::parse_search(query, platform),
+                    None,
+                    "{query} on {platform:?}"
+                );
             }
         }
     }

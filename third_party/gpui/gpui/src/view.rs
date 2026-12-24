@@ -64,6 +64,13 @@ impl AnyView {
         }
     }
 
+    pub fn built_with_parent(self) -> ViewElement<AnyView> {
+        let view_type_name = self.view_type_name;
+        let mut element = ViewElement::with_type_name(self, view_type_name);
+        element.built_with_parent = true;
+        element
+    }
+
     /// Gets the [TypeId] of the underlying view.
     pub fn entity_type(&self) -> TypeId {
         self.entity.entity_type
@@ -176,7 +183,7 @@ mod any_view {
         window: &mut Window,
         cx: &mut App,
     ) -> AnyElement {
-        let view = view.clone().downcast::<V>().unwrap();
+        let view = view.entity.clone().downcast::<V>().unwrap();
         // Record the view's Render type name so the accessibility debug dump can
         // attribute nodes to the view that produced them.
         #[cfg(debug_assertions)]
@@ -262,8 +269,9 @@ impl<T: Render> Entity<T> {
 pub struct ViewElement<V: View> {
     pub(crate) view: Option<V>,
     pub(crate) entity_id: Option<EntityId>,
-    pub(crate) cached_style: Option<StyleRefinement>,
+    pub(crate) cached_style: Option<Box<StyleRefinement>>,
     pub(crate) rebuild: crate::fast::splice::RebuildHandle,
+    pub(crate) built_with_parent: bool,
     #[cfg(feature = "profiler")]
     pub(crate) view_type_name: &'static str,
     #[cfg(debug_assertions)]
@@ -287,6 +295,7 @@ impl<V: View> ViewElement<V> {
             entity_id,
             cached_style: None,
             rebuild: crate::fast::splice::RebuildHandle::default(),
+            built_with_parent: false,
             #[cfg(feature = "profiler")]
             view_type_name,
             view: Some(view),
@@ -305,7 +314,7 @@ impl<V: View> ViewElement<V> {
     /// Reach this through [`Entity::cached`] or [`AnyView::cached`], which are
     /// entity-backed by construction.
     pub(crate) fn cached(mut self, style: StyleRefinement) -> Self {
-        self.cached_style = Some(style);
+        self.cached_style = Some(Box::new(style));
         self
     }
 }
@@ -334,6 +343,10 @@ impl<V: View> Element for ViewElement<V> {
 
     fn id(&self) -> Option<ElementId> {
         self.entity_id.map(ElementId::View)
+    }
+
+    fn fast_cached_style(&self) -> Option<&StyleRefinement> {
+        self.cached_style.as_deref()
     }
 
     fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {

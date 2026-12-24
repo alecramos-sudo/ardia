@@ -332,6 +332,38 @@ pub fn check_layout(layout: &Layout) -> io::Result<()> {
     Ok(())
 }
 
+pub(crate) struct MigrationLock {
+    file: fs::File,
+}
+
+pub(crate) enum Locking {
+    Held(MigrationLock),
+    Busy,
+    Unsafe,
+    Failed,
+}
+
+impl MigrationLock {
+    pub(crate) fn take(webui: &Root) -> Locking {
+        let file = match webui.dir().open_lock(names::LOCK_NAME) {
+            Ok(file) => file,
+            Err(error) if fsafe::is_unsafe(&error) => return Locking::Unsafe,
+            Err(_) => return Locking::Failed,
+        };
+        match file.try_lock() {
+            Ok(()) => Locking::Held(MigrationLock { file }),
+            Err(fs::TryLockError::WouldBlock) => Locking::Busy,
+            Err(fs::TryLockError::Error(_)) => Locking::Failed,
+        }
+    }
+}
+
+impl Drop for MigrationLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
 pub(crate) fn read_report(root: &Root, name: &str) -> Option<Value> {
     match root.dir().read(name, SECRET_FILE_LIMIT).ok()? {
         Fetched::Data(bytes) => serde_json::from_slice::<Value>(&bytes).ok().filter(Value::is_object),
@@ -769,26 +801,19 @@ pub fn migrate(layout: &Layout, sealer: &dyn Sealer, vault: &dyn Vault, faults: 
         return refuse(report, Stage::Layout);
     }
 
-    let lock = match webui.dir().open_lock(names::LOCK_NAME) {
-        Ok(lock) => lock,
-        Err(error) if fsafe::is_unsafe(&error) => return refuse(report, Stage::Lock),
-        Err(_) => {
-            report.failed_stage = Some(Stage::Lock);
-            return finish(report);
-        }
-    };
-    match lock.try_lock() {
-        Ok(()) => {}
-        Err(fs::TryLockError::WouldBlock) => {
+    let lock = match MigrationLock::take(&webui) {
+        Locking::Held(lock) => lock,
+        Locking::Unsafe => return refuse(report, Stage::Lock),
+        Locking::Busy => {
             report.outcome = Outcome::Busy;
             report.failed_stage = Some(Stage::Lock);
             return finish(report);
         }
-        Err(fs::TryLockError::Error(_)) => {
+        Locking::Failed => {
             report.failed_stage = Some(Stage::Lock);
             return finish(report);
         }
-    }
+    };
 
     if !matches!(webui.dir().entry(names::MARKER_NAME), Ok(Entry::Missing | Entry::File)) {
         return refuse(report, Stage::Marker);

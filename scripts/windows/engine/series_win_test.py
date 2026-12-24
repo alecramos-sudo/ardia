@@ -77,6 +77,29 @@ class LedgerTest(unittest.TestCase):
         rows, failed = self.apply(plan)
         self.assertEqual([r[1] for r in rows], ['already applied', 'already applied'])
 
+    def test_a_patch_that_only_removes_a_block_between_look_alike_blocks_is_applied_not_taken_as_applied(self):
+        rows_text = ''.join(f'  <row id="{n}">\n  </row>\n\n' for n in range(1, 5))
+        base = dict(BASE, **{'a.txt': 'start\n' + rows_text + 'end\n'})
+        self.write_tree(base)
+        plan = [self.patch('drop-row.patch', 'a.txt', '  <row id="2">\n  </row>\n\n', '', base=base)]
+        rows, failed = self.apply(plan)
+        self.assertEqual(failed, 0)
+        self.assertEqual([r[1] for r in rows], ['clean'])
+        self.assertNotIn('id="2"', self.tree_files()['a.txt'])
+        rows, failed = self.apply(plan)
+        self.assertEqual([r[1] for r in rows], ['already applied'])
+
+    def test_a_names_only_ledger_still_verifies_a_patch_that_went_in_with_fuzz(self):
+        plan = [self.patch('fuzzed.patch', 'a.txt', 'a line 5\n', 'a line five\n')]
+        fuzzed = BASE['a.txt'].replace('a line 2\n', 'a line two\n').replace('a line 5\n', 'a line five\n')
+        self.write_tree({'a.txt': fuzzed})
+        with open(build.state_path(self.tree), 'w') as f:
+            f.write('fuzzed.patch\n')
+        rows, failed = self.apply(plan)
+        self.assertEqual(failed, 0)
+        self.assertEqual(build.read_ledger(self.tree), [(0, 'fuzzed.patch', build.patch_digest(plan[0][1]))])
+        self.assertEqual(self.tree_files()['a.txt'], fuzzed)
+
     def test_a_recorded_patch_whose_content_changed_is_refused_before_anything_is_patched(self):
         first = self.patch('one.patch', 'a.txt', 'a line 3\n', 'a line three\n')
         self.apply([first])
@@ -171,6 +194,7 @@ class LedgerTest(unittest.TestCase):
         work = os.path.join(self.scratch, 'ardia-layer')
         build.prepare_layer(work)
         calls = set(build.engine_calls(work))
+        self.assertIn('ac_registrable_domains', calls)
         defined = set()
         for rel in build.windows_sources(build.ardia_build_file()):
             if not rel.endswith('.cc'):
@@ -191,6 +215,40 @@ class LedgerTest(unittest.TestCase):
                     if match and not any('!BUILDFLAG(IS_WIN)' in guard and '/ #else' not in guard for guard in stack):
                         defined.add(match.group(1))
         self.assertEqual(sorted(calls - defined), [])
+
+    def test_windows_exports_shared_cli_engine_calls_and_binary_search_dispatch(self):
+        with tempfile.TemporaryDirectory(prefix='series-win-calls-') as scratch:
+            work = build.overlaid_layer(os.path.join(scratch, 'ardia'))
+            calls = set(build.engine_calls(work))
+        for expected in (
+            'ac_cli_act',
+            'ac_cli_answer_dialog',
+            'ac_cli_cancel',
+            'ac_cli_click',
+            'ac_cli_control',
+            'ac_cli_devtools_close',
+            'ac_cli_devtools_endpoint',
+            'ac_cli_devtools_open',
+            'ac_cli_devtools_send',
+            'ac_cli_get_interceptors',
+            'ac_cli_hit_test',
+            'ac_cli_network_delta',
+            'ac_cli_owns_tab',
+            'ac_cli_page_delta',
+            'ac_cli_screenshot',
+            'ac_cli_set_interceptors',
+            'ac_cli_snapshot',
+            'ac_cli_token_revoke',
+            'ac_cli_wait_settled',
+        ):
+            self.assertIn(expected, calls)
+        generated = build.engine_calls_source(['ac_z', 'ac_a', 'ac_m', 'ac_a'])
+        self.assertIn('std::lower_bound(', generated)
+        self.assertLess(generated.index('{"ac_a"'), generated.index('{"ac_m"'))
+        self.assertLess(generated.index('{"ac_m"'), generated.index('{"ac_z"'))
+        empty = build.engine_calls_source([])
+        self.assertNotIn('kCalls[]', empty)
+        self.assertIn('return nullptr;', empty)
 
 
 if __name__ == '__main__':

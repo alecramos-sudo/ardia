@@ -1,0 +1,325 @@
+---
+import { systems, type DesktopOS } from "../data/desktopDownloads";
+import { pagePath } from "../data/site";
+import { driftWidth } from "../scripts/meadow/drift";
+import Button from "./Button.astro";
+import DownloadLabel from "./DownloadLabel.astro";
+import DesktopIcon from "./DesktopIcon.astro";
+import SegmentedControl from "./SegmentedControl.astro";
+import ProcessorMarks from "./ProcessorMarks.astro";
+
+const platforms = Object.keys(systems) as DesktopOS[];
+const downloads = pagePath("downloads");
+---
+
+<div class="picker" data-download-picker>
+  <div class="tray">
+    <svg data-drift viewBox={`0 0 ${driftWidth} 18`} preserveAspectRatio="none" aria-hidden="true">
+      <defs>
+        <linearGradient id="tray-snow" x2="0" y2="1">
+          <stop offset="50%" stop-color="#fffefa" />
+          <stop offset="82%" stop-color="#f9f4ff" />
+          <stop offset="100%" stop-color="#cac7e0" />
+        </linearGradient>
+      </defs>
+      <path fill="url(#tray-snow)" />
+      <path data-spill fill="url(#tray-snow)" />
+    </svg>
+    <div class="options choice-track inverse" data-options hidden>
+      <SegmentedControl
+        class="systems"
+        name="download-os"
+        legend="Operating system"
+        options={platforms.map((os) => ({ key: os, label: systems[os] }))}
+        expanding
+      >
+        {(os: DesktopOS) => <DesktopIcon os={os} />}
+      </SegmentedControl>
+      <button type="button" class="arch" data-arch-toggle>
+        <ProcessorMarks />
+        <span class="switch" aria-hidden="true"></span>
+      </button>
+    </div>
+    <div class="action choice-track inverse">
+      <Button class="download" href={downloads} data-primary variant="download">
+        <DownloadLabel installer />
+      </Button>
+      <button class="channel" type="button" role="switch" aria-checked="false" aria-label="Nightly builds" disabled>
+        <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="m3 5.5 5 5 5-5" />
+        </svg>
+      </button>
+    </div>
+  </div>
+  <span class="visually-hidden" aria-live="polite" data-selection></span>
+</div>
+
+<script>
+  import { builds, desktopSelection, selectedBuild, systems, type DesktopOS } from "../data/desktopDownloads";
+
+  const root = document.documentElement;
+  for (const picker of document.querySelectorAll<HTMLElement>("[data-download-picker]")) {
+    if (root.dataset.device === "phone") continue;
+    const main = picker.querySelector<HTMLAnchorElement>("[data-primary]")!;
+    const channel = picker.querySelector<HTMLButtonElement>(".channel")!;
+    let feedbackTimer = 0;
+    let prefersNightly = false;
+    const toggle = picker.querySelector<HTMLButtonElement>("[data-arch-toggle]")!;
+    const archMarks = toggle.querySelectorAll<HTMLElement>("[data-arch-name]");
+    const selection = picker.querySelector<HTMLElement>("[data-selection]")!;
+    const rail = picker.querySelector<HTMLElement>(".systems")!;
+    const radios = [...picker.querySelectorAll<HTMLInputElement>('input[name="download-os"]')];
+    const initial = () => desktopSelection(root.dataset.os, root.dataset.arch);
+    const choice = initial();
+
+    function render(downloading = false) {
+      window.clearTimeout(feedbackTimer);
+      const os = choice.platform;
+      const index = choice.indices[os];
+      const build = selectedBuild(choice);
+      const alternate = builds[os][index < 0 ? 0 : 1 - index];
+      const optionalNightly = prefersNightly && build.arch ? build.nightly : undefined;
+      const preview = Boolean(optionalNightly) || build.version.includes("-nightly.");
+      const processor = build.label === "Silicon" ? "Apple Silicon" : build.label;
+      const device = systems[os] + " " + processor;
+      const target = device + (preview ? " Nightly" : "");
+      for (const [i, radio] of radios.entries()) {
+        radio.checked = radio.value === os;
+        if (radio.checked) rail.style.setProperty("--index", String(i));
+      }
+      for (const mark of archMarks) mark.toggleAttribute("data-current", mark.dataset.archName === build.label);
+      toggle.disabled = !alternate;
+      toggle.dataset.position = String(index);
+      const nextProcessor = alternate?.label === "Silicon" ? "Apple Silicon" : alternate?.label;
+      const switchLabel = nextProcessor ? "Switch to " + nextProcessor : "Only " + processor + " available";
+      toggle.setAttribute("aria-label", build.arch ? processor + " processor. " + switchLabel : "Choose a Mac chip. Switch to Apple Silicon");
+      channel.disabled = !build.arch || !build.nightly;
+      channel.setAttribute("aria-checked", String(preview));
+      root.toggleAttribute("data-nightly", preview);
+      main.href = optionalNightly || build.href;
+      const action = downloading ? "Downloading" : "Download";
+      const label = build.arch ? action + " Ardia for " + target : "Choose a Mac download";
+      main.setAttribute("aria-label", label);
+      main.setAttribute("aria-busy", String(downloading));
+      if (build.arch) main.dataset.track = "download_clicked";
+      else delete main.dataset.track;
+      Object.assign(main.dataset, {
+        trackLocation: "hero", trackPlatform: os, trackArch: build.arch, trackVersion: optionalNightly ? "nightly" : build.version,
+      });
+      if (preview) main.dataset.trackChannel = "nightly";
+      else delete main.dataset.trackChannel;
+      selection.textContent = downloading ? label : build.arch ? target : "Choose Apple Silicon or Intel";
+    }
+
+    channel.addEventListener("click", () => {
+      prefersNightly = !prefersNightly;
+      render();
+    });
+
+    main.addEventListener("click", () => {
+      if (!selectedBuild(choice).arch) return;
+      render(true);
+      feedbackTimer = window.setTimeout(render, 1800);
+    });
+
+    const detection = new MutationObserver(() => {
+      Object.assign(choice, initial());
+      render();
+      detection.disconnect();
+    });
+    if (!root.dataset.arch && (root.dataset.os === "mac" || root.dataset.os === "windows")) {
+      detection.observe(root, { attributes: true, attributeFilter: ["data-arch"] });
+    }
+    for (const radio of radios) {
+      radio.addEventListener("change", () => {
+        detection.disconnect();
+        choice.platform = radio.value as DesktopOS;
+        render();
+      });
+    }
+    toggle.addEventListener("click", () => {
+      detection.disconnect();
+      choice.indices[choice.platform] = (choice.indices[choice.platform] + 1) % builds[choice.platform].length;
+      render();
+    });
+    render();
+    for (const row of picker.querySelectorAll<HTMLElement>("[data-options]")) row.hidden = false;
+  }
+</script>
+
+<style>
+  .picker {
+    container-type: inline-size;
+    width: 100%;
+    --duration: var(--download-duration);
+  }
+  [hidden] { display: none !important; }
+  .tray, .options, .arch, .channel, .action {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  [data-drift] {
+    display: none;
+    overflow: visible;
+    clip-path: inset(-100vh -100vw 0);
+    z-index: 1;
+    pointer-events: none;
+    position: absolute;
+    width: calc(100% - 2 * var(--radius-tray));
+    height: 18px;
+    left: var(--radius-tray);
+    bottom: calc(100% - 4px);
+  }
+  :global(html[data-winter]) [data-drift] {
+    display: block;
+  }
+  .tray {
+    --inset: 7px;
+    width: fit-content;
+    gap: var(--ardia-space-tight);
+    position: relative;
+    padding: var(--inset);
+    border-radius: var(--radius-tray);
+    background: var(--day-ink);
+    color: var(--paper);
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--paper) 25%, transparent);
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    :global(html[data-winter]) .tray {
+      padding-top: calc(var(--inset) + 2px);
+    }
+  }
+  .options, .action {
+    --choice-radius: calc(var(--radius-tray) - var(--inset) + var(--ardia-space-micro));
+    --segment-radius: calc(var(--choice-radius) - var(--control-inset));
+    --segment-height: var(--download-height, 38px);
+    flex: none;
+    min-height: calc(var(--segment-height) + 2 * var(--control-inset));
+  }
+  .action {
+    padding: 0;
+  }
+  .download {
+    --download-inset: var(--control-inset);
+    --button-radius: var(--segment-radius);
+    --download-padding: var(--ardia-space-tight);
+    align-self: stretch;
+    min-width: calc(var(--download-width, 116px) + 2 * var(--control-inset));
+    letter-spacing: normal;
+  }
+  .channel {
+    position: relative;
+    align-self: stretch;
+    width: var(--control-height-small);
+    padding: 0;
+    border: 0;
+    border-radius: inherit;
+    background: transparent;
+    color: inherit;
+    cursor: pointer;
+    overflow: hidden;
+    transition: width var(--duration) var(--ease-out), opacity var(--control-motion);
+  }
+  .channel:disabled {
+    visibility: hidden;
+    width: 0;
+    opacity: 0;
+  }
+  .channel svg { margin-inline-end: var(--control-inset); }
+  .channel::before {
+    content: "";
+    position: absolute;
+    inset: var(--control-inset) var(--control-inset) var(--control-inset) 0;
+    border-radius: var(--segment-radius);
+    transition: background-color var(--control-motion);
+  }
+  .channel:focus-visible {
+    outline: none;
+    overflow: visible;
+  }
+  .channel:focus-visible::before {
+    outline: var(--control-focus);
+    outline-offset: var(--focus-gap);
+  }
+  .channel:hover::before { background: color-mix(in srgb, currentColor 9%, transparent); }
+  .channel:active::before { background: color-mix(in srgb, currentColor 16%, transparent); }
+  .channel[aria-checked="true"] svg { transform: rotate(180deg); }
+  .download, .channel { touch-action: manipulation; }
+  @media (prefers-reduced-motion: no-preference) {
+    .channel svg {
+      transition: transform 340ms cubic-bezier(.22, 1.45, .4, 1), scale var(--control-motion);
+    }
+    .channel:active svg { scale: .72; }
+  }
+  .arch {
+    --switch-width: 14px;
+    --switch-gap: var(--ardia-space-tight);
+    height: var(--segment-height);
+    width: 81px;
+    background: none;
+    color: inherit;
+    font: 540 0.81rem var(--sans);
+    padding: 0 3px 0 7px;
+    gap: var(--switch-gap);
+    border: 0;
+    border-radius: var(--segment-radius);
+    cursor: pointer;
+    position: relative;
+  }
+  .arch::before {
+    content: "";
+    position: absolute;
+    left: 0;
+    height: 20px;
+    border-left: 1px solid color-mix(in srgb, currentColor 23%, transparent);
+  }
+  .switch {
+    flex: none;
+    width: var(--switch-width);
+    height: 25px;
+    border-radius: var(--radius-small);
+    background: color-mix(in srgb, currentColor 23%, transparent);
+    padding: var(--ardia-space-micro);
+    transition: opacity var(--control-motion), transform var(--duration) var(--ease-out);
+  }
+  .switch::before {
+    content: "";
+    display: block;
+    width: 10px;
+    height: 10px;
+    background: currentColor;
+    border-radius: 50%;
+    transition: transform var(--duration) var(--ease-out);
+  }
+  .arch[data-position="-1"] .switch::before { transform: translateY(5.5px); }
+  .arch[data-position="1"] .switch::before { transform: translateY(11px); }
+  .arch:disabled {
+    --mark-offset: calc((var(--switch-width) + var(--switch-gap)) / 2);
+    cursor: default;
+  }
+  .arch:enabled:active .switch::before { scale: 0.85; }
+  .arch:disabled .switch {
+    opacity: 0;
+    transform: scale(.75);
+  }
+  .arch:enabled:hover .switch { background: color-mix(in srgb, currentColor 42%, transparent); }
+  @container (354px < width <= 390px) {
+    .tray {
+      gap: var(--button-gap);
+    }
+    .arch { width: 77px; }
+    .download { --download-width: 110px; }
+  }
+  @container (max-width: 354px) {
+    .tray { flex-wrap: wrap; }
+    .options { width: 100%; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .picker { --duration: 0ms; }
+  }
+  @media (forced-colors: active) {
+    .switch { border: 1px solid ButtonText; }
+    .switch::before { background: ButtonText; }
+  }
+</style>

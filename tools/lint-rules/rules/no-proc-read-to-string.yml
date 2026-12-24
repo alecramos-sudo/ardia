@@ -1,0 +1,19 @@
+id: no-proc-read-to-string
+language: rust
+severity: error
+message: "read_to_string on /proc fails outright when a process name in it isn't UTF-8"
+note: "Read the bytes with crate::posix::read_lossy (std::fs::read + from_utf8_lossy) and parse the fields after the last ')'."
+files:
+  - crates/**/*.rs
+ignores:
+  - third_party/**
+rule:
+  all:
+    - any:
+        - pattern: std::fs::read_to_string($PATH)
+        - pattern: fs::read_to_string($PATH)
+        - pattern: read_to_string($PATH)
+    - has:
+        stopBy: end
+        kind: string_content
+        regex: ^/proc/

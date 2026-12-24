@@ -1,10 +1,24 @@
 package com.ardia.browser
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PageMotionTest {
+    @Test
+    fun zoomWriteMustMatchTheNavigationEvenWhenReloadKeepsTheUrl() {
+        val url = "https://example.com/"
+        val before = PageState(url = url)
+        val reloaded = before.nextNavigation()
+
+        assertTrue(before.matchesNavigation(url, before.navigationGeneration))
+        assertFalse(reloaded.matchesNavigation(url, before.navigationGeneration))
+        assertFalse(reloaded.matchesNavigation("https://other.example/", reloaded.navigationGeneration))
+        assertTrue(reloaded.matchesNavigation(url, reloaded.navigationGeneration))
+    }
+
     @Test
     fun progressPublishesWholePercentsAtMostEveryHundredMilliseconds() {
         val throttle = ProgressThrottle()

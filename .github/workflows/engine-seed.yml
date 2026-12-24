@@ -33,7 +33,7 @@ env:
 jobs:
   plan:
     if: github.ref == 'refs/heads/main'
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
       generation: ${{ steps.generation.outputs.value }}
@@ -96,7 +96,7 @@ jobs:
   tree-verdict:
     needs: [tree-1, tree-2, tree-3]
     if: ${{ always() && inputs.platform != 'mac-arm64' && inputs.platform != 'win-arm64' && inputs.platform != 'mac-x64' }}
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - env:

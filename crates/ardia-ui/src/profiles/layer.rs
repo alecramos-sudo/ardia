@@ -2,10 +2,10 @@ use std::sync::Arc;
 
 use ardia_state::{Action, ProfileId, ProfilePatch, WindowId};
 use ardia_theme::ProfileColor;
-use ardia_theme::tokens::{radius, space};
+use ardia_theme::tokens::{space, swatch};
 use gpui::{
-    AnyElement, Context, Entity, FontWeight, IntoElement, MouseButton, ParentElement, Render,
-    SharedString, Styled, Subscription, Window, deferred, div, prelude::*,
+    AnyElement, Context, Entity, IntoElement, MouseButton, ParentElement, Render, SharedString,
+    Styled, Subscription, Window, deferred, div, prelude::*,
 };
 
 use crate::host::UiHost;
@@ -14,14 +14,22 @@ use crate::icon_picker::{
     tokens as picker,
 };
 use crate::look::{Look, Palette};
-use crate::primitives::controls::{ButtonKind, PushButton, Toggle};
+use crate::primitives::controls::{
+    ButtonKind, PushButton, RadioLook, Toggle, profile_swatch, radio, text_field,
+};
+use crate::primitives::list::{ListRow, Row, group_frame};
+use crate::primitives::sheets::{dialog_actions, dialog_title};
 use crate::primitives::text_input::{InputEvent, TextInput, focus_input};
+use crate::primitives::tokens::SheetSize;
 use crate::profiles::create::{
-    self, CreateForm, SHEET_WIDTH, SUBTITLE, SWATCH_GAP, TITLE, chosen_name, selected_group,
-    share_description, share_title,
+    self, CreateForm, SUBTITLE, TITLE, chosen_name, selected_group, share_description, share_title,
 };
 use crate::profiles::{PROFILE_SYMBOLS, tokens, unused_profile_color};
 use crate::scale::px;
+
+mod filter;
+
+use filter::FilterSheet;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProfilePlace {
@@ -40,6 +48,7 @@ pub enum PeopleMsg {
     },
     AnchorAt(Option<Anchor>),
     RenameLiveFolder(String),
+    FilterLiveFolder(String),
     OpenLiveIconPicker(String),
 }
 
@@ -70,6 +79,7 @@ pub struct PeopleLayer {
     anchor: Option<Anchor>,
     create: Option<CreateSheet>,
     rename: Option<RenameSheet>,
+    filter: Option<FilterSheet>,
     picker: Option<Picker>,
     opener: Option<gpui::FocusHandle>,
 }
@@ -94,6 +104,7 @@ impl PeopleLayer {
             anchor: None,
             create: None,
             rename: None,
+            filter: None,
             picker: None,
             opener: None,
         }
@@ -108,7 +119,10 @@ impl PeopleLayer {
     }
 
     pub fn is_open(&self) -> bool {
-        self.create.is_some() || self.rename.is_some() || self.picker.is_some()
+        self.create.is_some()
+            || self.rename.is_some()
+            || self.filter.is_some()
+            || self.picker.is_some()
     }
 
     pub fn creating(&self) -> bool {
@@ -125,14 +139,11 @@ impl PeopleLayer {
             .as_ref()
             .map(|sheet| &sheet.input)
             .or_else(|| self.rename.as_ref().map(|sheet| &sheet.input))
+            .or_else(|| self.filter.as_ref().map(|sheet| &sheet.input))
     }
 
     pub fn picking_for(&self) -> Option<&ProfileId> {
         self.picker.as_ref().map(|p| &p.profile)
-    }
-
-    pub fn picker_view(&self) -> Option<&Entity<IconPickerView>> {
-        self.picker.as_ref().map(|p| &p.view)
     }
 
     fn look(&self, window: &Window) -> Look {
@@ -150,6 +161,7 @@ impl PeopleLayer {
             }
             PeopleMsg::AnchorAt(anchor) => self.anchor = anchor,
             PeopleMsg::RenameLiveFolder(folder) => self.open_live_rename(folder, window, cx),
+            PeopleMsg::FilterLiveFolder(folder) => self.open_live_filter(folder, window, cx),
             PeopleMsg::OpenLiveIconPicker(folder) => self.open_live_picker(folder, window, cx),
         }
         cx.notify();
@@ -158,6 +170,7 @@ impl PeopleLayer {
     pub fn close(&mut self, cx: &mut Context<Self>) {
         self.create = None;
         self.rename = None;
+        self.filter = None;
         self.picker = None;
         cx.notify();
     }
@@ -171,7 +184,9 @@ impl PeopleLayer {
         let state = self.host.store().snapshot();
         let p = self.look(window).p;
         let input = cx.new(|cx| TextInput::new("Profile name", cx));
-        input.update(cx, |input, cx| input.set_style(field_style(&p), cx));
+        input.update(cx, |input, cx| {
+            input.set_style(crate::primitives::text_input::InputStyle::palette(&p), cx)
+        });
         let subscription =
             cx.subscribe_in(&input, window, |layer, _, event, window, cx| match event {
                 InputEvent::Submit(_) => layer.submit_create(window, cx),
@@ -260,7 +275,7 @@ impl PeopleLayer {
         let name = found.name.clone();
         let input = cx.new(|cx| TextInput::new("Profile name", cx));
         input.update(cx, |input, cx| {
-            input.set_style(field_style(&p), cx);
+            input.set_style(crate::primitives::text_input::InputStyle::palette(&p), cx);
             input.set_text(name, true, cx);
         });
         let subscription = cx.subscribe_in(&input, window, |layer, _, event, _, cx| match event {
@@ -370,7 +385,7 @@ impl PeopleLayer {
         let p = self.look(window).p;
         let input = cx.new(|cx| TextInput::new("Live folder name", cx));
         input.update(cx, |input, cx| {
-            input.set_style(field_style(&p), cx);
+            input.set_style(crate::primitives::text_input::InputStyle::palette(&p), cx);
             input.set_text(name, true, cx);
         });
         let subscription = cx.subscribe_in(&input, window, |layer, _, event, _, cx| match event {
@@ -476,10 +491,10 @@ impl PeopleLayer {
         let single = groups.len() == 1;
         let form = sheet.form.clone();
         let selected = selected_group(&groups, form.share_with.as_ref()).map(|g| g.data_id.clone());
-        let swatches = div().flex().flex_wrap().gap(px(SWATCH_GAP)).children(
+        let swatches = div().flex().flex_wrap().gap(px(swatch::GAP)).children(
             ProfileColor::ALL.into_iter().map(|color| {
-                create::swatch(color, form.color == color)
-                    .id(SharedString::from(format!("create-color:{}", color.key())))
+                let id = format!("create-color:{}", color.key());
+                profile_swatch(id, color, form.color == color)
                     .debug_selector(move || format!("create-color:{}", color.key()))
                     .on_click(cx.listener(move |layer, _, _, cx| {
                         if let Some(sheet) = layer.create.as_mut() {
@@ -489,98 +504,58 @@ impl PeopleLayer {
                     }))
             }),
         );
-        let toggle = Toggle::new("create-share", form.share, p).on_toggle({
-            let weak = cx.entity().downgrade();
-            move |on, _, cx| {
-                let _ = weak.update(cx, |layer, cx| {
-                    if let Some(sheet) = layer.create.as_mut() {
-                        sheet.form.share = on;
-                        cx.notify();
-                    }
-                });
-            }
-        });
-        let share_row = div()
-            .min_h(px(40.))
-            .px(px(space::L))
-            .py(px(space::M))
-            .flex()
-            .items_center()
-            .gap(px(space::L))
-            .child(
-                div()
-                    .flex_1()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .text_size(px(crate::primitives::tokens::type_size::body()))
-                            .text_color(p.text)
-                            .child(share_title(single)),
-                    )
-                    .when(form.share, |this| {
-                        this.child(
-                            div()
-                                .mt(px(space::XXS))
-                                .text_size(px(crate::primitives::tokens::type_size::caption()))
-                                .line_height(px(crate::primitives::tokens::line_height::caption()))
-                                .text_color(p.text_secondary)
-                                .child(share_description(single)),
-                        )
-                    }),
-            )
+        let toggle = Toggle::new("create-share", form.share, p)
+            .label(share_title(single))
+            .on_toggle(cx.processor(|layer, on, _, cx| {
+                if let Some(sheet) = layer.create.as_mut() {
+                    sheet.form.share = on;
+                    cx.notify();
+                }
+            }));
+        let share_row = Row::new("create-share-row", p)
+            .title(share_title(single))
+            .when(form.share, |row| row.description(share_description(single)))
             .child(toggle);
         let group_list = (form.share && !single).then(|| {
-            div().p(px(space::L)).child(
-                div()
-                    .rounded(px(radius::tile()))
-                    .bg(p.field)
-                    .border(px(1.))
-                    .border_color(p.field_border)
-                    .overflow_hidden()
-                    .children(groups.iter().enumerate().map(|(i, group)| {
-                        let first = group.profile_ids.first().cloned();
-                        let on = selected.as_deref() == Some(group.data_id.as_str());
+            div()
+                .flex()
+                .flex_col()
+                .px(px(space::XS))
+                .pb(px(space::XS))
+                .children(groups.iter().map(|group| {
+                    let first = group.profile_ids.first().cloned();
+                    let on = selected.as_deref() == Some(group.data_id.as_str());
+                    let label = create::group_label(&state, group);
+                    ListRow::new(
+                        SharedString::from(format!("create-share:{}", group.data_id)),
+                        p,
+                    )
+                    .label(label.clone())
+                    .selected(on)
+                    .height(tokens::SHARE_ROW_HEIGHT)
+                    .on_click(cx.listener(move |layer, _, _, cx| {
+                        if let Some(sheet) = layer.create.as_mut() {
+                            sheet.form.share_with = first.clone();
+                            cx.notify();
+                        }
+                    }))
+                    .child(radio(on, RadioLook::Compact, p))
+                    .child(create::color_stack(
+                        &create::group_swatches(&state, group),
+                        p.dark,
+                    ))
+                    .child(
                         div()
-                            .id(SharedString::from(format!(
-                                "create-share:{}",
-                                group.data_id
-                            )))
-                            .when(i > 0, |this| this.border_t(px(1.)).border_color(p.divider))
-                            .h(px(tokens::SHARE_ROW_HEIGHT))
-                            .px(px(space::ML))
-                            .flex()
-                            .items_center()
-                            .gap(px(space::ML))
-                            .on_click(cx.listener(move |layer, _, _, cx| {
-                                if let Some(sheet) = layer.create.as_mut() {
-                                    sheet.form.share_with = first.clone();
-                                    cx.notify();
-                                }
-                            }))
-                            .child(create::radio(on, p))
-                            .child(create::color_stack(
-                                &create::group_swatches(&state, group),
-                                p.dark,
-                            ))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(crate::primitives::tokens::type_size::body()))
-                                    .text_color(p.text)
-                                    .child(create::group_label(&state, group)),
-                            )
-                    })),
-            )
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(crate::primitives::tokens::type_size::body()))
+                            .text_color(p.text)
+                            .child(label),
+                    )
+                }))
         });
-        let group = div()
-            .rounded(px(radius::panel()))
-            .bg(p.group_box)
-            .border(px(1.))
-            .border_color(p.group_stroke)
-            .overflow_hidden()
+        let group = group_frame(p, true, true)
             .child(share_row)
             .children(group_list);
         sheet_frame(
@@ -592,13 +567,13 @@ impl PeopleLayer {
                     .flex()
                     .flex_col()
                     .gap(px(space::XL))
-                    .child(create::title_block(TITLE, Some(SUBTITLE), p))
+                    .child(dialog_title(TITLE, Some(SUBTITLE.into()), None, p))
                     .child(
                         div()
                             .flex()
                             .flex_col()
                             .gap(px(space::L))
-                            .child(create::field(&sheet.input, p))
+                            .child(text_field(&sheet.input, p, false))
                             .child(swatches),
                     )
                     .child(group)
@@ -629,16 +604,17 @@ impl PeopleLayer {
                     .flex()
                     .flex_col()
                     .gap(px(space::L))
-                    .child(create::title_block(
+                    .child(dialog_title(
                         if sheet.live_folder.is_some() {
                             "Rename Live Folder"
                         } else {
                             "Rename Profile"
                         },
                         None,
+                        None,
                         p,
                     ))
-                    .child(create::field(&sheet.input, p))
+                    .child(text_field(&sheet.input, p, false))
                     .into_any_element(),
                 actions(
                     p,
@@ -652,19 +628,6 @@ impl PeopleLayer {
     }
 }
 
-fn field_style(p: &Palette) -> crate::primitives::text_input::InputStyle {
-    crate::primitives::text_input::InputStyle {
-        text: p.text,
-        placeholder: p.placeholder,
-        caret: p.caret,
-        selection: p.selection,
-        font_size: crate::primitives::tokens::type_size::body(),
-        weight: FontWeight::NORMAL,
-    }
-}
-
-type ClickHandler = Box<dyn Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static>;
-
 fn actions(
     p: &Palette,
     cancel: (&'static str, &'static str),
@@ -672,21 +635,21 @@ fn actions(
     on_cancel: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
     on_confirm: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> AnyElement {
-    let on_cancel: ClickHandler = Box::new(on_cancel);
-    let on_confirm: ClickHandler = Box::new(on_confirm);
-    div()
-        .mt(px(space::XL))
-        .flex()
-        .items_center()
-        .gap(px(space::M))
-        .child(div().flex_1())
-        .child(PushButton::new(cancel.0, cancel.1, p).on_click(on_cancel))
-        .child(
+    dialog_actions(
+        None,
+        None,
+        [
+            PushButton::new(cancel.0, cancel.1, p)
+                .on_click(on_cancel)
+                .into_any_element(),
             PushButton::new(confirm.0, confirm.1, p)
                 .kind(ButtonKind::Primary)
-                .on_click(on_confirm),
-        )
-        .into_any_element()
+                .on_click(on_confirm)
+                .into_any_element(),
+        ],
+        p,
+    )
+    .into_any_element()
 }
 
 fn sheet_frame(
@@ -695,41 +658,18 @@ fn sheet_frame(
     cx: &mut Context<PeopleLayer>,
     body: Vec<AnyElement>,
 ) -> AnyElement {
-    div()
-        .id(SharedString::new_static(id))
-        .absolute()
-        .inset_0()
-        .bg(p.scrim)
-        .flex()
-        .items_center()
-        .justify_center()
-        .occlude()
-        .child(crate::content::web_slot::page_cover())
-        .on_click(cx.listener(|layer, _, _, cx| layer.close(cx)))
-        .child(
-            crate::primitives::sheets::SheetFocus::new(
-                SharedString::from(format!("{id}-sheet")),
-                crate::primitives::sheets::panel_surface(
-                    p,
-                    radius::sheet(),
-                    crate::primitives::tokens::shadow::DIALOG,
-                )
-                .id(SharedString::from(format!("{id}-sheet")))
-                .debug_selector(move || id.into())
-                .w(px(SHEET_WIDTH))
-                .max_h(gpui::relative(0.9))
-                .p(px(space::XXL))
-                .on_click(|_, _, cx| cx.stop_propagation())
-                .children(body),
-            )
-            .on_dismiss({
-                let layer = cx.entity().downgrade();
-                move |_, cx| {
-                    let _ = layer.update(cx, |layer, cx| layer.close(cx));
-                }
-            }),
-        )
-        .into_any_element()
+    let layer = cx.entity().downgrade();
+    crate::primitives::sheets::Dialog::sheet(
+        SharedString::from(format!("{id}-sheet")),
+        SheetSize::S,
+        p,
+    )
+    .selector(id)
+    .on_dismiss(move |_, cx| {
+        let _ = layer.update(cx, |layer, cx| layer.close(cx));
+    })
+    .children(body)
+    .into_any_element()
 }
 
 impl Render for PeopleLayer {
@@ -762,14 +702,14 @@ impl Render for PeopleLayer {
         }
         let p = self.look(window).p;
         if let Some(sheet) = &self.create {
-            sheet
-                .input
-                .update(cx, |input, cx| input.set_style(field_style(&p), cx));
+            sheet.input.update(cx, |input, cx| {
+                input.set_style(crate::primitives::text_input::InputStyle::palette(&p), cx)
+            });
         }
         if let Some(sheet) = &self.rename {
-            sheet
-                .input
-                .update(cx, |input, cx| input.set_style(field_style(&p), cx));
+            sheet.input.update(cx, |input, cx| {
+                input.set_style(crate::primitives::text_input::InputStyle::palette(&p), cx)
+            });
         }
         if let Some(picker) = &self.picker {
             picker.view.update(cx, |view, cx| view.set_palette(p, cx));
@@ -782,6 +722,7 @@ impl Render for PeopleLayer {
             .rename
             .as_ref()
             .map(|sheet| self.render_rename(sheet, &p, cx));
+        let filter = self.render_filter(&p, cx);
         let picker = self.picker.as_ref().map(|picker| {
             div()
                 .id("icon-picker-layer")
@@ -804,6 +745,7 @@ impl Render for PeopleLayer {
                 .inset_0()
                 .children(create)
                 .children(rename)
+                .children(filter)
                 .children(picker),
         )
         .with_priority(3)

@@ -333,7 +333,7 @@ pub fn sort_messages(state: &BrowserState, target: &SortTarget, key: SortKey) ->
         message,
         ToastKind::Undo,
         Some(&undo),
-        ardia_state::store::now_ms(),
+        crate::sidebar::motion_clock::now_ms(),
     );
     toast.icon = Some(SORT_SYMBOL.to_owned());
     vec![

@@ -131,7 +131,7 @@ pub enum SettingsCall {
     StopWatch,
     ViewMyData,
     RevokeApproval(String),
-    AddExtensionFromLink(ProfileId),
+    AddExtensionFromLink(ProfileId, String),
     ChooseUnpackedExtension(ProfileId),
     InstallUnpackedExtension {
         profile: ProfileId,
@@ -159,7 +159,7 @@ impl SettingsCall {
             | SettingsCall::ImportPasswords(p)
             | SettingsCall::ExportPasswords(p)
             | SettingsCall::ExportBookmarks(p)
-            | SettingsCall::AddExtensionFromLink(p)
+            | SettingsCall::AddExtensionFromLink(p, _)
             | SettingsCall::ChooseUnpackedExtension(p)
             | SettingsCall::ReadUserFilters(p) => p,
             SettingsCall::RevealPassword { profile, .. }
@@ -234,7 +234,7 @@ impl SettingsCall {
             | SettingsCall::CardNumber { .. }
             | SettingsCall::ClearSiteData { .. }
             | SettingsCall::ExportBookmarks(_)
-            | SettingsCall::AddExtensionFromLink(_)
+            | SettingsCall::AddExtensionFromLink(..)
             | SettingsCall::ChooseUnpackedExtension(_)
             | SettingsCall::ReadUserFilters(_)
             | SettingsCall::ResetAnonymousId
@@ -662,6 +662,7 @@ pub struct InstalledExtension {
     pub enabled: bool,
     pub icon: String,
     pub permissions: Vec<String>,
+    pub api_permissions: Option<Vec<String>>,
     pub site_access: Option<String>,
     pub sites: Vec<String>,
     pub options_url: Option<String>,
@@ -702,6 +703,10 @@ pub fn extensions_of(value: &Value) -> Vec<InstalledExtension> {
                 enabled: flag(row, "enabled"),
                 icon: text(row, "icon"),
                 permissions: strings(row, "permissions"),
+                api_permissions: row
+                    .get("apis")
+                    .is_some_and(Value::is_array)
+                    .then(|| strings(row, "apis")),
                 site_access: optional(row, "siteAccess"),
                 sites: strings(row, "sites"),
                 options_url: optional(row, "optionsUrl"),
@@ -958,7 +963,7 @@ pub fn appear_as(name: &str) -> String {
 
 pub fn id_detail(install_id: &str) -> String {
     let short: String = install_id.chars().take(8).collect();
-    format!("ID {short}…, shown as a name and colours made from it. Never stored or sent.")
+    format!("ID {short}…, shown as a name and colors made from it. Never stored or sent.")
 }
 
 pub fn reset_done(name: &str) -> String {
@@ -973,7 +978,7 @@ pub fn exported_lines(lines: u64) -> String {
     )
 }
 
-fn grouped_thousands(n: u64) -> String {
+pub(crate) fn grouped_thousands(n: u64) -> String {
     let digits = n.to_string();
     let mut out = String::new();
     for (index, c) in digits.chars().enumerate() {
@@ -992,19 +997,19 @@ pub fn whats_sent_intro() -> String {
 }
 
 pub fn whats_sent_groups() -> Vec<(&'static str, &'static [String])> {
-    let copy = sent_copy();
-    let mut out: Vec<(&'static str, &'static [String])> = Vec::new();
-    let Some((never, browser)) = copy.groups.split_last() else {
-        return out;
-    };
-    out.extend(
-        browser
-            .iter()
-            .map(|g| (g.title.as_str(), g.items.as_slice())),
-    );
-    out.push((KEPT_ON_THIS_MAC, copy.local.as_slice()));
-    out.push((never.title.as_str(), never.items.as_slice()));
-    out
+    let mut groups: Vec<_> = sent_copy()
+        .groups
+        .iter()
+        .map(|g| (g.title.as_str(), g.items.as_slice()))
+        .collect();
+    groups.push((KEPT_ON_THIS_MAC, sent_copy().local.as_slice()));
+    groups.sort_by_key(|(title, _)| match *title {
+        "Even with sharing off" => 0,
+        "Never" => 1,
+        "Usage" => 3,
+        _ => 2,
+    });
+    groups
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1251,6 +1256,27 @@ mod tests {
     }
 
     #[test]
+    fn extensions_keep_chromiums_api_permissions_only_when_it_sent_them() {
+        let list = extensions_of(&json!({"extensions": [
+            {"id": "granted", "apis": ["privacy", 3, "storage"]},
+            {"id": "none", "apis": []},
+            {"id": "older"},
+            {"id": "odd", "apis": "privacy"}
+        ]}));
+        let apis: Vec<Option<Vec<String>>> =
+            list.into_iter().map(|ext| ext.api_permissions).collect();
+        assert_eq!(
+            apis,
+            vec![
+                Some(vec!["privacy".to_owned(), "storage".to_owned()]),
+                Some(Vec::new()),
+                None,
+                None
+            ]
+        );
+    }
+
+    #[test]
     fn packaged_extensions_are_not_shown_as_unpacked() {
         let id = "abcdefghijklmnopabcdefghijklmnop";
         let list = extensions_of(&json!({"extensions": [
@@ -1293,17 +1319,56 @@ mod tests {
     }
 
     #[test]
-    fn whats_sent_keeps_the_old_group_order() {
+    fn whats_sent_puts_privacy_limits_before_the_usage_inventory() {
         let groups = whats_sent_groups();
         let titles: Vec<&str> = groups.iter().map(|(title, _)| *title).collect();
-        assert_eq!(titles.first(), Some(&"With everything"));
-        assert_eq!(titles.last(), Some(&"Never"));
-        assert_eq!(titles[titles.len() - 2], KEPT_ON_THIS_MAC);
-        assert!(titles.contains(&"Even with sharing off"));
+        assert_eq!(&titles[..2], &["Even with sharing off", "Never"]);
+        assert_eq!(titles.last(), Some(&"Usage"));
+        assert!(titles.contains(&KEPT_ON_THIS_MAC));
+        assert!(titles.contains(&"With everything"));
         assert!(groups.iter().all(|(_, items)| !items.is_empty()));
         assert_eq!(exported_lines(1234), "Saved 1,234 lines to Downloads");
         assert_eq!(exported_lines(1), "Saved 1 line to Downloads");
         assert!(id_detail("0123456789abcdef").starts_with("ID 01234567…,"));
+    }
+
+    #[test]
+    fn whats_sent_discloses_individual_performance_reports_and_their_limits() {
+        let groups = whats_sent_groups();
+        let items = |name| groups.iter().find(|(title, _)| *title == name).unwrap().1;
+        let common = items("With everything");
+        assert!(common.iter().any(|s| s.contains("install ID")));
+        assert!(common.iter().any(|s| s.contains("session")));
+        let speed = items("Speed");
+        for terms in [
+            &["refreshes missed", "FPS", "submitted", "displayed"][..],
+            &[
+                "slow frame",
+                "activity",
+                "line number",
+                "preparing and submitting",
+            ],
+            &[
+                "click",
+                "control",
+                "attempts",
+                "1.5 seconds",
+                "private windows",
+            ],
+            &[
+                "once an hour",
+                "FPS",
+                "target time per frame",
+                "missed refreshes",
+            ],
+        ] {
+            assert!(
+                speed
+                    .iter()
+                    .any(|line| terms.iter().all(|term| line.contains(*term))),
+                "missing disclosure for {terms:?}"
+            );
+        }
     }
 
     #[test]

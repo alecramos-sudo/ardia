@@ -22,7 +22,7 @@ use super::fake_engine::{FakeEngine, fake_id};
 use super::manager::{Manager, ManagerConfig};
 use super::scripts::{ScriptSet, parse_script};
 use super::style_shim::{BRIDGE_SIGNAL, FRAME_SIGNAL, bridge_register_js};
-use super::ui::{UiOp, UiSink};
+use super::test_support::Quiet;
 use super::webkit_bridge::{FrameBook, WebKitPlan, message_targets};
 
 const WAIT: Duration = Duration::from_secs(30);
@@ -297,12 +297,6 @@ impl V3Env for KitchenEnv {
     }
 }
 
-struct Quiet;
-
-impl UiSink for Quiet {
-    fn send(&self, _op: UiOp) {}
-}
-
 fn copy_folder(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
     for entry in std::fs::read_dir(from).unwrap().flatten() {
@@ -337,12 +331,7 @@ fn turning_off_the_kitchen_sink_leaves_no_extension_style_theme_or_thread_behind
     let reference = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extras/plugins/kitchen-sink");
     copy_folder(&reference, &data.path().join("Plugins").join(KITCHEN));
     let manager = Manager::new(
-        ManagerConfig {
-            data_dir: data.path().to_path_buf(),
-            config_dir: config.path().to_path_buf(),
-            isolated: true,
-            persist_grants: false,
-        },
+        ManagerConfig::isolated(data.path(), config.path(), false),
         env.clone(),
         Arc::new(Quiet),
     );
@@ -371,7 +360,7 @@ fn turning_off_the_kitchen_sink_leaves_no_extension_style_theme_or_thread_behind
         "companion and page scripts join the user's extension"
     );
     assert_eq!(engine.ids("Profile 1").len(), 2);
-    let bridged = usize::from(cfg!(target_os = "macos"));
+    let bridged = usize::from(ardia_platform::OsKind::current().is_mac());
     assert_eq!(
         env.webkit.lock().get("plugin:kitchen-sink"),
         Some(&(3 + bridged)),
@@ -521,5 +510,31 @@ fn an_iframe_that_matches_only_after_a_same_document_navigation_joins_the_bridge
         message_targets(&views, &frames),
         vec![("tab", None), ("tab", Some("spa"))],
         "the late iframe receives broadcasts and unmatched frames do not"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_stream_accepted_from_the_polling_listener_is_blocking() {
+    use super::bridge::accept_blocking;
+    use std::os::fd::AsRawFd;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let deadline = Instant::now() + WAIT;
+    let (stream, peer) = loop {
+        if let Ok(accepted) = accept_blocking(&listener) {
+            break accepted;
+        }
+        assert!(Instant::now() < deadline, "the listener never accepted");
+        std::thread::yield_now();
+    };
+    assert!(peer.ip().is_loopback());
+    let flags = unsafe { libc::fcntl(stream.as_raw_fd(), libc::F_GETFL) };
+    assert!(flags >= 0);
+    assert_eq!(
+        flags & libc::O_NONBLOCK,
+        0,
+        "macOS hands accepted streams the listener's O_NONBLOCK, so writes before the handshake would fail with WouldBlock"
     );
 }

@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use ardia_state::WindowId;
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use super::{ReportDraft, ReportFile, ReportKind};
 
@@ -478,10 +478,6 @@ pub enum ReportCommand {
     Send,
     ViewIssue,
     Finish,
-}
-
-pub fn diagnostics_note(map: &mut Map<String, Value>, key: &str, value: Value) {
-    map.insert(key.to_owned(), value);
 }
 
 #[cfg(test)]

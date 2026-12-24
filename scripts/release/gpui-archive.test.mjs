@@ -1,10 +1,15 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, copyFileSync, chmodSync, realpathSync, rmSync, statSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, writeFileSync, readFileSync, copyFileSync, chmodSync, realpathSync, rmSync, statSync, symlinkSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
+import { requirePackage } from "../lib/packages.cjs";
+import { testFolder } from "../lib/test-folder.mjs";
+
+process.env.TMPDIR = realpathSync(testFolder("gpui-archive-test-"));
+
+const YAML = requirePackage("yaml");
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "../..");
 const archive = join(root, "scripts/release/gpui-archive.sh");
@@ -12,7 +17,7 @@ const PLUGINS = "apps/browser/official-plugins.json";
 const onMac = { skip: process.platform !== "darwin" && "gpui-archive.sh archives a macOS bundle and runs only on macOS" };
 
 function fakePort() {
-  const tree = realpathSync(mkdtempSync(join(tmpdir(), "gpui-archive-port-")));
+  const tree = realpathSync(testFolder("gpui-archive-port-"));
   mkdirSync(join(tree, "crates/ardia-app/resources"), { recursive: true });
   mkdirSync(join(tree, "scripts"), { recursive: true });
   mkdirSync(dirname(join(tree, PLUGINS)), { recursive: true });
@@ -42,7 +47,7 @@ function compileMachO(dir, name, source, extraFlags = []) {
 
 test("the port is built from its own checkout, where rustup reads its toolchain pin, and a failure shows the compiler's error", () => {
   const tree = fakePort();
-  const dist = mkdtempSync(join(tmpdir(), "gpui-archive-dist-"));
+  const dist = testFolder("gpui-archive-dist-");
   const result = spawnSync("bash", [archive, dist, "/nonexistent/Chromium Framework.framework", join(dist, "target"), "0.2.50-nightly.1", "142", "nightly", "14.0"], {
     cwd: root,
     encoding: "utf8",
@@ -54,9 +59,22 @@ test("the port is built from its own checkout, where rustup reads its toolchain 
   assert.match(result.stderr, /the GPUI app didn't build/);
 });
 
+test("a failed Metal install stops the release before the port bundler runs", () => {
+  const tree = fakePort();
+  mkdirSync(join(tree, "prep"));
+  writeFileSync(join(tree, "prep/metal.rc"), "1");
+  const result = spawnSync("bash", [archive, tree, "/unused", join(tree, "target"), "0.2.50", "143", "stable", "14.0"], {
+    cwd: root, encoding: "utf8", timeout: 5000,
+    env: { ...process.env, GPUI_TREE: tree, RUNNER_TEMP: tree, ARDIA_WAIT_FOR_METAL: "1" },
+  });
+  assert.equal(result.status, 1);
+  assert.match(result.stdout, /metal failed/);
+  assert.throws(() => statSync(join(tree, "built-from")), { code: "ENOENT" });
+});
+
 test("release archives build the port with release branding, never the dev build's name and icon", () => {
   const tree = fakePort();
-  const dist = mkdtempSync(join(tmpdir(), "gpui-archive-dist-"));
+  const dist = testFolder("gpui-archive-dist-");
   spawnSync("bash", [archive, dist, "/nonexistent/Chromium Framework.framework", join(dist, "target"), "0.2.50", "143", "stable", "14.0"], {
     cwd: root,
     encoding: "utf8",
@@ -68,13 +86,42 @@ test("release archives build the port with release branding, never the dev build
   assert.equal(args[brand + 1], "release");
 });
 
-test("release archives strip Ardia after capturing dSYM and preserve UUID and codesign", onMac, (t) => {
-  const work = realpathSync(mkdtempSync(join(tmpdir(), "gpui-archive-strip-")));
-  t.after(() => rmSync(work, { recursive: true, force: true }));
-
+test("a release missing a downloaded resource shows why the download failed, not just that the resource is missing", () => {
   const tree = fakePort();
-  t.after(() => rmSync(tree, { recursive: true, force: true }));
+  const dist = testFolder("gpui-archive-dist-");
+  writeFileSync(
+    join(tree, "scripts/build-gpui-macos.sh"),
+    `#!/usr/bin/env bash
+out=""
+while [[ $# -gt 0 ]]; do case "$1" in --out) out="$2"; shift 2 ;; *) shift ;; esac; done
+app="$out/Ardia.app/Contents"
+mkdir -p "$app/MacOS" "$app/Resources/Extensions/ublock" "$app/Resources/ContentRules"
+printf '#!/bin/sh\\n' > "$app/MacOS/ardia"; chmod +x "$app/MacOS/ardia"
+printf '{}' > "$app/Resources/Extensions/ublock/manifest.json"
+mkdir -p "$app/Resources/Extensions/ublock/assets" && printf '{"curben-phishing":{"group":"malware"}}' > "$app/Resources/Extensions/ublock/assets/assets.json"
+printf '{}' > "$app/Resources/ContentRules/rulesets.json"
+echo "warning: \\\`gpui\\\` (lib) generated 3 warnings"
+echo "curl: (56) The requested URL returned error: 503"
+echo "error: no source served Chromium's HSTS preload list at 158.0.8127.36 matching its pinned SHA-256"
+echo "build-gpui-macos: warning: the HSTS preload list could not be built; WebKit tabs upgrade only known hosts"
+`,
+  );
+  const result = spawnSync("bash", [archive, dist, "/nonexistent/Chromium Framework.framework", join(dist, "target"), "0.2.52-nightly.2", "157", "nightly", "14.0"], {
+    cwd: root,
+    encoding: "utf8",
+    env: { ...process.env, GPUI_TREE: tree },
+  });
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /curl: \(56\) The requested URL returned error: 503/);
+  assert.match(result.stderr, /error: no source served Chromium's HSTS preload list/);
+  assert.match(result.stderr, /build-gpui-macos: warning: the HSTS preload list could not be built/);
+  assert.doesNotMatch(result.stderr, /generated 3 warnings/);
+  assert.match(result.stderr, /the GPUI app has no HSTS preload list \(\S+gpui-build\.log\)/);
+});
 
+test("release archives strip Ardia after capturing dSYM and preserve UUID and codesign", onMac, () => {
+  const work = realpathSync(testFolder("gpui-archive-strip-"));
+  const tree = fakePort();
   const dist = join(work, "dist");
   const target = join(work, "target");
   const releaseDir = join(target, "release");
@@ -90,8 +137,12 @@ test("release archives strip Ardia after capturing dSYM and preserve UUID and co
     ["-arch", "arm64"],
   );
   compileMachO(releaseDir, "engine-stub", "int main(void) { return 0; }\n", ["-arch", "arm64"]);
-  runTool("dsymutil", [ardiaBin, "-o", join(releaseDir, "ardia.dSYM")]);
+  mkdirSync(join(releaseDir, "deps"), { recursive: true });
+  runTool("dsymutil", [ardiaBin, "-o", join(releaseDir, "deps/ardia-0123456789abcdef.dSYM")]);
+  rmSync(join(releaseDir, "ardia.dSYM"), { recursive: true, force: true });
+  symlinkSync("deps/ardia-0123456789abcdef.dSYM", join(releaseDir, "ardia.dSYM"));
   const unstrippedArdiaSize = statSync(ardiaBin).size;
+  assert.match(runTool("nm", ["-a", ardiaBin]), /helper_symbol_for_strip_test/);
 
   const sparkleRoot = join(work, "sparkle-src");
   const sparkleVer = join(sparkleRoot, "Sparkle.framework/Versions/B");
@@ -131,6 +182,7 @@ app="$out/Ardia.app/Contents"
 mkdir -p "$app/MacOS" "$app/Resources/Extensions/ublock" "$app/Resources/ContentRules" "$app/Resources/HSTS" "$app/Frameworks/Chromium Framework.framework/Versions/A/Resources"
 cp "$CARGO_TARGET_DIR/release/ardia" "$app/MacOS/ardia"
 printf '{}' > "$app/Resources/Extensions/ublock/manifest.json"
+mkdir -p "$app/Resources/Extensions/ublock/assets" && printf '{"curben-phishing":{"group":"malware"}}' > "$app/Resources/Extensions/ublock/assets/assets.json"
 printf '{}' > "$app/Resources/ContentRules/rulesets.json"
 cp "$CARGO_TARGET_DIR/release/engine-stub" "$app/Frameworks/Chromium Framework.framework/Versions/A/Chromium Framework"
 cat > "$app/Frameworks/Chromium Framework.framework/Versions/A/Resources/Info.plist" <<'PLIST'
@@ -161,29 +213,46 @@ codesign --force --sign - "$app/MacOS/ardia"
   );
   chmodSync(join(tree, "scripts/build-gpui-macos.sh"), 0o755);
 
-  const result = spawnSync(
-    "bash",
-    [archive, dist, "/nonexistent/Chromium Framework.framework", target, "0.2.50-nightly.5", "146", "nightly", "14.0"],
-    {
-      cwd: root,
-      encoding: "utf8",
-      env: {
-        ...process.env,
-        GPUI_TREE: tree,
-        SPARKLE_TARBALL: sparkleTar,
-        PATH: `${fakeBin}:${process.env.PATH}`,
-        ARDIA_ARCH: "arm64",
-        ARDIA_HOST_ARCH: "arm64",
+  const archiveWith = (path) =>
+    spawnSync(
+      "bash",
+      [archive, dist, "/nonexistent/Chromium Framework.framework", target, "0.2.50-nightly.5", "146", "nightly", "14.0"],
+      {
+        cwd: root,
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          GPUI_TREE: tree,
+          SPARKLE_TARBALL: sparkleTar,
+          PATH: `${path}:${process.env.PATH}`,
+          ARDIA_ARCH: "arm64",
+          ARDIA_HOST_ARCH: "arm64",
+        },
       },
-    },
-  );
+    );
+  const bloatedBin = join(work, "bloated-bin");
+  mkdirSync(bloatedBin, { recursive: true });
+  writeFileSync(join(bloatedBin, "size"), `#!/usr/bin/env bash\nprintf 'Segment __TEXT: 76398592\\n\\tSection __eh_frame: 8817908\\n'\n`);
+  chmodSync(join(bloatedBin, "size"), 0o755);
+  const bloated = archiveWith(`${bloatedBin}:${fakeBin}`);
+  assert.notEqual(bloated.status, 0, "an arm64 archive whose executable kept DWARF __eh_frame per function is refused (#8235)");
+  assert.match(bloated.stderr, /carries 8817908 bytes of DWARF __eh_frame/);
+
+  const result = archiveWith(fakeBin);
   assert.equal(result.status, 0, `${result.stderr}\n${result.stdout}`);
 
   const archivedApp = join(dist, "Ardia.xcarchive/Products/Applications/Ardia.app");
   const archivedArdia = join(archivedApp, "Contents/MacOS/Ardia");
   const archivedDsym = join(dist, "Ardia.xcarchive/dSYMs/Ardia.app.dSYM/Contents/Resources/DWARF/Ardia");
 
-  assert.ok(statSync(archivedArdia).size < unstrippedArdiaSize, "archived Ardia should be smaller after stripping");
+  runTool("codesign", ["--verify", "--strict", archivedApp]);
+  const unsignedSize = (binary) => {
+    const copy = join(work, "unsigned");
+    copyFileSync(binary, copy);
+    runTool("codesign", ["--remove-signature", copy]);
+    return statSync(copy).size;
+  };
+  assert.ok(unsignedSize(archivedArdia) < unsignedSize(ardiaBin), "archived Ardia should be smaller after stripping");
 
   const nmArdia = runTool("nm", ["-a", archivedArdia]);
   assert.doesNotMatch(nmArdia, /helper_symbol_for_strip_test/);
@@ -217,6 +286,8 @@ function sparkleStub(work) {
   runTool("ln", ["-s", "B", join(sparkleRoot, "Sparkle.framework/Versions/Current")]);
   runTool("ln", ["-s", "Versions/Current/Sparkle", join(sparkleRoot, "Sparkle.framework/Sparkle")]);
   runTool("ln", ["-s", "Versions/Current/Resources", join(sparkleRoot, "Sparkle.framework/Resources")]);
+  mkdirSync(join(sparkleVer, "Modules"));
+  runTool("ln", ["-s", "Versions/Current/Modules", join(sparkleRoot, "Sparkle.framework/Modules")]);
   runTool("codesign", ["--force", "--sign", "-", machO]);
   runTool("codesign", ["--force", "--sign", "-", join(sparkleRoot, "Sparkle.framework")]);
   const tarball = join(work, "Sparkle-stub.tar.xz");
@@ -247,20 +318,19 @@ mkdir -p "$app/MacOS" "$app/Resources/Extensions/ublock" "$app/Resources/Content
 cp "$built/ardia" "$app/MacOS/ardia"
 cp "$built/engine-stub" "$fw/Versions/A/Chromium Framework"
 printf '{}' > "$app/Resources/Extensions/ublock/manifest.json"
+mkdir -p "$app/Resources/Extensions/ublock/assets" && printf '{"curben-phishing":{"group":"malware"}}' > "$app/Resources/Extensions/ublock/assets/assets.json"
 printf '{}' > "$app/Resources/ContentRules/rulesets.json"
 printf '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>org.chromium.Chromium.framework</string><key>CFBundleExecutable</key><string>Chromium Framework</string><key>CFBundlePackageType</key><string>FMWK</string></dict></plist>' > "$fw/Versions/A/Resources/Info.plist"
 ln -s A "$fw/Versions/Current"
 ln -s "Versions/Current/Chromium Framework" "$fw/Chromium Framework"
 ln -s Versions/Current/Resources "$fw/Resources"
 printf '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.ardia.browser</string><key>CFBundleExecutable</key><string>ardia</string><key>CFBundlePackageType</key><string>APPL</string></dict></plist>' > "$app/Info.plist"
-codesign --force --sign - "$fw" "$app/MacOS/ardia"
+if [ "\${ARDIA_DEFER_SIGNING:-0}" != 1 ]; then codesign --force --sign - "$fw" "$app/MacOS/ardia"; fi
 `;
 
-function archiveFor(t, { arch, binaryArch }) {
-  const work = realpathSync(mkdtempSync(join(tmpdir(), "gpui-archive-arch-")));
-  t.after(() => rmSync(work, { recursive: true, force: true }));
+function archiveFor({ arch, binaryArch, defer = "0" }) {
+  const work = realpathSync(testFolder("gpui-archive-arch-"));
   const tree = fakePort();
-  t.after(() => rmSync(tree, { recursive: true, force: true }));
   writeFileSync(join(tree, "scripts/build-gpui-macos.sh"), archBundler);
   chmodSync(join(tree, "scripts/build-gpui-macos.sh"), 0o755);
   const target = join(work, "target");
@@ -274,16 +344,16 @@ function archiveFor(t, { arch, binaryArch }) {
   const result = spawnSync("bash", [archive, dist, "/nonexistent/Chromium Framework.framework", target, "0.2.52-nightly.1", "150", "nightly", "14.0"], {
     cwd: root,
     encoding: "utf8",
-    env: { ...process.env, GPUI_TREE: tree, SPARKLE_TARBALL: tarball, PATH: `${fakeBin}:${process.env.PATH}`, ARDIA_ARCH: arch, ARDIA_HOST_ARCH: "arm64" },
+    env: { ...process.env, GPUI_TREE: tree, ARDIA_DEFER_SIGNING: defer, SPARKLE_TARBALL: tarball, PATH: `${fakeBin}:${process.env.PATH}`, ARDIA_ARCH: arch, ARDIA_HOST_ARCH: "arm64" },
   });
-  return { result, dist, args: readFileSync(join(tree, "built-with"), "utf8").trim().split("\n") };
+  return { result, dist, work, args: readFileSync(join(tree, "built-with"), "utf8").trim().split("\n") };
 }
 
 const canBuildIntel = () => spawnSync("bash", ["-c", "printf 'int main(void){return 0;}' | cc -arch x86_64 -x c -o /dev/null -"]).status === 0;
 
 test("an Intel archive builds with --arch x86_64, reads appcast-x86_64.xml and has x86_64 binaries", onMac, (t) => {
   if (!canBuildIntel()) return t.skip("this Mac's compiler can't build x86_64");
-  const { result, dist, args } = archiveFor(t, { arch: "x86_64", binaryArch: "x86_64" });
+  const { result, dist, args } = archiveFor({ arch: "x86_64", binaryArch: "x86_64" });
   assert.equal(result.status, 0, `${result.stderr}\n${result.stdout}`);
   assert.equal(args[args.indexOf("--arch") + 1], "x86_64");
   const app = join(dist, "Ardia.xcarchive/Products/Applications/Ardia.app");
@@ -295,7 +365,7 @@ test("an Intel archive builds with --arch x86_64, reads appcast-x86_64.xml and h
 });
 
 test("an Apple Silicon archive keeps appcast.xml and the bundler's arguments", onMac, (t) => {
-  const { result, dist, args } = archiveFor(t, { arch: "arm64", binaryArch: "arm64" });
+  const { result, dist, args } = archiveFor({ arch: "arm64", binaryArch: "arm64" });
   assert.equal(result.status, 0, `${result.stderr}\n${result.stdout}`);
   assert.equal(args.includes("--arch"), false, args.join(" "));
   const app = join(dist, "Ardia.xcarchive/Products/Applications/Ardia.app");
@@ -304,7 +374,48 @@ test("an Apple Silicon archive keeps appcast.xml and the bundler's arguments", o
 });
 
 test("an Intel archive refuses binaries without an x86_64 slice", onMac, (t) => {
-  const { result } = archiveFor(t, { arch: "x86_64", binaryArch: "arm64" });
+  const { result } = archiveFor({ arch: "x86_64", binaryArch: "arm64" });
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /Contents\/MacOS\/ardia is arm64, with no x86_64 slice for the x86_64 app/);
+});
+
+test("both signing jobs restore the target bundle for Developer ID and keep its dSYM on an arm64 host", onMac, (t) => {
+  if (!canBuildIntel()) return t.skip("this Mac's compiler can't build x86_64");
+  const { jobs } = YAML.parse(readFileSync(join(root, ".github/workflows/release.yml"), "utf8"));
+  const sha = runTool("git", ["rev-parse", "HEAD"], { cwd: root }).trim();
+  const key = runTool(join(root, "engine/engine-key.sh"), ["--platform", "macos", sha]).trim();
+  for (const prefix of ["", "intel-"]) {
+    const build = jobs[prefix + "build"];
+    const sign = jobs[prefix + "sign-package"];
+    const arch = build.env.ARDIA_ARCH;
+    const { result, dist, work } = archiveFor({ arch, binaryArch: arch, defer: build.env.ARDIA_DEFER_SIGNING });
+    assert.equal(result.status, 0, result.stderr);
+    const bundle = "Ardia.xcarchive/Products/Applications/Ardia.app";
+    runTool("plutil", ["-replace", "ArdiaGpuiCommit", "-string", sha, join(dist, bundle, "Contents/Info.plist")]);
+    writeFileSync(join(dist, "provenance.txt"), `gpui port ${sha}\nengine key ${key}\n`);
+    const sdk = join(work, "sparkle-src");
+    mkdirSync(join(sdk, "bin"));
+    writeFileSync(join(sdk, ".complete"), "");
+    const restored = join(work, "restored");
+    const env = { ...process.env, ARDIA_HOST_ARCH: "arm64", RUNNER_TEMP: work, GITHUB_WORKSPACE: root, GITHUB_ENV: join(work, "env"), PORT_SHA: sha, VERSION: "0.2.52-nightly.1", SPARKLE_HOME: sdk };
+    const pack = build.steps.find((s) => s.name === "Pack unsigned archive");
+    runTool("bash", ["-ec", pack.run], { cwd: root, env: { ...env, DIST: dist } });
+    const wait = build.steps.find((s) => s.name === "Finish packing unsigned archive");
+    runTool("bash", ["-ec", wait.run], { cwd: root, env });
+    mkdirSync(join(work, "unsigned"));
+    copyFileSync(join(work, "build.tar.zst"), join(work, "unsigned/build.tar.zst"));
+    const restore = sign.steps.find((s) => s.run?.includes("unpack-build.py"));
+    runTool("bash", ["-ec", restore.run], { cwd: root, env: { ...env, DIST: restored, ARDIA_ARCH: sign.env.ARDIA_ARCH } });
+    assert.equal(readFileSync(env.GITHUB_ENV, "utf8"), `ARDIACORE_FRAMEWORK_ENGINE=${key}\n`);
+    const app = join(restored, bundle);
+    assert.notEqual(spawnSync("codesign", ["--verify", "--deep", "--strict", app]).status, 0);
+    runTool("codesign", ["--verify", "--deep", "--strict", join(app, "Contents/Frameworks/Sparkle.framework")]);
+    assert.equal(runTool("lipo", ["-archs", join(app, "Contents/MacOS/Ardia")]).trim(), arch);
+    runTool(join(root, "scripts/lib/pack-symbols.sh"), ["--app", app, join(restored, "Ardia.xcarchive/dSYMs"), join(work, "symbols.tar.xz"), join(work, "uuids")]);
+    assert.ok(readFileSync(join(work, "uuids"), "utf8").includes(`\t${arch}\t`));
+  }
+});
+
+test("the signing runner enforces the same archive checks on plain tar and zstd", () => {
+  runTool("python3", ["-I", join(root, ".github/release/unpack-build.test.py")]);
 });

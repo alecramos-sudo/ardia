@@ -13,6 +13,12 @@ use crate::plugins::official::{
     self as legacy, CANCELLED, Download, Limits, Pinned, discard, snapshot, tree_pinned,
     unpack_pinned,
 };
+pub use crate::plugins::official::{TreeStamp, tree_stamp};
+
+#[path = "official_interrupted.rs"]
+pub mod interrupted;
+
+use interrupted::{parked_path, step};
 
 pub const RECEIPTS_FILE: &str = "official.json";
 pub const MAX_RECEIPTS_BYTES: u64 = 64 * 1024;
@@ -50,6 +56,8 @@ pub fn receipts_path(data_dir: &Path) -> PathBuf {
 }
 
 fn load_receipts(data_dir: &Path) -> Result<BTreeMap<String, Receipt>, String> {
+    #[cfg(test)]
+    held_reads::pass(data_dir);
     let text = match crate::plugins::folders::read_regular_capped(
         &receipts_path(data_dir),
         MAX_RECEIPTS_BYTES,
@@ -80,16 +88,7 @@ fn write_receipts(data_dir: &Path, plugins: BTreeMap<String, Receipt>) -> Result
     serde_json::to_vec_pretty(&stored)
         .map_err(std::io::Error::other)
         .and_then(|bytes| {
-            path.parent()
-                .map_or(Ok(()), std::fs::create_dir_all)
-                .and_then(|()| {
-                    let staged = path.with_extension(format!("json.{}.tmp", std::process::id()));
-                    std::fs::write(&staged, bytes)
-                        .and_then(|()| std::fs::rename(&staged, &path))
-                        .inspect_err(|_| {
-                            let _ = std::fs::remove_file(&staged);
-                        })
-                })
+            ardia_fs::durable::replace(&path, &bytes, ardia_fs::durable::Options::PLAIN)
         })
         .map_err(|error| format!("Ardia couldn't record its official plugin copy ({error})"))
 }
@@ -113,18 +112,20 @@ pub fn trusted_copy(
     dir: &Path,
 ) -> Option<Arc<Pinned>> {
     let receipt = receipts.get(id)?;
-    if dir.file_name()? != id || !entry(catalog, id)?.trusts(&receipt.sha256) {
+    entry(catalog, id)?;
+    if dir.file_name()? != id {
         return None;
     }
     let pinned = tree_pinned(dir)?;
     (pinned.payload() == receipt.digest).then(|| Arc::new(pinned))
 }
 
-pub fn intact_copy(receipts: &BTreeMap<String, Receipt>, id: &str, dir: &Path) -> bool {
-    receipts.get(id).is_some_and(|receipt| {
-        dir.file_name().is_some_and(|name| name == id)
-            && tree_pinned(dir).is_some_and(|pinned| pinned.payload() == receipt.digest)
-    })
+pub fn intact_receipt(receipt: &Receipt, id: &str, dir: &Path) -> bool {
+    dir.file_name().is_some_and(|name| name == id) && matches_receipt(receipt, dir)
+}
+
+fn matches_receipt(receipt: &Receipt, dir: &Path) -> bool {
+    tree_pinned(dir).is_some_and(|pinned| pinned.payload() == receipt.digest)
 }
 
 pub fn verified_manifest(
@@ -133,6 +134,15 @@ pub fn verified_manifest(
     id: &str,
     dir: &Path,
 ) -> Option<ManifestV3> {
+    verified_copy(catalog, receipts, id, dir).map(|(manifest, _)| manifest)
+}
+
+pub fn verified_copy(
+    catalog: &[PinEntry],
+    receipts: &BTreeMap<String, Receipt>,
+    id: &str,
+    dir: &Path,
+) -> Option<(ManifestV3, Arc<Pinned>)> {
     let pinned = trusted_copy(catalog, receipts, id, dir)?;
     let text = read_manifest_text(dir)?;
     if !pinned.matches(manifest::MANIFEST_FILE, text.as_bytes()) {
@@ -154,7 +164,7 @@ pub fn verified_manifest(
         }
     })
     .ok()?;
-    (parsed.id == id).then_some(parsed)
+    (parsed.id == id).then_some((parsed, pinned))
 }
 
 pub fn verified(
@@ -210,22 +220,15 @@ fn place_first(stage: &Path, target: &Path) -> Result<(), String> {
 }
 
 fn swap_in(stage: &Path, target: &Path) -> Result<Option<PathBuf>, String> {
-    let parked = target.with_file_name(format!(
-        ".{}.previous-{}",
-        target
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("plugin"),
-        unique_tag()
-    ));
+    let parked = parked_path(target);
     let had = std::fs::symlink_metadata(target).is_ok();
     if had {
-        std::fs::rename(target, &parked)
+        step(|| std::fs::rename(target, &parked))
             .map_err(|error| format!("the earlier copy couldn't be moved aside ({error})"))?;
     }
-    if let Err(error) = std::fs::rename(stage, target) {
+    if let Err(error) = step(|| std::fs::rename(stage, target)) {
         if had {
-            let _ = std::fs::rename(&parked, target);
+            let _ = step(|| std::fs::rename(&parked, target));
         }
         return Err(format!("the new copy couldn't be put in place ({error})"));
     }
@@ -233,9 +236,9 @@ fn swap_in(stage: &Path, target: &Path) -> Result<Option<PathBuf>, String> {
 }
 
 fn swap_back(target: &Path, parked: Option<PathBuf>) {
-    discard(target);
+    step(|| discard(target));
     if let Some(parked) = parked {
-        let _ = std::fs::rename(parked, target);
+        let _ = step(|| std::fs::rename(parked, target));
     }
 }
 
@@ -286,9 +289,7 @@ fn install_with_scratch(
         .map(|receipt| receipt.version.clone());
     let target = package.root.join(&entry.name);
     let present = std::fs::symlink_metadata(&target).is_ok();
-    if present && previous.is_none() {
-        return Err(FOLDER_TAKEN.into());
-    }
+    let recovering = present && previous.is_none();
     std::fs::create_dir_all(package.root)
         .map_err(|error| format!("the plugins folder couldn't be made ({error})"))?;
     let stage = package
@@ -313,10 +314,17 @@ fn install_with_scratch(
             Ok((parsed, found.pinned))
         });
     let placed = staged.and_then(|(parsed, pinned)| {
-        let parked = if present {
+        let parked = if recovering {
+            if tree_pinned(&target).as_ref() != Some(&pinned) {
+                return Err(FOLDER_TAKEN.into());
+            }
+            package.go_on()?;
+            discard(&stage);
+            None
+        } else if present {
             swap_in(&stage, &target)?
         } else {
-            place_first(&stage, &target)?;
+            step(|| place_first(&stage, &target))?;
             None
         };
         Ok((parsed, pinned, parked))
@@ -330,12 +338,14 @@ fn install_with_scratch(
             digest: pinned.payload().to_owned(),
         },
     );
-    if let Err(problem) = write_receipts(package.data_dir, receipts) {
-        swap_back(&target, parked);
+    if let Err(problem) = step(|| write_receipts(package.data_dir, receipts)) {
+        if !recovering {
+            swap_back(&target, parked);
+        }
         return Err(problem);
     }
     if let Some(parked) = parked {
-        discard(&parked);
+        step(|| discard(&parked));
     }
     ardia_telemetry::counts::count("plugin_v3_official_installed");
     Ok(Installed {
@@ -378,6 +388,39 @@ pub fn download(package: &Package<'_>, transport: &dyn Download) -> Result<Downl
     package.go_on()?;
     fetched.map_err(|failure| failure.detail)?;
     Ok(downloaded)
+}
+
+#[cfg(test)]
+pub(super) mod held_reads {
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    use parking_lot::Mutex;
+
+    type Gate = Arc<dyn Fn() + Send + Sync>;
+
+    static GATES: Mutex<BTreeMap<PathBuf, Gate>> = Mutex::new(BTreeMap::new());
+
+    pub struct Held(PathBuf);
+
+    impl Drop for Held {
+        fn drop(&mut self) {
+            GATES.lock().remove(&self.0);
+        }
+    }
+
+    pub fn hold(data_dir: &Path, gate: impl Fn() + Send + Sync + 'static) -> Held {
+        GATES.lock().insert(data_dir.to_owned(), Arc::new(gate));
+        Held(data_dir.to_owned())
+    }
+
+    pub fn pass(data_dir: &Path) {
+        let gate = GATES.lock().get(data_dir).cloned();
+        if let Some(gate) = gate {
+            gate();
+        }
+    }
 }
 
 #[cfg(all(test, unix))]

@@ -9,11 +9,12 @@ use ardia_state::link_routing::{
 };
 use ardia_state::{Action, ProfileId, RuleId};
 use gpui::{
-    AnyElement, Context, IntoElement, ParentElement, SharedString, Styled, Window, div, prelude::*,
+    AnyElement, Context, IntoElement, MouseButton, ParentElement, SharedString, Styled, Window,
+    div, prelude::*,
 };
 
 use crate::msg::Msg;
-use crate::primitives::controls::{ButtonKind, IconButton, PushButton, Toggle};
+use crate::primitives::controls::{ButtonKind, IconButton, PushButton, SWITCH_HIT_SLOP, Toggle};
 use crate::primitives::icons::Icon;
 use crate::primitives::pop_up_menu::PopUpChoice;
 use crate::primitives::sheets::{Dialog, dialog_actions, dialog_title};
@@ -23,10 +24,13 @@ use crate::scale::px;
 use crate::settings::SettingsWindowView;
 
 use super::parts::{Choice, RowSpec, anchored_menu, command, field, sheet_popup};
+use super::rule_order;
 use super::{Field, text};
+use crate::primitives::tokens::space;
 
 pub const ANY_APP: &str = "any";
 pub const OTHER_APP: &str = "other";
+pub const GONE_PROFILE: &str = "A deleted profile";
 pub const UNSAVED: &str = "Ardia couldn't save the rule. Your changes are still here; try again.";
 const LABEL_WIDTH: f32 = 52.;
 
@@ -74,11 +78,11 @@ fn base36(mut value: u128) -> String {
     String::from_utf8(out).unwrap_or_default()
 }
 
-fn config(view: &SettingsWindowView) -> AirTrafficConfig {
+pub(super) fn config(view: &SettingsWindowView) -> AirTrafficConfig {
     (*view.state.air_traffic).clone()
 }
 
-fn store(view: &SettingsWindowView, config: AirTrafficConfig) {
+pub(super) fn store(view: &SettingsWindowView, config: AirTrafficConfig) {
     view.host.dispatch(Action::SetAirTraffic { config });
 }
 
@@ -351,26 +355,6 @@ pub fn set_enabled(view: &SettingsWindowView, argument: &str) {
     }
 }
 
-pub fn moved(config: &AirTrafficConfig, id: &str, up: bool) -> Option<AirTrafficConfig> {
-    let from = config.rules.iter().position(|r| r.id == id)?;
-    let to = if up { from.checked_sub(1)? } else { from + 1 };
-    if to >= config.rules.len() {
-        return None;
-    }
-    let mut next = config.clone();
-    next.rules.swap(from, to);
-    Some(next)
-}
-
-pub fn move_rule(view: &SettingsWindowView, argument: &str) {
-    let Some((id, direction)) = argument.rsplit_once('=') else {
-        return;
-    };
-    if let Some(config) = moved(&config(view), id, direction == "up") {
-        store(view, config);
-    }
-}
-
 pub fn delete(view: &SettingsWindowView, id: &str) {
     let mut config = config(view);
     if config.remove(id) {
@@ -422,19 +406,21 @@ pub fn rule_row(view: &SettingsWindowView, rule: &Rule, index: usize, last: bool
             let id = id.clone();
             move || format!("rule-more:{id}")
         })
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .cursor_default()
         .child(
             IconButton::new(
                 SharedString::from(format!("rule-more:{id}")),
                 Icon::Ellipsis,
                 &p,
             )
-            .symbol(view.host.clone(), "ellipsis.circle")
+            .size(ardia_theme::tokens::icon_button::M)
             .tooltip("Edit, Move or Delete", &p)
             .on_click(crate::primitives::pop_up_menu::opener(
                 &view.host,
                 &view.emit,
                 rule_menu_choices(&id, index, last),
-                Msg::Command(crate::settings::panes::menu_command(&menu)),
+                Msg::Command(crate::settings::panes::fitted_menu_command(&menu)),
             )),
         )
         .into_any_element();
@@ -455,8 +441,10 @@ pub fn rule_row(view: &SettingsWindowView, rule: &Rule, index: usize, last: bool
             .icon(Icon::Trash)
             .after_separator(true),
     ];
-    RowSpec::new(SharedString::from(format!("rule:{id}")))
-        .title(rule_title(view, rule))
+    let title = SharedString::from(rule_title(view, rule));
+    let row = RowSpec::new(SharedString::from(format!("rule:{id}")))
+        .icon(rule_order::handle(&p))
+        .title_verbatim(title.clone())
         .description(rule_problem(&view.state, &rule.target))
         .control(
             div()
@@ -464,6 +452,10 @@ pub fn rule_row(view: &SettingsWindowView, rule: &Rule, index: usize, last: bool
                     let id = id.clone();
                     move || format!("rule-enabled:{id}")
                 })
+                .p(px(SWITCH_HIT_SLOP))
+                .m(px(-SWITCH_HIT_SLOP))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .cursor_default()
                 .child(
                     Toggle::new(
                         SharedString::from(format!("rule-enabled:{id}")),
@@ -471,7 +463,6 @@ pub fn rule_row(view: &SettingsWindowView, rule: &Rule, index: usize, last: bool
                         &p,
                     )
                     .label("Use this rule")
-                    .native(true)
                     .on_toggle(move |on, window, cx| {
                         emit.send(
                             command("ruleEnabled", &format!("{toggle_id}={on}")),
@@ -482,7 +473,8 @@ pub fn rule_row(view: &SettingsWindowView, rule: &Rule, index: usize, last: bool
                 ),
         )
         .control(anchored_menu(view, &menu, trigger, 160., items))
-        .render(view)
+        .render(view);
+    rule_order::draggable(view, &id, index, title, row)
 }
 
 pub fn app_choices(
@@ -532,26 +524,20 @@ pub fn profile_choices(
     let mut items = vec![
         Choice::new(used_last, value.is_none(), command(verb, "")).after_separator(separated_first),
     ];
-    items.extend(routable_profiles(&view.state).into_iter().enumerate().map(
-        |(index, (id, name))| {
-            Choice::new(name, value == Some(&id), command(verb, id.as_str()))
-                .verbatim()
-                .after_separator(index == 0)
-        },
-    ));
+    let profiles = crate::primitives::pop_up_menu::profile_menu_rows(&view.state)
+        .filter(|row| !row.id.is_incognito());
+    if let Some(gone) =
+        value.filter(|id| id.is_incognito() || !view.state.profiles.contains_key(*id))
+    {
+        items.push(Choice::new(GONE_PROFILE, true, command(verb, gone.as_str())).enabled(false));
+    }
+    items.extend(profiles.enumerate().map(|(index, row)| {
+        Choice::profile(&row, value == Some(row.id), verb).after_separator(index == 0)
+    }));
     items
 }
 
-pub fn group_choices(
-    view: &SettingsWindowView,
-    profile: &ProfileId,
-    value: Option<&str>,
-    verb: &'static str,
-) -> Vec<Choice> {
-    group_choices_in(&view.state, profile, value, verb)
-}
-
-pub(super) fn group_choices_in(
+pub(super) fn group_choices(
     state: &ardia_state::BrowserState,
     profile: &ProfileId,
     value: Option<&str>,
@@ -583,17 +569,17 @@ pub(super) fn group_choices_in(
 fn line(view: &SettingsWindowView, label: &'static str, control: AnyElement) -> AnyElement {
     let p = view.look.p;
     div()
-        .mt(px(12.))
+        .mt(px(space::L))
         .flex()
         .items_center()
-        .gap(px(10.))
+        .gap(px(space::ML))
         .child(
             div()
                 .w(px(LABEL_WIDTH))
                 .text_right()
                 .text_size(px(crate::primitives::tokens::type_size::caption()))
                 .text_color(p.text_secondary)
-                .child(label),
+                .child(crate::i18n::t(label)),
         )
         .child(control)
         .into_any_element()
@@ -601,7 +587,7 @@ fn line(view: &SettingsWindowView, label: &'static str, control: AnyElement) -> 
 
 fn below(control: AnyElement) -> AnyElement {
     div()
-        .mt(px(6.))
+        .mt(px(space::S))
         .ml(px(LABEL_WIDTH + 10.))
         .child(control)
         .into_any_element()
@@ -633,9 +619,8 @@ pub fn sheet(view: &SettingsWindowView, sheet: &RuleSheet) -> AnyElement {
             item.checked = false;
         }
     }
-    let cancel = view.emit.clone();
     let mut dialog = Dialog::sheet("rule-sheet", SheetSize::M, &p)
-        .on_dismiss(move |window, cx| cancel.send(command("sheetClose", ""), window, cx))
+        .on_dismiss(view.emit.dismiss(command("sheetClose", "")))
         .child(dialog_title(
             if editing { "Edit Rule" } else { "Add Rule" },
             Some(SharedString::new_static(
@@ -698,19 +683,16 @@ pub fn sheet(view: &SettingsWindowView, sheet: &RuleSheet) -> AnyElement {
                 view,
                 "auto:ruleGroup",
                 180.,
-                group_choices(view, profile, sheet.group.as_deref(), "ruleGroup"),
+                group_choices(&view.state, profile, sheet.group.as_deref(), "ruleGroup"),
             ),
         ));
     }
     if let Some(error) = sheet.error.clone() {
-        dialog = dialog.child(
-            div()
-                .debug_selector(|| "rule-error".into())
-                .mt(px(10.))
-                .text_size(px(crate::primitives::tokens::type_size::caption()))
-                .text_color(p.destructive)
-                .child(error),
-        );
+        dialog = dialog.child(crate::primitives::sheets::sheet_message(
+            p.destructive,
+            "rule-error",
+            crate::i18n::shared(error.into()),
+        ));
     }
     let leading = editing.then(|| {
         div()
@@ -772,7 +754,7 @@ pub fn approvals(view: &SettingsWindowView) -> Vec<AnyElement> {
     rows.extend(listed.map(|(rule, pending)| {
         let key = rule.key.clone();
         let mut row = RowSpec::new(SharedString::from(format!("automation-rule:{key}")))
-            .title(rule.name)
+            .title_verbatim(rule.name)
             .description(Some(rule.summary));
         if pending {
             row = row.control(
@@ -799,6 +781,7 @@ pub fn approvals(view: &SettingsWindowView) -> Vec<AnyElement> {
                 })
                 .child(
                     IconButton::new(SharedString::from(format!("revoke:{key}")), Icon::Trash, &p)
+                        .size(ardia_theme::tokens::icon_button::M)
                         .tooltip(if pending { "Remove" } else { "Revoke" }, &p)
                         .on_click(view.emit.click(command("revokeRule", &key))),
                 ),

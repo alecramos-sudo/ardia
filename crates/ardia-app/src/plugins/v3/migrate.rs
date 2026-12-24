@@ -3,7 +3,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use super::capabilities::Capabilities;
+use super::capabilities::{Capabilities, Capability};
 use super::contributions::Contributions;
 use super::grants::GrantBook;
 use super::manifest::ManifestV3;
@@ -30,50 +30,23 @@ pub enum LegacyApproval {
     NotApproved,
     ScopeExpanded,
     Approved,
+    ApprovedWithControl,
 }
 
-fn within_legacy(legacy_text: &str, manifest: &ManifestV3) -> bool {
-    let Ok(legacy) = serde_json::from_str::<Value>(legacy_text) else {
-        return false;
-    };
+fn within_legacy(legacy: &Value, manifest: &ManifestV3) -> bool {
     let Capabilities {
         process: _,
         fs,
         net,
-        tabs,
-        browser,
-        cdp,
-        secrets,
-        clipboard,
-        worker,
-        shortcuts,
-        chrome,
-        ui_overrides,
-        window_root,
-        tab_viewport,
         webview,
-        private_windows,
-        extensions,
         scripts,
-        programs: caps_programs,
+        flags,
     } = &manifest.capabilities;
     if fs.is_some()
         || net.is_some()
-        || *tabs
-        || *browser
-        || *cdp
-        || *secrets
-        || *clipboard
-        || *worker
-        || *shortcuts
-        || *chrome
-        || *ui_overrides
-        || *window_root
-        || *tab_viewport
         || !webview.is_empty()
-        || *private_windows
-        || *extensions
         || scripts.is_some()
+        || !flags.without(Capability::Programs).is_empty()
     {
         return false;
     }
@@ -107,7 +80,7 @@ fn within_legacy(legacy_text: &str, manifest: &ManifestV3) -> bool {
         .flatten()
         .filter_map(|item| item.get("name").and_then(Value::as_str))
         .collect();
-    if *caps_programs && v2_programs.is_empty() {
+    if flags.contains(Capability::Programs) && v2_programs.is_empty() {
         return false;
     }
     programs
@@ -146,10 +119,16 @@ pub fn legacy_approval(
     if !matches_record {
         return LegacyApproval::NotApproved;
     }
-    if within_legacy(&text, manifest) {
-        LegacyApproval::Approved
+    let Ok(legacy) = serde_json::from_str::<Value>(&text) else {
+        return LegacyApproval::NotApproved;
+    };
+    if !within_legacy(&legacy, manifest) {
+        return LegacyApproval::ScopeExpanded;
+    }
+    if name == super::CONTROL_PLUGIN && legacy["permissions"]["control"] == true {
+        LegacyApproval::ApprovedWithControl
     } else {
-        LegacyApproval::ScopeExpanded
+        LegacyApproval::Approved
     }
 }
 
@@ -175,9 +154,10 @@ pub fn carry_over(
     if !verified_official {
         return Ok(Migration::NeedsReview(NOT_OFFICIAL.to_owned()));
     }
+    let lost_earlier_choices = book.lost_earlier_choices();
     let hash = manifest.capability_hash();
     match book.get(&manifest.id) {
-        Some(grants) if grants.approved == hash && grants.enabled => {
+        Some(grants) if grants.approved == hash && grants.is_enabled() => {
             return Ok(Migration::Already);
         }
         Some(grants) if grants.approved == hash => return Ok(Migration::TurnedOff),
@@ -186,14 +166,17 @@ pub fn carry_over(
         }
         _ => {}
     }
+    if lost_earlier_choices {
+        return Ok(Migration::NotApproved);
+    }
     match legacy {
         LegacyApproval::NotApproved => return Ok(Migration::NotApproved),
         LegacyApproval::ScopeExpanded => {
             return Ok(Migration::NeedsReview(CHANGED_SINCE.to_owned()));
         }
-        LegacyApproval::Approved => {}
+        LegacyApproval::Approved | LegacyApproval::ApprovedWithControl => {}
     }
-    book.migrate_official_grant(manifest)?;
+    book.migrate_official_grant(manifest, legacy == LegacyApproval::ApprovedWithControl)?;
     ardia_telemetry::counts::count("plugin_v3_migrated");
     Ok(Migration::Migrated)
 }

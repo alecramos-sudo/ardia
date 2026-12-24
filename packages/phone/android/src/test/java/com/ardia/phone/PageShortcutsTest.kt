@@ -9,6 +9,8 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.After
+import org.junit.Before
 import org.json.JSONObject
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -22,6 +24,16 @@ class PageShortcutsTest {
     private val page = "https://shop.example/item?id=7"
     private val context = RuntimeEnvironment.getApplication()
     private val icon = IconCompat.createWithBitmap(Bitmap.createBitmap(8, 8, Bitmap.Config.ARGB_8888))
+
+    @Before
+    fun trustThisInstallsLinks() {
+        PhoneSystemLinks.trustLinksSignedWith(LinkKey.of(context))
+    }
+
+    @After
+    fun forgetLinks() {
+        PhoneSystemLinks.forgetForTests()
+    }
 
     private fun build(address: String, title: String, documentAddress: String? = page): ShortcutInfoCompat? =
         PageShortcuts.shortcut(context, address, title, documentAddress, icon)

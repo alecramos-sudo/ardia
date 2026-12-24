@@ -1,79 +1,13 @@
-use std::sync::Arc;
-
-use ardia_app::{AppCoordinator, CoordinatorConfig};
 use ardia_engine::mock::MockCall;
-use ardia_engine::{BrowserEngine, EngineTabId, MockBrowserEngine, TabCommand};
-use ardia_state::actions::{Action, NewTab};
-use ardia_state::ids::IdGen;
-use ardia_state::persistence::session::{LoadOptions, SessionData};
+use ardia_engine::{EngineTabId, TabCommand};
+use ardia_state::WindowId;
+use ardia_state::actions::Action;
 use ardia_state::windows::WindowKind;
-use ardia_state::{BrowserState, BrowserStore, TabId, WindowId};
 use ardia_ui::UiHost;
 
-struct Harness {
-    engine: Arc<MockBrowserEngine>,
-    app: Arc<AppCoordinator>,
-}
+use crate::common::Harness;
 
 impl Harness {
-    fn new(launch: &str) -> Self {
-        let store = Arc::new(BrowserStore::in_memory(
-            BrowserState::from_session(
-                SessionData::fresh(LoadOptions::default()),
-                1_795_000_000_000,
-            ),
-            IdGen::with_launch(launch),
-        ));
-        let engine = Arc::new(MockBrowserEngine::started());
-        let shared: Arc<dyn BrowserEngine> = engine.clone();
-        let app = AppCoordinator::new(store, shared, CoordinatorConfig::default());
-        app.set_waker(|| {});
-        app.start();
-        let harness = Harness { engine, app };
-        harness.pump();
-        harness
-    }
-
-    fn pump(&self) {
-        for _ in 0..12 {
-            self.app.poll_parked();
-            if self.app.pump().rounds == 0 && self.app.poll_parked() == 0 {
-                break;
-            }
-        }
-    }
-
-    fn main_windows(&self) -> Vec<WindowId> {
-        let state = self.app.store().snapshot();
-        state
-            .window_order
-            .iter()
-            .filter(|id| {
-                state
-                    .window(id.as_str())
-                    .is_some_and(|w| w.kind == WindowKind::Main)
-            })
-            .cloned()
-            .collect()
-    }
-
-    fn open(&self, window: &WindowId, url: &str) -> TabId {
-        let tab = self
-            .app
-            .dispatch_action(Action::NewTab {
-                window: window.clone(),
-                tab: NewTab {
-                    url: Some(url.into()),
-                    ..NewTab::default()
-                },
-            })
-            .unwrap()
-            .tab
-            .unwrap();
-        self.pump();
-        tab
-    }
-
     fn second_window(&self) -> WindowId {
         self.app
             .dispatch_action(Action::UpdateSettings {
@@ -81,7 +15,7 @@ impl Harness {
                 from_sync: false,
             })
             .unwrap();
-        let before = self.main_windows();
+        let before = self.windows(WindowKind::Main);
         self.app
             .dispatch_action(Action::OpenWindow {
                 kind: WindowKind::Main,
@@ -91,14 +25,10 @@ impl Harness {
             })
             .unwrap();
         self.pump();
-        self.main_windows()
+        self.windows(WindowKind::Main)
             .into_iter()
             .find(|window| !before.contains(window))
             .expect("a second window")
-    }
-
-    fn live(&self, tab: &TabId) -> EngineTabId {
-        self.app.engine_tab(tab).expect("an engine tab")
     }
 
     fn last_shown(&self, tab: EngineTabId) -> Option<bool> {
@@ -116,7 +46,7 @@ impl Harness {
 #[test]
 fn a_crashed_page_with_pointer_lock_no_longer_holds_the_sidebar_edge() {
     let h = Harness::new("holds");
-    let window = h.main_windows()[0].clone();
+    let window = h.windows(WindowKind::Main)[0].clone();
     let tab = h.open(&window, "https://game.example/");
     let live = h.live(&tab);
     h.engine
@@ -137,7 +67,7 @@ fn a_tab_moved_to_a_window_that_showed_it_first_stays_shown() {
         } else {
             "move-a"
         });
-        let first = h.main_windows()[0].clone();
+        let first = h.windows(WindowKind::Main)[0].clone();
         let second = h.second_window();
         let (from, to) = if destination_first {
             (second, first)

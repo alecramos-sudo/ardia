@@ -1,140 +1,249 @@
-A profile ArdiaCore loads no longer waits on a synchronous XPC to the AuthenticationServices agent (#4229).
-`ChromeAuthenticatorRequestDelegate::RegisterProfilePrefs` runs for every profile and computes the default of
-`kCreatePasskeysInICloudKeychain` from `IsICloudKeychainConfiguredForPasskeys()`, which on macOS 26.2+ calls
-`+[ASAuthorizationWebBrowserPublicKeyCredentialManager isDeviceConfiguredForPasskeys]` on the UI thread: 1 to 9 ms
-per call on a loaded Mac, and Apple doesn't cache it. Inside a `ScopedICloudKeychainAnswerForPrefDefaults` (ArdiaCore
-holds one around `CreateProfileAsync`), a call answers from the last result once there is one and refreshes it on a
-background task; every other call, a live WebAuthn request included, still asks the system and records the answer.
-Upstream's own comment calls that pref default an approximation, and an explicitly set pref still controls. Removable
-when Chromium caches the answer itself or the call becomes asynchronous.
+Share one macOS 26.2+ utility-queue query across profile defaults and live WebAuthn (#9249, #9478).
+The synchronous delegate can use the last answer or iCloud Drive. UVPAA waits asynchronously for a
+cold or stale result before falling back to Touch ID. Remove when Chromium no longer blocks on XPC.
 
 --- a/chrome/browser/webauthn/chrome_authenticator_request_delegate_mac.h
 +++ b/chrome/browser/webauthn/chrome_authenticator_request_delegate_mac.h
-@@ -13,6 +13,16 @@
+@@ -12,6 +12,7 @@
+ // `isDeviceConfiguredForPasskeys` API. Otherwise, it falls back to checking
  // whether iCloud Drive is available as an approximation.
  bool IsICloudKeychainConfiguredForPasskeys();
- 
-+class ScopedICloudKeychainAnswerForPrefDefaults {
-+ public:
-+  ScopedICloudKeychainAnswerForPrefDefaults();
-+  ScopedICloudKeychainAnswerForPrefDefaults(
-+      const ScopedICloudKeychainAnswerForPrefDefaults&) = delete;
-+  ScopedICloudKeychainAnswerForPrefDefaults& operator=(
-+      const ScopedICloudKeychainAnswerForPrefDefaults&) = delete;
-+  ~ScopedICloudKeychainAnswerForPrefDefaults();
-+};
-+
++void WarmICloudKeychainAnswerForPrefDefaults();
+
  struct ScopedICloudKeychainOverride {
    virtual ~ScopedICloudKeychainOverride() = 0;
- };
 --- a/chrome/browser/webauthn/chrome_authenticator_request_delegate_mac.mm
 +++ b/chrome/browser/webauthn/chrome_authenticator_request_delegate_mac.mm
-@@ -4,29 +4,104 @@
- 
- #include "chrome/browser/webauthn/chrome_authenticator_request_delegate_mac.h"
- 
-+#import <AuthenticationServices/AuthenticationServices.h>
- #import <Foundation/Foundation.h>
- 
-+#include <atomic>
- #include <memory>
- 
- #include "base/check.h"
- #include "base/feature_list.h"
-+#include "base/functional/bind.h"
-+#include "base/functional/callback_helpers.h"
-+#include "base/location.h"
-+#include "base/task/thread_pool.h"
-+#include "base/task/thread_pool/thread_pool_instance.h"
- #include "device/fido/mac/icloud_keychain.h"
+@@ -14,18 +14,29 @@
  #include "device/fido/public/features.h"
- 
+
  static bool g_override = false;
  static bool g_override_value = false;
- 
-+namespace {
-+
-+enum class Configured { kUnknown, kNo, kYes };
-+
-+std::atomic<Configured> g_configured{Configured::kUnknown};
-+std::atomic<bool> g_refreshing{false};
-+int g_pref_default_scopes = 0;
-+
-+bool AsksTheDevice() {
-+  if (base::FeatureList::IsEnabled(
-+          device::kWebAuthnICloudKeychainUseDeviceConfiguredForPasskeys)) {
-+    if (@available(macOS 26.2, *)) {
-+      return true;
+
++void WarmICloudKeychainAnswerForPrefDefaults() {
++  if (@available(macOS 26.2, *)) {
++    if (!g_override) {
++      device::fido::icloud_keychain::CachedPasskeyConfiguration();
 +    }
 +  }
-+  return false;
-+}
-+
-+void Remember(bool configured) {
-+  g_configured.store(configured ? Configured::kYes : Configured::kNo);
-+}
-+
-+void Refresh(bool asks_the_device, base::ScopedClosureRunner done) {
-+  bool configured = false;
-+  if (asks_the_device) {
-+    if (@available(macOS 26.2, *)) {
-+      configured = [ASAuthorizationWebBrowserPublicKeyCredentialManager
-+          isDeviceConfiguredForPasskeys];
-+    }
-+  } else {
-+    configured = [NSFileManager defaultManager].ubiquityIdentityToken != nil;
-+  }
-+  Remember(configured);
-+}
-+
-+void RefreshInTheBackground() {
-+  if (!base::ThreadPoolInstance::Get() || g_refreshing.exchange(true)) {
-+    return;
-+  }
-+  base::ScopedClosureRunner done(
-+      base::BindOnce([] { g_refreshing.store(false); }));
-+  base::ThreadPool::PostTask(
-+      FROM_HERE,
-+      {base::MayBlock(), base::TaskPriority::BEST_EFFORT,
-+       base::TaskShutdownBehavior::CONTINUE_ON_SHUTDOWN},
-+      base::BindOnce(&Refresh, AsksTheDevice(), std::move(done)));
-+}
-+
 +}
 +
  bool IsICloudKeychainConfiguredForPasskeys() {
    if (g_override) {
      return g_override_value;
    }
--  if (base::FeatureList::IsEnabled(
--          device::kWebAuthnICloudKeychainUseDeviceConfiguredForPasskeys)) {
-+  const Configured known = g_configured.load();
-+  if (g_pref_default_scopes > 0 && known != Configured::kUnknown) {
-+    RefreshInTheBackground();
-+    return known == Configured::kYes;
-+  }
-+  bool configured = false;
-+  if (AsksTheDevice()) {
+   if (base::FeatureList::IsEnabled(
+           device::kWebAuthnICloudKeychainUseDeviceConfiguredForPasskeys)) {
      if (@available(macOS 26.2, *)) {
 -      return device::fido::icloud_keychain::IsConfiguredForPasskeys();
-+      configured = device::fido::icloud_keychain::IsConfiguredForPasskeys();
++      if (auto answer =
++              device::fido::icloud_keychain::CachedPasskeyConfiguration()) {
++        return *answer;
++      }
      }
-+  } else {
-+    configured = [NSFileManager defaultManager].ubiquityIdentityToken != nil;
    }
--  return [NSFileManager defaultManager].ubiquityIdentityToken != nil;
-+  Remember(configured);
-+  return configured;
-+}
-+
-+ScopedICloudKeychainAnswerForPrefDefaults::
-+    ScopedICloudKeychainAnswerForPrefDefaults() {
-+  ++g_pref_default_scopes;
-+}
-+
-+ScopedICloudKeychainAnswerForPrefDefaults::
-+    ~ScopedICloudKeychainAnswerForPrefDefaults() {
-+  --g_pref_default_scopes;
+   return [NSFileManager defaultManager].ubiquityIdentityToken != nil;
  }
- 
- ScopedICloudKeychainOverride::~ScopedICloudKeychainOverride() = default;
+
+--- a/device/fido/mac/icloud_keychain.h
++++ b/device/fido/mac/icloud_keychain.h
+@@ -14,6 +14,7 @@
+ #include "base/apple/owned_objc.h"
+ #include "base/component_export.h"
+ #include "base/containers/flat_set.h"
++#include "base/functional/callback_forward.h"
+ #include "build/build_config.h"
+
+ static_assert(BUILDFLAG(IS_MAC));
+@@ -54,6 +55,14 @@
+ API_AVAILABLE(macos(26.2))
+ bool IsConfiguredForPasskeys();
+
++COMPONENT_EXPORT(DEVICE_FIDO)
++API_AVAILABLE(macos(26.2))
++std::optional<bool> CachedPasskeyConfiguration();
++
++COMPONENT_EXPORT(DEVICE_FIDO)
++API_AVAILABLE(macos(26.2))
++void IsConfiguredForPasskeysAsync(base::OnceCallback<void(bool)> callback);
++
+ // Overrides the set of localized Apple Passwords `providerName` strings for the
+ // lifetime of this object.
+ class COMPONENT_EXPORT(DEVICE_FIDO)
+--- a/device/fido/mac/icloud_keychain_sys.mm
++++ b/device/fido/mac/icloud_keychain_sys.mm
+@@ -5,14 +5,22 @@
+ #include "device/fido/mac/icloud_keychain_sys.h"
+
+ #import <AuthenticationServices/AuthenticationServices.h>
++#import <dispatch/dispatch.h>
++
++#include <utility>
++#include <vector>
+
+ #include "base/functional/callback.h"
+ #include "base/memory/scoped_refptr.h"
+ #include "base/no_destructor.h"
+ #include "base/strings/sys_string_conversions.h"
++#include "base/synchronization/lock.h"
++#include "base/task/bind_post_task.h"
+ #include "base/task/sequenced_task_runner.h"
++#include "base/time/time.h"
+ #include "components/device_event_log/device_event_log.h"
+ #include "device/fido/large_blob.h"
++#include "device/fido/mac/icloud_keychain.h"
+ #include "device/fido/mac/icloud_keychain_internals.h"
+ #include "device/fido/public/features.h"
+
+@@ -270,8 +278,7 @@
+
+   API_AVAILABLE(macos(26.2))
+   bool IsConfiguredForPasskeys() const override {
+-    return [ASAuthorizationWebBrowserPublicKeyCredentialManager
+-        isDeviceConfiguredForPasskeys];
++    return CachedPasskeyConfiguration().value_or(false);
+   }
+
+   AuthState GetAuthState() override {
+@@ -493,6 +500,68 @@
+
+ }  // namespace
+
++namespace {
++
++using PasskeyReply = base::OnceCallback<void(bool)>;
++
++struct PasskeyCache {
++  base::Lock lock;
++  std::optional<bool> answer GUARDED_BY(lock);
++  base::TimeTicks updated GUARDED_BY(lock);
++  bool refreshing GUARDED_BY(lock) = false;
++  std::vector<PasskeyReply> waiting GUARDED_BY(lock);
++};
++
++API_AVAILABLE(macos(26.2))
++std::optional<bool> RefreshPasskeyConfiguration(PasskeyReply& reply) {
++  if (auto& fake = GetTestInterface()) {
++    return fake->IsConfiguredForPasskeys();
++  }
++  static base::NoDestructor<PasskeyCache> cache;
++  base::AutoLock guard(cache->lock);
++  if (reply && (!cache->answer ||
++                base::TimeTicks::Now() - cache->updated >= base::Seconds(30))) {
++    cache->waiting.push_back(
++        base::BindPostTaskToCurrentDefault(std::move(reply)));
++  }
++  if (!cache->refreshing) {
++    cache->refreshing = true;
++    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
++      @autoreleasepool {
++        const bool configured =
++            [ASAuthorizationWebBrowserPublicKeyCredentialManager
++                isDeviceConfiguredForPasskeys];
++        std::vector<PasskeyReply> waiting;
++        {
++          base::AutoLock publish(cache->lock);
++          cache->answer = configured;
++          cache->updated = base::TimeTicks::Now();
++          cache->refreshing = false;
++          waiting.swap(cache->waiting);
++        }
++        for (auto& pending : waiting) {
++          std::move(pending).Run(configured);
++        }
++      }
++    });
++  }
++  return cache->answer;
++}
++
++}
++
++std::optional<bool> CachedPasskeyConfiguration() {
++  PasskeyReply unused;
++  return RefreshPasskeyConfiguration(unused);
++}
++
++void IsConfiguredForPasskeysAsync(PasskeyReply callback) {
++  const auto answer = RefreshPasskeyConfiguration(callback);
++  if (callback) {
++    std::move(callback).Run(*answer);
++  }
++}
++
+ SystemInterface::~SystemInterface() = default;
+
+ API_AVAILABLE(macos(13.3))
+--- a/content/browser/webauth/is_uvpaa.cc
++++ b/content/browser/webauth/is_uvpaa.cc
+@@ -13,6 +13,8 @@
+
+ #if BUILDFLAG(IS_MAC)
+ #include "base/feature_list.h"
++#include "base/functional/bind.h"
++#include "content/public/browser/browser_context.h"
+ #include "content/public/browser/content_browser_client.h"
+ #include "content/public/browser/web_authentication_delegate.h"
+ #include "device/fido/mac/authenticator.h"
+@@ -32,31 +34,47 @@
+ namespace content {
+
+ #if BUILDFLAG(IS_MAC)
+-void IsUVPlatformAuthenticatorAvailable(
+-    BrowserContext* browser_context,
+-    IsUVPlatformAuthenticatorAvailableCallback callback) {
+-  if (base::FeatureList::IsEnabled(
+-          device::kWebAuthnICloudKeychainUseDeviceConfiguredForPasskeys) &&
+-      device::fido::icloud_keychain::IsSupported()) {
+-    if (__builtin_available(macOS 26.2, *)) {
+-      if (device::fido::icloud_keychain::IsConfiguredForPasskeys()) {
+-        std::move(callback).Run(true);
+-        return;
+-      }
+-    }
++namespace {
++
++void CheckPlatformAuthenticator(
++    base::WeakPtr<BrowserContext> browser_context,
++    IsUVPlatformAuthenticatorAvailableCallback callback,
++    bool configured) {
++  if (configured || !browser_context) {
++    std::move(callback).Run(configured);
++    return;
+   }
+-
+   const std::optional<device::fido::mac::AuthenticatorConfig> config =
+       GetContentClient()
+           ->browser()
+           ->GetWebAuthenticationDelegate()
+-          ->GetTouchIdAuthenticatorConfig(browser_context);
++          ->GetTouchIdAuthenticatorConfig(browser_context.get());
+   if (!config) {
+     std::move(callback).Run(false);
+     return;
+   }
+   device::fido::mac::TouchIdAuthenticator::IsAvailable(*config,
+                                                        std::move(callback));
++}
++
++}
++
++void IsUVPlatformAuthenticatorAvailable(
++    BrowserContext* browser_context,
++    IsUVPlatformAuthenticatorAvailableCallback callback) {
++  IsUVPlatformAuthenticatorAvailableCallback check = base::BindOnce(
++      &CheckPlatformAuthenticator, browser_context->GetWeakPtr(),
++      std::move(callback));
++  if (base::FeatureList::IsEnabled(
++          device::kWebAuthnICloudKeychainUseDeviceConfiguredForPasskeys) &&
++      device::fido::icloud_keychain::IsSupported()) {
++    if (__builtin_available(macOS 26.2, *)) {
++      device::fido::icloud_keychain::IsConfiguredForPasskeysAsync(
++          std::move(check));
++      return;
++    }
++  }
++  std::move(check).Run(false);
+ }
+
+ #elif BUILDFLAG(IS_WIN)

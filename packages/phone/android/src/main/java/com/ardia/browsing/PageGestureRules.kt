@@ -5,6 +5,8 @@ import kotlin.math.max
 
 enum class SwipeDirection { Back, Forward }
 
+enum class SwipeSettle { InHistory, PastHistory }
+
 object PageSwipe {
     const val DOMINANCE = 1.6f
     const val HYSTERESIS_DP = 12f
@@ -27,11 +29,14 @@ object PageSwipe {
         canScrollRight: Boolean,
         closesPastBack: Boolean = false,
         reopensPastForward: Boolean = false,
+        systemLeft: Float = 0f,
+        systemRight: Float = 0f,
     ): SwipeDirection? {
         if (abs(dx) <= abs(dy) * DOMINANCE) return null
+        if (startsInSystemStrip(startX, width, systemLeft, systemRight)) return null
         val wanted = if (dx > 0) SwipeDirection.Back else SwipeDirection.Forward
         if (edgesOnly) {
-            val fromEdge = if (wanted == SwipeDirection.Back) startX <= edge else startX >= width - edge
+            val fromEdge = if (wanted == SwipeDirection.Back) startX <= systemLeft + edge else startX >= width - systemRight - edge
             if (!fromEdge) return null
         }
         return when (wanted) {
@@ -39,6 +44,9 @@ object PageSwipe {
             SwipeDirection.Forward -> SwipeDirection.Forward.takeIf { (canGoForward || reopensPastForward) && !canScrollRight }
         }
     }
+
+    fun startsInSystemStrip(startX: Float, width: Float, systemLeft: Float, systemRight: Float): Boolean =
+        systemLeft + systemRight >= width || startX < systemLeft || startX > width - systemRight
 
     fun isPastHistory(direction: SwipeDirection, canGoBack: Boolean, canGoForward: Boolean): Boolean =
         if (direction == SwipeDirection.Back) !canGoBack else !canGoForward
@@ -53,6 +61,8 @@ object PageSwipe {
 
     fun commits(signed: Float, signedVelocity: Float, commit: Float, flick: Float): Boolean =
         signed > commit && signedVelocity > -50f || signed > flick && signedVelocity > 600f
+
+    fun takesTouch(busy: Boolean, settling: SwipeSettle?): Boolean = !busy || settling == SwipeSettle.InHistory
 }
 
 object PullToRefreshRules {
@@ -61,6 +71,7 @@ object PullToRefreshRules {
     const val DOMINANCE = 1.2f
     const val HOLD_DP = 56f
     const val TIMEOUT_MILLIS = 8_000L
+    const val START_GRACE_MILLIS = 2_000L
 
     fun begins(dx: Float, dy: Float, canScrollUp: Boolean): Boolean = dy > 0f && dy > abs(dx) * DOMINANCE && !canScrollUp
 
@@ -70,4 +81,7 @@ object PullToRefreshRules {
     }
 
     fun triggers(distance: Float): Boolean = distance >= TRIGGER_DP
+
+    fun ends(pulledCommits: Long, commits: Long, pulledCompletions: Long, completions: Long): Boolean =
+        commits != pulledCommits || completions != pulledCompletions
 }

@@ -27,7 +27,8 @@
     <string name="failure_host_not_found">The server can’t be found. Check the address and try again.</string>
     <string name="failure_timed_out">The server took too long to respond. Try again later.</string>
     <string name="failure_connection_lost">The server stopped responding. Try again later.</string>
-    <string name="failure_not_private">This connection isn’t private, so the page wasn’t opened.</string>
+    <string name="failure_not_private_title">This Connection Is Not Private</string>
+    <string name="failure_not_private">This website may be impersonating the site you asked for to steal your personal or financial information. You should go back to the previous page.</string>
     <string name="failure_other">Something went wrong while loading this page. Try again.</string>
     <string name="download_fallback_name">Download</string>
 </resources>

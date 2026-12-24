@@ -98,6 +98,12 @@ impl ActiveUse {
             .any(|input| *input >= since && *input <= end)
     }
 
+    fn is_quiescent(&self, now: Instant) -> bool {
+        self.first_input_since_accounted.is_none()
+            && self.last_input_since_accounted.is_none()
+            && self.active_until.is_none_or(|until| until <= now)
+    }
+
     fn take(&mut self, now: Instant, max_elapsed: Duration) -> Duration {
         // Incidents are judged soon after they end; inputs older than this
         // can't be within the active window of anything still being sealed.
@@ -205,6 +211,17 @@ impl HangDetector {
     /// isn't counted.
     pub fn take_active_time(&mut self, now: Instant, max_elapsed: Duration) -> Duration {
         self.activity.take(now, max_elapsed)
+    }
+
+    pub(crate) fn is_quiescent(&self, now: Instant) -> bool {
+        self.collector.caught_up() && self.activity.is_quiescent(now)
+    }
+
+    pub(crate) fn register_waker(
+        &self,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> super::journal::MonitorRegistration {
+        self.collector.register_waker(wake)
     }
 
     /// When the first newly drawn frame observed by this detector finished
@@ -904,6 +921,30 @@ mod tests {
                 ..
             } if start_ms == 150.0 && duration_ms == 150.0
         ));
+    }
+
+    #[test]
+    fn hang_monitor_keeps_empty_intervals_after_quiescence() {
+        let (journal, _guard) = install_test_foreground_journal(64, 4);
+        let (sender, receiver) = std::sync::mpsc::sync_channel(0);
+        let monitor = super::HangMonitor::spawn(
+            HangDetector::new(journal, HANG_THRESHOLD, FRAME_BUDGET),
+            Duration::ZERO,
+            move |poll| {
+                sender.send(poll).ok();
+            },
+        )
+        .expect("spawn monitor thread");
+
+        for _ in 0..2 {
+            let poll = receiver
+                .recv_timeout(Duration::from_secs(10))
+                .expect("empty interval");
+            assert_eq!(poll.reason, super::HangMonitorPollReason::Interval);
+            assert!(poll.incidents.is_empty());
+            assert_eq!(poll.active_time, Duration::ZERO);
+        }
+        drop(monitor);
     }
 
     #[test]
@@ -1722,10 +1763,14 @@ mod tests {
             .iter()
             .rev()
             .find_map(|event| match event {
-                ForegroundEvent::Draw(timing) => Some(*timing),
+                ForegroundEvent::Draw(timing)
+                    if timing.draw_start <= parent.start && parent.end <= timing.draw_end =>
+                {
+                    Some(*timing)
+                }
                 _ => None,
             })
-            .expect("a draw");
+            .expect("the draw that laid out SlowParent");
         assert!(draw.phases.request_layout >= SLOW_PARENT_RENDER + SLOW_CHILD_RENDER);
         assert!(
             draw.phases.request_layout + draw.phases.prepaint + draw.phases.paint

@@ -5,7 +5,7 @@ use gpui::{
     ColorSpace, DEFAULT_GRAIN_SEED, GrainTexture, Hsla, Pixels, Point, Rgba, point, px,
 };
 
-pub const TRAFFIC_LIGHT_BUTTON: f32 = 14.0;
+pub const TRAFFIC_LIGHT_BUTTON: f32 = crate::window::caption_buttons::LIGHT;
 pub const TUCKED_TRAFFIC_LIGHTS_X: f32 = -120.0;
 
 pub const fn rgba(color: RgbaColor) -> Rgba {
@@ -19,6 +19,19 @@ pub const fn rgba(color: RgbaColor) -> Rgba {
 
 pub fn hsla(color: RgbaColor) -> Hsla {
     Hsla::from(rgba(color))
+}
+
+pub fn theme_color(color: Hsla) -> RgbaColor {
+    let rgb = color.to_rgb();
+    RgbaColor::new(rgb.r, rgb.g, rgb.b, rgb.a)
+}
+
+pub fn neutral_ink(dark: bool) -> Hsla {
+    hsla(if dark {
+        ardia_theme::tokens::SPECULAR
+    } else {
+        ardia_theme::tokens::SHADE
+    })
 }
 
 pub const fn grain_texture(texture: ThemeGrain) -> GrainTexture {
@@ -417,6 +430,23 @@ fn mean_grain(treatment: &WindowTreatment) -> Option<AxialFill> {
 }
 
 pub fn themed_fill(treatment: &WindowTreatment, size: [f32; 2], panel: Rgba) -> ThemedFill {
+    themed_fill_layers(treatment, size, panel, true)
+}
+
+pub fn themed_fill_without_grain(
+    treatment: &WindowTreatment,
+    size: [f32; 2],
+    panel: Rgba,
+) -> ThemedFill {
+    themed_fill_layers(treatment, size, panel, false)
+}
+
+fn themed_fill_layers(
+    treatment: &WindowTreatment,
+    size: [f32; 2],
+    panel: Rgba,
+    include_mean_grain: bool,
+) -> ThemedFill {
     let under = over(rgba(treatment.base_tint), panel);
     let gradients = backdrop_gradients(treatment, size);
     let layers = match (&treatment.custom, gradients.base) {
@@ -458,7 +488,7 @@ pub fn themed_fill(treatment: &WindowTreatment, size: [f32; 2], panel: Rgba) -> 
             base_layer
                 .into_iter()
                 .chain(overlay_layer)
-                .chain(mean_grain(treatment))
+                .chain(include_mean_grain.then(|| mean_grain(treatment)).flatten())
                 .collect()
         }
         _ => {
@@ -488,13 +518,54 @@ fn lerp_rgba(from: Rgba, to: Rgba, t: f32) -> Rgba {
     }
 }
 
+fn grain_look(spec: &BackdropLayerSpec) -> (GrainTexture, u32, BackdropAppearance) {
+    (spec.grain_texture, spec.grain_seed, spec.appearance)
+}
+
+fn shows_grain(spec: &BackdropLayerSpec) -> bool {
+    spec.grain_intensity > 0.0
+}
+
+fn blend_grain(
+    from: &BackdropLayerSpec,
+    to: &BackdropLayerSpec,
+    t: f32,
+) -> (f32, GrainTexture, u32) {
+    let same_appearance = from.appearance == to.appearance;
+    let lerped = lerp(from.grain_intensity, to.grain_intensity, t);
+    if grain_look(from) == grain_look(to) || (!shows_grain(from) && same_appearance) {
+        (lerped, to.grain_texture, to.grain_seed)
+    } else if !shows_grain(to) && same_appearance {
+        (lerped, from.grain_texture, from.grain_seed)
+    } else if t < 0.5 {
+        (
+            from.grain_intensity * (1.0 - 2.0 * t),
+            from.grain_texture,
+            from.grain_seed,
+        )
+    } else {
+        (
+            to.grain_intensity * (2.0 * t - 1.0),
+            to.grain_texture,
+            to.grain_seed,
+        )
+    }
+}
+
 pub fn blend_backdrops(
     from: &BackdropLayerSpec,
     to: &BackdropLayerSpec,
     t: f32,
 ) -> BackdropLayerSpec {
     let t = t.clamp(0.0, 1.0);
+    if t <= 0.0 {
+        return *from;
+    }
+    if t >= 1.0 {
+        return *to;
+    }
     let settled = if t < 0.5 { from } else { to };
+    let (grain_intensity, grain_texture, grain_seed) = blend_grain(from, to, t);
     BackdropLayerSpec {
         top: lerp_rgba(from.top, to.top, t),
         mid: lerp_rgba(from.mid, to.mid, t),
@@ -502,9 +573,9 @@ pub fn blend_backdrops(
         gradient_angle: lerp(from.gradient_angle, to.gradient_angle, t),
         gradient_stops: to.gradient_stops,
         base_tint: lerp_rgba(from.base_tint, to.base_tint, t),
-        grain_intensity: lerp(from.grain_intensity, to.grain_intensity, t),
-        grain_seed: to.grain_seed,
-        grain_texture: settled.grain_texture,
+        grain_intensity,
+        grain_seed,
+        grain_texture,
         appearance: settled.appearance,
         display_p3: to.display_p3,
         active_opacity: lerp(from.active_opacity, to.active_opacity, t),
@@ -513,8 +584,16 @@ pub fn blend_backdrops(
 }
 
 pub fn traffic_light_origin(center: [f32; 2]) -> Point<Pixels> {
-    let half = TRAFFIC_LIGHT_BUTTON / 2.0;
-    point(px(center[0] - half), px(center[1] - half))
+    let half = px(TRAFFIC_LIGHT_BUTTON / 2.0);
+    point(
+        crate::scale::px(center[0]) - half,
+        crate::scale::px(center[1]) - half,
+    )
+}
+
+pub(crate) fn mac_traffic_lights_end(first_x: f32, gap: f32) -> f32 {
+    use crate::window::caption_buttons::LIGHT_PITCH;
+    first_x + (2.0 * LIGHT_PITCH + TRAFFIC_LIGHT_BUTTON / 2.0 + gap) / crate::scale::current()
 }
 
 pub fn tucked_traffic_lights(center_y: f32) -> Point<Pixels> {
@@ -744,6 +823,136 @@ mod tests {
         assert_eq!(half.appearance, b.appearance);
     }
 
+    fn plum_custom(dark: bool, texture: ardia_theme::ThemeTexture) -> WindowTreatment {
+        let mut treatment =
+            Theme::preset(ThemeFamily::Preset(ProfileColor::Plum), dark).treatment();
+        treatment.custom = Some(CustomBackdrop {
+            colors: vec![
+                RgbaColor::new(0.42, 0.2, 0.4, 1.0),
+                RgbaColor::new(0.3, 0.16, 0.32, 1.0),
+            ],
+            opacity: 0.7,
+            base_alpha: 0.2,
+            grain: 0.8 * texture.strength() as f32,
+            texture,
+            appearance: ardia_theme::ThemeMode::Auto,
+            angle: 135.0,
+        });
+        treatment
+    }
+
+    fn grain_stays_within_its_own_side(from: &BackdropLayerSpec, to: &BackdropLayerSpec) {
+        let mut previous_texture = None;
+        let mut switches = 0;
+        for step in 0..=240 {
+            let t = step as f32 / 240.0;
+            let mid = blend_backdrops(from, to, t);
+            if mid.grain_intensity <= 0.0 {
+                continue;
+            }
+            let owned = [from, to].into_iter().any(|side| {
+                side.grain_texture == mid.grain_texture
+                    && side.grain_seed == mid.grain_seed
+                    && side.grain_intensity + 1e-6 >= mid.grain_intensity
+            });
+            assert!(
+                owned,
+                "t={t}: {:?} at {} belongs to neither side ({:?} {} -> {:?} {})",
+                mid.grain_texture,
+                mid.grain_intensity,
+                from.grain_texture,
+                from.grain_intensity,
+                to.grain_texture,
+                to.grain_intensity,
+            );
+            if previous_texture.is_some_and(|texture| texture != mid.grain_texture) {
+                switches += 1;
+            }
+            previous_texture = Some(mid.grain_texture);
+        }
+        assert!(
+            switches <= 1,
+            "the grain texture flickered {switches} times"
+        );
+    }
+
+    #[test]
+    fn switching_between_inbuilt_and_custom_themes_never_borrows_the_other_sides_grain() {
+        for dark in [true, false] {
+            let inbuilt = backdrop_spec(
+                &Theme::preset(ThemeFamily::Preset(ProfileColor::Green), dark).treatment(),
+                true,
+            );
+            for texture in ardia_theme::ThemeTexture::ALL {
+                let custom = backdrop_spec(&plum_custom(dark, texture), true);
+                assert!(custom.grain_intensity > 0.0);
+                assert_eq!(inbuilt.grain_intensity, 0.0);
+                grain_stays_within_its_own_side(&inbuilt, &custom);
+                grain_stays_within_its_own_side(&custom, &inbuilt);
+                for step in 0..=100 {
+                    let t = step as f32 / 100.0;
+                    let incoming = blend_backdrops(&inbuilt, &custom, t);
+                    assert!(close(incoming.grain_intensity, custom.grain_intensity * t));
+                    let outgoing = blend_backdrops(&custom, &inbuilt, t);
+                    assert!(close(
+                        outgoing.grain_intensity,
+                        custom.grain_intensity * (1.0 - t)
+                    ));
+                    for mid in [incoming, outgoing] {
+                        if mid.grain_intensity > 0.0 {
+                            assert_eq!(mid.grain_texture, custom.grain_texture, "t={t}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn switching_between_custom_textures_fades_one_grain_out_before_the_next_comes_in() {
+        let sand = backdrop_spec(&plum_custom(true, ardia_theme::ThemeTexture::Sand), true);
+        let grain = backdrop_spec(&plum_custom(true, ardia_theme::ThemeTexture::Grain), true);
+        grain_stays_within_its_own_side(&sand, &grain);
+        grain_stays_within_its_own_side(&grain, &sand);
+        assert_eq!(blend_backdrops(&sand, &grain, 0.5).grain_intensity, 0.0);
+        let same = backdrop_spec(&plum_custom(true, ardia_theme::ThemeTexture::Grain), false);
+        grain_stays_within_its_own_side(&grain, &same);
+        assert!(close(
+            blend_backdrops(&grain, &same, 0.5).grain_intensity,
+            (grain.grain_intensity + same.grain_intensity) / 2.0
+        ));
+    }
+
+    #[test]
+    fn switching_custom_themes_across_appearances_never_shows_the_wrong_grain_pattern() {
+        let dark = backdrop_spec(&plum_custom(true, ardia_theme::ThemeTexture::Grain), true);
+        let light = backdrop_spec(&plum_custom(false, ardia_theme::ThemeTexture::Grain), true);
+        let inbuilt_light = backdrop_spec(
+            &Theme::preset(ThemeFamily::Preset(ProfileColor::Green), false).treatment(),
+            true,
+        );
+        for (from, to) in [
+            (&dark, &light),
+            (&light, &dark),
+            (&dark, &inbuilt_light),
+            (&inbuilt_light, &dark),
+        ] {
+            for step in 0..=100 {
+                let t = step as f32 / 100.0;
+                let mid = blend_backdrops(from, to, t);
+                if mid.grain_intensity > 0.0 {
+                    let owner = if mid.appearance == from.appearance {
+                        from
+                    } else {
+                        to
+                    };
+                    assert_eq!(mid.grain_texture, owner.grain_texture, "t={t}");
+                    assert!(mid.grain_intensity <= owner.grain_intensity + 1e-6, "t={t}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn axial_fills_reproduce_the_core_animation_gradient_line() {
         for size in [[1500.0, 1000.0], [400.0, 900.0], [600.0, 600.0]] {
@@ -871,6 +1080,38 @@ mod tests {
         assert_eq!(fill.layers.len(), 1);
         assert_eq!(fill.layers[0].angle, 180.0);
         assert_eq!(fill.under, over(rgba(treatment.base_tint), panel));
+    }
+
+    #[gpui::test]
+    fn mac_window_buttons_scale_the_center_but_keep_the_native_radius(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::window::caption_buttons::WindowFrame;
+        use ardia_state::shortcuts::Platform;
+        use ardia_theme::layout::lights;
+
+        let _mac = crate::tests::support::DrawnPlatform::on(cx, Platform::Mac);
+        crate::scale::for_each_test_scale(|scale| {
+            for [x, y] in [
+                lights::CENTER,
+                lights::center(9.0, true),
+                lights::SETTINGS_CENTER,
+                lights::LITTLE_ARDIA_CENTER,
+            ] {
+                let origin = traffic_light_origin([x, y]);
+                assert_eq!(origin, point(px(x * scale - 7.0), px(y * scale - 7.0)));
+                let tucked = tucked_traffic_lights(y);
+                assert_eq!(tucked.y, origin.y);
+                assert!(tucked.x + px(60.0) < px(0.0));
+            }
+            let green = traffic_light_origin(lights::LITTLE_ARDIA_CENTER).x + px(60.0);
+            let back = crate::scale::px(crate::little_ardia::nav_left(WindowFrame::OWN));
+            assert!(close(
+                f32::from(back - green),
+                (59.0 * scale - 53.0).max(6.0)
+            ));
+            assert_eq!(crate::little_ardia::nav_left(WindowFrame::own(true)), 79.0);
+        });
     }
 
     #[test]

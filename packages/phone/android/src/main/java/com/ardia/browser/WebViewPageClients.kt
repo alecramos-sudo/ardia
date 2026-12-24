@@ -67,7 +67,10 @@ internal class WebViewPageClient(private val page: WebViewPage) : WebViewClient(
         return WebResourceResponse("text/plain", "utf-8", 403, "Blocked", emptyMap(), ByteArrayInputStream(ByteArray(0)))
     }
 
-    override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) = page.pageStarted(view, url)
+    override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
+        if (view === page.webViewOrNull) page.engine.inUse.captureEnded(page.id)
+        page.pageStarted(view, url)
+    }
 
     override fun onPageFinished(view: WebView, url: String) = page.pageFinished(view, url)
 
@@ -80,14 +83,20 @@ internal class WebViewPageClient(private val page: WebViewPage) : WebViewClient(
     override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
         if (!request.isForMainFrame) return
         page.logins.navigated()
-        if (error.errorCode == ERROR_UNSUPPORTED_SCHEME || error.description?.contains("ERR_ABORTED") == true) return
+        if (error.errorCode == ERROR_UNSUPPORTED_SCHEME || error.description?.contains("ERR_ABORTED") == true) {
+            page.navigationAborted(view, request.url.toString())
+            return
+        }
         page.failed(view, request.url.toString(), NetworkFailure.fromWebViewError(error.errorCode, page.engine.isOnline()))
     }
 
     override fun onReceivedSslError(view: WebView, handler: SslErrorHandler, error: SslError) {
+        val fingerprint = UntrustedSite.fingerprint(runCatching { error.certificate?.x509Certificate?.encoded }.getOrNull())
+        val exceptions = page.engine.certificateExceptions
+        if (view === page.webViewOrNull && exceptions.letsThrough(error.url, fingerprint, page.isPrivate, handler::proceed, view::forgetProceededCertificates)) return
         handler.cancel()
         val pageUrl = page.filterPageUrl ?: return
-        if (BrowserUrl.withoutFragment(error.url) == BrowserUrl.withoutFragment(pageUrl)) page.failed(view, error.url, NetworkFailure.NotPrivate)
+        if (BrowserUrl.withoutFragment(error.url) == BrowserUrl.withoutFragment(pageUrl)) page.certificateRefused(view, error.url, fingerprint)
     }
 
     override fun onReceivedHttpAuthRequest(view: WebView, handler: HttpAuthHandler, host: String, realm: String) {
@@ -116,6 +125,11 @@ internal class WebViewPageClient(private val page: WebViewPage) : WebViewClient(
         page.rendererGone(view, detail.didCrash())
         return true
     }
+}
+
+private fun WebView.forgetProceededCertificates() {
+    clearSslPreferences()
+    post { clearSslPreferences() }
 }
 
 internal class WebViewPageChromeClient(private val page: WebViewPage) : WebChromeClient() {
@@ -177,6 +191,7 @@ internal class WebViewPageChromeClient(private val page: WebViewPage) : WebChrom
         val engine = page.engine
         if (engine.isGranted(origin, permission, page.isPrivate)) {
             request.grant(asked)
+            engine.inUse.captureGranted(page.id)
             return
         }
         val session = engine.privateSession
@@ -188,6 +203,7 @@ internal class WebViewPageChromeClient(private val page: WebViewPage) : WebChrom
                 if (answer == PageRequest.Answer.Accepted && web != null && page.webViewOrNull === web) {
                     engine.grant(origin, originHost(origin), permission, page.isPrivate, session)
                     request.grant(asked)
+                    engine.inUse.captureGranted(page.id)
                 } else {
                     request.deny()
                 }
@@ -258,7 +274,7 @@ internal class WebViewPageChromeClient(private val page: WebViewPage) : WebChrom
             callback.onCustomViewHidden()
             return
         }
-        page.mutableFullscreen.value = heldFullscreenVideo(page.webViewOrNull, view) {
+        page.mutableFullscreen.value = heldFullscreenVideo(page.webViewOrNull, view, PageMediaFullscreenPlayback(page.media) { page.state.value.title }) {
             if (page.mutableFullscreen.value?.view === view) {
                 page.mutableFullscreen.value = null
                 callback.onCustomViewHidden()

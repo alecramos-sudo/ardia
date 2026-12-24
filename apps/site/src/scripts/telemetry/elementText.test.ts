@@ -84,3 +84,15 @@ test("a number split across elements is still caught as sensitive", () => {
   assert.equal(ownText(el("p", [], "123-", el("br", []), "45-6789")), "");
   assert.equal(elementText(el("div", [], el("span", [], "Plan"), el("span", [], "Monthly"))), "Plan Monthly");
 });
+
+test("autocapture never reads text behind an inaccessible node", () => {
+  const protectedNode = el("span", [], "private");
+  Object.defineProperty(protectedNode, "nodeType", {
+    get() {
+      throw new Error('Permission denied to access property "nodeType"');
+    },
+  });
+  const wrapper = el("button", [], protectedNode, el("span", [], "Public"));
+  assert.equal(ownText(wrapper), "");
+  assert.equal(elementText(wrapper), "Public");
+});

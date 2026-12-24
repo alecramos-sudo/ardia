@@ -50,7 +50,7 @@ class DialogSurface : public LinuxDialogSurface, public views::WidgetObserver {
         &DialogSurface::OnClose, weak_factory_.GetWeakPtr()));
     if (spec.destructive) {
       auto* button = delegate_->GetOkButton();
-      button->SetBgColorIdOverride(ui::kColorAlertHighSeverity);
+      button->SetBgColorOverride(ui::kColorAlertHighSeverity);
       button->SetEnabledTextColors(ui::kColorDialogBackground);
     }
     widget_->Show();

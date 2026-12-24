@@ -3,15 +3,17 @@ use std::sync::Arc;
 use ardia_state::docks::{DockEdge, DockOp, Docks};
 use ardia_state::{Action, WindowId};
 use gpui::{
-    AnyElement, App, Context, DragMoveEvent, FontWeight, IntoElement, ParentElement, Render,
-    SharedString, Styled, Window, div, prelude::*,
+    AnyElement, App, Context, DragMoveEvent, IntoElement, ParentElement, Render, SharedString,
+    Styled, Window, div, prelude::*,
 };
 
 use crate::UiHost;
 use crate::chrome_slots::{self, DockPanel, SlotId};
 use crate::look::Palette;
+use crate::primitives::tokens::space;
 use crate::scale::px;
 use crate::window::layout::{ChromeLayout, Rect};
+use crate::window::place_at::PlaceAt;
 
 pub const HEADER: f32 = 28.0;
 pub const SPLITTER: f32 = 6.0;
@@ -136,14 +138,12 @@ fn dragged_size(edge: DockEdge, event: &DragMoveEvent<DockDrag>) -> f32 {
 
 fn splitter(edge: DockEdge, p: &Palette) -> AnyElement {
     let thin = px(SPLITTER);
-    let base = div()
-        .id(SharedString::from(format!(
-            "dock-splitter-{}",
-            edge.as_str()
-        )))
-        .debug_selector(move || format!("dock-splitter-{}", edge.as_str()))
-        .absolute()
-        .hover(|style| style.bg(p.divider));
+    let base = crate::primitives::shapes::Divider::resize_handle(
+        SharedString::from(format!("dock-splitter-{}", edge.as_str())),
+        p,
+    )
+    .debug_selector(move || format!("dock-splitter-{}", edge.as_str()))
+    .absolute();
     let placed = match edge {
         DockEdge::Left => base
             .top_0()
@@ -183,9 +183,9 @@ fn header(plan: &RailPlan, host: &Arc<dyn UiHost>, window: &WindowId, p: &Palett
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(2.0))
-        .px(px(6.0))
-        .border_b(px(1.0))
+        .gap(px(space::XXS))
+        .px(px(space::S))
+        .border_b(px(crate::primitives::tokens::THICK_HAIRLINE))
         .border_color(p.divider)
         .children(plan.panels.iter().enumerate().map(|(index, panel)| {
             let selected = index == plan.active;
@@ -193,33 +193,23 @@ fn header(plan: &RailPlan, host: &Arc<dyn UiHost>, window: &WindowId, p: &Palett
             let window = window.clone();
             let id = panel.id.clone();
             let selector = format!("dock-tab-{}-{}", edge.as_str(), panel.id);
-            div()
-                .id(SharedString::from(selector.clone()))
-                .debug_selector(move || selector)
-                .px(px(8.0))
-                .py(px(3.0))
-                .rounded(px(6.0))
-                .text_size(px(12.0))
-                .font_weight(if selected {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::NORMAL
-                })
-                .text_color(if selected { p.text } else { p.text_secondary })
-                .when(selected, |tab| tab.bg(p.row_selected))
-                .hover(|style| style.bg(p.row_hover))
-                .cursor_pointer()
-                .child(panel.title.clone())
-                .on_click(move |_, _, _| {
-                    dispatch(
-                        &host,
-                        &window,
-                        DockOp::Activate {
-                            edge,
-                            panel: id.to_string(),
-                        },
-                    )
-                })
+            crate::primitives::list::ListRow::compact_tab(
+                SharedString::from(selector.clone()),
+                panel.title.clone(),
+                selected,
+                p,
+            )
+            .debug_selector(move || selector)
+            .on_click(move |_, _, _| {
+                dispatch(
+                    &host,
+                    &window,
+                    DockOp::Activate {
+                        edge,
+                        panel: id.to_string(),
+                    },
+                )
+            })
         }))
         .into_any_element()
 }
@@ -285,16 +275,7 @@ pub fn rail(
 
 pub fn placed(plan: &RailPlan, element: AnyElement) -> Option<AnyElement> {
     let rect = plan.rect?;
-    Some(
-        div()
-            .absolute()
-            .left(px(rect.x))
-            .top(px(rect.y))
-            .w(px(rect.w))
-            .h(px(rect.h))
-            .child(element)
-            .into_any_element(),
-    )
+    Some(div().place_at(rect).child(element).into_any_element())
 }
 
 #[cfg(test)]

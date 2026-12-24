@@ -1,30 +1,31 @@
 import { windowFor, type RangeKey } from "../../lib/range";
 import { compareVersions } from "../../lib/versions";
 import { num, query, str } from "../clickhouse";
-import { since } from "../sql";
+import { otelDateSpan, otelLogs } from "../sql";
 
-const CLI = `source = 'ardia-cli'`;
-const FAILED = `properties['exit_code'] NOT IN ('', '0')`;
-const TYPE = `coalesce(nullIf(JSONExtractString(properties['$exception_types'], 1), ''), nullIf(JSONExtractString(properties['$exception_list'], 1, 'type'), ''), 'Error')`;
+const CLI = `(ServiceName = 'ardia-cli' AND ServiceVersion != '0.0.0-selftest')`;
+const FAILED = `LogAttributes['exit_code'] NOT IN ('', '0')`;
+const TYPE = `coalesce(nullIf(JSONExtractString(LogAttributes['$exception_types'], 1), ''), nullIf(JSONExtractString(LogAttributes['$exception_list'], 1, 'type'), ''), 'Error')`;
 
 export async function healthCli(range: RangeKey, signal?: AbortSignal) {
   const w = windowFor(range);
+  const span = otelDateSpan(w.start);
   const [versions, commands] = await Promise.all([
     query(
-      `SELECT if(properties['cli_version'] = '', 'unknown', properties['cli_version']) AS v, uniq(distinct_id),
-         countIf(event = 'cli_command'), countIf(event = 'cli_command' AND ${FAILED}), countIf(event = '$exception'),
-         quantilesIf(0.5, 0.95)(toFloat64OrZero(properties['total_ms']), event = 'cli_command' AND properties['total_ms'] != '')
-       FROM telemetry.events
-       WHERE ${CLI} AND event IN ('cli_command', '$exception') AND ${since(w.start)}
+      `SELECT if(LogAttributes['cli_version'] = '', 'unknown', LogAttributes['cli_version']) AS v, uniq(DistinctId),
+         countIf(Event = 'cli_command'), countIf(Event = 'cli_command' AND ${FAILED}), countIf(Event = '$exception'),
+         quantilesIf(0.5, 0.95)(toFloat64OrZero(LogAttributes['total_ms']), Event = 'cli_command' AND LogAttributes['total_ms'] != '')
+       FROM ${otelLogs(w.start)}
+       WHERE ${CLI} AND Event IN ('cli_command', '$exception') AND ${span}
        GROUP BY v`,
       signal,
     ),
     query(
-      `SELECT if(event = 'cli_command', trimRight(concat(properties['command'], ' ', properties['subcommand'])), concat('exception: ', ${TYPE})) AS what,
-         count(), countIf(event = '$exception' OR ${FAILED}), uniq(distinct_id), groupUniqArrayIf(6)(distinct_id, event = '$exception' OR ${FAILED}),
-         max(toUnixTimestamp64Milli(timestamp))
-       FROM telemetry.events
-       WHERE ${CLI} AND event IN ('cli_command', '$exception') AND ${since(w.start)}
+      `SELECT if(Event = 'cli_command', trimRight(concat(LogAttributes['command'], ' ', LogAttributes['subcommand'])), concat('exception: ', ${TYPE})) AS what,
+         count(), countIf(Event = '$exception' OR ${FAILED}), uniq(DistinctId), groupUniqArrayIf(6)(DistinctId, Event = '$exception' OR ${FAILED}),
+         max(toUnixTimestamp64Milli(Timestamp))
+       FROM ${otelLogs(w.start)}
+       WHERE ${CLI} AND Event IN ('cli_command', '$exception') AND ${span}
        GROUP BY what
        ORDER BY 3 DESC, 2 DESC
        LIMIT 60`,

@@ -2,47 +2,73 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use ardia_state::omnibox::local_file::is_local_file_url;
 use ardia_state::omnibox::url::{to_app_url, url_for_display};
 use ardia_state::{Action, BrowserState, TabId, WindowId};
 use ardia_theme::layout::panel;
-use ardia_theme::tokens::{radius, space};
+use ardia_theme::tokens::{opacity, radius, space};
 use gpui::{
-    AnyElement, App, ClickEvent, FontWeight, Hsla, IntoElement, MouseButton, ParentElement, Rgba,
-    ScrollDelta, ScrollEvent, SharedString, Styled, TouchPhase, Window, div, prelude::*,
+    AnimationExt, AnyElement, App, ClickEvent, Hsla, IntoElement, ParentElement, ScrollDelta,
+    ScrollEvent, SharedString, Styled, TouchPhase, Window, div, prelude::*,
 };
 
 use crate::content::load_fill::{LoadFill, LoadFrame};
-use crate::host::UiHost;
+use crate::host::{HostCommand, UiHost};
 use crate::icon_picker::symbols::SymbolWeight;
 use crate::msg::{Emit, Msg};
 use crate::pages::links::{OpenMode, open_mode_for, open_url};
 use crate::primitives::a11y::{Accessible, Role};
 use crate::primitives::controls::{
-    ButtonKind, MenuRow, PillButton, PushButton, glass_panel, popover, separator, shadow,
+    ButtonKind, MenuRow, PUSH_HEIGHT, PillButton, PushButton, popover, separator, tooltip,
 };
 use crate::primitives::favicon::{favicon_of, render_favicon};
-use crate::primitives::glass_states::{
-    GLASS_CONTROL_GROUP, GlassBacking, GlassStates, stateful_glass,
-};
 use crate::primitives::icons::{Icon, icon};
-use crate::primitives::tokens::capsule;
+use crate::primitives::sheets::{Dialog, dialog_actions, dialog_title};
+use crate::primitives::tokens::{SheetSize, capsule, line_height, spacing};
 use crate::scale::px;
+use crate::window::agent_mark::agent_mark;
 use crate::window::chrome::Chrome;
+use crate::window::control_pill_hide::{HideReveal, hide_button};
 use crate::window::layout::{ChromeLayout, Rect};
 use crate::window::motion::{Curve, Motion};
+use crate::window::place_at::PlaceAt;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PageOverlay {
     pub status: Option<String>,
     pub status_at_top: bool,
-    pub crashed: bool,
+    pub gone: Option<PageGone>,
     pub unresponsive: bool,
+    pub handoff: Option<HandoffCard>,
+    pub agent: bool,
+    pub cursor: Option<(i32, i32)>,
 }
+
+pub const RESTART_ARDIA: &str = "restartArdia";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageGone {
+    Crashed,
+    LaunchFailed { can_restart: bool },
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HandoffCard {
+    pub id: String,
+    pub site: String,
+    pub reason: String,
+    pub hint: Option<String>,
+    pub collapsed: bool,
+}
+
+pub const AGENT_CURSOR: f32 = 14.0;
+pub const AGENT_EDGE: f32 = 2.0;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ControlCaller {
     pub name: String,
     pub app: Option<String>,
+    pub title: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -50,7 +76,6 @@ pub struct ProgramControl {
     pub connected: bool,
     pub runs: u64,
     pub caller: Option<ControlCaller>,
-    pub compact: bool,
     pub hidden: bool,
 }
 
@@ -61,20 +86,23 @@ pub fn control_line(caller: Option<&ControlCaller>) -> (String, String, String) 
             String::new(),
             " is controlling Ardia".to_owned(),
         ),
-        Some(caller) => (
-            String::new(),
-            caller.name.clone(),
-            " is controlling Ardia".to_owned(),
-        ),
+        Some(caller) => {
+            let suffix = match caller.title.as_deref() {
+                Some(title) if !title.is_empty() => format!(" is controlling Ardia — {title}"),
+                _ => " is controlling Ardia".to_owned(),
+            };
+            (String::new(), caller.name.clone(), suffix)
+        }
     }
 }
 
-pub const CONTROL_HOLD: Duration = Duration::from_millis(3000);
-pub const CONTROL_PILL_MOTION: Duration = Duration::from_millis(150);
+pub const CONTROL_HOLD_TIMEOUT: Duration = Duration::from_millis(3000);
+pub const CONTROL_PILL_MOTION: Duration = crate::window::overlay_stage::APPEAR;
 pub const CONTROL_PILL_HEIGHT: f32 = 32.0;
 pub const CONTROL_PILL_BOTTOM: f32 = 12.0;
 pub const CONTROL_DOT: f32 = 20.0;
-pub const CONTROL_STOP_HEIGHT: f32 = 24.0;
+pub const CONTROL_PILL_ROOM: f32 = 320.0;
+pub const HANDOFF_CARD_ESTIMATE: f32 = 150.0;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NavigationStep {
@@ -165,12 +193,23 @@ pub enum PaneOverlayMsg {
     },
     ShowFullHistory,
     Reload(TabId),
+    RestartArdia,
     Unresponsive {
         tab: TabId,
         exit: bool,
     },
     StopProgramControl,
     DismissControlPill,
+    ControlPillHover(bool),
+    AnswerHandoff {
+        tab: TabId,
+        id: String,
+        done: bool,
+    },
+    TakeOverHandoff {
+        tab: TabId,
+        id: String,
+    },
     Pager {
         phase: TouchPhase,
         dx: f32,
@@ -198,19 +237,26 @@ pub const STATUS_FLIP_BAND: f64 = 48.0;
 pub fn status_at_top(from_bottom: Option<f64>) -> bool {
     from_bottom.is_some_and(|distance| distance < STATUS_FLIP_BAND)
 }
-pub const STATUS_SHOW: Duration = Duration::from_millis(100);
-pub const STATUS_HIDE: Duration = Duration::from_millis(250);
-pub const STATUS_HIDE_DELAY: Duration = Duration::from_millis(180);
+pub const STATUS_SHOW: Duration = crate::primitives::tokens::duration::FAST;
+pub const STATUS_HIDE: Duration = crate::primitives::tokens::duration::SLOW;
+pub const STATUS_HIDE_DEBOUNCE: Duration = Duration::from_millis(180);
 pub const LOADING_SHOW_AFTER: Duration = crate::content::load_fill::LASTING_AFTER;
-pub const LOADING_LONG_SHOW: Duration = Duration::from_secs(10);
+pub const LOADING_LONG_DEADLINE: Duration = Duration::from_secs(10);
 pub const LOADING_GLOW_WIDTH: f32 = 280.0;
 pub const LOADING_GLOW_PAGE_SHARE: f32 = 0.8;
 pub const LOADING_GLOW_HEIGHT: f32 = 48.0;
 pub const LOADING_GLOW_EDGE_SHARE: f32 = 0.4;
+
+pub fn loading_glow_room(layout: &ChromeLayout, toolbar_collapsed: bool) -> bool {
+    let field_in_toolbar = layout.toolbar_row > 0.0 && !toolbar_collapsed;
+    let field_in_sidebar = layout.sidebar_field && layout.sidebar.is_some();
+    !field_in_toolbar && !field_in_sidebar
+}
 pub const NOTICE_HEIGHT: f32 = 28.0;
 pub const TAB_SWIPE_DISTANCE: f32 = 16.0;
-pub const HAIRLINE: f32 = 0.5;
-const UNRESPONSIVE_WIDTH: f32 = 320.0;
+pub use crate::primitives::tokens::HAIRLINE;
+const HANDOFF_WIDTH: f32 = 320.0;
+const HANDOFF_PILL_WIDTH: f32 = 300.0;
 const SAD_TAB_TEXT_WIDTH: f32 = 340.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -218,42 +264,21 @@ pub struct WindowColors {
     pub status_fill: Hsla,
     pub status_border: Hsla,
     pub status_text: Hsla,
-    pub notice_hover: Hsla,
-    pub crashed_background: Hsla,
     pub frozen_wash: Hsla,
-    pub status_shadow: Hsla,
-}
-
-fn rgb(r: u8, g: u8, b: u8, a: f32) -> Hsla {
-    Hsla::from(Rgba {
-        r: f32::from(r) / 255.0,
-        g: f32::from(g) / 255.0,
-        b: f32::from(b) / 255.0,
-        a,
-    })
 }
 
 pub fn window_colors(dark: bool) -> WindowColors {
-    if dark {
-        WindowColors {
-            status_fill: rgb(40, 38, 39, 0.96),
-            status_border: rgb(255, 255, 255, 0.12),
-            status_text: rgb(255, 255, 255, f32::from(0xD9u8) / 255.0),
-            notice_hover: rgb(255, 255, 255, 0.08),
-            crashed_background: rgb(0x1C, 0x1A, 0x1B, 1.0),
-            frozen_wash: rgb(0, 0, 0, 0.25),
-            status_shadow: rgb(0, 0, 0, 0.3),
-        }
-    } else {
-        WindowColors {
-            status_fill: rgb(250, 249, 250, 0.97),
-            status_border: rgb(0, 0, 0, 0.12),
-            status_text: rgb(0, 0, 0, f32::from(0xC7u8) / 255.0),
-            notice_hover: rgb(0, 0, 0, 0.05),
-            crashed_background: rgb(0xF6, 0xF5, 0xF6, 1.0),
-            frozen_wash: rgb(255, 255, 255, 0.4),
-            status_shadow: rgb(0, 0, 0, 0.1),
-        }
+    use crate::primitives::theme_bridge::hsla;
+    let p = ardia_theme::tokens::roles(dark);
+    WindowColors {
+        status_fill: hsla(p.popover_fill.with_alpha(opacity::status_fill(dark))),
+        status_border: hsla(p.tooltip_text.with_alpha(opacity::STATUS_EDGE)),
+        status_text: hsla(p.tooltip_text.with_alpha(opacity::status_text(dark))),
+        frozen_wash: hsla(p.on_primary.with_alpha(if dark {
+            opacity::MARKER
+        } else {
+            opacity::DIMMED
+        })),
     }
 }
 
@@ -266,8 +291,12 @@ pub enum HudShape {
 pub fn hud_radius(shape: HudShape, height: f32) -> f32 {
     match shape {
         HudShape::Capsule => height / 2.0,
-        HudShape::Tile => radius::tile(),
+        HudShape::Tile => radius::control(),
     }
+}
+
+pub fn hud_shadows(dark: bool) -> Vec<gpui::BoxShadow> {
+    crate::primitives::tokens::shadows(&ardia_theme::tokens::shadow::HUD, dark)
 }
 
 pub fn hud_plate(shape: HudShape, height: f32, dark: bool) -> gpui::Div {
@@ -277,7 +306,7 @@ pub fn hud_plate(shape: HudShape, height: f32, dark: bool) -> gpui::Div {
         .bg(colors.status_fill)
         .border(px(HAIRLINE))
         .border_color(colors.status_border)
-        .shadow(vec![shadow(colors.status_shadow, 2.0, 12.0)])
+        .shadow(hud_shadows(dark))
 }
 
 pub fn hud(shape: HudShape, height: f32, dark: bool) -> gpui::Div {
@@ -372,30 +401,8 @@ pub fn fit_left(want: f32, room: f32, width: f32) -> f32 {
     want.min(room - width - space::M).max(space::M)
 }
 
-pub const MAX_DROPPED_TABS: usize = 50;
-
 pub fn file_url(path: &std::path::Path) -> Option<String> {
-    let text = path.to_str()?;
-    if !text.starts_with('/') || text.starts_with("//") {
-        return None;
-    }
-    let mut out = String::from("file://");
-    for byte in text.bytes() {
-        if byte.is_ascii_alphanumeric() || b"/-._~!$&'()*+,;=:@".contains(&byte) {
-            out.push(char::from(byte));
-        } else {
-            out.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    Some(out)
-}
-
-pub fn dropped_urls(paths: &[std::path::PathBuf]) -> Vec<String> {
-    paths
-        .iter()
-        .filter_map(|path| file_url(path))
-        .take(MAX_DROPPED_TABS)
-        .collect()
+    ardia_state::omnibox::local_file::local_file_url_of_path(path.to_str()?)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -504,15 +511,15 @@ fn read_link_file(path: &std::path::Path) -> Option<String> {
 pub fn dropped_file_entries(paths: &[std::path::PathBuf]) -> Vec<DroppedEntry> {
     paths
         .iter()
-        .take(MAX_DROPPED_TABS)
+        .take(crate::sidebar::drag::MAX_DROPPED_TABS)
         .filter_map(|path| {
+            let url = file_url(path)?;
             if is_link_file(path) {
                 return read_link_file(path).map(DroppedEntry::Url);
             }
-            path.exists()
-                .then(|| file_url(path))
-                .flatten()
-                .map(DroppedEntry::File)
+            std::fs::metadata(path)
+                .is_ok_and(|meta| meta.is_file())
+                .then_some(DroppedEntry::File(url))
         })
         .collect()
 }
@@ -525,7 +532,7 @@ pub fn dropped_entries(items: &gpui::ExternalItems, any_text: bool) -> Vec<Dropp
         .urls()
         .iter()
         .filter_map(|url| web_url(url))
-        .take(MAX_DROPPED_TABS)
+        .take(crate::sidebar::drag::MAX_DROPPED_TABS)
         .map(DroppedEntry::Url)
         .collect();
     if !links.is_empty() {
@@ -563,69 +570,49 @@ pub fn dropped_inputs(entries: &[DroppedEntry]) -> Vec<String> {
         .collect()
 }
 
-fn is_local_file_url(url: &str) -> bool {
-    url.get(..8)
-        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:///"))
-        && url[8..].chars().next().is_some_and(|c| c != '/')
-}
-
 pub fn is_crx_input(input: &str) -> bool {
     is_local_file_url(input) && input.to_ascii_lowercase().ends_with(".crx")
 }
 
-fn drop_files_on_new_tab(
-    paths: &[std::path::PathBuf],
-    tab: &TabId,
-    emit: &Emit,
-    window: &mut gpui::Window,
-    cx: &mut gpui::App,
-) {
-    let paths = paths.to_vec();
-    let tab = tab.clone();
-    let emit = emit.clone();
-    window
-        .spawn(cx, async move |cx| {
-            let inputs = cx
-                .background_executor()
-                .spawn(async move { dropped_inputs(&dropped_file_entries(&paths)) })
-                .await;
-            cx.update(|window, cx| {
-                emit.send(
-                    Msg::PaneOverlay(PaneOverlayMsg::DropOnNewTab { tab, inputs }),
-                    window,
-                    cx,
-                )
-            })
-        })
-        .detach();
-}
-
-pub fn new_tab_drop_area(body: AnyElement, tab: &TabId, emit: &Emit) -> AnyElement {
-    let files_emit = emit.clone();
-    let files_tab = tab.clone();
-    let items_emit = emit.clone();
-    let items_tab = tab.clone();
-    div()
-        .size_full()
-        .on_drop(move |paths: &gpui::ExternalPaths, window, cx| {
-            drop_files_on_new_tab(paths.paths(), &files_tab, &files_emit, window, cx)
-        })
-        .on_drop(move |items: &gpui::ExternalItems, window, cx| {
-            if !items.paths().is_empty() {
-                return drop_files_on_new_tab(items.paths(), &items_tab, &items_emit, window, cx);
-            }
-            let inputs = dropped_inputs(&dropped_entries(items, true));
-            items_emit.send(
-                Msg::PaneOverlay(PaneOverlayMsg::DropOnNewTab {
-                    tab: items_tab.clone(),
-                    inputs,
-                }),
-                window,
-                cx,
-            )
-        })
+pub fn new_tab_drop_area(body: AnyElement, c: &Chrome, tab: &TabId) -> AnyElement {
+    takes_new_tab_drops(div().size_full(), c, tab)
         .child(body)
         .into_any_element()
+}
+
+pub fn takes_new_tab_drops<E: InteractiveElement>(element: E, c: &Chrome, tab: &TabId) -> E {
+    let installs = crate::sidebar::drag::installs_dropped_extensions(c);
+    takes_tab_drops(
+        element,
+        c,
+        crate::window::file_drop::FileDrop::new_tab_page(tab, installs),
+    )
+}
+
+pub fn takes_tab_drops<E: InteractiveElement>(
+    element: E,
+    c: &Chrome,
+    to: crate::window::file_drop::FileDrop,
+) -> E {
+    let items_to = to.clone();
+    let items_emit = c.emit.clone();
+    element
+        .on_drop(crate::window::file_drop::window_drop(to, c.emit))
+        .on_drop(move |items: &gpui::ExternalItems, window, cx| {
+            if !items.paths().is_empty() {
+                return crate::window::file_drop::open_dropped_files(
+                    items.paths(),
+                    items_to.clone(),
+                    &items_emit,
+                    window,
+                    cx,
+                );
+            }
+            let inputs = dropped_inputs(&dropped_entries(items, true));
+            if let Some(msg) = items_to.landing_message(inputs) {
+                items_emit.send(msg, window, cx);
+            }
+        })
 }
 
 pub fn neighbour_tab(order: &[TabId], active: Option<&TabId>, delta: i32) -> Option<TabId> {
@@ -679,7 +666,7 @@ impl StatusPresence {
             }
             None if self.text.is_some() => {
                 if appear.target() > 0.0 {
-                    let hide_at = *self.hide_at.get_or_insert(now + STATUS_HIDE_DELAY);
+                    let hide_at = *self.hide_at.get_or_insert(now + STATUS_HIDE_DEBOUNCE);
                     if now >= hide_at {
                         appear.go(0.0, STATUS_HIDE, Curve::EaseInQuad, now);
                         self.hide_at = None;
@@ -726,7 +713,8 @@ impl LoadingPresence {
         if load.loading {
             let since = *self.loading_since.get_or_insert(now);
             if !self.long_counted
-                && now.saturating_duration_since(since) >= LOADING_LONG_SHOW + LOADING_SHOW_AFTER
+                && now.saturating_duration_since(since)
+                    >= LOADING_LONG_DEADLINE + LOADING_SHOW_AFTER
             {
                 self.long_counted = true;
                 ardia_telemetry::counts::count("loading_pill_long_shows");
@@ -775,6 +763,7 @@ struct ControlPresence {
     reduce_motion: bool,
     hide_at: Option<Instant>,
     appear: Option<Motion>,
+    hide_button: HideReveal,
 }
 
 impl ControlPresence {
@@ -784,7 +773,7 @@ impl ControlPresence {
         let ran = self.seen_runs.is_some_and(|seen| seen != control.runs);
         self.seen_runs = Some(control.runs);
         if control.connected || ran {
-            self.hide_at = (!control.connected).then_some(now + CONTROL_HOLD);
+            self.hide_at = (!control.connected).then_some(now + CONTROL_HOLD_TIMEOUT);
             self.live = true;
             let keep_caller = self
                 .shown
@@ -796,7 +785,7 @@ impl ControlPresence {
                 ..control.clone()
             });
         } else if self.live {
-            let hide_at = *self.hide_at.get_or_insert(now + CONTROL_HOLD);
+            let hide_at = *self.hide_at.get_or_insert(now + CONTROL_HOLD_TIMEOUT);
             if now >= hide_at {
                 self.live = false;
                 self.hide_at = None;
@@ -810,12 +799,17 @@ impl ControlPresence {
         } else if !self.live && self.shown.is_some() && !appear.running(now) {
             self.shown = None;
         }
+        if appear.target() <= 0.0 && !appear.running(now) {
+            self.hide_button = HideReveal::default();
+        }
         if let Some(shown) = self.shown.as_mut() {
             shown.connected = control.connected;
-            shown.compact = control.compact;
             shown.hidden = control.hidden;
         }
-        self.hide_at.is_some() || appear.running(now) || (!self.live && self.shown.is_some())
+        self.hide_at.is_some()
+            || appear.running(now)
+            || self.hide_button.running(now)
+            || (!self.live && self.shown.is_some())
     }
 
     fn dismissed(&mut self, now: Instant) {
@@ -853,7 +847,10 @@ pub struct PaneOverlays {
 }
 
 pub fn shows_empty_card(state: &BrowserState, tab: &ardia_state::tabs::Tab) -> bool {
-    state.new_tab_opens_bar() && tab.url.is_empty() && state.split_of(tab.id.as_str()).is_none()
+    state.new_tab_opens_bar()
+        && tab.url.is_empty()
+        && !tab.awaits_page_address()
+        && state.split_of(tab.id.as_str()).is_none()
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -971,10 +968,10 @@ impl PaneOverlays {
                 if matches!(mode, OpenMode::Current | OpenMode::Split) || item.url.is_empty() {
                     self.history = None;
                     match item.offset {
-                        -1 => host.go_back(menu.tab.clone()),
-                        1 => host.go_forward(menu.tab.clone()),
+                        -1 => host.send(HostCommand::GoBack(menu.tab.clone())),
+                        1 => host.send(HostCommand::GoForward(menu.tab.clone())),
                         0 => {}
-                        offset => host.go_to_offset(menu.tab.clone(), offset),
+                        offset => host.send(HostCommand::GoToOffset(menu.tab.clone(), offset)),
                     }
                 } else {
                     if mode != OpenMode::Background {
@@ -987,21 +984,30 @@ impl PaneOverlays {
                 self.history = None;
                 return Some("showHistory");
             }
-            PaneOverlayMsg::Reload(tab) => host.recover_crashed_page(tab),
+            PaneOverlayMsg::Reload(tab) => host.send(HostCommand::RecoverCrashedPage(tab)),
+            PaneOverlayMsg::RestartArdia => host.run_app_command(window.clone(), RESTART_ARDIA),
             PaneOverlayMsg::StopProgramControl => host.stop_program_control(),
             PaneOverlayMsg::DismissControlPill => {
                 self.control.dismissed(now);
                 host.dismiss_control_pill();
             }
+            PaneOverlayMsg::ControlPillHover(hovered) => {
+                let reduce_motion = self.control.reduce_motion;
+                self.control.hide_button.hover(hovered, reduce_motion, now)
+            }
+            PaneOverlayMsg::AnswerHandoff { tab, id, done } => host.answer_handoff(tab, id, done),
+            PaneOverlayMsg::TakeOverHandoff { tab, id } => host.take_over_handoff(tab, id),
             PaneOverlayMsg::Pager { .. } => {}
-            PaneOverlayMsg::Unresponsive { tab, exit } => host.resolve_unresponsive(tab, exit),
+            PaneOverlayMsg::Unresponsive { tab, exit } => {
+                host.send(HostCommand::ResolveUnresponsive(tab, exit))
+            }
             PaneOverlayMsg::DropOnNewTab { tab, inputs } => {
                 let listed = state
                     .tab(tab.as_str())
-                    .filter(|listed| listed.url.is_empty())?;
+                    .filter(|listed| listed.shows_new_tab())?;
                 let mut urls = inputs.into_iter().filter(|input| !is_crx_input(input));
                 let first = urls.next()?;
-                host.navigate(window.clone(), tab.clone(), first);
+                host.send(HostCommand::Navigate(window.clone(), tab.clone(), first));
                 let mut previous = tab.clone();
                 for url in urls {
                     let after = host
@@ -1064,19 +1070,21 @@ impl PaneOverlays {
         tab: &TabId,
         overlay: &PageOverlay,
         now: Instant,
+        stage: &crate::window::overlay_stage::OverlayStage,
     ) -> Vec<AnyElement> {
         let mut out = Vec::new();
         if let Some(text) = self.status.text.as_ref() {
             out.push(status_bubble(
                 c,
+                tab,
                 page,
                 text,
                 self.status.at_top,
                 self.status.opacity(now),
             ));
         }
-        if overlay.crashed {
-            out.push(crashed_page(c, page, tab));
+        if let Some(gone) = overlay.gone {
+            out.push(crashed_page(c, page, tab, gone));
         } else if overlay.unresponsive {
             out.push(unresponsive_dialog(c, page, tab));
         }
@@ -1092,10 +1100,12 @@ impl PaneOverlays {
                     control,
                     appear,
                     self.control.interactive(),
+                    self.control.hide_button.width(now),
                     self.control.reduce_motion,
                 ));
             }
         }
+        out.extend(pane_marks_layer(c, page, tab, overlay, stage));
         out
     }
 
@@ -1138,13 +1148,19 @@ impl PaneOverlays {
 }
 
 fn history_popover_in(c: &Chrome, menu: &HistoryMenu, page: Rect, want: f32) -> AnyElement {
-    let left = fit_left(want, page.w, HISTORY_MENU_WIDTH);
+    let left = page.x + fit_left(want, page.w, HISTORY_MENU_WIDTH);
+    let edge = crate::window::caption_buttons::page_top_clear_of_corner(
+        c.layout,
+        left,
+        HISTORY_MENU_WIDTH,
+        page.y,
+    );
     history_popover(
         c,
         menu,
-        history_rows_that_fit(page.h),
-        page.x + left,
-        page.y + panel::POPOVER_MARGIN,
+        history_rows_that_fit(page.bottom() - edge),
+        left,
+        edge + panel::POPOVER_MARGIN,
     )
 }
 
@@ -1173,36 +1189,31 @@ fn history_rows_that_fit(height: f32) -> usize {
     ((height - frame) / panel::ROW_HEIGHT).floor().max(1.0) as usize
 }
 
-fn status_bubble(c: &Chrome, page: Rect, text: &str, at_top: bool, opacity: f32) -> AnyElement {
-    let colors = window_colors(c.look.dark);
+fn status_bubble(
+    c: &Chrome,
+    tab: &TabId,
+    page: Rect,
+    text: &str,
+    at_top: bool,
+    opacity: f32,
+) -> AnyElement {
     let max_width = STATUS_MIN_WIDTH.max(page.w / 2.0);
+    let left = page.x + space::S;
+    let edge =
+        crate::window::caption_buttons::page_top_clear_of_corner(c.layout, left, max_width, page.y);
     div()
         .id("status-bubble")
         .debug_selector(|| "status-bubble".into())
         .absolute()
-        .left(px(page.x + space::S))
+        .left(px(left))
         .top(px(if at_top {
-            page.y + space::S
+            edge + space::S
         } else {
             page.y + page.h - space::S - STATUS_HEIGHT - 2.0 * HAIRLINE
         }))
         .max_w(px(max_width))
         .opacity(opacity)
-        .child(
-            hud_plate(HudShape::Tile, STATUS_HEIGHT, c.look.dark).child(
-                div()
-                    .h(px(STATUS_HEIGHT))
-                    .px(px(space::M))
-                    .flex()
-                    .items_center()
-                    .text_size(px(crate::primitives::tokens::type_size::small()))
-                    .text_color(colors.status_text)
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis_middle()
-                    .child(SharedString::from(status_display(text))),
-            ),
-        )
+        .child(crate::content::slots::status(c, tab, text))
         .into_any_element()
 }
 
@@ -1215,17 +1226,43 @@ fn pane_corners(div: gpui::Div, c: &Chrome) -> gpui::Div {
     }
 }
 
-fn crashed_page(c: &Chrome, page: Rect, tab: &TabId) -> AnyElement {
+fn crashed_page(c: &Chrome, page: Rect, tab: &TabId, gone: PageGone) -> AnyElement {
     let p = c.p;
-    let colors = window_colors(c.look.dark);
+    let (selector, title, body, retry) = match gone {
+        PageGone::LaunchFailed { can_restart } => (
+            "sad-tab-launch-failed",
+            crate::i18n::t("Ardia couldn't open this page"),
+            if can_restart {
+                crate::i18n::t("Restarting Ardia usually fixes this.")
+            } else {
+                crate::i18n::t("Quitting and reopening Ardia usually fixes this.")
+            },
+            PushButton::new("sad-tab-try-again", "Try Again", p),
+        ),
+        PageGone::Crashed => (
+            "sad-tab",
+            crate::i18n::t("This tab needs to reload"),
+            crate::i18n::t("Something went wrong with this tab. Reloading often fixes it."),
+            PushButton::new("sad-tab-reload", "Reload", p),
+        ),
+    };
+    let retry = retry.on_click(
+        c.emit
+            .click(Msg::PaneOverlay(PaneOverlayMsg::Reload(tab.clone()))),
+    );
+    let actions = if gone == (PageGone::LaunchFailed { can_restart: true }) {
+        let restart = PushButton::new("sad-tab-restart", "Restart Ardia", p)
+            .kind(ButtonKind::Primary)
+            .on_click(c.emit.click(Msg::PaneOverlay(PaneOverlayMsg::RestartArdia)));
+        let row = div().flex().flex_wrap().justify_center().gap(px(space::M));
+        row.child(retry).child(restart).into_any_element()
+    } else {
+        retry.kind(ButtonKind::Primary).into_any_element()
+    };
     pane_corners(
         div()
-            .absolute()
-            .left(px(page.x))
-            .top(px(page.y))
-            .w(px(page.w))
-            .h(px(page.h))
-            .bg(colors.crashed_background)
+            .place_at(page)
+            .bg(p.canvas())
             .flex()
             .flex_col()
             .items_center()
@@ -1233,7 +1270,7 @@ fn crashed_page(c: &Chrome, page: Rect, tab: &TabId) -> AnyElement {
             .p(px(space::XXXL)),
         c,
     )
-    .debug_selector(|| "sad-tab".into())
+    .debug_selector(move || selector.into())
     .child(
         div()
             .w(px(44.0))
@@ -1245,12 +1282,11 @@ fn crashed_page(c: &Chrome, page: Rect, tab: &TabId) -> AnyElement {
             .child(icon(Icon::Warning, 30.0, p.text_secondary)),
     )
     .child(
-        div()
+        crate::primitives::tokens::typography::TextRole::Heading
+            .apply(div())
             .mb(px(space::S))
-            .text_size(px(crate::primitives::tokens::type_size::large()))
-            .font_weight(FontWeight::SEMIBOLD)
             .text_color(p.text)
-            .child(crate::i18n::t("This tab needs to reload")),
+            .child(title),
     )
     .child(
         div()
@@ -1259,84 +1295,400 @@ fn crashed_page(c: &Chrome, page: Rect, tab: &TabId) -> AnyElement {
             .text_size(px(crate::primitives::tokens::type_size::body()))
             .text_center()
             .text_color(p.text_secondary)
-            .child(crate::i18n::t(
-                "Something went wrong with this tab. Reloading often fixes it.",
-            )),
+            .child(body),
     )
-    .child(
-        PushButton::new("sad-tab-reload", "Reload", p)
-            .kind(ButtonKind::Primary)
-            .on_click(
-                c.emit
-                    .click(Msg::PaneOverlay(PaneOverlayMsg::Reload(tab.clone()))),
-            ),
+    .child(actions)
+    .into_any_element()
+}
+
+pub fn handoff_rect(
+    layout: &ChromeLayout,
+    page: Rect,
+    card: &HandoffCard,
+    measured: Option<f32>,
+) -> Rect {
+    let (width, height) = if card.collapsed {
+        (HANDOFF_PILL_WIDTH, CONTROL_PILL_HEIGHT)
+    } else {
+        (HANDOFF_WIDTH, measured.unwrap_or(HANDOFF_CARD_ESTIMATE))
+    };
+    let width = width.min((page.w - 2.0 * space::L).max(0.0));
+    let left = (page.x + page.w - width - space::L).max(page.x);
+    let edge =
+        crate::window::caption_buttons::page_top_clear_of_corner(layout, left, width, page.y);
+    Rect::new(left, edge + space::L, width, height)
+}
+
+fn stage_appear<E: IntoElement + Styled + 'static>(element: E, id: String, top: f32) -> AnyElement {
+    element
+        .with_animation(
+            SharedString::from(id),
+            gpui::Animation::new(crate::window::overlay_stage::APPEAR)
+                .with_easing(crate::window::overlay_stage::appear_ease),
+            move |this, progress| {
+                this.opacity(progress).top(px(
+                    top - crate::window::overlay_stage::appear_travel(progress)
+                ))
+            },
+        )
+        .into_any_element()
+}
+
+fn handoff_card(
+    c: &Chrome,
+    page: Rect,
+    tab: &TabId,
+    card: &HandoffCard,
+    stage: &crate::window::overlay_stage::OverlayStage,
+) -> AnyElement {
+    let p = c.p;
+    let answer = |done: bool| {
+        Msg::PaneOverlay(PaneOverlayMsg::AnswerHandoff {
+            tab: tab.clone(),
+            id: card.id.clone(),
+            done,
+        })
+    };
+    let cancel =
+        PushButton::new("handoff-cancel", "Cancel", p).on_click(c.emit.click(answer(false)));
+    let done = PushButton::new("handoff-done", "Done", p)
+        .kind(ButtonKind::Primary)
+        .on_click(c.emit.click(answer(true)));
+    let take_over = PushButton::new("handoff-take-over", "Take over", p).on_click(c.emit.click(
+        Msg::PaneOverlay(PaneOverlayMsg::TakeOverHandoff {
+            tab: tab.clone(),
+            id: card.id.clone(),
+        }),
+    ));
+    let key = crate::window::overlay_stage::StageKey::Handoff(tab.clone());
+    let rect = handoff_rect(c.layout, page, card, None);
+    let top = rect.y + stage.shift(&key);
+    let panel = p
+        .sheet_panel("handoff-card", radius::sheet())
+        .debug_selector(|| "handoff-card".into())
+        .a11y(
+            Role::Alert,
+            format!("Your turn in {}: {}", card.site, card.reason),
+        )
+        .absolute()
+        .left(px(rect.x))
+        .w(px(rect.w))
+        .p(px(space::L))
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(space::S))
+                .child(icon(Icon::Shield, 14.0, p.text_secondary))
+                .child(
+                    crate::primitives::tokens::typography::TextRole::Title
+                        .apply(div())
+                        .debug_selector(|| "handoff-site".into())
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_color(p.text)
+                        .child(SharedString::from(format!("Your turn in {}", card.site))),
+                ),
+        )
+        .child(
+            div()
+                .debug_selector(|| "handoff-reason".into())
+                .mt(px(space::S))
+                .text_size(px(crate::primitives::tokens::type_size::small()))
+                .text_color(p.text)
+                .child(SharedString::from(card.reason.clone())),
+        )
+        .when_some(card.hint.clone(), |this, hint| {
+            this.child(
+                div()
+                    .debug_selector(|| "handoff-hint".into())
+                    .mt(px(space::XS))
+                    .text_size(px(crate::primitives::tokens::type_size::caption()))
+                    .text_color(p.text_secondary)
+                    .child(SharedString::from(hint)),
+            )
+        })
+        .child(
+            div()
+                .mt(px(space::L))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(space::M))
+                .child(
+                    div()
+                        .debug_selector(|| "handoff-take-over".into())
+                        .child(take_over),
+                )
+                .child(
+                    div()
+                        .ml_auto()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(space::M))
+                        .child(
+                            div()
+                                .debug_selector(|| "handoff-cancel".into())
+                                .child(cancel),
+                        )
+                        .child(div().debug_selector(|| "handoff-done".into()).child(done)),
+                ),
+        )
+        .child(crate::window::overlay_stage::measure(
+            c.window.id.as_str(),
+            key,
+        ));
+    stage_appear(panel, format!("handoff-appear:{}", card.id), top)
+}
+
+fn handoff_pill(
+    c: &Chrome,
+    page: Rect,
+    tab: &TabId,
+    card: &HandoffCard,
+    stage: &crate::window::overlay_stage::OverlayStage,
+) -> AnyElement {
+    let p = c.p;
+    let answer = |done: bool| {
+        Msg::PaneOverlay(PaneOverlayMsg::AnswerHandoff {
+            tab: tab.clone(),
+            id: card.id.clone(),
+            done,
+        })
+    };
+    let cancel = PillButton::new("handoff-pill-cancel", "Cancel", p)
+        .chip()
+        .on_click(c.emit.click(answer(false)));
+    let done = PillButton::new("handoff-pill-done", "Done", p)
+        .chip()
+        .on_click(c.emit.click(answer(true)));
+    let key = crate::window::overlay_stage::StageKey::Handoff(tab.clone());
+    let rect = handoff_rect(c.layout, page, card, None);
+    let top = rect.y + stage.shift(&key);
+    let pill = p
+        .control_panel("handoff-pill", capsule(CONTROL_PILL_HEIGHT))
+        .debug_selector(|| "handoff-pill".into())
+        .a11y(
+            Role::Alert,
+            format!("Waiting for you in {}: {}", card.site, card.reason),
+        )
+        .absolute()
+        .left(px(rect.x))
+        .w(px(rect.w))
+        .h(px(CONTROL_PILL_HEIGHT))
+        .pl(px(space::M))
+        .pr(px(space::XS))
+        .flex()
+        .items_center()
+        .gap(px(space::S))
+        .child(icon(Icon::Shield, 12.0, p.text_secondary))
+        .child(
+            div()
+                .debug_selector(|| "handoff-pill-site".into())
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .text_size(px(crate::primitives::tokens::type_size::small()))
+                .text_color(p.text_secondary)
+                .child(SharedString::from(format!("Your turn in {}", card.site))),
+        )
+        .child(
+            div()
+                .debug_selector(|| "handoff-pill-cancel".into())
+                .flex_none()
+                .child(cancel),
+        )
+        .child(
+            div()
+                .debug_selector(|| "handoff-pill-done".into())
+                .flex_none()
+                .child(done),
+        );
+    stage_appear(pill, format!("handoff-appear:{}", card.id), top)
+}
+
+pub fn pane_marks_layer(
+    c: &Chrome,
+    page: Rect,
+    tab: &TabId,
+    overlay: &PageOverlay,
+    stage: &crate::window::overlay_stage::OverlayStage,
+) -> Option<AnyElement> {
+    let marks = pane_marks(c, page, tab, overlay, stage);
+    (!marks.is_empty()).then(|| {
+        div()
+            .id(SharedString::from(format!("pane-marks:{tab}")))
+            .absolute()
+            .inset_0()
+            .children(marks)
+            .into_any_element()
+    })
+}
+
+fn pane_marks(
+    c: &Chrome,
+    page: Rect,
+    tab: &TabId,
+    overlay: &PageOverlay,
+    stage: &crate::window::overlay_stage::OverlayStage,
+) -> Vec<AnyElement> {
+    let mut out = Vec::new();
+    if overlay.agent {
+        out.push(agent_edge(c, page));
+    }
+    if let Some(point) = overlay.cursor {
+        out.push(agent_cursor(c, page, point));
+    }
+    if let Some(card) = overlay.handoff.as_ref() {
+        out.push(if card.collapsed {
+            handoff_pill(c, page, tab, card, stage)
+        } else {
+            handoff_card(c, page, tab, card, stage)
+        });
+    }
+    out
+}
+
+fn agent_edge(c: &Chrome, page: Rect) -> AnyElement {
+    div()
+        .debug_selector(|| "agent-edge".into())
+        .place_at(page)
+        .child(pane_corners(
+            div()
+                .absolute()
+                .inset_0()
+                .border(px(AGENT_EDGE))
+                .border_color(c.p.accent.opacity(ardia_theme::tokens::agent::RING_ALPHA)),
+            c,
+        ))
+        .child(edge_hole().top_0().left_0().w_full().h(px(AGENT_EDGE)))
+        .child(edge_hole().bottom_0().left_0().w_full().h(px(AGENT_EDGE)))
+        .child(edge_hole().top_0().left_0().h_full().w(px(AGENT_EDGE)))
+        .child(edge_hole().top_0().right_0().h_full().w(px(AGENT_EDGE)))
+        .into_any_element()
+}
+
+fn edge_hole() -> gpui::Div {
+    div()
+        .absolute()
+        .child(crate::content::web_slot::page_hole(0.0))
+}
+
+fn agent_cursor(c: &Chrome, page: Rect, point: (i32, i32)) -> AnyElement {
+    let x = (point.0 as f32).clamp(0.0, page.w.max(0.0));
+    let y = (point.1 as f32).clamp(0.0, page.h.max(0.0));
+    crate::content::web_slot::page_hole_shell(
+        div()
+            .debug_selector(|| "agent-cursor".into())
+            .absolute()
+            .left(px(page.x + x - AGENT_CURSOR / 2.0))
+            .top(px(page.y + y - AGENT_CURSOR / 2.0))
+            .size(px(AGENT_CURSOR))
+            .rounded_full()
+            .border(px(AGENT_EDGE))
+            .border_color(c.p.accent)
+            .bg(c
+                .p
+                .accent
+                .opacity(ardia_theme::tokens::agent::CURSOR_FILL_ALPHA)),
+        AGENT_CURSOR / 2.0,
     )
     .into_any_element()
 }
 
 fn unresponsive_dialog(c: &Chrome, page: Rect, tab: &TabId) -> AnyElement {
     let p = c.p;
+    let answer = |exit| {
+        Msg::PaneOverlay(PaneOverlayMsg::Unresponsive {
+            tab: tab.clone(),
+            exit,
+        })
+    };
+    let message = line_height::title() + spacing(space::S) + 2. * line_height::PROSE_SMALL;
+    let available = page.h - PUSH_HEIGHT - message - space::XXS;
+    let inline = page.h < PUSH_HEIGHT + 3. * space::XS + space::XXS + line_height::title();
+    let (width, pad, gap, height) = if inline {
+        let room = (page.h - space::XXS).max(0.);
+        let pad = ((room - PUSH_HEIGHT) / 2.).clamp(space::XXS, space::XS);
+        (
+            SheetSize::S,
+            pad,
+            0.,
+            (room - 2. * pad).clamp(0., PUSH_HEIGHT),
+        )
+    } else {
+        let pad = (available / 3.).clamp(space::XS, spacing(space::XXL));
+        (SheetSize::Xs, pad, pad.min(spacing(space::XL)), PUSH_HEIGHT)
+    };
+    let title = "Page Unresponsive";
+    let label = inline.then(|| {
+        div()
+            .debug_selector(|| "unresponsive-inline-title".into())
+            .min_w_0()
+            .pl(px(space::M))
+            .whitespace_nowrap()
+            .overflow_hidden()
+            .text_ellipsis()
+            .line_height(px(line_height::body()))
+            .child(crate::i18n::text(title))
+            .into_any_element()
+    });
+    let dialog = Dialog::new(SharedString::from(format!("unresponsive:{tab}")), width, p)
+        .selector("unresponsive-surface")
+        .max_width(page.w.max(0.0))
+        .max_height(gpui::relative(1.).into())
+        .pad(pad)
+        .backdrop_closes(false)
+        .on_dismiss(c.emit.dismiss(answer(false)))
+        .on_submit(c.emit.dismiss(answer(false)))
+        .children((!inline).then(|| {
+            div()
+                .id("unresponsive-message")
+                .min_h_0()
+                .overflow_y_scroll()
+                .child(dialog_title(
+                    title,
+                    Some("You can wait for it to become responsive or exit the page.".into()),
+                    None,
+                    p,
+                ))
+        }))
+        .child(
+            dialog_actions(
+                label,
+                None,
+                [
+                    PushButton::new("unresponsive-exit", "Exit Page", p)
+                        .height(height)
+                        .selector("unresponsive-exit")
+                        .on_click(c.emit.click(answer(true)))
+                        .into_any_element(),
+                    PushButton::new("unresponsive-wait", "Wait", p)
+                        .height(height)
+                        .selector("unresponsive-wait")
+                        .kind(ButtonKind::Primary)
+                        .on_click(c.emit.click(answer(false)))
+                        .into_any_element(),
+                ],
+                p,
+            )
+            .flex_none()
+            .mt(px(gap)),
+        );
     div()
         .id("unresponsive")
         .debug_selector(|| "page-unresponsive".into())
-        .absolute()
-        .left(px(page.x))
-        .top(px(page.y))
-        .w(px(page.w))
-        .h(px(page.h))
+        .place_at(page)
+        .overflow_hidden()
         .occlude()
-        .bg(p.scrim)
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(
-            glass_panel("unresponsive-surface", p.glass, radius::sheet(), p)
-                .w(px(UNRESPONSIVE_WIDTH))
-                .p(px(space::XL))
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .text_size(px(crate::primitives::tokens::type_size::title()))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(p.text)
-                        .child(crate::i18n::t("Page Unresponsive")),
-                )
-                .child(
-                    div()
-                        .mt(px(space::S))
-                        .text_size(px(crate::primitives::tokens::type_size::small()))
-                        .text_color(p.text_secondary)
-                        .child(crate::i18n::t(
-                            "You can wait for it to become responsive or exit the page.",
-                        )),
-                )
-                .child(
-                    div()
-                        .mt(px(space::XL))
-                        .flex()
-                        .justify_end()
-                        .gap(px(space::M))
-                        .child(
-                            PushButton::new("unresponsive-exit", "Exit Page", p).on_click(
-                                c.emit.click(Msg::PaneOverlay(PaneOverlayMsg::Unresponsive {
-                                    tab: tab.clone(),
-                                    exit: true,
-                                })),
-                            ),
-                        )
-                        .child(
-                            PushButton::new("unresponsive-wait", "Wait", p)
-                                .kind(ButtonKind::Primary)
-                                .on_click(c.emit.click(Msg::PaneOverlay(
-                                    PaneOverlayMsg::Unresponsive {
-                                        tab: tab.clone(),
-                                        exit: false,
-                                    },
-                                ))),
-                        ),
-                ),
-        )
+        .child(dialog)
         .into_any_element()
 }
 
@@ -1348,6 +1700,12 @@ fn loading_glow(c: &Chrome, page: Rect, frame: LoadFrame) -> AnyElement {
     use crate::content::load_fill::{centred_fade, edge_layers};
     let width = loading_glow_width(page.w);
     let height = LOADING_GLOW_HEIGHT.min(page.h.max(0.0));
+    let page_ground = c
+        .active
+        .and_then(|tab| {
+            ardia_state::adaptive_dark::page_tint(c.state, tab, c.look.app_dark(c.state))
+        })
+        .map(crate::primitives::theme_bridge::hsla);
     div()
         .id("loading-glow")
         .a11y(Role::ProgressIndicator, "Loading page")
@@ -1359,7 +1717,10 @@ fn loading_glow(c: &Chrome, page: Rect, frame: LoadFrame) -> AnyElement {
         .h(px(height))
         .child(edge_layers(
             frame,
-            crate::content::toolbar::field_load_color(c),
+            crate::content::load_color::legible_on_known(
+                crate::content::toolbar::field_load_color(c),
+                page_ground,
+            ),
             width,
             height,
             &centred_fade(LOADING_GLOW_EDGE_SHARE),
@@ -1369,24 +1730,26 @@ fn loading_glow(c: &Chrome, page: Rect, frame: LoadFrame) -> AnyElement {
 
 fn control_pill_badge(c: &Chrome, control: &ProgramControl, line: &str) -> AnyElement {
     let p = *c.p;
-    let app_icon = control
-        .caller
-        .as_ref()
+    let caller = control.caller.as_ref();
+    let app_icon = caller
         .and_then(|caller| caller.app.as_deref())
         .and_then(|app| c.host.file_icon(app, CONTROL_DOT));
-    let badge: AnyElement = match app_icon {
-        Some(image) => div()
+    let badge: AnyElement = if let Some(image) = app_icon {
+        div()
             .debug_selector(|| "control-pill-app-icon".into())
             .size(px(CONTROL_DOT))
-            .rounded(px(4.0))
+            .rounded(px(radius::badge()))
             .overflow_hidden()
             .child(
                 gpui::img(image)
                     .size(px(CONTROL_DOT))
                     .object_fit(gpui::ObjectFit::Contain),
             )
-            .into_any_element(),
-        None => div()
+            .into_any_element()
+    } else if let Some(mark) = caller.and_then(|caller| agent_mark(&caller.name, p.text)) {
+        mark
+    } else {
+        div()
             .size(px(CONTROL_DOT))
             .rounded_full()
             .bg(p.text)
@@ -1398,7 +1761,7 @@ fn control_pill_badge(c: &Chrome, control: &ProgramControl, line: &str) -> AnyEl
                     .weight(SymbolWeight::Bold)
                     .centres_ink(),
             )
-            .into_any_element(),
+            .into_any_element()
     };
     div()
         .id("control-pill-icon")
@@ -1409,12 +1772,7 @@ fn control_pill_badge(c: &Chrome, control: &ProgramControl, line: &str) -> AnyEl
         .flex()
         .items_center()
         .justify_center()
-        .when(control.compact, |this| {
-            this.tooltip(crate::primitives::controls::tooltip(
-                SharedString::from(line.to_owned()),
-                &p,
-            ))
-        })
+        .tooltip(tooltip(line.to_owned().into(), &p))
         .child(badge)
         .into_any_element()
 }
@@ -1425,16 +1783,13 @@ fn control_pill(
     control: &ProgramControl,
     appear: f32,
     live: bool,
+    hide_width: f32,
     reduce_motion: bool,
 ) -> AnyElement {
-    let p = *c.p;
     let (lead, name, rest) = control_line(control.caller.as_ref());
     let line = format!("{lead}{name}{rest}");
-    let has_name = !name.is_empty();
     let stop_button = {
-        let button = PillButton::new("control-pill-stop", "Stop", c.p)
-            .chip()
-            .height(CONTROL_STOP_HEIGHT);
+        let button = PillButton::new("control-pill-stop", "Stop", c.p).chip();
         if live {
             button.on_click(
                 c.emit
@@ -1444,27 +1799,7 @@ fn control_pill(
             button
         }
     };
-    let hide_button = {
-        let button =
-            crate::primitives::controls::IconButton::new("control-pill-hide", Icon::XMark, c.p)
-                .size(ardia_theme::tokens::icon_button::M)
-                .capsule()
-                .color(p.text_secondary)
-                .disabled(!live)
-                .tooltip("Hide control pill", c.p);
-        if live {
-            let emit = c.emit.clone();
-            button.on_click(move |_, window, cx| {
-                emit.send(
-                    Msg::PaneOverlay(PaneOverlayMsg::DismissControlPill),
-                    window,
-                    cx,
-                )
-            })
-        } else {
-            button
-        }
-    };
+    let hover = c.emit.clone();
     let row = div()
         .id("control-pill-row")
         .a11y(Role::Alert, line.clone())
@@ -1474,77 +1809,41 @@ fn control_pill(
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(if control.compact { space::S } else { space::M }))
+        .gap(px(space::S))
         .pl(px(space::S))
         .pr(px(space::XS))
         .child(control_pill_badge(c, control, &line))
-        .when(!control.compact, |this| {
-            this.child(
-                div()
-                    .debug_selector(|| "control-pill-label".into())
-                    .flex_shrink(1.0)
-                    .min_w_0()
-                    .overflow_hidden()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .whitespace_nowrap()
-                    .text_size(px(crate::primitives::tokens::type_size::small()))
-                    .text_color(p.text_secondary)
-                    .when(!lead.is_empty(), |this| {
-                        this.child(
-                            div()
-                                .flex_none()
-                                .when(!has_name, |this| {
-                                    this.font_weight(FontWeight::MEDIUM).text_color(p.text)
-                                })
-                                .child(SharedString::from(lead)),
-                        )
-                    })
-                    .when(has_name, |this| {
-                        this.child(
-                            div()
-                                .debug_selector(|| "control-pill-caller".into())
-                                .flex_shrink(1.0)
-                                .min_w_0()
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.text)
-                                .child(SharedString::from(name)),
-                        )
-                    })
-                    .child(div().flex_none().child(SharedString::from(rest))),
-            )
-        })
         .child(
             div()
                 .flex_none()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(space::XS))
                 .child(
                     div()
                         .debug_selector(|| "control-pill-stop".into())
                         .child(stop_button),
                 )
-                .child(
-                    div()
-                        .debug_selector(|| "control-pill-hide".into())
-                        .child(hide_button),
-                ),
+                .child(hide_button(c, live, hide_width)),
         );
     let slide = if reduce_motion {
         0.0
     } else {
-        8.0 * (1.0 - appear)
+        crate::window::overlay_stage::appear_travel(appear)
     };
+    let (lean_left, lean_right) = crate::window::overlay_stage::centring_insets(
+        c.layout,
+        page.x + space::L,
+        page.right() - space::L,
+        CONTROL_PILL_ROOM,
+    );
     div()
         .absolute()
         .debug_selector(|| "control-pill".into())
         .left(px(page.x + space::L))
         .w(px((page.w - 2.0 * space::L).max(0.0)))
+        .pl(px(lean_left))
+        .pr(px(lean_right))
         .top(px(page.y + page.h
             - CONTROL_PILL_BOTTOM
             - CONTROL_PILL_HEIGHT
@@ -1553,17 +1852,17 @@ fn control_pill(
         .justify_center()
         .opacity(appear)
         .child(
-            glass_panel(
-                "control-pill-shell",
-                c.look.glass,
-                capsule(CONTROL_PILL_HEIGHT),
-                c.p,
-            )
-            .debug_selector(|| "control-pill-shell".into())
-            .min_w_0()
-            .max_w_full()
-            .flex()
-            .child(row),
+            c.p.control_panel("control-pill-shell", capsule(CONTROL_PILL_HEIGHT))
+                .debug_selector(|| "control-pill-shell".into())
+                .on_hover(move |hovered, window, cx| {
+                    let msg = PaneOverlayMsg::ControlPillHover(*hovered);
+                    hover.send(Msg::PaneOverlay(msg), window, cx)
+                })
+                .mr(px(-hide_width))
+                .min_w_0()
+                .max_w_full()
+                .flex()
+                .child(row),
         )
         .into_any_element()
 }
@@ -1596,88 +1895,42 @@ fn history_popover(c: &Chrome, menu: &HistoryMenu, fits: usize, left: f32, top: 
         );
         let emit = c.emit.clone();
         let middle = c.emit.clone();
-        div()
-            .px(px(panel::ROW_INSET))
-            .child(
-                div()
-                    .id(SharedString::from(format!("history-item-{index}")))
-                    .debug_selector(move || format!("history-item-{index}"))
-                    .h(px(panel::ROW_HEIGHT))
-                    .px(px(panel::ROW_PADDING))
-                    .rounded(px(panel::ROW_RADIUS))
-                    .flex()
-                    .items_center()
-                    .gap(px(panel::ICON_GAP))
-                    .text_size(px(crate::primitives::tokens::type_size::body()))
-                    .text_color(p.text)
-                    .cursor_pointer()
-                    .map(|this| {
-                        if c.look.glass {
-                            this.relative()
-                                .group(GLASS_CONTROL_GROUP)
-                                .child(stateful_glass(
-                                    c.look,
-                                    panel::ROW_RADIUS,
-                                    GlassStates::ROW,
-                                    GlassBacking::Surface,
-                                ))
-                        } else {
-                            this.hover(move |style| style.bg(p.menu_hover))
-                                .active(move |style| style.bg(p.popover_row_pressed))
-                        }
-                    })
-                    .when(!item.url.is_empty(), |this| {
-                        this.tooltip(crate::primitives::controls::tooltip(
-                            SharedString::from(item.url.clone()),
-                            &p,
-                        ))
-                    })
-                    .on_click(move |event, window, cx| {
-                        cx.stop_propagation();
-                        emit.send(
-                            Msg::PaneOverlay(PaneOverlayMsg::PickHistory {
-                                index,
-                                mode: history_open_mode(event),
-                            }),
-                            window,
-                            cx,
-                        );
-                    })
-                    .on_mouse_down(MouseButton::Middle, move |event, window, cx| {
-                        cx.stop_propagation();
-                        let modifiers = event.modifiers;
-                        middle.send(
-                            Msg::PaneOverlay(PaneOverlayMsg::PickHistory {
-                                index,
-                                mode: open_mode_for(
-                                    crate::keybindings::primary_held(&modifiers),
-                                    modifiers.shift,
-                                    modifiers.alt,
-                                    true,
-                                ),
-                            }),
-                            window,
-                            cx,
-                        );
-                    })
-                    .child(
-                        div()
-                            .w(px(panel::ICON_SLOT))
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(render_favicon(&favicon, 16.0, &p)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .child(SharedString::from(item.title.clone())),
+        crate::primitives::controls::MenuRow::raw(
+            SharedString::from(format!("history-item-{index}")),
+            item.title.clone(),
+            &p,
+        )
+        .icon_element(render_favicon(&favicon, 16.0, &p))
+        .tooltip((!item.url.is_empty()).then(|| SharedString::from(item.url.clone())))
+        .on_click(move |event, window, cx| {
+            cx.stop_propagation();
+            emit.send(
+                Msg::PaneOverlay(PaneOverlayMsg::PickHistory {
+                    index,
+                    mode: history_open_mode(event),
+                }),
+                window,
+                cx,
+            );
+        })
+        .on_middle_down(move |event, window, cx| {
+            cx.stop_propagation();
+            let modifiers = event.modifiers;
+            middle.send(
+                Msg::PaneOverlay(PaneOverlayMsg::PickHistory {
+                    index,
+                    mode: open_mode_for(
+                        crate::keybindings::primary_held(&modifiers),
+                        modifiers.shift,
+                        modifiers.alt,
+                        true,
                     ),
-            )
-            .into_any_element()
+                }),
+                window,
+                cx,
+            );
+        })
+        .into_any_element()
     });
     div()
         .absolute()
@@ -1692,14 +1945,6 @@ fn history_popover(c: &Chrome, menu: &HistoryMenu, fits: usize, left: f32, top: 
                 .child(
                     MenuRow::new("history-show-all", "Show Full History", &p)
                         .icon(Icon::Clock)
-                        .when(c.look.glass, |row| {
-                            row.glass_fill(stateful_glass(
-                                c.look,
-                                panel::ROW_RADIUS,
-                                GlassStates::ROW,
-                                GlassBacking::Surface,
-                            ))
-                        })
                         .on_click(
                             c.emit
                                 .click(Msg::PaneOverlay(PaneOverlayMsg::ShowFullHistory)),
@@ -1711,33 +1956,6 @@ fn history_popover(c: &Chrome, menu: &HistoryMenu, fits: usize, left: f32, top: 
             ),
         ))
         .into_any_element()
-}
-
-pub fn pager_handler(emit: &Emit) -> impl Fn(&ScrollEvent, &mut Window, &mut App) + 'static {
-    let emit = emit.clone();
-    move |event, window, cx| {
-        let (dx, dy, precise) = match event.delta {
-            ScrollDelta::Pixels(delta) => (
-                crate::scale::points(delta.x),
-                crate::scale::points(delta.y),
-                true,
-            ),
-            ScrollDelta::Lines(lines) => (lines.x, lines.y, false),
-        };
-        if !precise && dx.abs() <= dy.abs() {
-            return;
-        }
-        emit.send(
-            Msg::PaneOverlay(PaneOverlayMsg::Pager {
-                phase: event.touch_phase,
-                dx,
-                dy,
-                precise,
-            }),
-            window,
-            cx,
-        );
-    }
 }
 
 pub fn tab_swipe_handler(
@@ -1770,6 +1988,120 @@ pub fn tab_swipe_handler(
 mod tests {
     use super::*;
     use ardia_state::model::EffectiveLayout;
+
+    #[gpui::test]
+    fn unresponsive_actions_stay_inside_short_vertical_panes(cx: &mut gpui::TestAppContext) {
+        use crate::mock::HostCall;
+        use crate::tests::support::{Browser, SteppedClock, setting};
+        use ardia_state::model::Orientation;
+
+        let _clock = SteppedClock::start();
+        for (count, scale, minimum) in [
+            (3, 1.0, false),
+            (2, 1.25, false),
+            (3, 1.5, false),
+            (2, 1.0, true),
+            (2, 1.25, true),
+            (2, 1.5, true),
+        ] {
+            let browser = Browser::open(cx);
+            setting(&browser, cx, "interfaceScale", scale);
+            let mut tabs = vec![browser.active()];
+            for i in 1..count {
+                tabs.push(browser.new_tab(cx, &format!("https://pane-{i}.example/")));
+            }
+            let tab = tabs.last().unwrap().clone();
+            browser.split_tabs(cx, tabs, Orientation::Vertical);
+            browser.activate_tab(cx, &tab);
+            if minimum {
+                let split = browser.state().split_of(tab.as_str()).unwrap().id.clone();
+                crate::tests::support::send_and_park(
+                    &browser,
+                    cx,
+                    Msg::SplitDrag {
+                        split,
+                        handle: 0,
+                        fraction: 1.0,
+                    },
+                );
+            }
+            browser.visual(cx).simulate_resize(gpui::size(
+                gpui::px(900.),
+                gpui::px(crate::window::MIN_HEIGHT),
+            ));
+            browser.settle_split_motion(cx);
+            browser.host.set_page_overlay(
+                tab.clone(),
+                PageOverlay {
+                    unresponsive: true,
+                    ..Default::default()
+                },
+            );
+            browser.redraw(cx);
+            let page = browser.drawn(cx, "page-unresponsive");
+            assert!(page.size.height < gpui::px(220.));
+            if minimum {
+                assert!(page.size.height <= gpui::px(49.), "{page:?} at {scale}");
+                let title = browser.drawn(cx, "unresponsive-inline-title");
+                assert_eq!(title.intersect(&page), title, "{page:?} at {scale}");
+                assert!(title.right() <= browser.drawn(cx, "unresponsive-exit").left());
+            }
+            for selector in [
+                "unresponsive-exit",
+                "unresponsive-wait",
+                "unresponsive-surface",
+            ] {
+                let bounds = browser.drawn(cx, selector);
+                assert_eq!(
+                    bounds.intersect(&page),
+                    bounds,
+                    "{selector} in {page:?} at {scale}"
+                );
+            }
+            for (selector, exit) in [("unresponsive-wait", false), ("unresponsive-exit", true)] {
+                browser.click(cx, selector);
+                assert!(browser.host.take_calls().into_iter().any(|call|
+                    matches!(call, HostCall::ResolveUnresponsive(owner, answer) if owner == tab && answer == exit)
+                ));
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn unresponsive_keys_wait_and_only_exit_click_exits(cx: &mut gpui::TestAppContext) {
+        use crate::mock::HostCall;
+        let browser = crate::tests::support::Browser::open(cx);
+        let tab = browser.active();
+        browser.host.set_page_overlay(
+            tab.clone(),
+            PageOverlay {
+                unresponsive: true,
+                ..Default::default()
+            },
+        );
+        browser.redraw(cx);
+        let page = browser.drawn(cx, "page-unresponsive");
+        let surface = browser.drawn(cx, "unresponsive-surface");
+        assert!(surface.left() >= page.left() && surface.right() <= page.right());
+        assert!(surface.top() >= page.top() && surface.bottom() <= page.bottom());
+        browser.keys(cx, "enter");
+        browser.keys(cx, "escape");
+        browser.click(cx, "unresponsive-wait");
+        browser.click(cx, "unresponsive-exit");
+        let answers = browser
+            .host
+            .take_calls()
+            .into_iter()
+            .filter_map(|call| match call {
+                HostCall::ResolveUnresponsive(owner, exit) => {
+                    assert_eq!(owner, tab);
+                    Some(exit)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(answers, [false, false, false, true]);
+    }
 
     fn step(url: &str, title: &str, current: bool) -> NavigationStep {
         NavigationStep {
@@ -1853,7 +2185,7 @@ mod tests {
         let gone = start + Duration::from_secs(1);
         assert!(status.sync(None, None, false, gone));
         assert_eq!(status.opacity(gone), 1.0);
-        let fading = gone + STATUS_HIDE_DELAY;
+        let fading = gone + STATUS_HIDE_DEBOUNCE;
         status.sync(None, None, false, fading);
         assert!(status.opacity(fading + STATUS_HIDE / 2) < 1.0);
         let done = fading + STATUS_HIDE;
@@ -2042,10 +2374,30 @@ mod tests {
             caller: Some(ControlCaller {
                 name: "Agent".into(),
                 app: None,
+                title: Some("Settings QA".into()),
             }),
-            compact: false,
             hidden: false,
         };
+        assert_eq!(
+            control_line(on.caller.as_ref()),
+            (
+                String::new(),
+                "Agent".to_owned(),
+                " is controlling Ardia — Settings QA".to_owned()
+            )
+        );
+        assert_eq!(
+            control_line(Some(&ControlCaller {
+                name: "Agent".into(),
+                app: None,
+                title: None,
+            })),
+            (
+                String::new(),
+                "Agent".to_owned(),
+                " is controlling Ardia".to_owned()
+            )
+        );
         pill.sync(&on, false, start);
         assert!(pill.live);
         assert_eq!(pill.shown.as_ref().map(|s| s.connected), Some(true));
@@ -2053,7 +2405,11 @@ mod tests {
         pill.sync(&off, false, start + Duration::from_secs(1));
         assert!(pill.live);
         assert_eq!(pill.shown.as_ref().map(|s| s.connected), Some(false));
-        pill.sync(&off, false, start + Duration::from_secs(1) + CONTROL_HOLD);
+        pill.sync(
+            &off,
+            false,
+            start + Duration::from_secs(1) + CONTROL_HOLD_TIMEOUT,
+        );
         assert!(!pill.live);
         assert_eq!(
             pill.shown
@@ -2326,19 +2682,36 @@ mod tests {
     }
 
     #[test]
-    fn dropped_files_become_file_urls() {
-        let paths = vec![
-            std::path::PathBuf::from("/Users/me/My File#1.html"),
-            std::path::PathBuf::from("relative.txt"),
-        ];
+    fn a_shortcut_at_a_path_the_url_guard_refuses_is_never_read() {
+        let dir = scratch_dir("refused-shortcut");
+        let shortcut = dir.join("Shortcut.url");
+        std::fs::write(
+            &shortcut,
+            b"[InternetShortcut]\r\nURL=https://shortcut.test/\r\n",
+        )
+        .unwrap();
         assert_eq!(
-            dropped_urls(&paths),
-            vec!["file:///Users/me/My%20File%231.html".to_owned()]
+            dropped_file_entries(std::slice::from_ref(&shortcut)),
+            vec![DroppedEntry::Url("https://shortcut.test/".into())],
+            "a local shortcut still opens its address"
         );
-        let many: Vec<_> = (0..60)
-            .map(|i| std::path::PathBuf::from(format!("/f{i}")))
-            .collect();
-        assert_eq!(dropped_urls(&many).len(), MAX_DROPPED_TABS);
+        let doubled_slash = format!("/{}", shortcut.display());
+        let refused = [
+            r"\\server\share\Shortcut.url",
+            r"\\?\UNC\server\share\Shortcut.url",
+            "Shortcut.url",
+        ]
+        .into_iter()
+        .chain(cfg!(unix).then_some(doubled_slash.as_str()))
+        .map(std::path::PathBuf::from);
+        for path in refused {
+            assert_eq!(
+                dropped_file_entries(std::slice::from_ref(&path)),
+                Vec::new(),
+                "{path:?} is read only after it passes the local path check"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2366,18 +2739,46 @@ mod tests {
     }
 
     #[test]
-    fn window_colors_match_the_old_tokens() {
+    fn window_colors_follow_surface_roles_and_keep_overlay_contrast() {
+        for dark in [true, false] {
+            let roles = ardia_theme::tokens::roles(dark);
+            let colors = window_colors(dark);
+            assert_eq!(
+                colors.status_fill,
+                crate::primitives::theme_bridge::hsla(
+                    roles.popover_fill.with_alpha(colors.status_fill.a)
+                )
+            );
+        }
         let dark = window_colors(true);
+        assert!((dark.status_text.a - 217.0 / 255.0).abs() < 1e-4);
         assert!((dark.status_fill.a - 0.96).abs() < 1e-4);
         assert!((dark.frozen_wash.a - 0.25).abs() < 1e-4);
         let light = window_colors(false);
         assert!((light.status_fill.a - 0.97).abs() < 1e-4);
         assert!((light.status_text.a - 0xC7 as f32 / 255.0).abs() < 1e-4);
+        let hud = hud_shadows(true);
+        assert_eq!(hud.len(), 1);
+        assert_eq!(
+            hud[0].blur_radius,
+            px(ardia_theme::tokens::shadow::HUD.radius)
+        );
+        assert_eq!(hud[0].offset.y, px(2.0));
+        assert!((hud[0].color.a - 0.3).abs() < 1e-4);
+        assert!((hud_shadows(false)[0].color.a - 0.1).abs() < 1e-4);
         assert_eq!(hud_radius(HudShape::Capsule, 28.0), 14.0);
-        assert_eq!(hud_radius(HudShape::Tile, 22.0), radius::tile());
+        assert_eq!(hud_radius(HudShape::Tile, 22.0), radius::control());
     }
 
     fn layout_of(kind: EffectiveLayout, dock: f32, peek: f32) -> ChromeLayout {
+        crate::window::layout::chrome_layout(crate::window::layout::LayoutInput {
+            dock,
+            peek,
+            ..crate::window::layout::LayoutInput::for_tests(kind)
+        })
+    }
+
+    fn minimal_layout_of(kind: EffectiveLayout) -> ChromeLayout {
         crate::window::layout::chrome_layout(crate::window::layout::LayoutInput {
             width: 1200.0,
             height: 800.0,
@@ -2385,17 +2786,39 @@ mod tests {
             inset: 9.0,
             sidebar_width: 236.0,
             trailing: false,
-            dock,
-            peek,
+            dock: 1.0,
+            peek: 0.0,
             compact: false,
             full_screen: false,
+            titled_by_desktop: false,
             page_full_screen: false,
             has_sidebar: true,
-            field_hidden: false,
+            address: crate::window::layout::AddressChrome::Bare,
             extension_row: false,
             window_radius: crate::window::layout::WINDOW_CORNER_RADIUS,
             window_edge_radius: crate::window::layout::WINDOW_CORNER_RADIUS,
         })
+    }
+
+    #[test]
+    fn the_loading_glow_shows_whenever_no_address_field_can_carry_the_load() {
+        let arc_field = layout_of(EffectiveLayout::ArcSidebar, 1.0, 0.0);
+        assert!(arc_field.sidebar_field && arc_field.sidebar.is_some());
+        assert!(!loading_glow_room(&arc_field, false));
+        let arc_minimal = minimal_layout_of(EffectiveLayout::ArcSidebar);
+        assert!(arc_minimal.sidebar.is_some() && !arc_minimal.sidebar_field);
+        assert!(loading_glow_room(&arc_minimal, false));
+        for kind in [EffectiveLayout::ArcSidebar, EffectiveLayout::TopStrip] {
+            let mut under_bars = minimal_layout_of(kind);
+            under_bars.toolbar += crate::bookmarks_bar::fit::HEIGHT;
+            assert!(loading_glow_room(&under_bars, false), "{kind:?}");
+        }
+        let arc_hidden = layout_of(EffectiveLayout::ArcSidebar, 0.0, 0.0);
+        assert!(loading_glow_room(&arc_hidden, false));
+        let toolbar = layout_of(EffectiveLayout::Sidebar, 1.0, 0.0);
+        assert!(toolbar.toolbar > 0.0);
+        assert!(!loading_glow_room(&toolbar, false));
+        assert!(loading_glow_room(&toolbar, true));
     }
 
     fn opened_in(placement: HistoryPlacement) -> PaneOverlays {
@@ -2409,6 +2832,25 @@ mod tests {
             placed_in: overlays.placement,
         });
         overlays
+    }
+
+    #[test]
+    fn history_loses_its_owner_once_and_never_reopens_on_return() {
+        let layout = layout_of(EffectiveLayout::Sidebar, 1.0, 0.0);
+        let owner = TabId::from("tab");
+        let other = TabId::from("other");
+        for mut path in 0..81 {
+            let mut overlays = opened_in(HistoryPlacement::of(&layout));
+            let mut open = true;
+            for _ in 0..4 {
+                let active = [None, Some(&owner), Some(&other)][path % 3];
+                path /= 3;
+                let lost = active != Some(&owner);
+                assert_eq!(overlays.close_history_of(active), open && lost);
+                open &= !lost;
+                assert_eq!(overlays.history_open(), open);
+            }
+        }
     }
 
     #[test]

@@ -10,11 +10,13 @@ use ardia_ui::PageCommand;
 
 use crate::coordinator::AppCoordinator;
 use crate::menu_bridge::{
-    IDC_BASIC_PRINT, IDC_INSTALL_PWA, IDC_PRINT, IDC_SAVE_PAGE, IDC_VIEW_SOURCE, focused_window,
+    IDC_BASIC_PRINT, IDC_INSTALL_PWA, IDC_OPEN_IN_PWA_WINDOW, IDC_PRINT, IDC_SAVE_PAGE,
+    IDC_VIEW_SOURCE, focused_window,
 };
 use crate::webkit::page_file;
 
 pub const MAX_FILES_OPENED_AT_ONCE: usize = 20;
+pub const OPEN_IN_APP_FAILED: &str = "This page couldn't open in its app";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SavePageFailure {
@@ -52,7 +54,7 @@ fn finish_webkit_page_archive(
     }
 }
 
-fn finish_webkit_page_save(
+pub(crate) fn finish_webkit_page_save(
     coordinator: &Weak<AppCoordinator>,
     tab: &TabId,
     whole_page: bool,
@@ -82,6 +84,7 @@ pub fn chrome_command_for(command: PageCommand) -> i32 {
         PageCommand::PrintWithSystemDialog => IDC_BASIC_PRINT,
         PageCommand::SavePage => IDC_SAVE_PAGE,
         PageCommand::InstallPageAsApp => IDC_INSTALL_PWA,
+        PageCommand::OpenInApp => IDC_OPEN_IN_PWA_WINDOW,
         PageCommand::ViewSource => IDC_VIEW_SOURCE,
     }
 }
@@ -105,6 +108,28 @@ impl AppCoordinator {
             {
                 return Err("incognito pages can't be installed as apps".into());
             }
+        }
+        if command == PageCommand::OpenInApp {
+            ardia_telemetry::counts::count("open_in_app");
+            if self
+                .store
+                .snapshot()
+                .tab(tab.as_str())
+                .is_none_or(|t| t.profile_id.is_incognito())
+            {
+                return Err("only an open, non-incognito page can open in its app".into());
+            }
+            if self.internal_page_of(tab).is_some() {
+                return Err("Ardia's own pages don't support this command".into());
+            }
+            if self.runs_in_webkit(tab) {
+                return self.run_webkit_page_command(tab, command);
+            }
+            let opened = self.open_in_app(tab);
+            if opened.is_err() {
+                self.show_page_command_toast(tab, OPEN_IN_APP_FAILED, ToastKind::Error);
+            }
+            return opened;
         }
         if self.internal_page_of(tab).is_some() {
             return Err("Ardia's own pages don't support this command".into());
@@ -130,6 +155,41 @@ impl AppCoordinator {
         }
     }
 
+    fn open_in_app(&self, tab: &TabId) -> Result<(), String> {
+        let reparented = match (self.engine(), self.engine_tab(tab)) {
+            (Some(engine), Some(engine_tab)) => {
+                self.bridge.lock().reparenting_tabs.insert(engine_tab);
+                let answer = engine.tab_action(
+                    engine_tab,
+                    TabAction::ExecuteChromeCommand {
+                        command: IDC_OPEN_IN_PWA_WINDOW,
+                    },
+                );
+                if !matches!(answer, Ok(true)) {
+                    self.bridge.lock().reparenting_tabs.remove(&engine_tab);
+                }
+                answer
+            }
+            _ => Ok(false),
+        };
+        match reparented {
+            Ok(true) => return Ok(()),
+            Ok(false) | Err(EngineError::Unsupported(_)) => {}
+            Err(problem) => log::debug!("open in app wasn't reparented: {problem}"),
+        }
+        let app = self
+            .installed_app_for(tab)
+            .ok_or("the page isn't an installed app")?;
+        let failed_tab = tab.clone();
+        if self.open_installed_app(&app, move |c| {
+            c.show_page_command_toast(&failed_tab, OPEN_IN_APP_FAILED, ToastKind::Error)
+        }) {
+            Ok(())
+        } else {
+            Err(format!("{} didn't open", app.name))
+        }
+    }
+
     pub(crate) fn runs_in_webkit(&self, tab: &TabId) -> bool {
         self.page_engine_of(&self.store.snapshot(), tab) == PageEngine::Webkit
     }
@@ -139,10 +199,14 @@ impl AppCoordinator {
             PageCommand::ViewSource => return self.open_source_url(tab),
             PageCommand::Print | PageCommand::PrintWithSystemDialog => page_file::print(tab),
             PageCommand::SavePage => self.save_webkit_page(tab)?,
-            PageCommand::InstallPageAsApp => {
+            PageCommand::OpenInApp | PageCommand::InstallPageAsApp => {
                 self.show_page_command_toast(
                     tab,
-                    "This page can't be installed as an app",
+                    if command == PageCommand::OpenInApp {
+                        "This page can't open in an app"
+                    } else {
+                        "This page can't be installed as an app"
+                    },
                     ToastKind::Error,
                 );
                 return Ok(());
@@ -153,7 +217,7 @@ impl AppCoordinator {
             .ok_or_else(|| "the page isn't open".into())
     }
 
-    fn show_page_command_toast(&self, tab: &TabId, message: &str, kind: ToastKind) {
+    pub(crate) fn show_page_command_toast(&self, tab: &TabId, message: &str, kind: ToastKind) {
         let state = self.store.snapshot();
         let Some(window) = state
             .tab(tab.as_str())
@@ -299,7 +363,6 @@ impl AppCoordinator {
     }
 
     pub fn choose_files_to_open(&self, window: Option<WindowId>) -> Result<(), String> {
-        let engine = self.engine().ok_or("there's no engine")?;
         let state = self.store.snapshot();
         let window = window.or_else(|| focused_window(&state));
         let private = window
@@ -308,23 +371,20 @@ impl AppCoordinator {
             .is_some_and(|shown| {
                 shown.kind == WindowKind::Incognito || shown.profile_id.is_incognito()
             });
-        let parent = window
-            .as_ref()
-            .filter(|_| self.config.hosts_native_windows)
-            .and_then(|id| self.engine_window(id));
-        let reply = engine.choose_files_to_open(parent);
-        let me = self.weak();
-        self.spawn(async move {
-            match reply.await {
-                Ok(paths) => {
-                    if let Some(me) = me.upgrade() {
-                        me.open_chosen_files(window.as_ref(), private, paths);
-                    }
-                }
-                Err(problem) => log::debug!("the open panel didn't answer: {problem}"),
-            }
-        });
-        Ok(())
+        self.ask_for_files_to_open(window, private)
+    }
+
+    pub(crate) fn say_the_file_picker_failed(&self, window: Option<&WindowId>, problem: &str) {
+        log::error!("the picker for files to open failed: {problem}");
+        if let Some(window) = window {
+            self.notify_toast(
+                window,
+                ToastKind::Error,
+                format!("Couldn't open the file picker\n{problem}"),
+                None,
+                None,
+            );
+        }
     }
 
     fn files_window(&self, requested: Option<&WindowId>, private: bool) -> Option<WindowId> {
@@ -417,21 +477,14 @@ impl AppCoordinator {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn save_test_app(label: &str) -> (Arc<AppCoordinator>, WindowId, TabId) {
+    pub(crate) fn save_test_app(label: &str) -> (Arc<AppCoordinator>, WindowId, TabId) {
         use ardia_engine::{BrowserEngine, MockBrowserEngine};
         use ardia_state::ids::IdGen;
-        use ardia_state::persistence::session::{LoadOptions, SessionData};
 
-        let store = Arc::new(ardia_state::BrowserStore::in_memory(
-            ardia_state::BrowserState::from_session(
-                SessionData::fresh(LoadOptions::default()),
-                1_795_000_000_000,
-            ),
-            IdGen::with_launch(label),
-        ));
+        let store = Arc::new(crate::test_fixtures::fresh_store(IdGen::with_launch(label)));
         let engine: Arc<dyn BrowserEngine> = Arc::new(MockBrowserEngine::started());
         let app = AppCoordinator::new(
             store,
@@ -452,6 +505,27 @@ mod tests {
     }
 
     #[test]
+    fn a_file_picker_that_fails_says_so_in_the_window_that_asked() {
+        let (app, window, _) = save_test_app("picker-failed");
+        app.say_the_file_picker_failed(Some(&window), "no file chooser");
+        app.say_the_file_picker_failed(Some(&WindowId::new("gone")), "closed");
+        let state = app.store().snapshot();
+        let toasts: Vec<_> = state
+            .windows
+            .values()
+            .flat_map(|window| &window.chrome.toasts)
+            .map(|toast| (toast.kind, toast.message.as_str()))
+            .collect();
+        assert_eq!(
+            toasts,
+            [(
+                ToastKind::Error,
+                "Couldn't open the file picker\nno file chooser"
+            )]
+        );
+    }
+
+    #[test]
     #[cfg(unix)]
     fn files_become_file_urls() {
         assert_eq!(
@@ -466,10 +540,10 @@ mod tests {
         );
     }
 
-    struct WebkitTelemetryGuard;
+    pub(crate) struct WebkitTelemetryGuard;
 
     impl WebkitTelemetryGuard {
-        fn allow() -> Self {
+        pub(crate) fn allow() -> Self {
             crate::webkit::telemetry::set_allowed(true);
             Self
         }
@@ -562,59 +636,19 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
-    fn webkit_save_page_background_write_failure_notifies_coordinator() {
-        use std::sync::mpsc;
-        use std::time::Duration;
-
-        use serde_json::Value;
-
+    fn open_in_app_that_finds_no_app_says_so() {
         let _scope = crate::control_scope::ControlScope::isolated();
-        let _telemetry = crate::telemetry::test_client::start_isolated(true);
-        let _webkit_telemetry = WebkitTelemetryGuard::allow();
-        let consent = ardia_telemetry::consent_now();
-        let taken = || crate::webkit::telemetry::take_for(consent.as_ref());
-        let count_of = |counts: &serde_json::Map<String, Value>, name: &str| {
-            counts.get(name).and_then(Value::as_u64).unwrap_or(0)
-        };
-        let (app, window, tab) = save_test_app("save-page-bg-write-fail");
-        let weak = app.weak();
-        taken();
+        let (app, window, tab) = save_test_app("open-in-app-no-app");
+        let toasts_before = app.store().snapshot().windows[&window].chrome.toasts.len();
 
-        let dir = tempfile::tempdir().expect("tempdir");
-        let missing = dir.path().join("missing").join("Page.webarchive");
-        let caller = std::thread::current().id();
-        let (done_tx, done_rx) = mpsc::channel();
-        page_file::write_file_in_background(
-            b"archive-bytes".to_vec(),
-            missing,
-            true,
-            Some("https://example.com/".into()),
-            Box::new(move |saved| {
-                let worker = std::thread::current().id();
-                finish_webkit_page_save(&weak, &tab, true, saved);
-                let _ = done_tx.send((saved, worker));
-            }),
-        );
+        assert!(app.run_page_command(&tab, PageCommand::OpenInApp).is_err());
 
-        let (saved, worker) = done_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("background write completed");
-        assert!(!saved);
-        assert_ne!(worker, caller);
-        app.pump();
-
-        let counts = taken();
-        assert_eq!(count_of(&counts, "webkit_save_page_failures"), 1);
-        assert_eq!(count_of(&counts, "webkit_pages_saved"), 0);
         let state = app.store().snapshot();
-        let toast = state.windows[&window]
-            .chrome
-            .toasts
-            .back()
-            .expect("a write failure toast");
+        let toasts = &state.windows[&window].chrome.toasts;
+        assert_eq!(toasts.len(), toasts_before + 1);
+        let toast = toasts.back().expect("an open in app failure toast");
         assert_eq!(toast.kind, ToastKind::Error);
-        assert_eq!(toast.message, SAVE_PAGE_WRITE_FAILED);
+        assert_eq!(toast.message, OPEN_IN_APP_FAILED);
     }
 }

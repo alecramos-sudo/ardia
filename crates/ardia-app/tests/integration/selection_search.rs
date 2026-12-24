@@ -1,98 +1,33 @@
 use std::sync::Arc;
 
-use ardia_app::{AppCoordinator, CoordinatorConfig};
-use ardia_engine::{BrowserEngine, ContextMenuTarget, EngineEvent, MockBrowserEngine};
-use ardia_state::actions::{Action, NewTab};
-use ardia_state::ids::IdGen;
-use ardia_state::persistence::session::{LoadOptions, SessionData};
+use ardia_app::CoordinatorConfig;
+use ardia_engine::mock::MockCall;
+use ardia_engine::{
+    BrowserEngine, ContextMenuTarget, EngineBackend, EngineEvent, GlobalCommand, MockBrowserEngine,
+};
 use ardia_state::settings::SettingsPatch;
-use ardia_state::windows::WindowKind;
-use ardia_state::{BrowserState, BrowserStore, TabId, WindowId};
 use serde_json::json;
 
-struct Harness {
-    engine: Arc<MockBrowserEngine>,
-    app: Arc<AppCoordinator>,
+use crate::common::{Harness, fresh_store};
+
+fn harness() -> Harness {
+    Harness::prepared(
+        fresh_store("selection-search"),
+        MockBrowserEngine::started(),
+        CoordinatorConfig::default(),
+        |h| {
+            h.engine
+                .set_policy(Arc::new(ardia_app::policy::AppPolicy::new(
+                    h.app.weak(),
+                    Vec::new(),
+                )))
+        },
+    )
 }
 
 impl Harness {
-    fn new() -> Self {
-        let store = Arc::new(BrowserStore::in_memory(
-            BrowserState::from_session(
-                SessionData::fresh(LoadOptions::default()),
-                1_795_000_000_000,
-            ),
-            IdGen::with_launch("selection-search"),
-        ));
-        let engine = Arc::new(MockBrowserEngine::started());
-        let shared: Arc<dyn BrowserEngine> = engine.clone();
-        let app = AppCoordinator::new(store, shared, CoordinatorConfig::default());
-        engine.set_policy(Arc::new(ardia_app::policy::AppPolicy::new(
-            app.weak(),
-            Vec::new(),
-        )));
-        app.set_waker(|| {});
-        app.start();
-        let harness = Harness { engine, app };
-        harness.pump();
-        harness
-    }
-
-    fn pump(&self) {
-        for _ in 0..12 {
-            self.app.poll_parked();
-            if self.app.pump().rounds == 0 && self.app.poll_parked() == 0 {
-                break;
-            }
-        }
-    }
-
-    fn state(&self) -> Arc<BrowserState> {
-        self.app.store().snapshot()
-    }
-
-    fn window(&self) -> WindowId {
-        let state = self.state();
-        state
-            .window_order
-            .iter()
-            .find(|id| {
-                state
-                    .window(id.as_str())
-                    .is_some_and(|w| w.kind == WindowKind::Main)
-            })
-            .cloned()
-            .expect("a main window")
-    }
-
-    fn open(&self, url: &str) -> TabId {
-        let tab = self
-            .app
-            .dispatch_action(Action::NewTab {
-                window: self.window(),
-                tab: NewTab {
-                    url: Some(url.into()),
-                    ..NewTab::default()
-                },
-            })
-            .unwrap()
-            .tab
-            .unwrap();
-        self.app
-            .dispatch_action(Action::ActivateTab { tab: tab.clone() })
-            .unwrap();
-        self.pump();
-        tab
-    }
-
     fn engine_choice(&self, id: &str) {
-        self.app
-            .dispatch_action(Action::UpdateSettings {
-                patch: SettingsPatch::new().set("searchEngine", id),
-                from_sync: false,
-            })
-            .unwrap();
-        self.pump();
+        self.settings(SettingsPatch::new().set("searchEngine", id));
     }
 
     fn urls(&self) -> Vec<String> {
@@ -100,10 +35,125 @@ impl Harness {
     }
 }
 
+fn default_search_requests(h: &Harness) -> Vec<serde_json::Value> {
+    h.engine
+        .take_calls()
+        .into_iter()
+        .filter_map(|call| match call {
+            MockCall::Global(command @ GlobalCommand::SetDefaultSearchEngine { .. }) => {
+                Some(serde_json::to_value(command).unwrap())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn windows_sends_the_default_to_chromiums_page_menu_like_linux() {
+    let _scope = ardia_app::control_scope::ControlScope::isolated();
+    let h = Harness::started(
+        fresh_store("windows-selection-search"),
+        MockBrowserEngine::started().reporting(EngineBackend::Windows),
+        CoordinatorConfig::default(),
+    );
+    assert_eq!(
+        default_search_requests(&h),
+        [json!({
+            "op": "setDefaultSearchEngine", "name": "Google",
+            "keyword": "google.com", "url": "https://www.google.com/search?q=%s",
+        })]
+    );
+    h.engine_choice("bing");
+    assert_eq!(default_search_requests(&h)[0]["name"], "Bing");
+}
+
+#[test]
+fn macos_keeps_its_own_page_menu_search() {
+    let _scope = ardia_app::control_scope::ControlScope::isolated();
+    let h = Harness::started(
+        fresh_store("mac-selection-search"),
+        MockBrowserEngine::started().reporting(EngineBackend::Mac),
+        CoordinatorConfig::default(),
+    );
+    h.engine_choice("bing");
+    assert!(default_search_requests(&h).is_empty());
+}
+
+#[test]
+fn linux_sends_the_default_to_chromiums_page_menu_on_start_and_when_it_changes() {
+    let _scope = ardia_app::control_scope::ControlScope::isolated();
+    let h = Harness::started(
+        fresh_store("linux-selection-search"),
+        MockBrowserEngine::started().reporting(EngineBackend::Linux),
+        CoordinatorConfig::default(),
+    );
+    let requests = || {
+        h.engine
+            .take_calls()
+            .into_iter()
+            .filter_map(|call| match call {
+                MockCall::Global(command @ GlobalCommand::SetDefaultSearchEngine { .. }) => {
+                    Some(serde_json::to_value(command).unwrap())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let google = [json!({
+        "op": "setDefaultSearchEngine", "name": "Google",
+        "keyword": "google.com", "url": "https://www.google.com/search?q=%s",
+    })];
+    assert_eq!(requests(), google);
+    h.open_active("https://page.example/");
+    h.settings(SettingsPatch::new().set("searchSuggestions", false));
+    assert!(requests().is_empty());
+    h.engine_choice("bing");
+    assert_eq!(requests()[0]["name"], "Bing");
+    for url in ["https://one.example/?q=%s", "https://two.example/?q=%s"] {
+        h.settings(
+            SettingsPatch::new()
+                .set("customSearchUrl", url)
+                .set("searchEngine", "custom"),
+        );
+        assert_eq!(requests()[0]["url"], url);
+    }
+    let extension = |controls| {
+        json!([{
+            "profile": "default", "extensionId": "example", "extensionName": "Example",
+            "name": "Example Search", "keyword": "ex", "url": "https://example.org/?q=%s",
+            "isDefault": controls,
+        }])
+    };
+    h.settings(
+        SettingsPatch::new()
+            .set("extensionSearchEngines", extension(true))
+            .set("searchEngine", "google"),
+    );
+    assert_eq!(h.state().default_search_engine().name, "Example Search");
+    assert_eq!(
+        requests(),
+        google,
+        "Chromium applies extension control per profile and other profiles still need Google"
+    );
+    h.settings(
+        SettingsPatch::new()
+            .set("extensionSearchEngines", extension(false))
+            .set("searchEngine", "extension:example"),
+    );
+    assert_eq!(
+        requests(),
+        [json!({
+            "op": "setDefaultSearchEngine", "name": "Example Search",
+            "keyword": "ex", "url": "https://example.org/?q=%s",
+        })]
+    );
+}
+
 #[test]
 fn the_page_menu_names_and_searches_with_the_default_engine() {
-    let h = Harness::new();
-    let page = h.open("https://page.example/");
+    let _scope = ardia_app::control_scope::ControlScope::isolated();
+    let h = harness();
+    let page = h.open_active("https://page.example/");
     let engine_tab = h.app.engine_tab(&page).expect("the page is in the engine");
 
     h.engine_choice("google");
@@ -159,4 +209,45 @@ fn the_page_menu_names_and_searches_with_the_default_engine() {
         "the search uses the default engine: {:?}",
         h.urls()
     );
+}
+
+#[gpui::test]
+fn page_plugin_actions_are_available_only_in_windows_that_can_show_them(
+    cx: &mut gpui::TestAppContext,
+) {
+    use ardia_ui::chrome_slots::{self, Composition, Contribution, SlotId};
+    use gpui::IntoElement;
+
+    let _scope = ardia_app::control_scope::ControlScope::isolated();
+    let h = harness();
+    let url = "https://page.example/";
+    let main = h.open_active(url);
+    let little = h
+        .app
+        .dispatch_action(ardia_state::Action::OpenWindow {
+            kind: ardia_state::windows::WindowKind::LittleArdia,
+            profile: None,
+            url: Some(url.into()),
+            frame: None,
+        })
+        .unwrap()
+        .window
+        .unwrap();
+    h.pump();
+    let _handle = cx.update(|cx| {
+        chrome_slots::register(
+            Contribution::new("menu", SlotId::MenusPage, Composition::Append, |_, _| {
+                gpui::div().into_any_element()
+            }),
+            cx,
+        )
+    });
+    let offered = |tab| {
+        h.engine
+            .simulate_context_menu(h.live(tab), ContextMenuTarget::Page(url.into()))
+            .iter()
+            .any(|entry| entry.id == "ardia.pluginPageMenu")
+    };
+    assert!(offered(&main));
+    assert!(!offered(&h.active(&little)));
 }

@@ -1,20 +1,23 @@
 import { readFileSync } from "node:fs";
+import { crashedVersionSql } from "../lib/crash-version";
 import { identityOf } from "../lib/identity";
+import { buildVersions } from "./build-versions";
 import { num, query, str, type QueryParams } from "./clickhouse";
 import { isDev, serverEnv } from "./env";
 import { feedbackFileBases } from "./feedback-files";
 import { fixStatus, type FixStatus, type InstallHistory, type Issue } from "./fix-status";
 import { gh, github } from "./github";
-import { APP_SOURCE, prop } from "./sql";
+import { OTEL_APP_SOURCE, OTEL_VALID, otelDateSpan, otelLogs } from "./sql";
 
 const REPO = "ardia-browser/ardia";
+const REPO_ISSUE_URL = /^https:\/\/github\.com\/ardia-browser\/ardia\/issues\/(\d+)\/?$/;
 const ISSUE_TTL_MS = 10 * 60_000;
 const LIST_LIMIT = 500;
 const REPORT_CACHE = { freshMs: 60_000, keepMs: 10 * 60_000 };
 
 export const REPORT_ID = /^(FB-[A-Z0-9]{3,16}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
-const RID = `coalesce(nullIf(properties['feedback_id'], ''), nullIf(properties['reference'], ''), nullIf(properties['id'], ''), uuid)`;
-const FEEDBACK = `event IN ('feedback_submitted', 'cli_feedback')`;
+const RID = `coalesce(nullIf(LogAttributes['feedback_id'], ''), nullIf(LogAttributes['reference'], ''), nullIf(LogAttributes['id'], ''), Uuid)`;
+const FEEDBACK = `(Event IN ('feedback_submitted', 'cli_feedback') AND ${OTEL_VALID})`;
 
 export type Attachment = { name: string; bytes: number; type: string; url: string };
 
@@ -71,13 +74,25 @@ const firstLine = (text: string) => {
   return line.length > 67 ? `${line.slice(0, 66)}…` : line;
 };
 
+export function safeIssueLink(rawIssueNumber: unknown, rawIssueUrl: unknown): { issueNumber: number | null; issueUrl: string } {
+  const fromNumber = num(rawIssueNumber);
+  const validNumber = Number.isSafeInteger(fromNumber) && fromNumber > 0 ? fromNumber : 0;
+  const matched = REPO_ISSUE_URL.exec(str(rawIssueUrl).trim());
+  const fromUrl = matched ? Number(matched[1]) : 0;
+  const issueNumber = validNumber || (Number.isSafeInteger(fromUrl) && fromUrl > 0 ? fromUrl : 0) || null;
+  return {
+    issueNumber,
+    issueUrl: issueNumber ? `https://github.com/${REPO}/issues/${issueNumber}` : "",
+  };
+}
+
 function toReport(uuid: string, at: number, event: string, distinctId: string, rid: string, p: Record<string, string>): Report {
   const legacy = event === "cli_feedback";
   const id = legacy ? uuid : rid;
   const attachments = jsonList<{ name?: unknown; bytes?: unknown; type?: unknown }>(p.attachments ?? "")
     .filter((a) => typeof a?.name === "string" && /^[\w.-]{1,120}$/.test(a.name as string))
     .map((a) => ({ name: a.name as string, bytes: num(a.bytes), type: str(a.type), url: `/files/feedback/${encodeURIComponent(id)}/${encodeURIComponent(a.name as string)}` }));
-  const issueNumber = num(p.issue_number) || Number(/\/issues\/(\d+)/.exec(p.issue_url ?? "")?.[1] ?? 0) || null;
+  const { issueNumber, issueUrl } = safeIssueLink(p.issue_number, p.issue_url);
   const version = legacy ? str(p.cli_version) : str(p.app_version || p.$app_version || p.cli_version);
   const text = legacy ? str(p.text) : str(p.description);
   return {
@@ -102,7 +117,7 @@ function toReport(uuid: string, at: number, event: string, distinctId: string, r
     watchUntil: parseWhen(str(p.watch_until)),
     attachments,
     issueNumber,
-    issueUrl: str(p.issue_url) || (issueNumber ? `https://github.com/${REPO}/issues/${issueNumber}` : ""),
+    issueUrl,
     agent: legacy ? str(p.agent) || "ardia" : "",
     command: str(p.about_command),
     recent: jsonList<unknown>(p.recent_commands ?? "").filter((x): x is string => typeof x === "string"),
@@ -129,11 +144,11 @@ function fixtureReports(): Report[] {
 
 async function loadReports(where: string, params: QueryParams, full: boolean, signal?: AbortSignal): Promise<Report[]> {
   const rows = await query(
-    `SELECT uuid, toUnixTimestamp64Milli(timestamp), event, distinct_id, ${RID},
-       ${full ? "properties" : `mapApply((k, v) -> (k, if(k IN ('description', 'text'), substring(v, 1, 600), v)), mapFilter((k, v) -> k NOT IN ('diagnostics', '$exception_list'), properties))`}
-     FROM telemetry.events
+    `SELECT Uuid, toUnixTimestamp64Milli(Timestamp), toString(Event), DistinctId, ${RID},
+       ${full ? "CAST(LogAttributes, 'Map(String, String)')" : `mapApply((k, v) -> (k, if(k IN ('description', 'text'), substring(v, 1, 600), v)), mapFilter((k, v) -> k NOT IN ('diagnostics', '$exception_list'), CAST(LogAttributes, 'Map(String, String)')))`}
+     FROM ${otelLogs(0, { final: true })}
      WHERE ${FEEDBACK} AND ${where}
-     ORDER BY timestamp DESC
+     ORDER BY Timestamp DESC
      LIMIT ${LIST_LIMIT}`,
     signal,
     REPORT_CACHE,
@@ -143,7 +158,7 @@ async function loadReports(where: string, params: QueryParams, full: boolean, si
 }
 
 export async function reportsFor(person: string, signal?: AbortSignal): Promise<Report[]> {
-  const [rows, fixture] = await Promise.all([loadReports("distinct_id = {person:String}", { person }, false, signal), Promise.resolve(fixtureReports())]);
+  const [rows, fixture] = await Promise.all([loadReports("DistinctId = {person:String}", { person }, false, signal), Promise.resolve(fixtureReports())]);
   return [...fixture.filter((r) => r.person === person), ...rows].sort((a, b) => b.at - a.at);
 }
 
@@ -163,27 +178,28 @@ export function issue(number: number): Promise<Issue | null> {
 }
 
 
-const EXCEPTION_TYPE = `coalesce(nullIf(JSONExtractString(properties['$exception_types'], 1), ''), nullIf(JSONExtractString(properties['$exception_list'], 1, 'type'), ''), 'Error')`;
+const EXCEPTION_TYPE = `coalesce(nullIf(JSONExtractString(LogAttributes['$exception_types'], 1), ''), nullIf(JSONExtractString(LogAttributes['$exception_list'], 1, 'type'), ''), 'Error')`;
 
 async function histories(people: string[], since: number, signal?: AbortSignal): Promise<Map<string, InstallHistory>> {
   const out = new Map<string, InstallHistory>();
   const ids = people.filter((p) => /^[\w-]{6,64}$/.test(p));
   if (!ids.length) return out;
-  const params = { ids: ids.join(","), since: since / 1000 };
+  const params = { ids: ids.join(",") };
+  const { builds } = await buildVersions();
   const [versions, exceptions] = await Promise.all([
     query(
-      `SELECT distinct_id, groupUniqArray(${prop("$app_version")}) FROM telemetry.events
-       WHERE ${APP_SOURCE} AND distinct_id IN splitByChar(',', {ids:String}) AND timestamp >= toDateTime64({since:Float64}, 3, 'UTC') AND ${prop("$app_version")} != ''
-       GROUP BY distinct_id`,
+      `SELECT DistinctId, groupUniqArray(toString(AppVersion)) FROM ${otelLogs(since)}
+       WHERE ${OTEL_APP_SOURCE} AND DistinctId IN splitByChar(',', {ids:String}) AND ${otelDateSpan(since)} AND AppVersion != ''
+       GROUP BY DistinctId`,
       signal,
       REPORT_CACHE,
       params,
     ),
     query(
-      `SELECT distinct_id, toUnixTimestamp64Milli(timestamp), if(properties['crashed_version'] != '', properties['crashed_version'], ${prop("$app_version")}), ${EXCEPTION_TYPE}
-       FROM telemetry.events
-       WHERE event = '$exception' AND distinct_id IN splitByChar(',', {ids:String}) AND timestamp >= toDateTime64({since:Float64} - 86400, 3, 'UTC')
-       ORDER BY timestamp
+      `SELECT DistinctId, toUnixTimestamp64Milli(Timestamp), ${crashedVersionSql(builds)}, ${EXCEPTION_TYPE}
+       FROM ${otelLogs(since - 86_400_000)}
+       WHERE Event = '$exception' AND ${OTEL_VALID} AND DistinctId IN splitByChar(',', {ids:String}) AND ${otelDateSpan(since - 86_400_000)}
+       ORDER BY Timestamp
        LIMIT 5000`,
       signal,
       REPORT_CACHE,
@@ -223,7 +239,7 @@ export async function listFeedback(signal?: AbortSignal) {
 
 export async function getFeedbackReport(id: string, signal?: AbortSignal) {
   const fixture = fixtureReports().find((r) => r.id.toLowerCase() === id.toLowerCase() || r.uuid === id.toLowerCase());
-  const rows = fixture ? [fixture] : await loadReports(`(${RID} = {id:String} OR uuid = {id:String})`, { id }, true, signal);
+  const rows = fixture ? [fixture] : await loadReports(`(${RID} = {id:String} OR Uuid = {id:String})`, { id }, true, signal);
   const [report] = await withStatus(rows.slice(0, 1), signal);
   return report ?? null;
 }

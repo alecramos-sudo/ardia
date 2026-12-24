@@ -11,7 +11,7 @@ const home = homeUrl(Astro.site);
 const url = new URL("donate/", home).href;
 const title = "Donate to Ardia · support a free, open-source browser";
 const description =
-  "Chip in once or monthly to keep Ardia free, open source under GPL-3.0, and independent. Meet the companies and monthly sponsors funding the project.";
+  "Support the people who build Ardia with a one-time or monthly gift. See who sponsors the project and how contributions work.";
 const jsonLd = [aboutArdiaPage({ home, url, title, description }), breadcrumbs(home, ["Donate", url])];
 ---
 
@@ -21,17 +21,16 @@ const jsonLd = [aboutArdiaPage({ home, url, title, description }), breadcrumbs(h
     <Sponsors page />
 
     <section class="details paint edge edge-b dark" data-paint="latenight" aria-labelledby="details-title">
-      <div class="wrap details-grid">
-        <header class="details-head">
-          <p class="label kicker">The details</p>
-          <h2 class="poster" id="details-title" data-reveal>No strings <br />attached.</h2>
-          <p class="sub">Every dollar goes to keeping Ardia free, fast and independent.</p>
+      <div class="wrap page-grid split-section">
+        <header class="split-heading">
+          <h2 class="poster" id="details-title" data-reveal>How gifts <br />work</h2>
+          <p class="sub">Choose a one-time gift or a monthly contribution.</p>
         </header>
         <dl class="facts">
           <div class="fact">
             <dt>Where it goes</dt>
             <dd>
-              Subscriptions and coffee for the maintainers, keeping Ardia independent and shipping.
+              Your gift helps pay for the tools and subscriptions the maintainers use to build Ardia.
             </dd>
           </div>
           <div class="fact">
@@ -74,58 +73,6 @@ const jsonLd = [aboutArdiaPage({ home, url, title, description }), breadcrumbs(h
 </Base>
 
 <style>
-  .details {
-    padding: clamp(64px, 5vw, 112px) 0 clamp(88px, 5rem + 5vw, 160px);
-  }
-  .details-grid {
-    display: grid;
-    grid-template-columns: repeat(12, minmax(0, 1fr));
-    column-gap: var(--gutter);
-    row-gap: 40px;
-  }
-  .details-head {
-    grid-column: 1 / span 5;
-    align-self: start;
-    position: sticky;
-    top: 100px;
-  }
-  .details-head h2 {
-    font-size: clamp(2.6rem, 1.2rem + 4vw, 5.2rem);
-  }
-  .sub {
-    margin-top: 20px;
-    max-width: 22em;
-    font-size: var(--t-lede);
-    color: var(--ink-2);
-  }
-  .facts {
-    grid-column: 7 / -1;
-    margin: 0;
-    border-top: 2px solid var(--ink);
-  }
-  .fact {
-    padding: 22px 0 24px;
-    border-bottom: 1px solid var(--night-rule);
-  }
-  dt {
-    font-family: var(--mono);
-    font-size: var(--t-label);
-    font-stretch: 87.5%;
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
-    color: var(--ink-3);
-  }
-  dd {
-    margin: 8px 0 0;
-    color: var(--ink);
-  }
-  @media (max-width: 960px) {
-    .details-head,
-    .facts {
-      grid-column: 1 / -1;
-      position: static;
-    }
-  }
 </style>
 
 <script>

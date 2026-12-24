@@ -27,21 +27,20 @@ export type BandName =
 
 interface Band {
   readonly stops: readonly (readonly [string, number])[];
-  readonly dab: string;
 }
 
 export const BANDS: Record<BandName, Band> = {
-  noon: { stops: [["#f3e9d6", 0], ["#f3e7cf", 45], ["#f0c983", 100]], dab: "var(--forest)" },
-  golden: { stops: [["#f0c983", 0], ["#f2d39b", 40], ["#eab47f", 100]], dab: "var(--forest)" },
-  afternoon: { stops: [["#eab47f", 0], ["#e8a682", 100]], dab: "var(--forest)" },
-  dusk: { stops: [["#e69b92", 0], ["#e09f91", 40], ["#dca0a3", 100]], dab: "var(--sun)" },
-  plum: { stops: [["#4a3a69", 0], ["#473a68", 50], ["#433b68", 100]], dab: "var(--sun)" },
-  night: { stops: [["#433b68", 0], ["#373d69", 40], ["#2c416c", 100]], dab: "var(--sun)" },
-  latenight: { stops: [["#2c416c", 0], ["#24365e", 45], ["#1d2b4c", 100]], dab: "var(--sun)" },
-  midnight: { stops: [["#1d2b4c", 0], ["#121a2e", 40], ["#0d1424", 100]], dab: "var(--sun)" },
-  midmorning: { stops: [["#e9ead8", 0], ["#f3e7cf", 40], ["#f2d39b", 100]], dab: "var(--forest)" },
-  daylong: { stops: [["#e9ead8", 0], ["#f3e7cf", 22], ["#f2d39b", 70], ["#eab47f", 100]], dab: "var(--forest)" },
-  sundown: { stops: [["#e3a585", 0], ["#e09f91", 50], ["#dca0a3", 100]], dab: "var(--sun)" },
+  noon: { stops: [["#f3e9d6", 0], ["#f3e7cf", 45], ["#f0c983", 100]] },
+  golden: { stops: [["#f0c983", 0], ["#f2d39b", 40], ["#eab47f", 100]] },
+  afternoon: { stops: [["#eab47f", 0], ["#e8a682", 100]] },
+  dusk: { stops: [["#e69b92", 0], ["#e09f91", 40], ["#dca0a3", 100]] },
+  plum: { stops: [["#4a3a69", 0], ["#473a68", 50], ["#433b68", 100]] },
+  night: { stops: [["#433b68", 0], ["#373d69", 40], ["#2c416c", 100]] },
+  latenight: { stops: [["#2c416c", 0], ["#24365e", 45], ["#1d2b4c", 100]] },
+  midnight: { stops: [["#1d2b4c", 0], ["#121a2e", 40], ["#0d1424", 100]] },
+  midmorning: { stops: [["#e9ead8", 0], ["#f3e7cf", 40], ["#f2d39b", 100]] },
+  daylong: { stops: [["#e9ead8", 0], ["#f3e7cf", 22], ["#f2d39b", 70], ["#eab47f", 100]] },
+  sundown: { stops: [["#e3a585", 0], ["#e09f91", 50], ["#dca0a3", 100]] },
 };
 
 export interface Tokens {
@@ -114,8 +113,8 @@ export function paintCss(): string {
       const declarations = [
         `--bg: ${tokens.ground}`,
         `--bg-top: ${band.stops[0][0]}`,
+        `--bg-end: ${band.stops[band.stops.length - 1][0]}`,
         `--wash: linear-gradient(180deg, ${wash})`,
-        `--dab: ${band.dab}`,
         `--ink: ${tokens.ink}`,
         `--ink-2: ${tokens.ink2}`,
         `--ink-3: ${tokens.ink3}`,

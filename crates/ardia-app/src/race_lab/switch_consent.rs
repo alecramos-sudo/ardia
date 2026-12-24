@@ -124,14 +124,7 @@ fn switch_consent_every_counted_continuation_keeps_the_consent_it_began_under() 
 #[test]
 fn switch_consent_a_webkit_load_waiting_on_a_domain_lookup_counts_under_the_load_s_consent() {
     let (_on, lab) = sharing_off_lab();
-    super::set_offers_webkit(true);
-    struct Off;
-    impl Drop for Off {
-        fn drop(&mut self) {
-            super::set_offers_webkit(false);
-        }
-    }
-    let _off = Off;
+    let _off = super::offer_webkit();
     crate::webkit::telemetry::set_allowed(true);
     lab.app.hook_site_gate_here();
     lab.engine.gate().hold_services(&["ac_registrable_domains"]);

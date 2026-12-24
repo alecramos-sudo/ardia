@@ -3,142 +3,72 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use ardia_state::TabId;
-use ardia_theme::layout::sidebar;
-use ardia_theme::motion::CubicBezier;
+use ardia_theme::motion::{CubicBezier, duration};
 use gpui::{
-    AnyElement, App, Bounds, Element, ElementId, GlobalElementId, Hsla, InspectorElementId,
-    IntoElement, LayoutId, ParentElement, Pixels, Point, SharedString, Styled, Window, canvas, div,
-    point, prelude::*,
+    AnyElement, App, Bounds, Element, GlobalElementId, InspectorElementId, IntoElement, LayoutId,
+    Pixels, Point, Styled, Window, canvas, point,
 };
 
-use crate::primitives::fade_label::fade_label;
-use crate::primitives::favicon::{Favicon, render_favicon};
-use crate::primitives::icons::{Icon, icon};
-use crate::scale::px;
 use crate::sidebar::motion_clock;
 
-pub const SLIDE_MS: u64 = 140;
-pub const CLOSE_FADE_MS: u64 = 100;
-pub const APPEAR_MS: u64 = 140;
+mod close_gap;
+#[cfg(test)]
+mod flip_tests;
+mod reveal;
+
+pub use close_gap::{close_gap, closing_gap, hits_at_rest};
+pub use reveal::{REVEAL_MASK_REACH, Revealing, emerging, revealing};
+
+pub const SLIDE_MS: u64 = duration::BASE.as_millis() as u64;
+pub const APPEAR_MS: u64 = duration::BASE.as_millis() as u64;
 pub const MAX_APPEARING: usize = 4;
-
-#[derive(Clone, Debug)]
-pub struct RowSnap {
-    pub title: SharedString,
-    pub favicon: Favicon,
-    pub indent: f32,
-    pub hovered: bool,
-    pub ink: Hsla,
-    pub hover: Hsla,
-    pub icon_size: f32,
-    pub title_size: f32,
-    pub icon_ink: Hsla,
-    pub palette: crate::look::Palette,
-}
-
-#[derive(Clone, Debug)]
-struct Ghost {
-    snap: RowSnap,
-    top: f32,
-    left: f32,
-    width: f32,
-    since: Instant,
-}
 
 #[derive(Clone, Copy, Debug, Default)]
 struct RowPlace {
     frame: u64,
-    rel: f32,
+    origin: u64,
+    rel: Point<f32>,
     top: f32,
     left: f32,
+    root: Point<f32>,
     width: f32,
-    slide_from: f32,
+    height: f32,
+    slide_from: Point<f32>,
     since: Option<Instant>,
     pass: u64,
 }
 
+impl RowPlace {
+    fn drawn_top(&self) -> f32 {
+        self.top + offset_of(self).unwrap_or(0.0)
+    }
+
+    fn drawn_left(&self) -> f32 {
+        self.left + shift_of(self).map_or(0.0, |shift| shift.x)
+    }
+
+    fn in_root(&self) -> Point<f32> {
+        point(self.left - self.root.x, self.top - self.root.y)
+    }
+}
+
 type OriginMark = (f32, f32, u64);
 
-thread_local! {
-    static SNAPS: RefCell<HashMap<(String, TabId), RowSnap>> = RefCell::new(HashMap::new());
-    static GHOSTS: RefCell<HashMap<String, Vec<Ghost>>> = RefCell::new(HashMap::new());
-    static PLACES: RefCell<HashMap<(String, TabId), RowPlace>> = RefCell::new(HashMap::new());
-    static ORIGINS: RefCell<HashMap<(String, String), OriginMark>> = RefCell::new(HashMap::new());
-    static PASSES: RefCell<HashMap<String, u64>> = RefCell::new(HashMap::new());
-    static SECTION_EDGES: RefCell<HashMap<(String, String, SectionEdge), f32>> = RefCell::new(HashMap::new());
-    static APPEARS: RefCell<HashMap<(String, TabId), Instant>> = RefCell::new(HashMap::new());
-    static LIST_CHANGES: RefCell<HashMap<String, ListChange>> = RefCell::new(HashMap::new());
-    static EMERGING: RefCell<HashMap<(String, TabId), Instant>> = RefCell::new(HashMap::new());
-    static JUMPS: RefCell<HashMap<(String, TabId), Instant>> = RefCell::new(HashMap::new());
-}
-
-pub(crate) fn forget_window(window: &str) {
-    SNAPS.with(|m| crate::window::forget::drop_window_pairs(&mut m.borrow_mut(), window));
-    PLACES.with(|m| crate::window::forget::drop_window_pairs(&mut m.borrow_mut(), window));
-    APPEARS.with(|m| crate::window::forget::drop_window_pairs(&mut m.borrow_mut(), window));
-    EMERGING.with(|m| crate::window::forget::drop_window_pairs(&mut m.borrow_mut(), window));
-    JUMPS.with(|m| crate::window::forget::drop_window_pairs(&mut m.borrow_mut(), window));
-    ORIGINS.with(|m| crate::window::forget::drop_window_pairs(&mut m.borrow_mut(), window));
-    GHOSTS.with(|m| crate::window::forget::drop_window_keys(&mut m.borrow_mut(), window));
-    PASSES.with(|m| crate::window::forget::drop_window_keys(&mut m.borrow_mut(), window));
-    LIST_CHANGES.with(|m| crate::window::forget::drop_window_keys(&mut m.borrow_mut(), window));
-    SECTION_EDGES.with(|m| m.borrow_mut().retain(|(owner, _, _), _| owner != window));
-}
-
-#[cfg(test)]
-pub(crate) fn kept_for(window: &str) -> Vec<(&'static str, usize)> {
-    vec![
-        (
-            "list_motion::SNAPS",
-            SNAPS.with(|m| crate::window::forget::count_window_pairs(&m.borrow(), window)),
-        ),
-        (
-            "list_motion::PLACES",
-            PLACES.with(|m| crate::window::forget::count_window_pairs(&m.borrow(), window)),
-        ),
-        (
-            "list_motion::APPEARS",
-            APPEARS.with(|m| crate::window::forget::count_window_pairs(&m.borrow(), window)),
-        ),
-        (
-            "list_motion::EMERGING",
-            EMERGING.with(|m| crate::window::forget::count_window_pairs(&m.borrow(), window)),
-        ),
-        (
-            "list_motion::JUMPS",
-            JUMPS.with(|m| crate::window::forget::count_window_pairs(&m.borrow(), window)),
-        ),
-        (
-            "list_motion::ORIGINS",
-            ORIGINS.with(|m| crate::window::forget::count_window_pairs(&m.borrow(), window)),
-        ),
-        (
-            "list_motion::GHOSTS",
-            GHOSTS.with(|m| crate::window::forget::count_window_keys(&m.borrow(), window)),
-        ),
-        (
-            "list_motion::PASSES",
-            PASSES.with(|m| crate::window::forget::count_window_keys(&m.borrow(), window)),
-        ),
-        (
-            "list_motion::LIST_CHANGES",
-            LIST_CHANGES.with(|m| crate::window::forget::count_window_keys(&m.borrow(), window)),
-        ),
-        (
-            "list_motion::SECTION_EDGES",
-            SECTION_EDGES.with(|m| {
-                m.borrow()
-                    .keys()
-                    .filter(|(owner, _, _)| owner == window)
-                    .count()
-            }),
-        ),
-    ]
+crate::window::forget::window_state! {
+    static PLACES: HashMap<(String, TabId), RowPlace>;
+    static ORIGINS: HashMap<(String, String), OriginMark>;
+    static PASSES: HashMap<String, u64>;
+    static SECTION_EDGES: HashMap<(String, String, SectionEdge), f32>;
+    static APPEARS: HashMap<(String, TabId), Instant>;
+    static LIST_CHANGES: HashMap<String, ListChange>;
+    static OPENING: HashMap<(String, TabId), Instant>;
+    static JUMPS: HashMap<(String, TabId), Instant>;
+    static ROOTS: HashMap<String, Point<f32>>;
 }
 
 pub fn note_jumps(window: &str, jumped: &[TabId]) {
     let now = motion_clock::now();
-    let reach = Duration::from_millis(SLIDE_MS + EMERGE_SLACK_MS);
+    let reach = Duration::from_millis(SLIDE_MS + EMERGE_SLACK_GUARD_MS);
     JUMPS.with(|j| {
         let mut j = j.borrow_mut();
         j.retain(|(w, _), at| w != window && motion_clock::since(*at) < reach);
@@ -148,8 +78,8 @@ pub fn note_jumps(window: &str, jumped: &[TabId]) {
     });
 }
 
-fn jumping(key: &(String, TabId)) -> bool {
-    let reach = Duration::from_millis(SLIDE_MS + EMERGE_SLACK_MS);
+pub(super) fn jumping(key: &(String, TabId)) -> bool {
+    let reach = Duration::from_millis(SLIDE_MS + EMERGE_SLACK_GUARD_MS);
     JUMPS.with(|j| {
         j.borrow()
             .get(key)
@@ -157,92 +87,13 @@ fn jumping(key: &(String, TabId)) -> bool {
     })
 }
 
-pub struct Revealing {
-    key: (String, TabId),
-    child: AnyElement,
-}
-
-pub fn revealing(window: &str, tab: &TabId, child: AnyElement) -> Revealing {
-    Revealing {
-        key: (window.to_owned(), tab.clone()),
-        child,
-    }
-}
-
-pub const REVEAL_MASK_REACH: f32 = 10_000.0;
-
-impl Element for Revealing {
-    type RequestLayoutState = ();
-    type PrepaintState = ();
-
-    fn id(&self) -> Option<ElementId> {
-        None
-    }
-
-    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
-        None
-    }
-
-    fn request_layout(
-        &mut self,
-        _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&InspectorElementId>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> (LayoutId, Self::RequestLayoutState) {
-        (self.child.request_layout(window, cx), ())
-    }
-
-    fn prepaint(
-        &mut self,
-        _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&InspectorElementId>,
-        _bounds: Bounds<Pixels>,
-        _request_layout: &mut Self::RequestLayoutState,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Self::PrepaintState {
-        self.child.prepaint(window, cx);
-    }
-
-    fn paint(
-        &mut self,
-        _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        _request_layout: &mut Self::RequestLayoutState,
-        _prepaint: &mut Self::PrepaintState,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        if !jumping(&self.key) {
-            self.child.paint(window, cx);
-            return;
-        }
-        let push = push_above(
-            &self.key.0,
-            f32::from(bounds.left()),
-            f32::from(bounds.right()),
-            f32::from(bounds.bottom()),
-        );
-        if push >= 0.0 {
-            self.child.paint(window, cx);
-            return;
-        }
-        window.request_animation_frame();
-        let shown = f32::from(bounds.size.height) + push;
-        if shown < 1.0 {
-            return;
-        }
-        let reach = Pixels::from(REVEAL_MASK_REACH);
-        let mask = Bounds::new(
-            point(bounds.origin.x - reach, bounds.origin.y - reach),
-            gpui::size(bounds.size.width + reach * 2.0, Pixels::from(shown) + reach),
-        );
-        window.with_content_mask(Some(gpui::ContentMask { bounds: mask }), |window| {
-            crate::window::parts::paint_under_moving_clip(|| self.child.paint(window, cx))
-        });
-    }
+pub(super) fn opening(key: &(String, TabId)) -> bool {
+    let reach = Duration::from_millis(SLIDE_MS + EMERGE_SLACK_GUARD_MS);
+    OPENING.with(|o| {
+        o.borrow()
+            .get(key)
+            .is_some_and(|at| motion_clock::since(*at) < reach)
+    })
 }
 
 pub fn pass_probe(window: &str) -> AnyElement {
@@ -265,6 +116,14 @@ pub fn pass(window: &str) -> u64 {
 }
 
 pub fn origin_probe(window: &str, profile: &str) -> AnyElement {
+    origin_probe_marking(window, profile, false)
+}
+
+pub fn root_probe(window: &str, profile: &str) -> AnyElement {
+    origin_probe_marking(window, profile, true)
+}
+
+fn origin_probe_marking(window: &str, profile: &str, root: bool) -> AnyElement {
     let key = (window.to_owned(), profile.to_owned());
     canvas(
         move |bounds, _, _| {
@@ -275,6 +134,9 @@ pub fn origin_probe(window: &str, profile: &str) -> AnyElement {
                 let entry = o.entry(key.clone()).or_insert((left, top, 0));
                 *entry = (left, top, entry.2 + 1);
             });
+            if root {
+                ROOTS.with(|r| r.borrow_mut().insert(key.0.clone(), point(left, top)));
+            }
         },
         |_, _, _, _| {},
     )
@@ -315,12 +177,23 @@ pub fn section_edge(window: &str, profile: &str, edge: SectionEdge) -> Option<f3
     })
 }
 
-fn origin(window: &str, profile: &str) -> Option<(f32, u64)> {
+fn origin(window: &str, profile: &str) -> Option<OriginMark> {
     ORIGINS.with(|o| {
         o.borrow()
             .get(&(window.to_owned(), profile.to_owned()))
-            .map(|&(_, top, frame)| (top, frame))
+            .copied()
     })
+}
+
+fn root(window: &str) -> Point<f32> {
+    ROOTS.with(|r| r.borrow().get(window).copied().unwrap_or_default())
+}
+
+fn origin_id(origin: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    origin.hash(&mut hasher);
+    hasher.finish()
 }
 
 pub fn origin_point(window: &str, profile: &str) -> Option<(f32, f32)> {
@@ -365,11 +238,17 @@ pub fn jumped_rows(before: &[TabId], after: &[TabId]) -> Vec<TabId> {
         stays[k] = true;
         walk = back[k];
     }
+    let mut was: Vec<usize> = kept.iter().map(|(_, i)| *i).collect();
+    was.sort_unstable();
     let jumped: Vec<TabId> = kept
         .iter()
+        .enumerate()
         .zip(stays)
-        .filter(|(_, stay)| !stay)
-        .map(|((id, _), _)| (*id).clone())
+        .filter(|((now, (_, i)), stay)| {
+            let then = was.partition_point(|w| w < i);
+            !stay && now.abs_diff(then) > 1
+        })
+        .map(|((_, (id, _)), _)| (*id).clone())
         .collect();
     if jumped.len() > MAX_APPEARING {
         return Vec::new();
@@ -388,13 +267,13 @@ pub fn opened_rows(before: &[TabId], after: &[TabId]) -> Vec<TabId> {
         .cloned()
         .collect();
     let kept = after.iter().any(|id| had.contains(id));
-    if !kept || opened.len() > MAX_APPEARING {
+    if !kept {
         return Vec::new();
     }
     opened
 }
 
-pub const LIST_CHANGE_REACH_MS: u64 = 150;
+pub const LIST_CHANGE_REACH_WINDOW_MS: u64 = 150;
 
 pub const LIST_CHANGE_REACH_PASSES: u64 = 2;
 
@@ -420,11 +299,11 @@ pub fn note_list_change(window: &str) {
     });
 }
 
-fn list_changed(window: &str) -> bool {
+pub fn list_changed(window: &str) -> bool {
     let now_in = pass(window);
     LIST_CHANGES.with(|c| {
         c.borrow().get(window).is_some_and(|change| {
-            motion_clock::since(change.at) < Duration::from_millis(LIST_CHANGE_REACH_MS)
+            motion_clock::since(change.at) < Duration::from_millis(LIST_CHANGE_REACH_WINDOW_MS)
                 && now_in <= change.pass + LIST_CHANGE_REACH_PASSES
         })
     })
@@ -434,57 +313,31 @@ pub fn order_changed<T: PartialEq>(before: (&[TabId], &T), after: (&[TabId], &T)
     before.0 != after.0 || before.1 != after.1
 }
 
-pub fn note_opens(window: &str, opened: &[TabId], order: &[TabId]) {
+pub fn note_opens(window: &str, opened: &[TabId]) {
     if opened.is_empty() {
         return;
     }
     ardia_telemetry::counts::add("sidebar_tab_open_motions", opened.len() as u64);
     let now = motion_clock::now();
+    let fades = opened.len() <= MAX_APPEARING;
     APPEARS.with(|a| {
         let mut a = a.borrow_mut();
         a.retain(|_, at| motion_clock::since(*at) < Duration::from_millis(APPEAR_MS));
-        for id in opened {
+        for id in opened.iter().filter(|_| fades) {
             a.insert((window.to_owned(), id.clone()), now);
         }
     });
-    let reach = Duration::from_millis(SLIDE_MS + EMERGE_SLACK_MS);
-    EMERGING.with(|e| {
-        let mut e = e.borrow_mut();
-        e.retain(|_, at| motion_clock::since(*at) < reach);
-        for id in emerging_rows(order, opened) {
-            e.insert((window.to_owned(), id), now);
+    let reach = Duration::from_millis(SLIDE_MS + EMERGE_SLACK_GUARD_MS);
+    OPENING.with(|o| {
+        let mut o = o.borrow_mut();
+        o.retain(|_, at| motion_clock::since(*at) < reach);
+        for id in opened {
+            o.insert((window.to_owned(), id.clone()), now);
         }
     });
 }
 
-pub const EMERGE_SLACK_MS: u64 = 50;
-
-pub fn tail_key() -> TabId {
-    TabId::from(crate::sidebar::tab_row::NEW_TAB_ROW_KEY)
-}
-
-pub fn emerging_rows(order: &[TabId], opened: &[TabId]) -> Vec<TabId> {
-    let fresh: std::collections::HashSet<&TabId> = opened.iter().collect();
-    let mut out: Vec<TabId> = order
-        .iter()
-        .enumerate()
-        .filter(|(_, id)| fresh.contains(id))
-        .filter_map(|(ix, _)| match order.get(ix + 1) {
-            None => Some(tail_key()),
-            Some(next) if fresh.contains(next) => None,
-            Some(next) => Some(next.clone()),
-        })
-        .collect();
-    out.dedup();
-    out
-}
-
-pub fn emerging(window: &str, tab: &TabId) -> bool {
-    let started = EMERGING.with(|e| e.borrow().get(&(window.to_owned(), tab.clone())).copied());
-    started.is_some_and(|at| {
-        motion_clock::since(at) < Duration::from_millis(SLIDE_MS + EMERGE_SLACK_MS)
-    })
-}
+pub const EMERGE_SLACK_GUARD_MS: u64 = 50;
 
 pub fn appear_progress(elapsed: Duration) -> f32 {
     let t = elapsed.as_secs_f64() / Duration::from_millis(APPEAR_MS).as_secs_f64();
@@ -531,11 +384,19 @@ pub fn row_rect(window: &str, tab: &TabId) -> Option<(f32, f32, f32)> {
         if place.pass == 0 || place.pass + 1 < now_pass {
             return None;
         }
-        Some((
-            place.top + offset_of(place).unwrap_or(0.0),
-            place.left,
-            place.width,
-        ))
+        Some((place.drawn_top(), place.drawn_left(), place.width))
+    })
+}
+
+pub fn row_rest(window: &str, tab: &TabId) -> Option<(f32, f32, f32)> {
+    let now_pass = pass(window);
+    PLACES.with(|places| {
+        let places = places.borrow();
+        let place = places.get(&(window.to_owned(), tab.clone()))?;
+        if place.pass == 0 || place.pass + 1 < now_pass {
+            return None;
+        }
+        Some((place.top, place.left, place.width))
     })
 }
 
@@ -558,10 +419,10 @@ pub fn row_frames(window: &str) -> Vec<(TabId, f32, f32, f32)> {
     })
 }
 
-pub fn push_above(window: &str, left: f32, right: f32, bottom: f32) -> f32 {
+fn rows_below(window: &str, left: f32, right: f32, bottom: f32) -> Option<(f32, f32)> {
     PLACES.with(|places| {
-        places
-            .borrow()
+        let places = places.borrow();
+        let below = places
             .iter()
             .filter(|((w, _), p)| {
                 w == window
@@ -570,19 +431,36 @@ pub fn push_above(window: &str, left: f32, right: f32, bottom: f32) -> f32 {
                     && p.left < right
                     && p.top >= bottom - 0.5
             })
-            .min_by(|a, b| a.1.top.total_cmp(&b.1.top))
-            .and_then(|(_, p)| offset_of(p))
-            .map_or(0.0, |offset| offset.min(0.0))
+            .map(|(_, p)| (p.top, p.top + offset_of(p).unwrap_or(0.0).min(0.0)));
+        let (nearest, highest) = below.fold(
+            (f32::INFINITY, f32::INFINITY),
+            |(nearest, highest), (top, drawn)| (nearest.min(top), highest.min(drawn)),
+        );
+        nearest.is_finite().then_some((nearest, highest))
     })
 }
 
-fn offset_of(place: &RowPlace) -> Option<f32> {
+pub fn push_above(window: &str, left: f32, right: f32, bottom: f32) -> f32 {
+    rows_below(window, left, right, bottom)
+        .map_or(0.0, |(nearest, highest)| (highest - nearest).min(0.0))
+}
+
+pub fn drawn_over(window: &str, left: f32, right: f32, bottom: f32) -> f32 {
+    rows_below(window, left, right, bottom).map_or(0.0, |(_, highest)| (highest - bottom).min(0.0))
+}
+
+fn shift_of(place: &RowPlace) -> Option<Point<f32>> {
     let since = place.since?;
     let elapsed = motion_clock::since(since);
     if elapsed >= Duration::from_millis(SLIDE_MS) {
         return None;
     }
-    Some(place.slide_from * (1.0 - slide_progress(elapsed)))
+    let left = 1.0 - slide_progress(elapsed);
+    Some(point(place.slide_from.x * left, place.slide_from.y * left))
+}
+
+fn offset_of(place: &RowPlace) -> Option<f32> {
+    shift_of(place).map(|shift| shift.y)
 }
 
 fn in_slide(window: &str) -> bool {
@@ -609,25 +487,20 @@ pub fn in_motion(window: &str) -> bool {
             .iter()
             .any(|((w, _), at)| w == window && within(*at, APPEAR_MS))
     });
-    let fading = GHOSTS.with(|ghosts| {
-        ghosts
-            .borrow()
-            .get(window)
-            .is_some_and(|list| list.iter().any(|g| within(g.since, CLOSE_FADE_MS)))
-    });
-    sliding || appearing || fading
+    sliding || appearing
 }
 
 pub fn offset(window: &str, tab: &TabId) -> Option<f32> {
     PLACES.with(|places| {
         let places = places.borrow();
-        let place = places.get(&(window.to_owned(), tab.clone()))?;
-        let since = place.since?;
-        let elapsed = motion_clock::since(since);
-        if elapsed >= Duration::from_millis(SLIDE_MS) {
-            return None;
-        }
-        Some(place.slide_from * (1.0 - slide_progress(elapsed)))
+        offset_of(places.get(&(window.to_owned(), tab.clone()))?)
+    })
+}
+
+pub fn shift(window: &str, tab: &TabId) -> Option<Point<f32>> {
+    PLACES.with(|places| {
+        let places = places.borrow();
+        shift_of(places.get(&(window.to_owned(), tab.clone()))?)
     })
 }
 
@@ -637,32 +510,59 @@ fn observe(
     bounds: Bounds<Pixels>,
     animate: bool,
     still: bool,
-) -> Option<f32> {
+) -> Option<Point<f32>> {
     let top = f32::from(bounds.origin.y);
     let left = f32::from(bounds.origin.x);
-    let (base, frame) = origin(&key.0, profile).unwrap_or((0.0, 0));
-    let rel = top - base;
+    let (base_left, base_top, frame) = origin(&key.0, profile).unwrap_or((0.0, 0.0, 0));
+    let rel = point(left - base_left, top - base_top);
+    let origin = origin_id(profile);
+    let root = root(&key.0);
+    let now_pass = pass(&key.0);
     let busy = crate::sidebar::drag_motion::busy(&key.0);
     PLACES.with(|places| {
         let mut places = places.borrow_mut();
-        let fresh_place = places
-            .get(key)
-            .is_some_and(|p| painted_last_frame(p.frame, frame));
+        let fresh_place = places.get(key).is_some_and(|p| {
+            if p.origin == origin {
+                painted_last_frame(p.frame, frame)
+            } else {
+                p.pass != 0 && p.pass + 1 == now_pass
+            }
+        });
         let place = places.entry(key.clone()).or_insert(RowPlace {
+            origin,
             rel,
             top,
             left,
+            root,
             ..RowPlace::default()
         });
-        let delta = place.rel - rel;
-        let moved = delta.abs() > 0.5 && (place.left - left).abs() < 0.5 && fresh_place;
-        let current = offset_of(place).unwrap_or(0.0);
+        let delta = if place.origin == origin {
+            point(place.rel.x - rel.x, place.rel.y - rel.y)
+        } else {
+            let was = place.in_root();
+            point(was.x - (left - root.x), was.y - (top - root.y))
+        };
+        let moved = (delta.x.abs() > 0.5 || delta.y.abs() > 0.5) && fresh_place;
+        let current = shift_of(place).unwrap_or_default();
+        place.origin = origin;
         place.rel = rel;
         place.top = top;
         place.left = left;
+        place.root = root;
         place.width = f32::from(bounds.size.width);
-        place.pass = pass(&key.0);
+        place.height = f32::from(bounds.size.height);
+        place.pass = now_pass;
         place.frame = frame;
+        PLACE_LOG.with_borrow_mut(|log| {
+            if let Some(log) = log {
+                log.push(PlaceShot {
+                    key: key.clone(),
+                    top,
+                    left,
+                    width: place.width,
+                });
+            }
+        });
         if busy || still {
             place.since = None;
         }
@@ -670,16 +570,55 @@ fn observe(
             if still {
                 ardia_telemetry::counts::count("reduced_motion_still_rows");
             } else {
-                place.slide_from = slide_from(current, delta);
+                place.slide_from = point(
+                    slide_from(current.x, delta.x),
+                    slide_from(current.y, delta.y),
+                );
                 place.since = Some(motion_clock::now());
             }
         }
-        offset_of(place)
+        shift_of(place)
     })
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlaceShot {
+    key: (String, TabId),
+    top: f32,
+    left: f32,
+    width: f32,
+}
+
+thread_local! {
+    static PLACE_LOG: RefCell<Option<Vec<PlaceShot>>> = const { RefCell::new(None) };
+}
+
+pub fn capture_places<R>(run: impl FnOnce() -> R) -> (R, Vec<PlaceShot>) {
+    let outer = PLACE_LOG.with(|log| log.replace(Some(Vec::new())));
+    let result = run();
+    let shots = PLACE_LOG.with(|log| log.replace(outer)).unwrap_or_default();
+    (result, shots)
+}
+
+pub fn replay_places(window: &str, shots: &[PlaceShot], moved: Point<f32>) {
+    let now_pass = pass(window);
+    PLACES.with(|places| {
+        let mut places = places.borrow_mut();
+        for shot in shots {
+            if shot.key.0 == window
+                && let Some(place) = places.get_mut(&shot.key)
+            {
+                place.top = shot.top + moved.y;
+                place.left = shot.left + moved.x;
+                place.width = shot.width;
+                place.pass = now_pass;
+            }
+        }
+    });
+}
+
 fn touch(key: &(String, TabId), profile: &str) {
-    let frame = origin(&key.0, profile).map_or(0, |(_, frame)| frame);
+    let frame = origin(&key.0, profile).map_or(0, |(_, _, frame)| frame);
     PLACES.with(|places| {
         if let Some(place) = places.borrow_mut().get_mut(key) {
             place.pass = pass(&key.0);
@@ -714,14 +653,6 @@ impl Element for Sliding {
     type RequestLayoutState = ();
     type PrepaintState = ();
 
-    fn id(&self) -> Option<ElementId> {
-        None
-    }
-
-    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
-        None
-    }
-
     fn request_layout(
         &mut self,
         _id: Option<&GlobalElementId>,
@@ -749,10 +680,11 @@ impl Element for Sliding {
             std::rc::Rc::new(move |_, _| touch(&key, &profile))
         });
         match shift {
-            Some(dy) => {
+            Some(shift) => {
                 window.request_animation_frame();
-                window.with_element_offset(point(Pixels::ZERO, Pixels::from(dy)), |window| {
-                    self.child.prepaint(window, cx)
+                let drawn = point(Pixels::from(shift.x), Pixels::from(shift.y));
+                window.with_element_offset(drawn, |window| {
+                    window.with_hitbox_shift(-drawn, |window| self.child.prepaint(window, cx))
                 });
             }
             None => {
@@ -775,14 +707,6 @@ impl Element for Sliding {
     }
 }
 
-pub fn note_row(window: &str, tab: &TabId, snap: RowSnap) {
-    SNAPS.with(|snaps| {
-        snaps
-            .borrow_mut()
-            .insert((window.to_owned(), tab.clone()), snap)
-    });
-}
-
 pub fn closed_rows(
     before: &[TabId],
     after: &[TabId],
@@ -801,126 +725,23 @@ pub fn note_closes(window: &str, closed: &[TabId]) {
         return;
     }
     crate::sidebar::tab_badge_motion::forget_tabs(window, closed);
-    if closed.len() > 1 {
-        SNAPS.with(|snaps| {
-            let mut snaps = snaps.borrow_mut();
-            for tab in closed {
-                snaps.remove(&(window.to_owned(), tab.clone()));
-            }
-        });
-        PLACES.with(|places| {
-            let mut places = places.borrow_mut();
-            for tab in closed {
-                places.remove(&(window.to_owned(), tab.clone()));
-            }
-        });
-        GHOSTS.with(|ghosts| ghosts.borrow_mut().remove(window));
-        ardia_telemetry::counts::count("sidebar_bulk_closes_without_ghosts");
-        return;
-    }
-    let now = motion_clock::now();
-    let found: Vec<Ghost> = closed
-        .iter()
-        .filter_map(|tab| {
-            let key = (window.to_owned(), tab.clone());
-            let snap = SNAPS.with(|snaps| snaps.borrow_mut().remove(&key))?;
-            let place = PLACES.with(|places| {
-                let mut places = places.borrow_mut();
-                let place = places.get(&key).copied()?;
-                let fresh = fresh(window, &place);
-                places.remove(&key);
-                fresh.then_some(place)
-            })?;
-            Some(Ghost {
-                snap,
-                top: place.top,
-                left: place.left,
-                width: place.width,
-                since: now,
-            })
-        })
-        .collect();
-    if found.is_empty() {
-        return;
-    }
-    ardia_telemetry::counts::add("sidebar_tab_close_motions", found.len() as u64);
-    GHOSTS.with(|ghosts| {
-        ghosts
-            .borrow_mut()
-            .entry(window.to_owned())
-            .or_default()
-            .extend(found)
+    let gap = ardia_theme::layout::sidebar::row_gap();
+    let removed: f32 = PLACES.with(|places| {
+        let mut places = places.borrow_mut();
+        closed
+            .iter()
+            .filter_map(|tab| places.remove(&(window.to_owned(), tab.clone())))
+            .filter(|place| fresh(window, place))
+            .map(|place| place.height + gap)
+            .sum()
     });
-}
-
-pub fn close_fade(elapsed: Duration) -> f32 {
-    let t = elapsed.as_secs_f64() / Duration::from_millis(CLOSE_FADE_MS).as_secs_f64();
-    1.0 - CubicBezier::EASE_OUT.ease(t.clamp(0.0, 1.0)) as f32
-}
-
-pub fn ghosts_under(window: &str, anchor: &TabId) -> Option<AnyElement> {
-    let (top, left) = PLACES.with(|places| {
-        places
-            .borrow()
-            .get(&(window.to_owned(), anchor.clone()))
-            .map(|p| (p.top + offset_of(p).unwrap_or(0.0), p.left))
-    })?;
-    let live: Vec<Ghost> = GHOSTS.with(|ghosts| {
-        let mut ghosts = ghosts.borrow_mut();
-        let list = ghosts.entry(window.to_owned()).or_default();
-        list.retain(|g| motion_clock::since(g.since) < Duration::from_millis(CLOSE_FADE_MS));
-        list.clone()
-    });
-    if live.is_empty() {
-        return None;
-    }
-    let row_height = sidebar::row_height();
-    Some(
-        div()
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_0()
-            .child(crate::sidebar::tab_row::frame_pump())
-            .children(live.into_iter().map(|ghost| {
-                let snap = ghost.snap;
-                let fade = close_fade(motion_clock::since(ghost.since));
-                div()
-                    .absolute()
-                    .top(Pixels::from(ghost.top - top))
-                    .left(Pixels::from(ghost.left - left))
-                    .w(Pixels::from(ghost.width))
-                    .h(px(row_height))
-                    .opacity(fade)
-                    .scale(0.96 + 0.04 * fade)
-                    .rounded(px(sidebar::row_radius(row_height)))
-                    .when(snap.hovered, |d| d.bg(snap.hover))
-                    .pl(px(sidebar::ROW_CONTENT_LEFT + snap.indent))
-                    .pr(px(sidebar::ROW_TRAILING))
-                    .flex()
-                    .items_center()
-                    .gap(px(crate::sidebar::tab_row::TITLE_GAP))
-                    .child(render_favicon(&snap.favicon, snap.icon_size, &snap.palette))
-                    .child(fade_label(snap.title.clone(), snap.ink, snap.title_size))
-                    .when(snap.hovered, |d| {
-                        d.child(
-                            div()
-                                .flex_none()
-                                .size(px(22.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(icon(Icon::XMark, 13., snap.icon_ink)),
-                        )
-                    })
-                    .into_any_element()
-            }))
-            .into_any_element(),
-    )
+    close_gap::hold(window, removed);
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::scale::px;
 
     #[test]
     fn only_the_row_that_jumps_past_the_others_counts_as_jumped() {
@@ -933,13 +754,13 @@ mod tests {
             ids(&["d"])
         );
         assert!(jumped_rows(&ids(&["a", "b", "c"]), &ids(&["a", "b", "c"])).is_empty());
+        assert!(jumped_rows(&ids(&["a", "b", "c"]), &ids(&["b", "a", "c"])).is_empty());
+        assert!(jumped_rows(&ids(&["a", "b", "c"]), &ids(&["a", "c", "b"])).is_empty());
         assert_eq!(
             jumped_rows(&ids(&["a", "b", "c"]), &ids(&["a", "c"])),
             Vec::<TabId>::new()
         );
     }
-
-    use super::*;
 
     #[test]
     fn only_rows_painted_in_the_frame_before_slide() {
@@ -967,6 +788,34 @@ mod tests {
         assert_eq!(slide_from(-12.0, 37.0), 25.0);
     }
 
+    #[gpui::test]
+    fn interrupted_close_drops_the_sliding_sidebar_row_at_once(cx: &mut gpui::TestAppContext) {
+        use crate::tests::support::{Browser, SteppedClock, row_selector};
+
+        let _clock = SteppedClock::start();
+        let browser = Browser::open(cx);
+        let b = browser.new_tab(cx, "https://b.test/");
+        let c = browser.new_tab(cx, "https://c.test/");
+        browser.settle_rows(cx);
+        browser.act(
+            cx,
+            ardia_state::Action::CloseTabs {
+                tabs: vec![b],
+                last_closes_window: false,
+            },
+        );
+        browser.redraw(cx);
+        motion_clock::advance(Duration::from_millis(SLIDE_MS / 2));
+        browser.redraw(cx);
+        let window = browser.window.as_str();
+        assert!(browser.bounds(cx, row_selector(&c)).is_some());
+        assert!(offset(window, &c).is_some_and(|dy| dy > 1.0));
+        browser.keys(cx, "cmd-w");
+        browser.redraw(cx);
+        assert!(browser.bounds(cx, row_selector(&c)).is_none());
+        assert!(row_frames(window).iter().all(|(id, ..)| id != &c));
+    }
+
     #[test]
     fn new_rows_fade_in_only_for_a_few_fresh_tabs() {
         let id = |s: &str| TabId::from(s);
@@ -977,7 +826,13 @@ mod tests {
             .map(|i| id(&format!("n{i}")))
             .chain([id("a")])
             .collect();
-        assert!(opened_rows(&[id("a")], &many).is_empty());
+        let opened = opened_rows(&[id("a")], &many);
+        assert_eq!(opened.len(), 6, "every opened row is revealed");
+        note_opens("many-opened", &opened);
+        assert!(opened.iter().all(|tab| {
+            appearing("many-opened", tab).is_none()
+                && opening(&("many-opened".to_owned(), tab.clone()))
+        }));
         assert_eq!(appear_progress(Duration::ZERO), 0.0);
         assert!((appear_progress(Duration::from_millis(APPEAR_MS)) - 1.0).abs() < 1e-4);
     }
@@ -1027,8 +882,8 @@ mod tests {
         let sharing = crate::tests::sharing::on("list-motion-counts");
         let window = "list-motion-counts";
         let id = |s: &str| TabId::from(s);
-        note_opens(window, &[id("a"), id("b")], &[id("a"), id("b"), id("c")]);
-        note_opens(window, &[], &[id("a"), id("b"), id("c")]);
+        note_opens(window, &[id("a"), id("b")]);
+        note_opens(window, &[]);
         note_list_change(window);
         PLACES.with(|places| {
             places.borrow_mut().insert(
@@ -1053,10 +908,97 @@ mod tests {
         assert_eq!(field("sidebar_tab_motion_interrupts"), 1, "{counts:?}");
     }
 
+    struct FrozenRows(&'static str);
+
+    impl FrozenRows {
+        fn at_pass(window: &'static str, pass: u64) -> Self {
+            motion_clock::step_by_hand();
+            PASSES.with(|passes| passes.borrow_mut().insert(window.to_owned(), pass));
+            Self(window)
+        }
+    }
+
+    impl Drop for FrozenRows {
+        fn drop(&mut self) {
+            motion_clock::run_freely();
+            PLACES.with(|places| places.borrow_mut().retain(|(w, _), _| w != self.0));
+            PASSES.with(|passes| passes.borrow_mut().remove(self.0));
+        }
+    }
+
     #[test]
-    fn the_slide_eases_to_rest_in_140_ms() {
+    fn a_replayed_page_puts_its_recorded_rows_into_this_pass_where_it_is_drawn() {
+        let window = "replayed-rows";
+        let _frozen = FrozenRows::at_pass(window, 5);
+        let row = TabId::from("row");
+        PLACES.with(|places| {
+            places.borrow_mut().insert(
+                (window.to_owned(), row.clone()),
+                RowPlace {
+                    pass: 2,
+                    top: 10.0,
+                    ..RowPlace::default()
+                },
+            )
+        });
+        assert_eq!(row_top(window, &row), None);
+        let ((), empty) = capture_places(|| ());
+        assert!(empty.is_empty());
+        let shot = |tab: &str| PlaceShot {
+            key: (window.to_owned(), TabId::from(tab)),
+            top: 40.0,
+            left: 8.0,
+            width: 200.0,
+        };
+        replay_places(window, &[shot("row"), shot("closed")], point(-50.0, 2.0));
+        assert_eq!(row_top(window, &row), Some(42.0));
+        assert_eq!(row_rect(window, &row), Some((42.0, -42.0, 200.0)));
+        assert_eq!(row_top(window, &TabId::from("closed")), None);
+    }
+
+    #[test]
+    fn rows_opened_together_are_revealed_above_the_highest_row_sliding_under_them() {
+        let window = "reveal-under";
+        let _frozen = FrozenRows::at_pass(window, 3);
+        let place = |top: f32, left: f32, slide_from: f32| RowPlace {
+            pass: 3,
+            top,
+            left,
+            width: 200.0,
+            slide_from: point(0.0, slide_from),
+            since: (slide_from != 0.0).then(motion_clock::now),
+            ..RowPlace::default()
+        };
+        PLACES.with(|places| {
+            let mut places = places.borrow_mut();
+            places.insert(
+                (window.to_owned(), TabId::from("second")),
+                place(34.0, 0.0, 0.0),
+            );
+            places.insert((window.to_owned(), tail()), place(68.0, 0.0, -68.0));
+            places.insert(
+                (window.to_owned(), TabId::from("aside")),
+                place(34.0, 300.0, -200.0),
+            );
+        });
+        assert_eq!(push_above(window, 0.0, 200.0, 30.0), -34.0);
+        assert_eq!(push_above(window, 0.0, 200.0, 64.0), -68.0);
+        assert_eq!(push_above(window, 0.0, 200.0, 98.0), 0.0);
+        assert_eq!(drawn_over(window, 0.0, 200.0, 30.0), -30.0);
+        assert_eq!(drawn_over(window, 0.0, 200.0, 64.0), -64.0);
+        assert_eq!(drawn_over(window, 0.0, 200.0, 98.0), 0.0);
+        motion_clock::advance(Duration::from_millis(SLIDE_MS));
+        assert_eq!(push_above(window, 0.0, 200.0, 30.0), 0.0);
+    }
+
+    fn tail() -> TabId {
+        TabId::from(crate::sidebar::tab_row::NEW_TAB_ROW_KEY)
+    }
+
+    #[test]
+    fn the_slide_eases_to_rest_in_150_ms() {
         assert_eq!(slide_progress(Duration::ZERO), 0.0);
-        assert!((slide_progress(Duration::from_millis(140)) - 1.0).abs() < 1e-4);
-        assert!(slide_progress(Duration::from_millis(70)) > 0.5);
+        assert!((slide_progress(Duration::from_millis(150)) - 1.0).abs() < 1e-4);
+        assert!(slide_progress(Duration::from_millis(75)) > 0.5);
     }
 }

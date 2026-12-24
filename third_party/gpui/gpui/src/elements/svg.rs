@@ -1,5 +1,4 @@
 use std::{
-    f32::consts::TAU,
     fs,
     hash::{Hash, Hasher},
     path::Path,
@@ -11,7 +10,7 @@ use crate::{
     App, Asset, Bounds, Element, GlobalElementId, Hitbox, InspectorElementId, InteractiveElement,
     Interactivity, LayoutId, Pixels, Point, Radians, SharedString, Size, SpriteAnimation,
     StyleRefinement, Styled, TransformationMatrix, Window, ease_in_out, ease_out_quint, heartbeat,
-    linear, point, px, quadratic, radians, size,
+    linear, point, px, quadratic, radians, size, turns,
 };
 use gpui_util::ResultExt;
 
@@ -39,6 +38,10 @@ pub fn svg() -> Svg {
 }
 
 impl Svg {
+    pub(crate) fn is_pure_inline_svg(&self) -> bool {
+        self.external_path.is_none() && self.transformation.is_none()
+    }
+
     /// Set the path to the SVG file for this element.
     pub fn path(mut self, path: impl Into<SharedString>) -> Self {
         self.path = Some(path.into());
@@ -55,10 +58,14 @@ impl Svg {
     /// The SVG will be rendered directly from the provided bytes.
     pub fn data(mut self, data: &[u8]) -> Self {
         // Generate a unique deterministic path based on the data hash for caching
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        let mut hasher = collections::FxHasher::default();
         data.hash(&mut hasher);
         let hash = hasher.finish();
-        let path = SharedString::from(format!("__binary_svg__{}", hash));
+        let mut path = *b"__binary_svg__0000000000000000";
+        for (index, digit) in path.iter_mut().rev().take(16).enumerate() {
+            *digit = b"0123456789abcdef"[((hash >> (index * 4)) & 15) as usize];
+        }
+        let path = SharedString::new(std::str::from_utf8(&path).unwrap());
         self.data = Some(Arc::from(data));
         self.data_path = Some(path);
         self
@@ -406,7 +413,7 @@ impl TimedTransformation {
     pub fn rotation(period: Duration, from: Transformation) -> Self {
         Self::new(period)
             .from(from)
-            .to(from.with_rotation(radians(from.rotate.0 + TAU)))
+            .to(from.with_rotation(from.rotate + turns(1.)))
     }
 
     pub(crate) fn is_animated(&self) -> bool {

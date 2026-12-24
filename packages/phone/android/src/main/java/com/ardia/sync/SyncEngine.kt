@@ -122,10 +122,11 @@ class SyncEngine(
             live[deviceId] = token
         }
         try {
-            host = SyncHost(deviceId, SyncFiles(directory), SyncKeys(entropy), storage)
+            host = SyncHost(deviceId, SyncFiles(directory), SyncKeys(entropy), storage, now)
             host.chainSeen = chainSeen
             script = ScriptEngine(assets, listOf(SharedScript.SYNC))
             host.register(script)
+            script.register("now") { now().toString() }
         } catch (error: Throwable) {
             release(deviceId, token)
             throw error
@@ -188,12 +189,10 @@ class SyncEngine(
     @Synchronized
     override fun cycle(local: LocalBrowsing, retiring: Boolean): CycleOutcome {
         checkLive()
-        host.coordination?.resume()
-        host.timedOut = false
+        host.beginCycle()
         load()
         val input = CycleInput(
             name = local.deviceName,
-            now = now().toDouble(),
             retiring = retiring,
             drivePayloadBytes = if (host.vault.storage is GoogleDriveSyncStorage) GoogleDriveClient.MAX_MEDIA_BYTES - 4096 else null,
             tabs = local.tabs?.map { CycleInput.Tab(it.url, it.title, it.lastActive.toDouble(), it.profileSyncId) },
@@ -203,6 +202,7 @@ class SyncEngine(
         val json = try {
             script.callAsync(SharedScript.SYNC, "runCompanionCycle", listOf(syncJson.encodeToString(input)))
         } catch (error: Exception) {
+            host.recoveryCancellation?.let { throw it }
             if (host.timedOut || host.coordination?.timedOut == true) return CycleOutcome.offline
             throw error
         }
@@ -407,7 +407,6 @@ private data class Saved(val saved: Boolean, val refused: Boolean? = null)
 @Serializable
 private data class CycleInput(
     val name: String,
-    val now: Double,
     val retiring: Boolean,
     val drivePayloadBytes: Int? = null,
     val tabs: List<Tab>?,

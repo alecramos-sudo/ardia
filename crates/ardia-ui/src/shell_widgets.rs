@@ -1,23 +1,35 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Instant;
 
+use ardia_shell::canvas_input::{canvas_listeners, canvas_pointer};
+pub use ardia_shell::scroll_view::ScrollViewWidget;
 use ardia_shell::{
     CompiledStyle, NativeWidget, NativeWidgetRegistry, WidgetContext, WidgetEmitter,
 };
-use ardia_state::TabId;
 use ardia_state::docks::DockEdge;
 use gpui::{
-    AnyElement, App, Context, Entity, FontWeight, Hsla, InteractiveElement, IntoElement,
-    ParentElement, SharedString, Styled, Subscription, Window, div, prelude::*, px,
+    AnyElement, App, Bounds, Entity, FontWeight, Hsla, MouseButton, PathBuilder, Pixels, Point,
+    SharedString, Subscription, Window, div, point, prelude::*, px, size,
 };
 use serde_json::json;
 
 use crate::chrome_slots::{SlotId, native_slot};
 use crate::plugins::markdown::{Block, Span, parse_markdown};
+use crate::primitives::controls::{ButtonKind, PushButton, field_metrics};
+use crate::primitives::icons::{Icon, icon, symbol_icon};
 use crate::primitives::text_input::{InputEvent, InputStyle, TextInput};
+use crate::primitives::tokens::{SheetSize, space};
 use crate::primitives::virtual_list::{self, VirtualItem};
-use crate::window::viewports::tab_viewport;
+use crate::sidebar::motion_clock;
+use ardia_theme::tokens::{concentric, radius};
+pub use thumbnail::TabViewportWidget;
+
+mod card_faces;
+mod group_faces;
+mod tab_faces;
+mod thumbnail;
 
 pub const MAX_MARKDOWN_BYTES: usize = 256 * 1024;
 pub const MAX_LIST_ITEMS: usize = 100_000;
@@ -162,8 +174,8 @@ pub struct WidgetPolicy {
     pub webview_origins: Vec<String>,
 }
 
-fn color(cx: &WidgetContext<'_>, name: &str, fallback: Hsla) -> Hsla {
-    cx.palette.get(name).unwrap_or(fallback)
+fn color(cx: &WidgetContext<'_>, name: &str) -> Hsla {
+    cx.palette.get(name).unwrap_or_else(gpui::transparent_black)
 }
 
 fn styled<E: Styled>(mut element: E, style: Option<&CompiledStyle>) -> E {
@@ -221,43 +233,6 @@ impl NativeWidget for SlotContent {
     }
 }
 
-pub struct TabViewportWidget {
-    pub allowed: bool,
-}
-
-impl NativeWidget for TabViewportWidget {
-    fn props_type(&self) -> &str {
-        "{ tabId: string; radius?: number }"
-    }
-
-    fn doc(&self) -> Option<&str> {
-        Some(
-            "Shows a live browser tab. The first viewport of a tab in a frame gets its page; later ones show a placeholder.",
-        )
-    }
-
-    fn render(&self, cx: WidgetContext<'_>, _: &mut Window, _: &mut App) -> AnyElement {
-        if !self.allowed {
-            ardia_telemetry::counts::count("shell_tab_viewports_refused");
-            return styled(
-                div().debug_selector(|| "tab-viewport-refused".to_owned()),
-                cx.style,
-            )
-            .into_any_element();
-        }
-        let Some(tab) = cx
-            .prop_str("tabId")
-            .filter(|tab| !tab.is_empty() && tab.len() <= 256)
-        else {
-            return styled(div(), cx.style).into_any_element();
-        };
-        let radius = finite(cx.prop_f64("radius"), 0.0, 64.0, 0.0);
-        styled(div().relative(), cx.style)
-            .child(tab_viewport(TabId::new(tab)).radius(radius))
-            .into_any_element()
-    }
-}
-
 pub struct DockAreaWidget;
 
 impl NativeWidget for DockAreaWidget {
@@ -296,15 +271,26 @@ impl NativeWidget for LiquidGlassWidget {
 
     fn render(&self, cx: WidgetContext<'_>, window: &mut Window, _: &mut App) -> AnyElement {
         let radius = finite(cx.prop_f64("radius"), 0.0, 64.0, 12.0);
-        let tint = finite(cx.prop_f64("tint"), 0.0, 1.0, 0.55);
-        let surface = color(&cx, "surface", gpui::black());
+        let tint = finite(
+            cx.prop_f64("tint"),
+            0.0,
+            1.0,
+            crate::primitives::glass::GlassRole::Popover.opacity(),
+        );
+        let surface = color(&cx, "surface");
         let channels = gpui::Rgba::from(surface);
-        let fill = ardia_theme::RgbaColor::new(channels.r, channels.g, channels.b, tint);
+        let permitted = crate::look::glass_permitted();
+        let fill = ardia_theme::RgbaColor::new(
+            channels.r,
+            channels.g,
+            channels.b,
+            if permitted { tint } else { 1. },
+        );
         let glass = crate::primitives::glass::widget_glass(
             fill,
             surface.l < 0.5,
             radius,
-            window.liquid_glass_available(),
+            window.liquid_glass_available() && permitted,
         );
         styled(glass.debug_selector(|| "liquid-glass".to_owned()), cx.style).into_any_element()
     }
@@ -416,10 +402,6 @@ impl NativeWidget for TextInputWidget {
         let value = cx
             .prop_str("value")
             .map(|value| clip(value, MAX_INPUT_BYTES).to_owned());
-        let text = color(&cx, "foreground", gpui::white());
-        let muted = color(&cx, "muted", text.opacity(0.55));
-        let accent = color(&cx, "accent", gpui::blue());
-        let border = color(&cx, "border", text.opacity(0.2));
         let state = {
             let placeholder = placeholder.clone();
             window.use_keyed_state(cx.id.clone(), app, move |_, cx| {
@@ -446,10 +428,13 @@ impl NativeWidget for TextInputWidget {
             }
             input.set_style(
                 InputStyle {
-                    text,
-                    placeholder: muted,
-                    caret: accent,
-                    selection: accent.opacity(0.35),
+                    text: color(&cx, "foreground"),
+                    placeholder: color(&cx, "muted"),
+                    caret: color(&cx, "accent"),
+                    selection: cx
+                        .palette
+                        .get("selection")
+                        .unwrap_or_else(|| color(&cx, "surface-hover")),
                     ..InputStyle::default()
                 },
                 icx,
@@ -463,11 +448,11 @@ impl NativeWidget for TextInputWidget {
                 .debug_selector(|| "shell-text-input".to_owned())
                 .flex()
                 .items_center()
-                .h(px(28.0))
-                .px(px(8.0))
-                .rounded(px(6.0))
+                .h(px(field_metrics::TEXT_HEIGHT))
+                .px(px(space::M))
+                .rounded(px(concentric(radius::field(), space::XXS)))
                 .border_1()
-                .border_color(border),
+                .border_color(color(&cx, "border")),
             cx.style,
         )
         .child(input)
@@ -524,9 +509,9 @@ impl NativeWidget for VirtualListWidget {
             .prop_f64("selected")
             .filter(|value| *value >= 0.0)
             .map(|value| value as usize);
-        let text = color(&cx, "foreground", gpui::white());
-        let hover = color(&cx, "surface-hover", text.opacity(0.08));
-        let chosen = color(&cx, "accent", gpui::blue()).opacity(0.25);
+        let text = color(&cx, "foreground");
+        let hover = color(&cx, "surface-hover");
+        let chosen = cx.palette.get("selected").unwrap_or(hover);
         let emitter = cx.emitter.clone();
         let revision = {
             use std::hash::{Hash, Hasher};
@@ -549,20 +534,19 @@ impl NativeWidget for VirtualListWidget {
             })
             .render(|index, _| {
                 let emitter = emitter.clone();
-                div()
-                    .id(index)
-                    .h(px(row))
-                    .px(px(8.0))
-                    .flex()
-                    .items_center()
-                    .text_color(text)
-                    .when(selected == Some(index), |row| row.bg(chosen))
-                    .hover(move |style| style.bg(hover))
-                    .child(items[index].clone())
-                    .on_click(move |_, _, _| {
-                        emitter.emit("select", &json!(index));
-                    })
-                    .into_any_element()
+                crate::primitives::list::ListRow::compact_option(
+                    index,
+                    items[index].clone(),
+                    selected == Some(index),
+                    chosen,
+                    hover,
+                    text,
+                )
+                .h(px(row))
+                .on_click(move |_, _, _| {
+                    emitter.emit("select", &json!(index));
+                })
+                .into_any_element()
             });
         styled(
             div()
@@ -587,37 +571,42 @@ fn spans_text(spans: &[Span]) -> SharedString {
     SharedString::from(out)
 }
 
+pub(crate) fn markdown_heading_size(level: u8) -> f32 {
+    use crate::primitives::tokens::type_size;
+    match level {
+        1 => type_size::display(),
+        2 => type_size::large(),
+        3 => type_size::title(),
+        _ => type_size::body(),
+    }
+}
+
 fn block(block: &Block, text: Hsla, muted: Hsla, code: Hsla, depth: usize) -> AnyElement {
     match block {
         Block::Heading { level, spans } => div()
-            .text_size(px(match level {
-                1 => 20.0,
-                2 => 17.0,
-                3 => 15.0,
-                _ => 13.0,
-            }))
+            .text_size(px(markdown_heading_size(*level)))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(text)
             .child(spans_text(spans))
             .into_any_element(),
         Block::Paragraph(spans) => div()
-            .text_size(px(13.0))
+            .text_size(px(crate::primitives::tokens::type_size::body()))
             .text_color(text)
             .child(spans_text(spans))
             .into_any_element(),
         Block::Code { text: body, .. } => div()
-            .p(px(8.0))
-            .rounded(px(6.0))
+            .p(px(space::M))
+            .rounded(px(concentric(radius::control(), 2.0)))
             .bg(code)
-            .text_size(px(12.0))
-            .font_family("Menlo")
+            .text_size(px(crate::primitives::tokens::type_size::small()))
+            .font_family(crate::look::mono_font())
             .text_color(text)
             .child(SharedString::from(body.clone()))
             .into_any_element(),
         Block::List { ordered, items } => div()
             .flex()
             .flex_col()
-            .gap(px(2.0))
+            .gap(px(space::XXS))
             .children(items.iter().enumerate().map(|(index, item)| {
                 let marker = if *ordered {
                     format!("{}.", index + 1)
@@ -626,21 +615,21 @@ fn block(block: &Block, text: Hsla, muted: Hsla, code: Hsla, depth: usize) -> An
                 };
                 div()
                     .flex()
-                    .gap(px(6.0))
+                    .gap(px(space::S))
                     .pl(px(12.0 * item.depth as f32))
-                    .text_size(px(13.0))
+                    .text_size(px(crate::primitives::tokens::type_size::body()))
                     .text_color(text)
                     .child(div().text_color(muted).child(SharedString::from(marker)))
                     .child(spans_text(&item.spans))
             }))
             .into_any_element(),
         Block::Quote(blocks) if depth < 4 => div()
-            .pl(px(10.0))
+            .pl(px(space::ML))
             .border_l_2()
             .border_color(muted)
             .flex()
             .flex_col()
-            .gap(px(6.0))
+            .gap(px(space::S))
             .children(
                 blocks
                     .iter()
@@ -663,16 +652,16 @@ impl NativeWidget for MarkdownWidget {
 
     fn render(&self, cx: WidgetContext<'_>, _: &mut Window, _: &mut App) -> AnyElement {
         let source = clip(cx.prop_str("source").unwrap_or(""), MAX_MARKDOWN_BYTES);
-        let text = color(&cx, "foreground", gpui::white());
-        let muted = color(&cx, "muted", text.opacity(0.55));
-        let code = color(&cx, "surface-hover", text.opacity(0.08));
+        let text = color(&cx, "foreground");
+        let muted = color(&cx, "muted");
+        let code = color(&cx, "surface-hover");
         let blocks = parse_markdown(source);
         styled(
             div()
                 .debug_selector(|| "shell-markdown".to_owned())
                 .flex()
                 .flex_col()
-                .gap(px(8.0)),
+                .gap(px(space::M)),
             cx.style,
         )
         .children(blocks.iter().map(|item| block(item, text, muted, code, 0)))
@@ -724,6 +713,906 @@ impl NativeWidget for WebViewWidget {
     }
 }
 
+pub struct IconWidget;
+
+fn named_icon(name: &str) -> Option<Icon> {
+    static NAMES: std::sync::LazyLock<std::collections::HashMap<String, Icon>> =
+        std::sync::LazyLock::new(|| {
+            Icon::ALL
+                .iter()
+                .map(|icon| (format!("{icon:?}"), *icon))
+                .collect()
+        });
+    NAMES.get(name).copied()
+}
+
+impl NativeWidget for IconWidget {
+    fn props_type(&self) -> &str {
+        "{ name: string; size?: number; color?: string }"
+    }
+
+    fn render(&self, cx: WidgetContext<'_>, _: &mut Window, _: &mut App) -> AnyElement {
+        let name = cx.prop_str("name").unwrap_or_default().trim();
+        let side = finite(cx.prop_f64("size"), 8.0, 64.0, 14.0);
+        let ink =
+            color_field(cx.props, "color", cx.palette).unwrap_or_else(|| color(&cx, "foreground"));
+        let glyph = if let Some(variant) = named_icon(name) {
+            icon(variant, side, ink)
+        } else if !name.is_empty()
+            && name.len() <= 128
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+        {
+            symbol_icon(name.to_owned(), Icon::QuestionCircle, side, ink)
+        } else {
+            icon(Icon::QuestionCircle, side, ink)
+        };
+        styled(
+            div()
+                .debug_selector(|| "shell-icon".to_owned())
+                .size(crate::scale::px(side))
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .child(glyph),
+            cx.style,
+        )
+        .into_any_element()
+    }
+}
+
+pub const MAX_CANVAS_COMMANDS: usize = 16_384;
+pub const MAX_CANVAS_POINTS: usize = 2048;
+
+fn parse_canvas_color(raw: &str, palette: &ardia_shell::ThemePalette) -> Option<Hsla> {
+    let trimmed = raw.trim();
+    if let Some(token) = palette.get(trimmed) {
+        return Some(token);
+    }
+    let hex = trimmed.strip_prefix('#')?;
+    if !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let (r, g, b, a) = match hex.len() {
+        6 => (
+            u8::from_str_radix(&hex[0..2], 16).ok()?,
+            u8::from_str_radix(&hex[2..4], 16).ok()?,
+            u8::from_str_radix(&hex[4..6], 16).ok()?,
+            255u8,
+        ),
+        8 => (
+            u8::from_str_radix(&hex[0..2], 16).ok()?,
+            u8::from_str_radix(&hex[2..4], 16).ok()?,
+            u8::from_str_radix(&hex[4..6], 16).ok()?,
+            u8::from_str_radix(&hex[6..8], 16).ok()?,
+        ),
+        3 => {
+            let expand = |s: &str| u8::from_str_radix(s, 16).ok().map(|v| v * 17);
+            (
+                expand(&hex[0..1])?,
+                expand(&hex[1..2])?,
+                expand(&hex[2..3])?,
+                255u8,
+            )
+        }
+        _ => return None,
+    };
+    Some(
+        gpui::Rgba {
+            r: f32::from(r) / 255.0,
+            g: f32::from(g) / 255.0,
+            b: f32::from(b) / 255.0,
+            a: f32::from(a) / 255.0,
+        }
+        .into(),
+    )
+}
+
+#[derive(Clone, Debug)]
+enum DrawOp {
+    Rect {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radius: f32,
+        fill: Option<Hsla>,
+        stroke: Option<Hsla>,
+        width: f32,
+    },
+    Line {
+        x1: f32,
+        y1: f32,
+        x2: f32,
+        y2: f32,
+        stroke: Hsla,
+        width: f32,
+    },
+    Polyline {
+        points: Vec<(f32, f32)>,
+        fill: Option<Hsla>,
+        stroke: Option<Hsla>,
+        width: f32,
+        closed: bool,
+    },
+    Circle {
+        cx: f32,
+        cy: f32,
+        r: f32,
+        fill: Option<Hsla>,
+        stroke: Option<Hsla>,
+        width: f32,
+    },
+}
+
+const MAX_COORD: f64 = 1_000_000.0;
+
+fn bounded_f32(value: Option<f64>, low: f64, high: f64) -> Option<f32> {
+    let clamped = value?.clamp(low, high) as f32;
+    clamped.is_finite().then_some(clamped)
+}
+
+fn num_field(value: &serde_json::Value, key: &str, default: f32) -> f32 {
+    bounded_f32(
+        value
+            .get(key)
+            .and_then(serde_json::Value::as_f64)
+            .filter(|n| n.is_finite()),
+        -MAX_COORD,
+        MAX_COORD,
+    )
+    .unwrap_or(default)
+}
+
+fn color_field(
+    value: &serde_json::Value,
+    key: &str,
+    palette: &ardia_shell::ThemePalette,
+) -> Option<Hsla> {
+    value
+        .get(key)
+        .and_then(serde_json::Value::as_str)
+        .and_then(|raw| parse_canvas_color(raw, palette))
+}
+
+fn parse_draw_ops(
+    value: Option<&serde_json::Value>,
+    palette: &ardia_shell::ThemePalette,
+) -> Vec<DrawOp> {
+    let Some(items) = value.and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(items.len().min(MAX_CANVAS_COMMANDS));
+    for item in items.iter().take(MAX_CANVAS_COMMANDS) {
+        let Some(kind) = item.get("type").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let width = num_field(item, "width", 1.0).clamp(0.5, 64.0);
+        match kind {
+            "rect" | "roundedRect" => {
+                let w = num_field(item, "w", 0.0).max(0.0);
+                let h = num_field(item, "h", 0.0).max(0.0);
+                let fill = color_field(item, "fill", palette);
+                let stroke = color_field(item, "stroke", palette);
+                if w > 0.0 && h > 0.0 && (fill.is_some() || stroke.is_some()) {
+                    out.push(DrawOp::Rect {
+                        x: num_field(item, "x", 0.0),
+                        y: num_field(item, "y", 0.0),
+                        w,
+                        h,
+                        radius: num_field(item, "radius", num_field(item, "r", 0.0))
+                            .clamp(0.0, w.min(h) / 2.0),
+                        fill,
+                        stroke,
+                        width,
+                    });
+                }
+            }
+            "line" => {
+                if let Some(stroke) = color_field(item, "stroke", palette) {
+                    out.push(DrawOp::Line {
+                        x1: num_field(item, "x1", 0.0),
+                        y1: num_field(item, "y1", 0.0),
+                        x2: num_field(item, "x2", 0.0),
+                        y2: num_field(item, "y2", 0.0),
+                        stroke,
+                        width,
+                    });
+                }
+            }
+            "polyline" | "polygon" => {
+                let Some(raw_points) = item.get("points").and_then(serde_json::Value::as_array)
+                else {
+                    continue;
+                };
+                let points: Vec<(f32, f32)> = raw_points
+                    .iter()
+                    .take(MAX_CANVAS_POINTS)
+                    .filter_map(|pt| {
+                        let pair = pt.as_array()?;
+                        let x = bounded_f32(
+                            pair.first()?.as_f64().filter(|n| n.is_finite()),
+                            -MAX_COORD,
+                            MAX_COORD,
+                        )?;
+                        let y = bounded_f32(
+                            pair.get(1)?.as_f64().filter(|n| n.is_finite()),
+                            -MAX_COORD,
+                            MAX_COORD,
+                        )?;
+                        Some((x, y))
+                    })
+                    .collect();
+                let fill = color_field(item, "fill", palette);
+                let stroke = color_field(item, "stroke", palette);
+                if points.len() >= 2 && (fill.is_some() || stroke.is_some()) {
+                    out.push(DrawOp::Polyline {
+                        points,
+                        fill,
+                        stroke,
+                        width,
+                        closed: kind == "polygon"
+                            || item
+                                .get("closed")
+                                .and_then(serde_json::Value::as_bool)
+                                .unwrap_or(false),
+                    });
+                }
+            }
+            "circle" => {
+                let r = num_field(item, "r", 0.0).max(0.0);
+                let fill = color_field(item, "fill", palette);
+                let stroke = color_field(item, "stroke", palette);
+                if r > 0.0 && (fill.is_some() || stroke.is_some()) {
+                    out.push(DrawOp::Circle {
+                        cx: num_field(item, "cx", num_field(item, "x", 0.0)),
+                        cy: num_field(item, "cy", num_field(item, "y", 0.0)),
+                        r,
+                        fill,
+                        stroke,
+                        width,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn paint_draw_op(op: &DrawOp, origin: Point<Pixels>, window: &mut Window) {
+    match op {
+        DrawOp::Rect {
+            x,
+            y,
+            w,
+            h,
+            radius,
+            fill,
+            stroke,
+            width,
+        } => {
+            let bounds = Bounds::new(
+                point(origin.x + px(*x), origin.y + px(*y)),
+                size(px(*w), px(*h)),
+            );
+            let mut quad = gpui::PaintQuad {
+                bounds,
+                corner_radii: gpui::Corners::all(px(*radius)),
+                background: fill.unwrap_or_else(gpui::transparent_black).into(),
+                border_widths: if stroke.is_some() {
+                    gpui::Edges::all(px(*width))
+                } else {
+                    gpui::Edges::default()
+                },
+                border_color: stroke.unwrap_or_else(gpui::transparent_black),
+                border_style: gpui::BorderStyle::Solid,
+            };
+            if fill.is_none() {
+                quad.background = gpui::transparent_black().into();
+            }
+            window.paint_quad(quad);
+        }
+        DrawOp::Line {
+            x1,
+            y1,
+            x2,
+            y2,
+            stroke,
+            width,
+        } => {
+            let mut builder = PathBuilder::stroke(px(*width));
+            builder.move_to(point(origin.x + px(*x1), origin.y + px(*y1)));
+            builder.line_to(point(origin.x + px(*x2), origin.y + px(*y2)));
+            if let Ok(path) = builder.build() {
+                window.paint_path(path, *stroke);
+            }
+        }
+        DrawOp::Polyline {
+            points,
+            fill,
+            stroke,
+            width,
+            closed,
+        } => {
+            if let Some(fill) = fill {
+                let mut builder = PathBuilder::fill();
+                builder.move_to(point(
+                    origin.x + px(points[0].0),
+                    origin.y + px(points[0].1),
+                ));
+                for &(x, y) in &points[1..] {
+                    builder.line_to(point(origin.x + px(x), origin.y + px(y)));
+                }
+                builder.close();
+                if let Ok(path) = builder.build() {
+                    window.paint_path(path, *fill);
+                }
+            }
+            if let Some(stroke) = stroke {
+                let mut builder = PathBuilder::stroke(px(*width));
+                builder.move_to(point(
+                    origin.x + px(points[0].0),
+                    origin.y + px(points[0].1),
+                ));
+                for &(x, y) in &points[1..] {
+                    builder.line_to(point(origin.x + px(x), origin.y + px(y)));
+                }
+                if *closed {
+                    builder.close();
+                }
+                if let Ok(path) = builder.build() {
+                    window.paint_path(path, *stroke);
+                }
+            }
+        }
+        DrawOp::Circle {
+            cx,
+            cy,
+            r,
+            fill,
+            stroke,
+            width,
+        } => {
+            let bounds = Bounds::new(
+                point(origin.x + px(*cx - *r), origin.y + px(*cy - *r)),
+                size(px(*r * 2.0), px(*r * 2.0)),
+            );
+            window.paint_quad(gpui::PaintQuad {
+                bounds,
+                corner_radii: gpui::Corners::all(px(*r)),
+                background: fill.unwrap_or_else(gpui::transparent_black).into(),
+                border_widths: if stroke.is_some() {
+                    gpui::Edges::all(px(*width))
+                } else {
+                    gpui::Edges::default()
+                },
+                border_color: stroke.unwrap_or_else(gpui::transparent_black),
+                border_style: gpui::BorderStyle::Solid,
+            });
+        }
+    }
+}
+
+pub struct CanvasWidget;
+
+impl NativeWidget for CanvasWidget {
+    fn props_type(&self) -> &str {
+        "{ commands?: Array<{ type: \"rect\" | \"roundedRect\" | \"line\" | \"polyline\" | \"polygon\" | \"circle\"; x?: number; y?: number; w?: number; h?: number; cx?: number; cy?: number; r?: number; radius?: number; x1?: number; y1?: number; x2?: number; y2?: number; points?: [number, number][]; fill?: string; stroke?: string; width?: number; closed?: boolean }> }"
+    }
+
+    fn events(&self) -> &[(&'static str, &'static str)] {
+        &[
+            ("click", "CanvasPointerPayload"),
+            ("pointerDown", "CanvasPointerPayload"),
+            ("pointerMove", "CanvasPointerPayload"),
+            ("pointerUp", "CanvasPointerPayload"),
+        ]
+    }
+
+    fn doc(&self) -> Option<&str> {
+        Some("Draws vector primitives directly in GPUI with local pointer coordinates.")
+    }
+
+    fn render(&self, cx: WidgetContext<'_>, window: &mut Window, app: &mut App) -> AnyElement {
+        let ops = parse_draw_ops(cx.props.get("commands"), cx.palette);
+        let emitter = cx.emitter;
+        let pointer = ["pointerDown", "pointerMove", "pointerUp"]
+            .iter()
+            .any(|name| emitter.listens(name));
+        let drag = (pointer || emitter.listens("click"))
+            .then(|| window.use_keyed_state(cx.id.clone(), app, |_, _| Cell::new(None)));
+        let click_bounds = Rc::new(Cell::new(Bounds::<Pixels>::default()));
+        let paint_bounds = click_bounds.clone();
+        let mut root = styled(
+            div()
+                .id(cx.id)
+                .debug_selector(|| "shell-canvas".to_owned())
+                .relative()
+                .overflow_hidden(),
+            cx.style,
+        );
+        if emitter.listens("click")
+            && let Some(state) = &drag
+        {
+            let emitter = emitter.clone();
+            let name = format!("shell-canvas:{}", state.entity_id());
+            let click = move |event: &gpui::ClickEvent, window: &mut Window, _: &mut App| {
+                let button = match event {
+                    gpui::ClickEvent::Mouse(mouse) => mouse.down.button,
+                    _ => MouseButton::Left,
+                };
+                if matches!(button, MouseButton::Navigate(_)) {
+                    return;
+                }
+                let count = crate::click_chain::click(&name, event, window);
+                emitter.emit(
+                    "click",
+                    &canvas_pointer(
+                        click_bounds.get(),
+                        event.position(),
+                        button,
+                        count,
+                        event.modifiers(),
+                        false,
+                    ),
+                );
+            };
+            root = root.on_click(click.clone()).on_aux_click(click);
+        }
+        let layer = gpui::canvas(
+            move |bounds, window, _| {
+                paint_bounds.set(bounds);
+                pointer.then(|| window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal))
+            },
+            move |bounds, hitbox, window, _| {
+                for op in &ops {
+                    paint_draw_op(op, bounds.origin, window);
+                }
+                if let (Some(hitbox), Some(drag)) = (hitbox, drag) {
+                    canvas_listeners(
+                        window,
+                        hitbox,
+                        bounds,
+                        emitter,
+                        drag,
+                        crate::click_chain::down,
+                    );
+                }
+            },
+        )
+        .size_full();
+        root.child(layer).into_any_element()
+    }
+}
+
+pub struct FaviconWidget;
+
+impl NativeWidget for FaviconWidget {
+    fn props_type(&self) -> &str {
+        "{ url?: string; favicon?: string; icon?: string; title?: string; size?: number }"
+    }
+
+    fn doc(&self) -> Option<&str> {
+        Some(
+            "Renders a site favicon, custom icon, or letter tile with Ardia's native favicon renderer.",
+        )
+    }
+
+    fn render(&self, cx: WidgetContext<'_>, window: &mut Window, _: &mut App) -> AnyElement {
+        let url = cx.prop_str("url").unwrap_or("");
+        let favicon = cx.prop_str("favicon");
+        let icon = cx.prop_str("icon");
+        let title = cx.prop_str("title").unwrap_or("");
+        let side = finite(cx.prop_f64("size"), 8.0, 128.0, 16.0);
+        let palette = crate::alert::default_palette(window.appearance());
+        let resolved = crate::primitives::favicon::favicon_of(url, favicon, icon, title);
+        let rendered = favicon_element(&resolved, side, &palette, cx.image_loader);
+        styled(
+            div()
+                .debug_selector(|| "shell-favicon".to_owned())
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(rendered),
+            cx.style,
+        )
+        .into_any_element()
+    }
+}
+
+fn favicon_element(
+    resolved: &crate::primitives::favicon::Favicon,
+    side: f32,
+    palette: &crate::look::Palette,
+    loader: Option<&ardia_shell::ImageLoader>,
+) -> AnyElement {
+    let remote = match (resolved, loader) {
+        (crate::primitives::favicon::Favicon::Remote { url, .. }, Some(loader)) => loader(
+            ardia_shell::ImageKind::Uri(gpui::SharedUri::from(url.clone())),
+        ),
+        _ => None,
+    };
+    match remote {
+        Some(source) => {
+            let fallback = resolved.clone();
+            let palette = *palette;
+            gpui::img(source)
+                .size(px(side))
+                .rounded(px((side * 0.2).clamp(2.0, 4.0)))
+                .object_fit(gpui::ObjectFit::Contain)
+                .with_fallback(move || {
+                    crate::primitives::favicon::render_favicon(&fallback, side, &palette)
+                })
+                .into_any_element()
+        }
+        None => crate::primitives::favicon::render_favicon(resolved, side, palette),
+    }
+}
+
+pub struct ModalWidget;
+
+impl NativeWidget for ModalWidget {
+    fn props_type(&self) -> &str {
+        "{ open?: boolean; title?: string; message?: string; confirmLabel?: string; cancelLabel?: string; destructive?: boolean }"
+    }
+
+    fn events(&self) -> &[(&'static str, &'static str)] {
+        &[("confirm", "null"), ("cancel", "null"), ("dismiss", "null")]
+    }
+
+    fn doc(&self) -> Option<&str> {
+        Some("Shows a centered native modal dialog with backdrop and confirm/cancel actions.")
+    }
+
+    fn accepts_children(&self) -> bool {
+        true
+    }
+
+    fn render(&self, cx: WidgetContext<'_>, window: &mut Window, app: &mut App) -> AnyElement {
+        if cx.prop_bool("open") == Some(false) {
+            return div().into_any_element();
+        }
+        let p = crate::alert::window_palette(window, app);
+        let title = clip(cx.prop_str("title").unwrap_or(""), 256).to_owned();
+        let message = clip(cx.prop_str("message").unwrap_or(""), 4096).to_owned();
+        let confirm_label = clip(cx.prop_str("confirmLabel").unwrap_or("OK"), 64).to_owned();
+        let cancel_label = cx
+            .prop_str("cancelLabel")
+            .map(|label| clip(label, 64).to_owned());
+        let confirm_kind = if cx.prop_bool("destructive").unwrap_or(false) {
+            ButtonKind::Destructive
+        } else {
+            ButtonKind::Primary
+        };
+        let dismiss_emitter = cx.emitter.clone();
+        let confirm_emitter = cx.emitter.clone();
+        let cancel_emitter = cx.emitter;
+        let cancel = cancel_label.map(|label| {
+            PushButton::new(tab_faces::named(&cx.id, "cancel"), label, &p)
+                .on_click(move |_, _, _| {
+                    cancel_emitter.emit("cancel", &json!(null));
+                })
+                .into_any_element()
+        });
+        let confirm = PushButton::new(tab_faces::named(&cx.id, "confirm"), confirm_label, &p)
+            .kind(confirm_kind)
+            .on_click(move |_, _, _| {
+                confirm_emitter.emit("confirm", &json!(null));
+            })
+            .into_any_element();
+        let dialog = crate::primitives::sheets::Dialog::sheet(
+            tab_faces::named(&cx.id, "dialog"),
+            SheetSize::S,
+            &p,
+        )
+        .selector("shell-modal-dialog")
+        .on_dismiss(move |_, _| {
+            dismiss_emitter.emit("dismiss", &json!(null));
+        })
+        .when(!title.is_empty(), |dialog| {
+            dialog.child(crate::primitives::sheets::dialog_title(
+                title, None, None, &p,
+            ))
+        })
+        .when(!message.is_empty(), |dialog| {
+            dialog.child(
+                div()
+                    .mt(px(space::M))
+                    .whitespace_normal()
+                    .text_color(p.text_secondary)
+                    .child(message),
+            )
+        })
+        .children(cx.children)
+        .child(crate::primitives::sheets::dialog_actions(
+            None,
+            None,
+            cancel.into_iter().chain([confirm]),
+            &p,
+        ));
+        styled(
+            div()
+                .id(cx.id.clone())
+                .debug_selector(|| "shell-modal".to_owned())
+                .absolute()
+                .inset_0()
+                .child(dialog),
+            cx.style,
+        )
+        .into_any_element()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EasingKind {
+    Linear,
+    EaseOut,
+    EaseInOut,
+    Spring,
+}
+
+impl EasingKind {
+    fn parse(raw: Option<&str>) -> Self {
+        match raw.map(str::trim) {
+            Some("linear") => Self::Linear,
+            Some("ease-in-out") | Some("easeInOut") => Self::EaseInOut,
+            Some("spring") => Self::Spring,
+            _ => Self::EaseOut,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct AnimChannel {
+    current: f32,
+    start: f32,
+    target: f32,
+    velocity: f32,
+    elapsed: f32,
+}
+
+impl AnimChannel {
+    fn new(value: f32) -> Self {
+        Self {
+            current: value,
+            start: value,
+            target: value,
+            velocity: 0.0,
+            elapsed: 0.0,
+        }
+    }
+
+    fn set_target(&mut self, next: f32) {
+        if (self.target - next).abs() > 0.001 {
+            self.start = self.current;
+            self.target = next;
+            self.elapsed = 0.0;
+        }
+    }
+
+    fn step(
+        &mut self,
+        dt: f32,
+        easing: EasingKind,
+        duration_secs: f32,
+        stiffness: f32,
+        damping: f32,
+    ) -> bool {
+        if (self.current - self.target).abs() <= 0.01 && self.velocity.abs() <= 0.05 {
+            self.current = self.target;
+            self.velocity = 0.0;
+            return false;
+        }
+        match easing {
+            EasingKind::Spring => {
+                if dt <= 0.0 {
+                    return true;
+                }
+                let mut remaining = dt.clamp(0.001, 0.05);
+                let stiffness = stiffness.clamp(1.0, 2000.0);
+                let damping = damping.clamp(0.0, 500.0);
+                while remaining > 0.0 {
+                    let step = remaining.min(1.0 / 120.0);
+                    let denom = 1.0 + damping * step + stiffness * step * step;
+                    self.velocity =
+                        (self.velocity + stiffness * (self.target - self.current) * step) / denom;
+                    self.current += self.velocity * step;
+                    remaining -= step;
+                }
+                if (self.current - self.target).abs() <= 0.01 && self.velocity.abs() <= 0.05 {
+                    self.current = self.target;
+                    self.velocity = 0.0;
+                    false
+                } else {
+                    true
+                }
+            }
+            _ => {
+                let dur = duration_secs.max(0.001);
+                self.elapsed = (self.elapsed + dt.clamp(0.0, 0.1)).min(dur);
+                let raw = (self.elapsed / dur).clamp(0.0, 1.0);
+                let t = match easing {
+                    EasingKind::Linear => raw,
+                    EasingKind::EaseOut => 1.0 - (1.0 - raw).powi(3),
+                    EasingKind::EaseInOut => {
+                        if raw < 0.5 {
+                            4.0 * raw * raw * raw
+                        } else {
+                            1.0 - (-2.0 * raw + 2.0).powi(3) / 2.0
+                        }
+                    }
+                    EasingKind::Spring => raw,
+                };
+                self.current = self.start + (self.target - self.start) * t;
+                if raw >= 1.0 {
+                    self.current = self.target;
+                    false
+                } else {
+                    true
+                }
+            }
+        }
+    }
+}
+
+struct AnimatedState {
+    x: Option<AnimChannel>,
+    y: Option<AnimChannel>,
+    width: Option<AnimChannel>,
+    height: Option<AnimChannel>,
+    opacity: Option<AnimChannel>,
+    radius: Option<AnimChannel>,
+    last_frame: Instant,
+    was_moving: bool,
+}
+
+#[derive(Clone, Copy)]
+struct AnimSpec {
+    easing: EasingKind,
+    duration_secs: f32,
+    stiffness: f32,
+    damping: f32,
+    reduce_motion: bool,
+}
+
+impl AnimatedState {
+    fn new() -> Self {
+        Self {
+            x: None,
+            y: None,
+            width: None,
+            height: None,
+            opacity: None,
+            radius: None,
+            last_frame: motion_clock::now(),
+            was_moving: false,
+        }
+    }
+
+    fn update_channel(
+        slot: &mut Option<AnimChannel>,
+        target: Option<f32>,
+        dt: f32,
+        spec: AnimSpec,
+    ) -> (Option<f32>, bool) {
+        let Some(target) = target else {
+            *slot = None;
+            return (None, false);
+        };
+        let channel = slot.get_or_insert_with(|| AnimChannel::new(target));
+        if spec.reduce_motion {
+            channel.current = target;
+            channel.start = target;
+            channel.target = target;
+            channel.velocity = 0.0;
+            channel.elapsed = 0.0;
+            return (Some(target), false);
+        }
+        channel.set_target(target);
+        let moving = channel.step(
+            dt,
+            spec.easing,
+            spec.duration_secs,
+            spec.stiffness,
+            spec.damping,
+        );
+        (Some(channel.current), moving)
+    }
+}
+
+pub struct AnimatedWidget;
+
+impl NativeWidget for AnimatedWidget {
+    fn props_type(&self) -> &str {
+        "{ x?: number; y?: number; width?: number; height?: number; opacity?: number; radius?: number; fill?: string; durationMs?: number; easing?: \"linear\" | \"ease-out\" | \"ease-in-out\" | \"spring\"; stiffness?: number; damping?: number }"
+    }
+
+    fn events(&self) -> &[(&'static str, &'static str)] {
+        &[("settle", "null")]
+    }
+
+    fn doc(&self) -> Option<&str> {
+        Some(
+            "Interpolates layout, opacity, and corner radius directly on GPUI's render thread at native frame rate without per-frame JS turns.",
+        )
+    }
+
+    fn accepts_children(&self) -> bool {
+        true
+    }
+
+    fn render(&self, cx: WidgetContext<'_>, window: &mut Window, app: &mut App) -> AnyElement {
+        let spec = AnimSpec {
+            easing: EasingKind::parse(cx.prop_str("easing")),
+            duration_secs: finite(cx.prop_f64("durationMs"), 1.0, 5000.0, 180.0) / 1000.0,
+            stiffness: finite(cx.prop_f64("stiffness"), 10.0, 2000.0, 320.0),
+            damping: finite(cx.prop_f64("damping"), 1.0, 200.0, 28.0),
+            reduce_motion: app.reduce_motion(),
+        };
+        let target_x = bounded_f32(cx.prop_f64("x"), -MAX_COORD, MAX_COORD);
+        let target_y = bounded_f32(cx.prop_f64("y"), -MAX_COORD, MAX_COORD);
+        let target_w = bounded_f32(cx.prop_f64("width"), 0.0, MAX_COORD);
+        let target_h = bounded_f32(cx.prop_f64("height"), 0.0, MAX_COORD);
+        let target_opacity = bounded_f32(cx.prop_f64("opacity"), 0.0, 1.0);
+        let target_radius = bounded_f32(cx.prop_f64("radius"), 0.0, MAX_COORD);
+        let fill = cx
+            .prop_str("fill")
+            .and_then(|raw| parse_canvas_color(raw, cx.palette));
+        let state = window.use_keyed_state(cx.id.clone(), app, |_, _| AnimatedState::new());
+        let (x, y, w, h, opacity, radius, moving, settled) = state.update(app, |anim, _| {
+            let now = motion_clock::now();
+            let dt = now.saturating_duration_since(anim.last_frame).as_secs_f32();
+            anim.last_frame = now;
+            let (x, mx) = AnimatedState::update_channel(&mut anim.x, target_x, dt, spec);
+            let (y, my) = AnimatedState::update_channel(&mut anim.y, target_y, dt, spec);
+            let (w, mw) = AnimatedState::update_channel(&mut anim.width, target_w, dt, spec);
+            let (h, mh) = AnimatedState::update_channel(&mut anim.height, target_h, dt, spec);
+            let (op, mo) =
+                AnimatedState::update_channel(&mut anim.opacity, target_opacity, dt, spec);
+            let (rad, mr) =
+                AnimatedState::update_channel(&mut anim.radius, target_radius, dt, spec);
+            let moving = mx || my || mw || mh || mo || mr;
+            let settled = anim.was_moving && !moving;
+            anim.was_moving = moving;
+            (x, y, w, h, op, rad, moving, settled)
+        });
+        if moving {
+            window.request_animation_frame();
+        } else if settled {
+            cx.emitter.emit("settle", &json!(null));
+        }
+        let mut el = styled(
+            div().debug_selector(|| "shell-animated".to_owned()),
+            cx.style,
+        );
+        if let Some(x) = x {
+            el = el.left(px(x));
+        }
+        if let Some(y) = y {
+            el = el.top(px(y));
+        }
+        if let Some(w) = w {
+            el = el.w(px(w));
+        }
+        if let Some(h) = h {
+            el = el.h(px(h));
+        }
+        if let Some(opacity) = opacity {
+            el = el.opacity(opacity);
+        }
+        if let Some(radius) = radius {
+            el = el.rounded(px(radius));
+        }
+        if let Some(fill) = fill {
+            el = el.bg(fill);
+        }
+        el.children(cx.children).into_any_element()
+    }
+}
+
 pub fn register_ardia_widgets(registry: &mut NativeWidgetRegistry) -> Result<(), String> {
     register_widgets(
         registry,
@@ -768,6 +1657,8 @@ pub fn shell_palette(p: &crate::look::Palette) -> ardia_shell::ThemePalette {
         ("background", p.card),
         ("surface", p.panel),
         ("surface-hover", p.row_hover),
+        ("selected", p.row_selected),
+        ("selection", p.selection),
         ("elevated", p.popover_fill),
         ("foreground", p.text),
         ("muted", p.text_secondary),
@@ -790,6 +1681,10 @@ fn register_widgets(
     webview: WebViewWidget,
 ) -> Result<(), String> {
     registry.register("NativeSlot", Arc::new(NativeSlotWidget))?;
+    registry.register(
+        "TabThumbnail",
+        Arc::new(thumbnail::TabThumbnailWidget(viewport.allowed)),
+    )?;
     registry.register("TabViewport", Arc::new(viewport))?;
     registry.register("DockArea", Arc::new(DockAreaWidget))?;
     registry.register("LiquidGlass", Arc::new(LiquidGlassWidget))?;
@@ -797,6 +1692,18 @@ fn register_widgets(
     registry.register("VirtualList", Arc::new(VirtualListWidget))?;
     registry.register("Markdown", Arc::new(MarkdownWidget))?;
     registry.register("WebView", Arc::new(webview))?;
+    registry.register("ScrollView", Arc::new(ScrollViewWidget))?;
+    registry.register("Icon", Arc::new(IconWidget))?;
+    registry.register("Canvas", Arc::new(CanvasWidget))?;
+    registry.register("Favicon", Arc::new(FaviconWidget))?;
+    registry.register("Modal", Arc::new(ModalWidget))?;
+    registry.register("Animated", Arc::new(AnimatedWidget))?;
+    registry.register("PinnedTile", Arc::new(tab_faces::PinnedTileWidget))?;
+    registry.register("TabRow", Arc::new(tab_faces::TabRowWidget))?;
+    registry.register("StripTab", Arc::new(tab_faces::StripTabWidget))?;
+    registry.register("PinnedFolder", Arc::new(group_faces::PinnedFolderWidget))?;
+    registry.register("TabGroup", Arc::new(group_faces::TabGroupWidget))?;
+    registry.register("TabHoverCard", Arc::new(card_faces::TabHoverCardWidget))?;
     for slot in SlotId::ALL {
         registry.register_slot(slot.as_str(), Arc::new(SlotContent(*slot)))?;
     }
@@ -816,12 +1723,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn widget_selections_follow_the_host_palette() {
+        let state = crate::mock::fresh_state();
+        for appearance in [gpui::WindowAppearance::Dark, gpui::WindowAppearance::Light] {
+            let p = crate::look::Look::new(&state, "missing", appearance).p;
+            let palette = shell_palette(&p);
+            assert_eq!(palette.get("selection"), Some(p.selection));
+            assert_eq!(palette.get("selected"), Some(p.row_selected));
+            for name in ardia_shell::ThemePalette::TOKENS {
+                assert!(palette.get(name).is_some(), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_spring_holds_still_while_the_clock_does_not_move() {
+        let mut channel = AnimChannel::new(0.0);
+        channel.set_target(100.0);
+        for _ in 0..5 {
+            assert!(channel.step(0.0, EasingKind::Spring, 0.3, 300.0, 30.0));
+        }
+        assert_eq!(
+            channel.current, 0.0,
+            "renders at a frozen clock leave the spring where it was"
+        );
+        assert!(channel.step(1.0 / 60.0, EasingKind::Spring, 0.3, 300.0, 30.0));
+        assert!(channel.current > 0.0, "a real frame still moves it");
+    }
+
+    #[test]
     fn every_standard_widget_is_registered_once_and_typed() {
         let registry = ardia_widgets();
         let names: Vec<&str> = registry.names().collect();
         for widget in ardia_shell::STANDARD_WIDGETS {
             assert!(names.contains(widget), "{widget} is missing");
         }
+        assert_eq!(names.len(), ardia_shell::STANDARD_WIDGETS.len());
+        assert!(registry.get("ScrollView").unwrap().accepts_children());
+        assert!(!registry.get("Icon").unwrap().accepts_children());
         assert_eq!(registry.slot_names().count(), SlotId::ALL.len());
         let mut again = registry.clone();
         assert!(register_ardia_widgets(&mut again).is_err());
@@ -1000,5 +1939,92 @@ mod tests {
                 assert!(registry.get(widget).is_some(), "{widget}");
             }
         }
+    }
+
+    #[test]
+    fn icon_names_cover_the_native_catalog() {
+        for variant in Icon::ALL {
+            assert_eq!(named_icon(&format!("{variant:?}")), Some(*variant));
+        }
+        assert_eq!(named_icon("Search"), Some(Icon::Search));
+        assert_eq!(named_icon("doc.text.magnifyingglass"), None);
+    }
+
+    #[test]
+    fn canvas_supports_dense_rounded_overlays_and_caps_the_radius() {
+        let rect = json!({"type":"roundedRect", "r": 20, "w": 8, "h": 10, "fill":"accent"});
+        let commands = serde_json::Value::Array(vec![rect; 16_385]);
+        let ops = parse_draw_ops(Some(&commands), &ardia_shell::ThemePalette::dark());
+        assert_eq!(ops.len(), 16_384);
+        assert!(matches!(ops[0], DrawOp::Rect { radius: 4.0, .. }));
+    }
+
+    #[test]
+    fn canvas_commands_parse_colors_and_primitives() {
+        let palette = ardia_shell::ThemePalette::dark();
+        assert!(parse_canvas_color("accent", &palette).is_some());
+        assert!(parse_canvas_color("#ff8800", &palette).is_some());
+        assert!(parse_canvas_color("#ff880080", &palette).is_some());
+        assert!(parse_canvas_color("#f80", &palette).is_some());
+        assert!(parse_canvas_color("#éa", &palette).is_none());
+        assert!(parse_canvas_color("not-a-color", &palette).is_none());
+        let commands = json!([
+            { "type": "rect", "x": 1, "y": 2, "w": 30, "h": 10, "radius": 4, "fill": "accent" },
+            { "type": "line", "x1": 0, "y1": 0, "x2": 1e300, "y2": -1e300, "stroke": "#ffffff", "width": 2 },
+            { "type": "polyline", "points": [[0, 10], [20, 5], [1e300, 15]], "stroke": "accent" },
+            { "type": "circle", "cx": 12, "cy": 12, "r": 5, "fill": "#ff0000" },
+            { "type": "rect", "x": 0, "y": 0, "w": 0, "h": 10, "fill": "#fff" }
+        ]);
+        let ops = parse_draw_ops(Some(&commands), &palette);
+        assert_eq!(ops.len(), 4);
+        if let DrawOp::Line { x2, y2, .. } = &ops[1] {
+            assert!(x2.is_finite() && y2.is_finite());
+        } else {
+            panic!("expected line op");
+        }
+        let mut slot = Some(AnimChannel::new(0.0));
+        let (snapped, moving) = AnimatedState::update_channel(
+            &mut slot,
+            Some(80.0),
+            0.016,
+            AnimSpec {
+                easing: EasingKind::Spring,
+                duration_secs: 0.18,
+                stiffness: 320.0,
+                damping: 28.0,
+                reduce_motion: true,
+            },
+        );
+        assert_eq!(snapped, Some(80.0));
+        assert!(!moving);
+    }
+
+    #[test]
+    fn host_animated_channels_converge_with_spring_and_ease_out() {
+        let mut spring = AnimChannel::new(0.0);
+        spring.set_target(100.0);
+        let mut steps = 0;
+        while spring.step(0.016, EasingKind::Spring, 0.18, 320.0, 28.0) && steps < 200 {
+            steps += 1;
+        }
+        assert!(steps > 1 && steps < 200, "steps={steps}");
+        assert!((spring.current - 100.0).abs() <= 0.02);
+
+        let mut eased = AnimChannel::new(0.0);
+        eased.set_target(1.0);
+        assert!(eased.step(0.09, EasingKind::EaseOut, 0.18, 320.0, 28.0));
+        assert!(eased.current > 0.5 && eased.current < 1.0);
+        assert!(!eased.step(0.10, EasingKind::EaseOut, 0.18, 320.0, 28.0));
+        assert_eq!(eased.current, 1.0);
+
+        let mut overdamped = AnimChannel::new(0.0);
+        overdamped.set_target(100.0);
+        for _ in 0..400 {
+            overdamped.step(1.0 / 60.0, EasingKind::Spring, 0.18, 1000.0, 200.0);
+            assert!(overdamped.current.is_finite());
+            assert!(overdamped.velocity.is_finite());
+            assert!(overdamped.current >= -1.0 && overdamped.current <= 105.0);
+        }
+        assert!((overdamped.current - 100.0).abs() <= 0.1);
     }
 }

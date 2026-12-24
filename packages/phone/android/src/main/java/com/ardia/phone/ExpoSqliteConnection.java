@@ -16,7 +16,11 @@ final class ExpoSqliteConnection implements Closeable {
     private boolean closed;
 
     ExpoSqliteConnection(String path) throws IOException {
-        int opened = database.sqlite3_open(path);
+        this(path, false);
+    }
+
+    ExpoSqliteConnection(String path, boolean readOnly) throws IOException {
+        int opened = readOnly ? database.sqlite3_open_readonly(path) : database.sqlite3_open(path);
         if (opened != SQLITE_OK) {
             String reason = database.convertSqlLiteErrorToString();
             close();

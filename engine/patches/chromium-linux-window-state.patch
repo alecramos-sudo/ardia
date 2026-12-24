@@ -13,7 +13,7 @@ against the edges it last notified, so a configure the window never applied can'
  namespace {
  
  #if BUILDFLAG(USE_DBUS)
-@@ -331,6 +333,7 @@
+@@ -332,6 +334,7 @@
  
    browser_widget_->set_tiled(new_tiled_edges.top || new_tiled_edges.left ||
                               new_tiled_edges.bottom || new_tiled_edges.right);
@@ -21,7 +21,7 @@ against the edges it last notified, so a configure the window never applied can'
    UpdateFrameHints();
    if (SupportsClientFrameShadow()) {
      // Trigger a re-layout as the insets will change even if the bounds don't.
-@@ -340,6 +343,9 @@
+@@ -341,6 +344,9 @@
        GetWidget()->non_client_view()->SchedulePaint();
      }
    }
@@ -33,7 +33,7 @@ against the edges it last notified, so a configure the window never applied can'
  void BrowserDesktopWindowTreeHostLinux::OnNativeThemeUpdated(
 --- a/chrome/browser/ui/views/frame/browser_widget.h
 +++ b/chrome/browser/ui/views/frame/browser_widget.h
-@@ -11,6 +11,7 @@
+@@ -12,6 +12,7 @@
  #include "ui/base/mojom/menu_source_type.mojom-forward.h"
  #include "ui/base/mojom/window_show_state.mojom-forward.h"
  #include "ui/base/pointer/touch_ui_controller.h"
@@ -41,7 +41,7 @@ against the edges it last notified, so a configure the window never applied can'
  #include "ui/views/context_menu_controller.h"
  #include "ui/views/widget/widget.h"
  
-@@ -69,6 +70,10 @@
+@@ -70,6 +71,10 @@
    // Returns whether the frame is in a tiled state.
    bool tiled() const { return tiled_; }
    void set_tiled(bool tiled) { tiled_ = tiled; }
@@ -52,7 +52,7 @@ against the edges it last notified, so a configure the window never applied can'
  #endif
  
    // Initialize the frame (creates the underlying native window).
-@@ -195,6 +200,7 @@
+@@ -206,6 +211,7 @@
  
  #if BUILDFLAG(IS_LINUX)
    bool tiled_ = false;
@@ -62,7 +62,7 @@ against the edges it last notified, so a configure the window never applied can'
  
 --- a/ui/gtk/gtk_ui.cc
 +++ b/ui/gtk/gtk_ui.cc
-@@ -515,6 +515,14 @@
+@@ -552,6 +552,14 @@
        &ui::WindowButtonOrderObserver::OnWindowButtonOrderingChange);
  }
  
@@ -79,7 +79,7 @@ against the edges it last notified, so a configure the window never applied can'
    window_frame_actions_[source] = action;
 --- a/ui/gtk/gtk_ui.h
 +++ b/ui/gtk/gtk_ui.h
-@@ -57,6 +57,7 @@
+@@ -54,6 +54,7 @@
    void SetWindowButtonOrdering(
        const std::vector<views::FrameButton>& leading_buttons,
        const std::vector<views::FrameButton>& trailing_buttons);
@@ -87,7 +87,7 @@ against the edges it last notified, so a configure the window never applied can'
    void SetWindowFrameAction(WindowFrameActionSource source,
                              WindowFrameAction action);
  
-@@ -83,6 +84,7 @@
+@@ -80,6 +81,7 @@
                                                   int text_flags) override;
    gfx::FontRenderParams GetDefaultFontRenderParams() override;
    bool AnimationsEnabled() const override;
@@ -95,7 +95,7 @@ against the edges it last notified, so a configure the window never applied can'
    void AddWindowButtonOrderObserver(
        ui::WindowButtonOrderObserver* observer) override;
    void RemoveWindowButtonOrderObserver(
-@@ -209,6 +211,7 @@
+@@ -187,6 +189,7 @@
    // Objects to notify when the window frame button order changes.
    base::ObserverList<ui::WindowButtonOrderObserver>::Unchecked
        window_button_order_observer_list_;
@@ -139,7 +139,7 @@ against the edges it last notified, so a configure the window never applied can'
    virtual WindowFrameAction GetWindowFrameAction(
 --- a/ui/ozone/platform/wayland/host/wayland_toplevel_window.cc
 +++ b/ui/ozone/platform/wayland/host/wayland_toplevel_window.cc
-@@ -642,9 +642,10 @@
+@@ -662,9 +662,10 @@
    // WindowTreeHostPlatform::OnStateUpdate instead like all other state changes.
    // The only issue there is when doing that a regression was seen in kwin. See
    // the bug description for additional details.
@@ -153,7 +153,7 @@ against the edges it last notified, so a configure the window never applied can'
      if (!weak_this) {
 --- a/ui/ozone/platform/wayland/host/wayland_toplevel_window.h
 +++ b/ui/ozone/platform/wayland/host/wayland_toplevel_window.h
-@@ -254,6 +254,7 @@
+@@ -298,6 +298,7 @@
    bool is_active_ = false;
    bool is_xdg_active_ = false;
    bool is_suspended_ = false;

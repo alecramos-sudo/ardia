@@ -9,10 +9,8 @@ use serde_json::Value;
 
 use crate::host::UiHost;
 use crate::look::Palette;
-use crate::primitives::list::{divider, group};
-use crate::primitives::tokens::{THICK_HAIRLINE, radius, space};
+use crate::primitives::list::{divider, group, row_inset};
 use crate::primitives::virtual_list::{self, VirtualItem, virtual_list};
-use crate::scale::px;
 use crate::settings::data::SettingsQuery;
 
 pub(crate) const ROW_ESTIMATE: f32 = 35.0;
@@ -131,6 +129,9 @@ impl<T> Listed<T> {
 
 #[derive(Default)]
 pub(crate) struct FrameCache {
+    pub(crate) manager_plugins: OnceCell<Vec<super::extras::ManagerPlugin>>,
+    pub(crate) sharing: Memo<ardia_state::ProfileId, Vec<ardia_state::ProfileId>>,
+    pub(crate) hide_tabs: OnceCell<Option<super::panes::ShortcutEntry>>,
     pub(crate) blocker: OnceCell<Option<crate::site::model::ContentBlockerView>>,
 }
 
@@ -147,14 +148,23 @@ type ShortcutRows = Vec<crate::settings::panes::ResolvedShortcut>;
 #[derive(Default)]
 pub(crate) struct Memos {
     pub(crate) frame: FrameCache,
+    pub(crate) profile_stats: Memo<(u64, ardia_state::ProfileId), String>,
+    pub(crate) addresses: ValueMemo<Option<Vec<super::data::SavedAddress>>>,
+    pub(crate) cards: ValueMemo<Option<Vec<super::data::SavedCard>>>,
+    pub(crate) site: ValueMemo<Option<Vec<super::data::SiteSetting>>>,
     pub(crate) passwords: ValueMemo<PasswordRows>,
     pub(crate) passwords_shown: Memo<(Same<PasswordRows>, String), Listed<usize>>,
     pub(crate) never_saved: ValueMemo<Listed<String>>,
     pub(crate) origins: ValueMemo<Option<Listed<String>>>,
     pub(crate) zooms: ValueMemo<Listed<(String, f64)>>,
     pub(crate) extensions: ValueMemo<Option<Listed<crate::settings::subpages::ExtensionRow>>>,
+    pub(crate) password_keepers: ValueMemo<Vec<String>>,
     pub(crate) hidden: ValueMemo<Listed<crate::settings::general_subpages::HiddenHost>>,
     pub(crate) whats_sent: Memo<(), Listed<crate::settings::general_subpages::SentPiece>>,
+    pub(crate) shortcut_map: Memo<
+        (SameArc<Settings>, SameArc<Vec<ardia_state::ProfileId>>),
+        ardia_state::shortcuts::ShortcutMap,
+    >,
     pub(crate) shortcuts: Memo<ShortcutInputs, ShortcutRows>,
     pub(crate) shortcuts_shown: Memo<
         (
@@ -191,7 +201,7 @@ pub(crate) fn divided(p: &Palette, divide: bool, row: AnyElement) -> AnyElement 
         .flex_none()
         .flex()
         .flex_col()
-        .when(divide, |this| this.child(divider(p, true, space::L)))
+        .when(divide, |this| this.child(divider(p, true, row_inset())))
         .child(row)
         .into_any_element()
 }
@@ -204,6 +214,7 @@ pub(crate) fn grouped_list<T>(
     mut row: impl FnMut(usize) -> AnyElement,
 ) -> AnyElement {
     let list = virtual_list(key, scroll)
+        .notify_owner()
         .items_with(listed.revision, listed.items.len(), |ix| {
             listed.items[ix].clone()
         })
@@ -212,24 +223,8 @@ pub(crate) fn grouped_list<T>(
 }
 
 pub(crate) fn group_piece(p: &Palette, first: bool, last: bool, row: AnyElement) -> AnyElement {
-    div()
-        .flex_none()
-        .flex()
-        .flex_col()
-        .bg(p.group_fill)
-        .border_color(p.group_border)
-        .border_l(px(THICK_HAIRLINE))
-        .border_r(px(THICK_HAIRLINE))
-        .overflow_hidden()
-        .when(first, |this| {
-            this.border_t(px(THICK_HAIRLINE))
-                .rounded_t(px(radius::panel()))
-        })
-        .when(last, |this| {
-            this.border_b(px(THICK_HAIRLINE))
-                .rounded_b(px(radius::panel()))
-        })
-        .when(!first, |this| this.child(divider(p, true, space::L)))
+    crate::primitives::list::group_frame(p, first, last)
+        .when(!first, |this| this.child(divider(p, true, row_inset())))
         .child(row)
         .into_any_element()
 }

@@ -6,7 +6,7 @@ use crate::plugins::programs::tests::{plugin_folder, programs_of, scratch};
 use crate::plugins::programs::{CURRENT, LEASES, install_adopting, link_target};
 use crate::plugins::records::approval_hash;
 
-fn old_home(root: &Path, versions: &[&str], current: Option<&str>) -> LegacyInstall {
+pub(crate) fn old_home(root: &Path, versions: &[&str], current: Option<&str>) -> LegacyInstall {
     let home = root.join("cli-home");
     for version in versions {
         let bin = home.join(version).join("bin");
@@ -33,12 +33,15 @@ fn old_home(root: &Path, versions: &[&str], current: Option<&str>) -> LegacyInst
     .unwrap()
 }
 
-fn link_old_launcher(s: &crate::plugins::programs::tests::Scratch, entry: &LegacyInstall) {
+pub(crate) fn link_old_launcher(
+    s: &crate::plugins::programs::tests::Scratch,
+    entry: &LegacyInstall,
+) {
     std::fs::create_dir_all(&s.places.bin_dir).unwrap();
     symlink(entry.launcher(), s.places.bin_dir.join("ardia")).unwrap();
 }
 
-fn install_cli(
+pub(crate) fn install_cli(
     s: &crate::plugins::programs::tests::Scratch,
     entry: &LegacyInstall,
 ) -> crate::plugins::programs::Linked {

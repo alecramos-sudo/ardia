@@ -7,7 +7,13 @@ use serde_json::{Map, Value};
 use crate::tokens::TypeSize;
 
 pub const LOOK_KEYS: [&str; 4] = ["type", "metrics", "layout", "icons"];
-pub const MONO_FAMILY: &str = "Menlo";
+pub const MONO_FAMILY: &str = if cfg!(target_os = "macos") {
+    "Menlo"
+} else if cfg!(windows) {
+    "Consolas"
+} else {
+    "monospace"
+};
 pub const TYPE_SIZES: [(&str, TypeSize); 7] = [
     ("badge", TypeSize::Badge),
     ("tiny", TypeSize::Tiny),
@@ -27,13 +33,13 @@ const FONT_WEIGHTS: [&str; 9] = [
     "100", "200", "300", "400", "500", "600", "700", "800", "900",
 ];
 const RADII: [(&str, f32, f32); 7] = [
-    ("row", 10.0, 24.0),
-    ("pinned", 10.0, 24.0),
-    ("tile", 8.0, 24.0),
-    ("control", 4.0, 12.0),
-    ("toolbar", 7.0, 24.0),
-    ("panel", 12.0, 28.0),
-    ("sheet", 16.0, 32.0),
+    ("row", crate::layout::sidebar::ROW_RADIUS, 24.0),
+    ("pinned", crate::layout::sidebar::PINNED_TILE_RADIUS, 24.0),
+    ("tile", crate::tokens::radius::CONTROL, 24.0),
+    ("control", crate::tokens::radius::BADGE, 12.0),
+    ("toolbar", crate::tokens::radius::TOOLBAR, 24.0),
+    ("panel", crate::tokens::radius::CARD, 28.0),
+    ("sheet", crate::tokens::radius::SHEET, 32.0),
 ];
 pub const CHROME_PARTS: [&str; 7] = [
     "pinned",
@@ -144,7 +150,7 @@ fn parse_type(
 ) {
     let keys = ["family", "mono", "scale", "sizes", "weights"];
     let mut scale = 1.0;
-    let mut sizes = TYPE_SIZES.map(|(_, size)| size.base_points());
+    let mut sizes = look.sizes;
     for (key, value) in block {
         let at = format!("{path}.{key}");
         match key.as_str() {
@@ -295,6 +301,7 @@ fn parse_layout(
                     ));
                     continue;
                 };
+                look.hidden.clear();
                 for part in parts {
                     match part.as_str().filter(|p| CHROME_PARTS.contains(p)) {
                         Some(part) => look.hidden.push(part.to_owned()),
@@ -345,15 +352,23 @@ pub fn parse_look(
     problems: &mut Vec<String>,
 ) -> Option<ThemeLook> {
     let mut look = ThemeLook::default();
-    let mut any = false;
-    let mut report = |problem: String| problems.push(format!("{file}: {problem}"));
+    apply_look(&mut look, doc, |problem| {
+        problems.push(format!("{file}: {problem}"))
+    });
+    (look != ThemeLook::default()).then_some(look)
+}
+
+pub(crate) fn apply_look(
+    look: &mut ThemeLook,
+    doc: &Map<String, Value>,
+    mut report: impl FnMut(String),
+) {
     for key in LOOK_KEYS {
         let Some(value) = doc.get(key) else {
             continue;
         };
-        any = true;
         if key == "icons" {
-            parse_icons(key, value, &mut look, &mut report);
+            parse_icons(key, value, look, &mut report);
             continue;
         }
         let Some(block) = value.as_object() else {
@@ -361,15 +376,49 @@ pub fn parse_look(
             continue;
         };
         match key {
-            "type" => parse_type(key, block, &mut look, &mut report),
-            "metrics" => parse_metrics(key, block, &mut look, &mut report),
-            _ => parse_layout(key, block, &mut look, &mut report),
+            "type" => parse_type(key, block, look, &mut report),
+            "metrics" => parse_metrics(key, block, look, &mut report),
+            _ => parse_layout(key, block, look, &mut report),
         }
     }
-    (any && look != ThemeLook::default()).then_some(look)
 }
 
-static ACTIVE: RwLock<Option<ThemeLook>> = RwLock::new(None);
+#[derive(Default)]
+struct Looks {
+    base: Option<ThemeLook>,
+    plugin: crate::plugin_style::Style,
+    effective: Option<ThemeLook>,
+}
+
+impl Looks {
+    fn publish(&mut self) {
+        self.effective = self.plugin.apply(self.base.as_ref());
+        publish_radii(self.effective.as_ref());
+        publish_sizes(self.effective.as_ref());
+    }
+}
+
+static ACTIVE: std::sync::LazyLock<RwLock<Looks>> = std::sync::LazyLock::new(Default::default);
+
+pub(crate) fn set_plugin_style(style: crate::plugin_style::Style) {
+    let mut active = ACTIVE.write().unwrap_or_else(|p| p.into_inner());
+    if active.plugin != style {
+        style.publish_scales();
+        active.plugin = style;
+        active.publish();
+    }
+}
+
+pub fn configured_width() -> Option<f32> {
+    crate::dev_tokens::value(crate::dev_tokens::TokenSlot::MetricsSidebarWidth).or_else(|| {
+        ACTIVE
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .base
+            .as_ref()?
+            .sidebar_width
+    })
+}
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum ThreadLook {
@@ -401,7 +450,13 @@ fn with_look<R>(read: impl FnOnce(Option<&ThemeLook>) -> R) -> R {
     THREAD_LOOK.with(|cell| match &*cell.borrow() {
         ThreadLook::Override(look) => read(Some(look)),
         ThreadLook::Clear => read(None),
-        ThreadLook::Inherit => read(ACTIVE.read().unwrap_or_else(|p| p.into_inner()).as_ref()),
+        ThreadLook::Inherit => read(
+            ACTIVE
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .effective
+                .as_ref(),
+        ),
     })
 }
 static RADII_SET: [AtomicU32; 7] = [const { AtomicU32::new(UNTHEMED) }; 7];
@@ -456,12 +511,11 @@ pub fn radius_limits() -> impl Iterator<Item = (&'static str, f32)> {
 pub fn set_active_look(look: Option<ThemeLook>) -> bool {
     let look = look.filter(|l| *l != ThemeLook::default());
     let mut active = ACTIVE.write().unwrap_or_else(|p| p.into_inner());
-    if *active == look {
+    if active.base == look {
         return false;
     }
-    publish_radii(look.as_ref());
-    publish_sizes(look.as_ref());
-    *active = look;
+    active.base = look;
+    active.publish();
     crate::theme_file::bump_revision();
     true
 }
@@ -482,12 +536,14 @@ pub fn new_tab_at_top() -> Option<bool> {
     with_look(|look| look?.new_tab.as_ref().map(|place| place == "top"))
 }
 
-pub fn drawn_symbol(name: &str) -> Option<String> {
-    with_look(|look| look?.icons.get(name).cloned())
+pub fn themed_metrics() -> Option<LookMetrics> {
+    crate::dev_tokens::metrics_over(with_look(|look| look.map(|l| l.metrics)))
 }
 
-pub fn themed_metrics() -> Option<LookMetrics> {
-    with_look(|look| look.map(|l| l.metrics))
+pub fn home_sidebar_width() -> f32 {
+    crate::dev_tokens::value(crate::dev_tokens::TokenSlot::MetricsSidebarWidth)
+        .or_else(|| with_look(|look| look?.sidebar_width))
+        .map_or(crate::layout::DEFAULT_SIDEBAR_WIDTH, f32::round)
 }
 
 #[cfg(test)]
@@ -541,6 +597,40 @@ mod tests {
     }
 
     #[test]
+    fn the_sidebar_returns_to_the_themes_width_or_ardias_default() {
+        struct Inherit;
+        impl Drop for Inherit {
+            fn drop(&mut self) {
+                set_thread_look(ThreadLook::Inherit);
+            }
+        }
+        let _inherit = Inherit;
+        set_thread_look(ThreadLook::Clear);
+        assert_eq!(home_sidebar_width(), crate::layout::DEFAULT_SIDEBAR_WIDTH);
+        for (given, home) in [
+            (236.0, 236.0),
+            (236.4, 236.0),
+            (160.0, 160.0),
+            (400.0, 400.0),
+        ] {
+            let (look, problems) = parsed(json!({"metrics": {"sidebarWidth": given}}));
+            assert!(problems.is_empty(), "{problems:?}");
+            set_thread_look(ThreadLook::from_override(look));
+            assert_eq!(home_sidebar_width(), home, "a theme width of {given}");
+        }
+        let (look, _) = parsed(json!({"metrics": {"rowHeight": 30}}));
+        set_thread_look(ThreadLook::from_override(look));
+        assert_eq!(home_sidebar_width(), crate::layout::DEFAULT_SIDEBAR_WIDTH);
+        for out_of_range in [120.0, 520.0] {
+            let (look, problems) =
+                parsed(json!({"metrics": {"rowHeight": 30, "sidebarWidth": out_of_range}}));
+            assert_eq!(problems.len(), 1, "{problems:?}");
+            set_thread_look(ThreadLook::from_override(look));
+            assert_eq!(home_sidebar_width(), crate::layout::DEFAULT_SIDEBAR_WIDTH);
+        }
+    }
+
+    #[test]
     fn no_look_blocks_means_ardias_own_look() {
         assert_eq!(parsed(json!({"dark": {}})).0, None);
         assert_eq!(parsed(json!({"type": {}})).0, None);
@@ -569,22 +659,22 @@ mod tests {
         use crate::tokens::radius;
         assert_eq!(
             [
+                radius::badge(),
                 radius::control(),
-                radius::tile(),
-                radius::panel(),
+                radius::card(),
                 radius::sheet(),
                 radius::toolbar(),
                 radius::chrome(),
                 radius::pinned(),
             ],
-            [4.0, 8.0, 12.0, 16.0, 7.0, 10.0, 10.0]
+            [4.0, 8.0, 12.0, 16.0, 8.0, 10.0, 10.0]
         );
         let (look, _) = parsed(json!({"metrics": {"radius": {"panel": 20, "row": 4}}}));
         assert!(set_active_look(look));
-        let themed = (radius::panel(), radius::chrome(), radius::tile());
+        let themed = (radius::card(), radius::chrome(), radius::control());
         set_active_look(None);
         assert_eq!(themed, (20.0, 4.0, 8.0));
-        assert_eq!(radius::panel(), 12.0);
+        assert_eq!(radius::card(), 12.0);
     }
 
     #[test]

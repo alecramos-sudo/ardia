@@ -1,8 +1,11 @@
 package com.ardia.sync
 
+import com.ardia.browser.SystemTrust
 import com.ardia.sync.core.Base32
+import com.ardia.sync.core.SyncReadTimedOut
 import com.ardia.sync.core.SyncStorageUnavailable
 import java.io.IOException
+import java.io.InterruptedIOException
 import java.time.Instant
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
@@ -16,8 +19,10 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okio.Buffer
+import okio.BufferedSink
 import org.json.JSONObject
 
 internal class DriveAccessRequired : SyncStorageUnavailable("Reconnect Google Drive to keep syncing.")
@@ -28,6 +33,8 @@ internal class GoogleDriveClient(
     private val origin: HttpUrl = "https://www.googleapis.com/".toHttpUrl(),
     private val clock: () -> Long = System::currentTimeMillis,
     private val jitter: (Long) -> Long = { Random.nextLong(it / 2, it + 1) },
+    private val nanoTime: () -> Long = System::nanoTime,
+    private val cachedToken: () -> String? = { null },
 ) {
     data class Entry(val id: String, val name: String, val size: Long, val modifiedAt: Long)
 
@@ -35,21 +42,43 @@ internal class GoogleDriveClient(
 
     @Volatile private var active: Call? = null
     @Volatile private var cancelled = false
-    private var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(24)
+    private var deadline = nanoTime() + CYCLE_BUDGET
+    private var recoveryDeadline: Long? = null
+    private var recoveryTimeLeft = RECOVERY_BUDGET
     private var retryAt = 0L
     private var rateFailures = 0
 
     fun resume() {
         cancelled = false
-        deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(24)
+        deadline = nanoTime() + CYCLE_BUDGET
+        recoveryTimeLeft = RECOVERY_BUDGET
     }
+
+    val isCancelled: Boolean get() = cancelled
 
     fun cancel() {
         cancelled = true
         active?.cancel()
     }
 
-    fun hasReadTime(): Boolean = deadline - System.nanoTime() > TimeUnit.SECONDS.toNanos(13)
+    fun <T> recoveryRead(read: () -> T): T {
+        val start = nanoTime()
+        val budget = minOf(recoveryTimeLeft, deadline - start - RECOVERY_HEADROOM)
+        if (budget <= 0L) throw recoveryTimeout()
+        recoveryDeadline = start + budget
+        try {
+            return read()
+        } finally {
+            recoveryTimeLeft -= nanoTime() - start
+            recoveryDeadline = null
+        }
+    }
+
+    fun hasReadTime(): Boolean {
+        val now = nanoTime()
+        return deadline - now > TimeUnit.SECONDS.toNanos(13) &&
+            (recoveryDeadline?.let { it - now > 0 } ?: true)
+    }
 
     fun accountId(): String {
         val reply = json(request(endpoint("drive/v3/about", "fields" to "user(permissionId)")))
@@ -100,7 +129,7 @@ internal class GoogleDriveClient(
         return reply.bytes.takeIf { reply.status == 200 && it.size.toLong() == entry.size }
     }
 
-    fun create(name: String, data: ByteArray) {
+    fun create(name: String, data: ByteArray, beforePublish: () -> Unit = {}) {
         require(validName(name))
         if (data.size > MAX_MEDIA_BYTES) throw SyncStorageUnavailable("This sync file is too large for Google Drive sync.")
         val generated = json(request(endpoint("drive/v3/files/generateIds", "count" to "1", "space" to "appDataFolder")))
@@ -111,13 +140,26 @@ internal class GoogleDriveClient(
             .put("name", name)
             .put("parents", org.json.JSONArray(listOf("appDataFolder")))
             .put("mimeType", MEDIA_TYPE)
-        val body = MultipartBody.Builder().setType("multipart/related".toMediaType())
+        val multipart = MultipartBody.Builder().setType("multipart/related".toMediaType())
             .addPart(metadata.toString().toRequestBody("application/json; charset=UTF-8".toMediaType()))
             .addPart(data.toRequestBody(MEDIA_TYPE.toMediaType()))
             .build()
+        val body = object : RequestBody() {
+            override fun contentType() = multipart.contentType()
+            override fun contentLength() = multipart.contentLength()
+            override fun writeTo(sink: BufferedSink) = multipart.writeTo(sink)
+            override fun isOneShot(): Boolean = true
+        }
         val upload = endpoint("upload/drive/v3/files", "uploadType" to "multipart", "fields" to "id")
         val response = try {
-            request(upload, allowed = setOf(409), retryNetwork = true) { post(body) }
+            request(upload, allowed = setOf(409), retryNetwork = true, beforeAttempt = { retry ->
+                try {
+                    beforePublish()
+                } catch (expired: RuntimeException) {
+                    if (!retry) throw expired
+                    throw SyncStorageUnavailable("Google Drive couldn't retry the sync upload before it expired.")
+                }
+            }) { post(body) }
         } catch (problem: DriveAccessRequired) {
             throw problem
         } catch (problem: SyncStorageUnavailable) {
@@ -150,20 +192,27 @@ internal class GoogleDriveClient(
         allowed: Set<Int> = emptySet(),
         media: Boolean = false,
         retryNetwork: Boolean = false,
+        beforeAttempt: (Boolean) -> Unit = {},
         configure: Request.Builder.() -> Unit = {},
     ): Reply {
         check(url.host == origin.host && url.port == origin.port && url.scheme == origin.scheme)
         if (clock() < retryAt) throw rateLimited()
-        val bearer = token()
+        val recoveryLimit = recoveryDeadline
+        val bearer = if (recoveryLimit == null) token() else {
+            if (recoveryLimit - nanoTime() < TimeUnit.MILLISECONDS.toNanos(1)) throw recoveryTimeout()
+            cachedToken() ?: throw recoveryTimeout()
+        }
         if (bearer.isEmpty() || bearer.length > 8192 || bearer.any { it !in '!'..'~' }) throw DriveAccessRequired()
         val request = Request.Builder().url(url).header("Authorization", "Bearer $bearer").apply(configure).build()
         var attempt = 0
         while (true) {
+            beforeAttempt(attempt > 0)
             val reply = try {
                 execute(request, cap, media)
             } catch (error: IOException) {
                 if (error is SyncStorageUnavailable) throw error
                 if (retryNetwork && attempt++ == 0 && !cancelled) continue
+                if (error is InterruptedIOException) throw SyncReadTimedOut("Google Drive is unavailable.")
                 throw SyncStorageUnavailable("Google Drive is unavailable.")
             }
             val reasons = if (reply.status == 403) errorReasons(reply.bytes) else emptySet()
@@ -186,10 +235,12 @@ internal class GoogleDriveClient(
         }
     }
 
+    private fun recoveryTimeout() = SyncReadTimedOut("Google Drive recovery is deferred.")
+
     private fun execute(request: Request, cap: Int, media: Boolean): Reply {
         if (cancelled) throw SyncStorageUnavailable("Google Drive sync was interrupted.")
-        val left = (deadline - System.nanoTime()).nanoseconds.inWholeMilliseconds
-        if (left <= 0L) throw SyncStorageUnavailable("Google Drive took too long to respond.")
+        val left = ((recoveryDeadline ?: deadline) - nanoTime()).nanoseconds.inWholeMilliseconds
+        if (left <= 0L) throw SyncReadTimedOut("Google Drive took too long to respond.")
         val call = HTTP.newCall(request)
         call.timeout().timeout(minOf(12_000L, left), TimeUnit.MILLISECONDS)
         active = call
@@ -241,19 +292,24 @@ internal class GoogleDriveClient(
         const val PREFIX = "ardia-sync-v1."
         const val ROOT = "${PREFIX}root."
         const val MAX_MEDIA_BYTES = 4_000_000
+        private val CYCLE_BUDGET = TimeUnit.SECONDS.toNanos(24)
+        private val RECOVERY_BUDGET = TimeUnit.SECONDS.toNanos(4)
+        private val RECOVERY_HEADROOM = TimeUnit.SECONDS.toNanos(14)
         private val RATE_REASONS = setOf("rateLimitExceeded", "userRateLimitExceeded")
         private val QUOTA_REASONS = setOf("storageQuotaExceeded", "dailyLimitExceeded", "activeItemCreationLimitExceeded")
         private const val MAX_METADATA_BYTES = 4 * 1024 * 1024
         private const val MAX_ERROR_BYTES = 32 * 1024
         private const val MEDIA_TYPE = "application/octet-stream"
 
-        private val HTTP = OkHttpClient.Builder()
-            .connectTimeout(5, TimeUnit.SECONDS)
-            .callTimeout(12, TimeUnit.SECONDS)
-            .followRedirects(false)
-            .followSslRedirects(false)
-            .retryOnConnectionFailure(false)
-            .build()
+        private val HTTP: OkHttpClient by lazy {
+            SystemTrust.client()
+                .connectTimeout(5, TimeUnit.SECONDS)
+                .callTimeout(12, TimeUnit.SECONDS)
+                .followRedirects(false)
+                .followSslRedirects(false)
+                .retryOnConnectionFailure(false)
+                .build()
+        }
 
         fun validId(id: String): Boolean =
             id.length in 1..256 && id.all { it in '0'..'9' || it in 'a'..'z' || it in 'A'..'Z' || it == '_' || it == '-' }

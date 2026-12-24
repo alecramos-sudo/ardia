@@ -18,7 +18,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Once, OnceLock};
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use std::{ptr, slice};
 
 const FILM_FPS: f64 = 60.0;
@@ -43,6 +43,7 @@ struct FilmSize {
 };
 
 constant float3 luma = float3(0.2126, 0.7152, 0.0722);
+constant float behind_the_window = 0.5;
 
 kernel void film_nv12(texture2d<float, access::read> frame [[texture(0)]],
                       device uchar *film [[buffer(0)]],
@@ -56,7 +57,8 @@ kernel void film_nv12(texture2d<float, access::read> frame [[texture(0)]],
     for (uint row = 0; row < 2; row++) {
         for (uint column = 0; column < 2; column++) {
             uint2 at = origin + uint2(column, row);
-            float3 rgb = saturate(frame.read(at).rgb);
+            float4 drawn = frame.read(at);
+            float3 rgb = saturate(drawn.rgb + (1.0 - saturate(drawn.a)) * behind_the_window);
             film[at.y * size.width + at.x] = uchar(rint(16.0 + 219.0 * dot(rgb, luma)));
             sum += rgb;
         }
@@ -111,6 +113,7 @@ impl FilmBuffer {
 
 struct TappedFrame {
     at: Instant,
+    captured_at: SystemTime,
     buffer: FilmBuffer,
 }
 
@@ -292,6 +295,7 @@ impl FrameTap {
             return;
         }
         let at = Instant::now();
+        let captured_at = SystemTime::now();
         let frames = segment.frames.clone();
         let dropped = self.dropped.clone();
         let pending = Cell::new(Some(buffer));
@@ -306,7 +310,11 @@ impl FrameTap {
                     let _ = recycle.try_send(buffer);
                     return;
                 }
-                match frames.try_send(TappedFrame { at, buffer }) {
+                match frames.try_send(TappedFrame {
+                    at,
+                    captured_at,
+                    buffer,
+                }) {
                     Ok(()) => {}
                     Err(TrySendError::Full(frame)) => {
                         dropped.fetch_add(1, Ordering::Relaxed);
@@ -532,10 +540,15 @@ fn write_segment(
         let paced = pacer.place(frame.at, previous.is_some());
         let _ = writeln!(
             log,
-            "{:.3} slot {} dropped {}",
+            "{:.3} slot {} dropped {} capture_unix_ms {}",
             paced.since_start_ms,
             paced.slot,
-            dropped.load(Ordering::Relaxed)
+            dropped.load(Ordering::Relaxed),
+            frame
+                .captured_at
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis()
         );
         let _ = log.flush();
         if let Some((_, stdin)) = encoder.as_mut() {
@@ -742,7 +755,8 @@ mod tests {
         let command_buffer = queue.commandBuffer().expect("a command buffer");
         assert!(converter.encode(&command_buffer, &texture, &film, (width, height)));
         command_buffer.commit();
-        command_buffer.waitUntilCompleted();
+        crate::metal_renderer::wait_until_rendered(&command_buffer)
+            .expect("the film frame renders");
         FilmBuffer(film).bytes(length).to_vec()
     }
 
@@ -754,6 +768,33 @@ mod tests {
                 "{label}: byte {index} filmed {filmed}, expected {expected}"
             );
         }
+    }
+
+    #[test]
+    fn see_through_pixels_film_over_grey_instead_of_black() {
+        let (width, height) = (4, 2);
+        let pixels = [
+            [0u8, 0, 0, 0],
+            [0, 0, 0, 255],
+            [255, 255, 255, 255],
+            [51, 102, 0, 102],
+        ];
+        let filmed: Vec<[f32; 3]> = (0..width * height)
+            .map(|index| {
+                let [blue, green, red, alpha] =
+                    pixels[index % 4].map(|channel| f32::from(channel) / 255.);
+                [red, green, blue].map(|channel| channel + (1. - alpha) * 0.5)
+            })
+            .collect();
+        assert_eq!(filmed[0], [0.5; 3], "glass and vibrancy film as grey");
+        let bytes: Vec<u8> = (0..width * height)
+            .flat_map(|index| pixels[index % 4])
+            .collect();
+        assert_close(
+            &filmed_on_the_gpu(MTLPixelFormat::BGRA8Unorm, width, height, &bytes),
+            &nv12_reference(width, height, &filmed),
+            "see-through pixels",
+        );
     }
 
     #[test]

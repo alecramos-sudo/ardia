@@ -1,3 +1,4 @@
+pub mod audit;
 pub mod ledger;
 pub mod proc_stats;
 pub mod report;
@@ -18,6 +19,7 @@ use super::safe_mode::SafeModeReason;
 use crate::coordinator::AppCoordinator;
 use proc_stats::CpuMeter;
 
+pub use audit::AccessAudit;
 pub use ledger::ProcessLedger;
 
 pub struct ManagerSource {

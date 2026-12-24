@@ -25,8 +25,8 @@ use crate::{
             policy::{self, Decision},
             record::LayerRecord,
             scene::{
-                LayerContent, LayerFrame, LayerKey, decode_layer_tile, layer_tile_id,
-                layer_tile_texture_id, translate_primitive, visible_bounds,
+                LayerContent, LayerFrame, LayerKey, decode_layer_tile, insert_clipped,
+                layer_tile_id, layer_tile_texture_id, translate_primitive, visible_bounds,
             },
             tiles::{dirty_tiles, tile_hashes},
         },
@@ -43,6 +43,8 @@ pub(crate) const TILE_SIZE: u32 = 512;
 
 /// The layer whose content is being prepainted or painted.
 pub(crate) struct Painting {
+    pub(crate) rounded: bool,
+    pub(crate) replayed: bool,
     /// The scroll container.
     pub(crate) id: GlobalElementId,
     /// The container's clip rect, in window space.
@@ -50,9 +52,6 @@ pub(crate) struct Painting {
     /// The part of the content painted, in window space: the viewport and
     /// the overscan around it, within the content.
     pub(crate) painted_region: Bounds<Pixels>,
-    /// While the content paints, the frame's scene, swapped out for the
-    /// layer's; otherwise the layer's scene, in window space.
-    pub(crate) scene: Scene,
     /// The offset the content is painted at, snapped.
     pub(crate) scroll_offset: Point<Pixels>,
     /// The layer's translation, `scroll_offset` in whole device pixels.
@@ -224,17 +223,25 @@ fn begin_scrolling_children(
             } else {
                 child_min
             };
-            let content = Bounds {
-                origin: content_origin + scroll_offset,
-                size: content_size,
-            };
+            let content = Bounds::from_corners(
+                point(
+                    content_origin.x.min(bounds.origin.x),
+                    content_origin.y.min(bounds.origin.y),
+                ) + scroll_offset,
+                point(
+                    content_origin.x.max(bounds.origin.x),
+                    content_origin.y.max(bounds.origin.y),
+                ) + scroll_offset
+                    + Point::from(content_size),
+            );
             let painted_region = painted_region(viewport, content, style.overflow);
             let start = window.prepaint_index();
             window.fast_layers.painting = Some(Painting {
+                rounded: style.corner_radii.to_pixels(window.rem_size()).max() > Pixels::ZERO,
+                replayed: window.fast_layers.replay_scrolls,
                 id: id.clone(),
                 viewport,
                 painted_region,
-                scene: Scene::default(),
                 scroll_offset,
                 translation: translation(window, scroll_offset),
                 prepaint_range: start.clone()..start,
@@ -332,20 +339,13 @@ fn paint_children_of_layers(
 ) {
     // Ordinary child paint recurses through here: keep it to a lookup, and
     // a layer's prepainted state off this frame.
-    match id {
-        Some(id)
-            if window
-                .fast_layers
-                .layers
-                .get(id)
-                .is_some_and(|layer| layer.prepainted.is_some()) =>
-        {
-            paint_prepainted_children(window, cx, id, f)
-        }
-        Some(id) if window.fast_layers.layers.contains_key(id) => {
-            paint_noting_effects(window, cx, id, f)
-        }
-        _ => f(window, cx),
+    let Some(id) = id else {
+        return f(window, cx);
+    };
+    match window.fast_layers.layers.get(id) {
+        Some(layer) if layer.prepainted.is_some() => paint_prepainted_children(window, cx, id, f),
+        Some(_) => paint_noting_effects(window, cx, id, f),
+        None => f(window, cx),
     }
 }
 
@@ -396,10 +396,24 @@ fn repaint_children(
     painting: Painting,
     f: impl FnOnce(&mut Window, &mut App),
 ) {
+    if painting.replayed {
+        return repaint(window, cx, painting, Rgba::default(), f);
+    }
     match bake_background(window) {
         Some(background) => repaint(window, cx, painting, background, f),
+        None if painting.rounded || empty_opaque_backdrop(window) => {
+            repaint(window, cx, painting, Rgba::default(), f)
+        }
         None => paint_unbaked(window, cx, painting, f),
     }
+}
+
+fn empty_opaque_backdrop(window: &Window) -> bool {
+    window.platform_window.background_appearance() == WindowBackgroundAppearance::Opaque
+        && !background::has_primitive_in_viewport(
+            &window.next_frame.scene,
+            window.snapped_content_mask().bounds,
+        )
 }
 
 /// The opaque colour a layer's tiles are cleared with: what the frame has
@@ -411,11 +425,13 @@ fn repaint_children(
 /// the rows it shows costs, without rendering, laying out or prepainting
 /// them again, and without tiles to rasterize or to keep within budget.
 pub(crate) fn replays(window: &Window, id: &GlobalElementId) -> bool {
-    window
-        .fast_layers
-        .layers
-        .get(id)
-        .is_some_and(|layer| layer.rows.list)
+    window.fast_layers.layers.get(id).is_some_and(|layer| {
+        layer.rows.list
+            || layer
+                .record
+                .as_ref()
+                .is_some_and(|record| record.background.a == 0.)
+    })
 }
 
 pub(crate) fn bake_background(window: &Window) -> Option<Rgba> {
@@ -520,7 +536,8 @@ pub(crate) fn insert_layer(
     let Some(record) = layer.record.as_ref() else {
         return;
     };
-    if layer.rows.list {
+    let start = window.next_frame.scene.len();
+    if layer.rows.list || record.background.a == 0. {
         let content = record.content.clone();
         let viewport = viewports(window).snapped;
         let in_content = Bounds {
@@ -528,6 +545,7 @@ pub(crate) fn insert_layer(
             size: viewport.size,
         };
         draw_into_frame(window, content.operations_over(in_content), translation);
+        super::direct::record(window, id, start, viewport, translation);
         let stats = &mut window.layout_engine.as_mut().unwrap().retention.stats;
         stats.layer_frames_composited += 1;
         policy::note_work(window, id, 0.);
@@ -546,6 +564,7 @@ pub(crate) fn insert_layer(
         translation,
         viewports,
     );
+    super::direct::record(window, id, start, viewport, translation);
     let stats = &mut window.layout_engine.as_mut().unwrap().retention.stats;
     stats.layer_frames_composited += 1;
     stats.tiles_dirtied += dirtied as u64;
@@ -568,13 +587,14 @@ pub(crate) fn insert_tile_quads(
     if viewport.is_empty() {
         return;
     }
+    let dirty_tiles = scene.copy_dirty_tiles(&record.dirty_tiles);
     let frame = LayerFrame {
         key: layer.key,
         generation: record.generation,
         background: record.background,
         tile_size: TILE_SIZE,
         content: record.content.clone(),
-        dirty_tiles: record.dirty_tiles.clone(),
+        dirty_tiles,
     };
     let size = TILE_SIZE as f32;
     let content_viewport = Bounds {
@@ -637,9 +657,7 @@ fn insert_overlay(
     viewports: Viewports,
 ) {
     for primitive in overlay {
-        let mut primitive = translate_primitive(primitive, translation);
-        clip_primitive(&mut primitive, viewports);
-        scene.insert_primitive(primitive);
+        insert_clipped(scene, primitive, translation, &viewports);
     }
 }
 
@@ -648,9 +666,9 @@ fn insert_overlay(
 /// primitive's but a path's, and on [`snap_path`]'s grid, as
 /// `Window::paint_path` takes it, for paths.
 #[derive(Clone, Copy)]
-struct Viewports {
-    snapped: Bounds<ScaledPixels>,
-    exact: Bounds<ScaledPixels>,
+pub(super) struct Viewports {
+    pub(super) snapped: Bounds<ScaledPixels>,
+    pub(super) exact: Bounds<ScaledPixels>,
 }
 
 fn viewports(window: &Window) -> Viewports {
@@ -810,7 +828,15 @@ pub(crate) fn replay_layers(scene: &mut Scene, range: Range<usize>, previous: &S
             continue;
         }
         if let Some(frame) = previous.layers.frames.iter().find(|frame| frame.key == key) {
-            scene.layers.frames.push(frame.clone());
+            let dirty_tiles = scene.copy_dirty_tiles(&frame.dirty_tiles);
+            scene.layers.frames.push(LayerFrame {
+                key: frame.key,
+                generation: frame.generation,
+                background: frame.background,
+                tile_size: frame.tile_size,
+                content: frame.content.clone(),
+                dirty_tiles,
+            });
         }
     }
 }
@@ -828,22 +854,23 @@ pub(crate) fn draw_into_frame<'a>(
     let scene = &mut window.next_frame.scene;
     // A split quad's pieces are inserted together, as they were painted.
     let mut quads = crate::fast::scene::QuadRun::default();
-    for operation in operations {
-        if let PaintOperation::Primitive(primitive @ Primitive::Quad(_)) = operation {
-            let mut primitive = translate_primitive(primitive, delta);
-            clip_primitive(&mut primitive, viewports);
-            if let Primitive::Quad(quad) = primitive {
-                quads.push(scene, quad);
-            }
+    let mut operations = operations.into_iter().peekable();
+    while let Some(operation) = operations.next() {
+        if let PaintOperation::Primitive(Primitive::Quad(quad)) = operation {
+            let mut quad = *quad;
+            quad.bounds.origin = quad.bounds.origin + delta;
+            quad.content_mask.bounds.origin = quad.content_mask.bounds.origin + delta;
+            quad.content_mask.bounds = quad.content_mask.bounds.intersect(&viewport);
+            quads.push(scene, quad);
             continue;
         }
         quads.flush(scene);
         match operation {
             PaintOperation::Primitive(Primitive::Group(_)) => {}
             PaintOperation::Primitive(primitive) => {
-                let mut primitive = translate_primitive(primitive, delta);
-                clip_primitive(&mut primitive, viewports);
-                scene.insert_primitive(primitive);
+                if !scene.insert_text_run(primitive, &mut operations, delta, viewport) {
+                    insert_clipped(scene, primitive, delta, &viewports);
+                }
             }
             PaintOperation::StartLayer(bounds) => {
                 let bounds = Bounds {
@@ -860,34 +887,11 @@ pub(crate) fn draw_into_frame<'a>(
             | PaintOperation::VisualEffect(_)
             | PaintOperation::StartGroup(_)
             | PaintOperation::EndGroup => {
-                crate::fast::layers::scene::insert_effect(scene, operation, delta)
+                crate::fast::layers::scene::insert_effect_clipped(scene, operation, delta, viewport)
             }
         }
     }
     quads.flush(scene);
-}
-
-/// Narrows every content mask `primitive` carries to `viewports`.
-fn clip_primitive(primitive: &mut Primitive, viewports: Viewports) {
-    let mask = match primitive {
-        Primitive::Path(_) => &viewports.exact,
-        _ => &viewports.snapped,
-    };
-    let clip = |content_mask: &mut ContentMask<ScaledPixels>| {
-        content_mask.bounds = content_mask.bounds.intersect(mask);
-    };
-    match primitive {
-        Primitive::Shadow(p) => clip(&mut p.content_mask),
-        Primitive::Quad(p) => clip(&mut p.content_mask),
-        Primitive::Path(p) => p.clip_content_mask(mask),
-        Primitive::Underline(p) => clip(&mut p.content_mask),
-        Primitive::MonochromeSprite(p) => clip(&mut p.content_mask),
-        Primitive::SubpixelSprite(p) => clip(&mut p.content_mask),
-        Primitive::PolychromeSprite(p) => clip(&mut p.content_mask),
-        Primitive::Surface(p) => clip(&mut p.content_mask),
-        Primitive::NativeView(p) => clip(&mut p.content_mask),
-        Primitive::Group(p) => clip(&mut p.content_mask),
-    }
 }
 
 /// Every tile of `hashes`, sorted.
@@ -901,14 +905,14 @@ pub(crate) fn all_tiles(hashes: &FxHashMap<TileCoord, u64>) -> Vec<TileCoord> {
 fn repaint(
     window: &mut Window,
     cx: &mut App,
-    mut painting: Painting,
+    painting: Painting,
     background: Rgba,
     f: impl FnOnce(&mut Window, &mut App),
 ) {
     window.content_mask_stack.push(ContentMask {
         bounds: painting.painted_region,
     });
-    mem::swap(&mut window.next_frame.scene, &mut painting.scene);
+    let mut scene = mem::take(&mut window.next_frame.scene);
     let paint_start = window.paint_index();
     window.take_hover_reads();
     let hovers_start = window.retained_state.hover_dependencies.len();
@@ -926,14 +930,14 @@ fn repaint(
     window.take_hover_reads();
     let hovers: Rc<[_]> = window.retained_state.hover_dependencies[hovers_start..].into();
     let paint_end = window.paint_index();
-    mem::swap(&mut window.next_frame.scene, &mut painting.scene);
+    mem::swap(&mut window.next_frame.scene, &mut scene);
     window.content_mask_stack.pop();
-    if crate::fast::layers::scene::holds_effects(&painting.scene.paint_operations) {
+    if crate::fast::layers::scene::holds_effects(&scene.paint_operations) {
         let layer = layer_mut(window, &painting.id);
         layer.policy.holds_effects = true;
         layer.record = None;
         let clip = painting.viewport.scale(window.scale_factor());
-        let snapshot = painting.scene.into_snapshot();
+        let snapshot = scene.into_snapshot();
         window
             .next_frame
             .scene
@@ -947,13 +951,17 @@ fn repaint(
         ScaledPixels(-translation.x.0),
         ScaledPixels(-translation.y.0),
     );
-    let content = translated_scene(&painting.scene, to_content);
+    let content = translated_scene(&scene, to_content);
     let region = painting.painted_region.scale(scale_factor);
     let region = Bounds {
         origin: region.origin + to_content,
         size: region.size,
     };
-    let (content, overlay) = crate::fast::layers::overlay::lift(content);
+    let (content, overlay) = if background.a == 0. {
+        (content, Rc::default())
+    } else {
+        crate::fast::layers::overlay::lift(content)
+    };
     let has_paths = content
         .paint_operations
         .iter()
@@ -973,7 +981,11 @@ fn repaint(
         &painting.id,
         rendered_work as f32 / visible_work.max(1) as f32 * crate::fast::layers::work::REPAINT_COST,
     );
-    let hashes = tile_hashes(&content, TILE_SIZE, region);
+    let hashes = if background.a == 0. {
+        FxHashMap::default()
+    } else {
+        tile_hashes(&content, TILE_SIZE, region)
+    };
 
     let views = crate::fast::layers::invalidate::content_views(window, &painting.prepaint_range);
     let layer = layer_mut(window, &painting.id);
@@ -997,6 +1009,7 @@ fn repaint(
         hovers,
         dependencies: painting.dependencies.union(&paint_dependencies),
         views,
+        handing: RenderDependencies::default(),
         has_paths,
         overlay,
         view_layouts: Rc::new(mem::take(&mut painting.view_layouts)),

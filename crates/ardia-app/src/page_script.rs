@@ -437,10 +437,9 @@ const x = 1;"#
     #[test]
     fn every_shipped_asset_script_leaves_the_guard_in_step() {
         let mut files = Vec::new();
-        assets(
-            &Path::new(env!("CARGO_MANIFEST_DIR")).join("assets"),
-            &mut files,
-        );
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        assets(&manifest_dir.join("assets"), &mut files);
+        assets(&manifest_dir.join("../ardia-webkit/assets"), &mut files);
         assert!(files.len() >= 10, "{files:?}");
         for file in files {
             let text = std::fs::read_to_string(&file).expect("the asset reads");

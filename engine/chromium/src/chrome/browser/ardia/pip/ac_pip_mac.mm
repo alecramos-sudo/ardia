@@ -5,6 +5,7 @@
 #import <Cocoa/Cocoa.h>
 #import <QuartzCore/QuartzCore.h>
 
+#include "ardia/core/ac_launch_switches.h"
 #include "base/apple/foundation_util.h"
 #include "base/files/file_path.h"
 #include "base/path_service.h"
@@ -63,6 +64,10 @@ void SaveArdiaPictureInPictureBounds(const gfx::Rect& bounds) {
 void FadeOutArdiaPictureInPicture(gfx::NativeWindow window,
                                       base::TimeDelta duration) {
   NSWindow* ns_window = window.GetNativeNSWindow();
+  ns_window.ignoresMouseEvents = YES;
+  [NSNotificationCenter.defaultCenter
+      postNotificationName:@"ArdiaPictureInPictureWillHide"
+                    object:ns_window];
   CALayer* layer = FadeLayer(ns_window);
   if (!layer) {
     return;
@@ -84,6 +89,7 @@ void FadeOutArdiaPictureInPicture(gfx::NativeWindow window,
 
 void ResetArdiaPictureInPictureFade(gfx::NativeWindow window) {
   NSWindow* ns_window = window.GetNativeNSWindow();
+  ns_window.ignoresMouseEvents = ardiacore::BackgroundInstance();
   CALayer* layer = FadeLayer(ns_window);
   if (!layer || layer.opacity == 1) {
     return;

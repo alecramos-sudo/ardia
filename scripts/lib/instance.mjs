@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { execFile, execFileSync, spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, request as httpRequest } from "node:http";
 import { createServer as createNetServer } from "node:net";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { inspect } from "node:util";
-import { forBuild, launchVariables, mergeLaunchEnv, scratchInstance } from "./launchEnv.mjs";
+import { forBuild, launchVariables, mergeLaunchEnv, scratchInstance, testCopyLaunch } from "./launchEnv.mjs";
 
 import { isAlive } from "./pid.mjs";
 import { grantSeededSettings } from "./settingGrants.mjs";
@@ -14,6 +15,11 @@ import { grantSeededSettings } from "./settingGrants.mjs";
 export { grantSeededSettings, isAlive, launchVariables, mergeLaunchEnv };
 
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+function within(work, ms, late) {
+  let timer;
+  const expired = new Promise((settle) => { timer = setTimeout(settle, ms, late); });
+  return Promise.race([work, expired]).finally(() => clearTimeout(timer));
+}
 const here = fileURLToPath(import.meta.url);
 const errorMessage = (error) => error instanceof Error ? error.message
   : typeof error === "string" ? error : inspect(error, { customInspect: false });
@@ -214,7 +220,7 @@ export async function devtools(target, { name = target.url, connectTimeout } = {
     const id = ++seq;
     const reply = new Promise((r) => pending.set(id, r));
     ws.send(JSON.stringify({ id, method, params }));
-    const msg = await Promise.race([reply, sleep(timeout).then(() => ({ error: "cdp timeout" }))]);
+    const msg = await within(reply, timeout, { error: "cdp timeout" });
     pending.delete(id);
     if (msg.error) throw new Error(`${method}: ${JSON.stringify(msg.error)}`);
     return msg.result;
@@ -345,22 +351,50 @@ class Instance {
   output() { return existsSync(this.log) ? readFileSync(this.log, "utf8") : ""; }
 }
 
-export const UBO_ID = "fajbdaomknpkicfjcpipdmcpoamdmilh";
+export const UBO_ID = "blockjmkbacgjkknlgpkjjiijinjdanf";
+export const LEGACY_UBO_ID = "fajbdaomknpkicfjcpipdmcpoamdmilh";
+export const UBO_IDS = [UBO_ID, LEGACY_UBO_ID];
 
-export async function uboReady(port, { seconds = 90, until = Date.now() + seconds * 1000 } = {}) {
+export function uboIdOf(app) {
+  try {
+    const manifest = JSON.parse(readFileSync(join(app, "Contents/Resources/Extensions/ublock/manifest.json"), "utf8"));
+    if (typeof manifest.key === "string" && manifest.key) {
+      const digest = createHash("sha256").update(Buffer.from(manifest.key, "base64")).digest();
+      let id = "";
+      for (let i = 0; i < 16; i += 1) {
+        id += String.fromCharCode(97 + (digest[i] >> 4)) + String.fromCharCode(97 + (digest[i] & 0xf));
+      }
+      return id;
+    }
+  } catch {}
+  return UBO_ID;
+}
+
+export async function uboReady(port, { seconds = 90, until = Date.now() + seconds * 1000, onStarted, onTiming } = {}) {
   const left = () => Math.max(1, until - Date.now());
   while (Date.now() < until) {
     const list = await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(Math.min(5000, left())) })
       .then((r) => r.json(), () => []);
-    const background = list.find((t) => t.type === "background_page" && t.url.includes(UBO_ID));
+    const background = list.find((t) => t.type === "background_page" && UBO_IDS.some((id) => t.url.includes(id)));
     if (background) {
-      const session = await Promise.race([devtools(background), sleep(left()).then(() => null)]).catch(() => null);
+      const session = await devtools(background, { connectTimeout: left() }).catch(() => null);
       try {
-        const ready = session && (await session.eval(
-          `self.µBlock?.isReadyPromise ? µBlock.isReadyPromise.then(() => µBlock.supportStats.allReadyAfter ?? "ready") : null`,
-          { timeout: Math.min(10000, left()) },
-        ).catch(() => null));
-        if (ready) return ready;
+        const started = session && (!onStarted || await session.eval("Boolean(self.µBlock?.isReadyPromise)", {
+          timeout: Math.min(10_000, left()),
+        }).catch(() => false));
+        if (started) {
+          onStarted?.();
+          const answer = await session.eval(
+            `self.µBlock?.isReadyPromise ? µBlock.isReadyPromise.then(() => ({
+              ready: µBlock.supportStats.allReadyAfter ?? "ready", origin: self.vAPI?.T0, resolved: Date.now()
+            })) : null`,
+            { timeout: Math.min(onStarted ? 75_000 : 10_000, left()) },
+          ).catch(() => null);
+          if (answer?.ready) {
+            onTiming?.({ origin: answer.origin, resolved: answer.resolved });
+            return answer.ready;
+          }
+        }
       } finally {
         session?.close();
       }
@@ -405,17 +439,19 @@ export async function launch(app, opts = {}) {
   }
   const location = jsMode === "pinned" ? `localhost:${js.port}` : jsMode === "live" ? `localhost:${metroPort}` : jsMode === "none" ? null : jsMode;
   const switches = [opts.switches].flat().filter(Boolean).join(" ");
-  const env = appEnv(app, mergeLaunchEnv({
+  const copy = testCopyLaunch({
     ARDIA_BACKGROUND: "1", ARDIA_DATA_DIR: data, ARDIA_REMOTE_DEBUGGING_PORT: String(port),
     ...launchVariables({
       instance: scratchInstance(data, { ...(location ? { jsLocation: location } : {}), ...(switches ? { chromiumSwitches: switches } : {}), ...opts.instance }),
       test: opts.test, trace: opts.trace, switchOverrides: opts.switchOverrides,
     }),
-  }, opts.env));
+  }, { env: opts.env, args: opts.args, cast: opts.cast });
+  const env = appEnv(app, copy.env);
   const log = resolve(opts.log ?? join(data, "app.out.log"));
+  const { args } = copy;
   const before = binaryPids(binary);
   const openArgs = ["-g", "-n", ...(opts.arch ? ["--arch", opts.arch] : []), ...Object.entries(env).filter(([, v]) => v !== null && v !== undefined).flatMap(([k, v]) => ["--env", `${k}=${v}`]),
-    "--stdout", log, "--stderr", log, ...(opts.urls?.length ? ["-a", app, ...opts.urls] : [app]), ...(opts.args?.length ? ["--args", ...opts.args] : [])];
+    "--stdout", log, "--stderr", log, ...(opts.urls?.length ? ["-a", app, ...opts.urls] : [app]), ...(args.length ? ["--args", ...args] : [])];
   const launchedAt = Date.now();
   opts.beforeOpen?.(launchedAt);
   await new Promise((done, fail) => execFile("open", openArgs, { timeout: 30000 }, (error) => (error ? fail(error) : done())));

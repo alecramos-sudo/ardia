@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use ardia_state::actions::Action;
 use ardia_state::model::{PageKind, TabPin};
-use ardia_state::{BrowserState, EntryId, TabId, WindowId};
+use ardia_state::{BrowserState, TabId, WindowId};
 use serde_json::{Map, Value, json};
 
 use crate::control_methods::{eligible_kind, eligible_tab, last_focused_eligible, shown_page};
@@ -341,6 +341,7 @@ pub fn tab_row(state: &BrowserState, id: &str) -> Value {
         "id": id,
         "window": t.window_id.as_str(),
         "profile": t.profile_id.as_str(),
+        "container": t.container_id.as_ref().map(|c| c.as_str()),
         "url": url,
         "title": title,
         "customTitle": t.custom_title,
@@ -361,6 +362,7 @@ pub fn tab_row(state: &BrowserState, id: &str) -> Value {
         "opener": t.opener_id.as_ref().map(TabId::as_str),
         "createdAt": t.created_at,
         "lastActiveAt": t.last_active_at,
+        "challenge": crate::control_ops::challenge::seen_row(id),
     })
 }
 
@@ -469,7 +471,8 @@ pub fn commands_listing() -> Value {
         COMMANDS
             .iter()
             .filter(|spec| {
-                crate::control_methods::catalog_command(spec.command.id()).is_some()
+                spec.command.refusal().is_none()
+                    && crate::control_methods::catalog_command(spec.command.id()).is_some()
                     && crate::control_methods::decision(spec.command)
                         == crate::control_methods::Decision::Run
             })
@@ -489,6 +492,33 @@ pub fn commands_listing() -> Value {
             })
             .collect(),
     )
+}
+
+pub fn commands_listing_with(plugins: &[crate::plugins::v3::commands::Declared]) -> Value {
+    let mut listed = commands_listing();
+    if let Value::Array(rows) = &mut listed {
+        rows.extend(plugins.iter().map(|declared| {
+            let shared = plugins
+                .iter()
+                .filter(|other| other.command == declared.command)
+                .count()
+                > 1
+                || crate::control_methods::catalog_command(&declared.command).is_some();
+            let id = if shared {
+                crate::plugins::v3::commands::qualified(&declared.plugin, &declared.command)
+            } else {
+                declared.command.clone()
+            };
+            json!({
+                "id": id,
+                "title": declared.title,
+                "scope": Value::Null,
+                "variants": Value::Null,
+                "plugin": declared.plugin,
+            })
+        }));
+    }
+    listed
 }
 
 const TAB_ONLY: &[Param] = &[param("tab", Ty::Text)];
@@ -524,7 +554,10 @@ pub(crate) fn shared_link_refusal(
     let Some(t) = state.tab(tab.as_str()) else {
         return Ok(());
     };
-    if t.pinned_url.as_deref().is_some_and(|u| !u.is_empty()) {
+    if t.pinned_url
+        .as_deref()
+        .is_some_and(|u| !ardia_state::tabs::is_blank_address(u))
+    {
         return Ok(());
     }
     let Some(folders) = crate::sync_engine::ui_bridge::shared_folders(c) else {
@@ -665,21 +698,9 @@ impl AppCoordinator {
                         .cloned()
                         .collect(),
                 };
-                let profile = match text("profile") {
-                    None => None,
-                    Some(p)
-                        if state.profile(p).is_some()
-                            && !ardia_state::ProfileId::new(p).is_incognito() =>
-                    {
-                        Some(p.to_owned())
-                    }
-                    Some(p) => {
-                        return Err(ControlError::new(
-                            "no_window",
-                            format!("There's no profile {p}."),
-                        ));
-                    }
-                };
+                let profile = text("profile")
+                    .map(|p| crate::control_profiles::control_profile(&state, p))
+                    .transpose()?;
                 let rows: Vec<Value> = windows
                     .iter()
                     .filter_map(|w| state.window(w.as_str()))
@@ -687,9 +708,7 @@ impl AppCoordinator {
                     .filter(|(w, t)| {
                         state.tab(t.as_str()).is_some_and(|tab| {
                             &tab.window_id == w
-                                && profile
-                                    .as_deref()
-                                    .is_none_or(|p| tab.profile_id.as_str() == p)
+                                && profile.as_ref().is_none_or(|p| &tab.profile_id == p)
                         }) && eligible_tab(&state, t.as_str())
                     })
                     .map(|(_, t)| tab_row(&state, t.as_str()))
@@ -991,12 +1010,6 @@ impl AppCoordinator {
     }
 }
 
-pub fn closed_entry_exists(state: &BrowserState, id: &EntryId) -> bool {
-    state.closed.tabs.iter().any(|c| &c.id == id)
-        || state.closed.windows.iter().any(|c| &c.id == id)
-        || state.closed.groups.iter().any(|c| &c.id == id)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1135,5 +1148,81 @@ mod tests {
             .find(|c| c["id"] == "reload")
             .unwrap();
         assert_eq!(reload["scope"], json!("page"));
+    }
+
+    #[test]
+    fn plugin_commands_join_the_listing_under_an_id_run_resolves() {
+        use crate::plugins::v3::commands::Declared;
+        let declared = |plugin: &str, command: &str| Declared {
+            plugin: plugin.into(),
+            command: command.into(),
+            title: format!("{plugin} {command}"),
+        };
+        let listed = commands_listing_with(&[
+            declared("solo", "solo.go"),
+            declared("a", "shared.run"),
+            declared("b", "shared.run"),
+            declared("clash", "reload"),
+        ]);
+        let plugin_ids: Vec<(String, String)> = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row.get("plugin").is_some())
+            .map(|row| {
+                (
+                    row["plugin"].as_str().unwrap().to_owned(),
+                    row["id"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            plugin_ids,
+            vec![
+                ("solo".to_owned(), "solo.go".to_owned()),
+                ("a".to_owned(), "plugin:a/shared.run".to_owned()),
+                ("b".to_owned(), "plugin:b/shared.run".to_owned()),
+                ("clash".to_owned(), "plugin:clash/reload".to_owned()),
+            ]
+        );
+        for (_, id) in &plugin_ids {
+            assert!(
+                crate::control_methods::plugin_run_target(&json!({ "command": id })).is_some(),
+                "{id} reaches the plugin path of run"
+            );
+        }
+    }
+
+    #[test]
+    fn caller_rpc_updates_title_and_validates_params() {
+        use std::sync::Arc;
+
+        use ardia_engine::{BrowserEngine, MockBrowserEngine};
+        use ardia_state::ids::IdGen;
+
+        use crate::coordinator::CoordinatorConfig;
+
+        let store = Arc::new(crate::test_fixtures::fresh_store(IdGen::with_launch(
+            "ctrl-caller-rpc",
+        )));
+        let engine: Arc<dyn BrowserEngine> = Arc::new(MockBrowserEngine::started());
+        let visible = AppCoordinator::new(store, engine, CoordinatorConfig::default());
+        visible.start();
+        visible.pump();
+
+        visible
+            .answer_control(
+                "hello",
+                &json!({ "caller": { "agent": "claude-code", "title": "Inspect tabs" } }),
+            )
+            .expect("hello");
+        let updated = visible
+            .answer_control("caller", &json!({ "title": "Settings QA" }))
+            .expect("caller update");
+        assert_eq!(updated["ok"], json!(true));
+        let bad = visible
+            .answer_control("caller", &json!({ "title": 123 }))
+            .expect_err("bad title");
+        assert_eq!(bad.code, "bad_request");
     }
 }

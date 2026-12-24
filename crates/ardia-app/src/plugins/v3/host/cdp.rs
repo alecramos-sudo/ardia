@@ -210,6 +210,7 @@ fn attach(ctx: &Arc<PluginCtx>, args: &[Value], responder: Responder) {
     }
     let weak = Arc::downgrade(ctx);
     let opener = Arc::clone(ctx);
+    ctx.audit.record("cdp", &format!("attach {tab}"));
     ctx.cdp_routes.begin_open();
     ctx.env.devtools(
         DevtoolsOp::Open {

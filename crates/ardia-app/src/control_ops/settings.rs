@@ -1,3 +1,5 @@
+use std::sync::LazyLock;
+
 use ardia_state::BrowserState;
 use ardia_state::actions::Action;
 use ardia_state::model::TabLayout;
@@ -5,9 +7,9 @@ use ardia_state::omnibox::engines::SearchEngine;
 use ardia_state::settings::{Settings, SettingsPatch};
 use serde_json::{Map, Value, json};
 
-use super::kit::{bad, didnt, expect, now, refused, shown};
-use super::old;
-use super::table::{Run, SocketMethod};
+use super::kit::{bad, didnt, expect, no_window, now, refused, shown};
+use super::schema::{empty, id, ids, obj, text};
+use super::table::{SocketMethod, method};
 use crate::coordinator::AppCoordinator;
 use crate::ipc::ControlError;
 use crate::plugins::defaults::{CONFIG_SETTING_KEYS, same_value};
@@ -25,6 +27,10 @@ const OWN_METHOD: &[(&str, &str)] = &[
     (
         crate::program_control::CONTROL_KEY,
         "nothing: the ardia command can't switch its own control",
+    ),
+    (
+        "cliPrivateWindows",
+        "nothing: a program can't let itself into private windows",
     ),
     (
         "showCliPill",
@@ -51,16 +57,24 @@ const RULED: &[&str] = &[
 const NO_WEBKIT: &str =
     "WebKit isn't part of Ardia on this platform, so pages always open in Chromium";
 
-const WEBKIT_HERE: bool = cfg!(target_os = "macos");
+static SETTING_ROWS: LazyLock<Vec<Value>> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("setting_schemas.json")).unwrap_or_default()
+});
 
-fn is_setting(key: &str) -> bool {
-    old::setting_keys().any(|k| k == key) && Settings::info(key).is_some()
+fn setting_row(key: &str) -> Option<&'static Value> {
+    SETTING_ROWS.iter().find(|row| row["key"] == key)
 }
 
-fn setting_keys() -> Vec<&'static str> {
-    old::setting_keys()
-        .filter(|k| Settings::info(k).is_some())
-        .collect()
+fn setting_keys() -> impl Iterator<Item = &'static str> {
+    SETTING_ROWS.iter().filter_map(|row| row["key"].as_str())
+}
+
+fn is_setting(key: &str) -> bool {
+    setting_row(key).is_some() && Settings::info(key).is_some()
+}
+
+fn known_setting_keys() -> impl Iterator<Item = &'static str> {
+    setting_keys().filter(|key| Settings::info(key).is_some())
 }
 
 fn why_not(key: &str) -> Option<String> {
@@ -88,7 +102,7 @@ fn get(c: &AppCoordinator, _: u64, p: &Value) -> Result<Value, ControlError> {
             .filter_map(Value::as_str)
             .map(str::to_owned)
             .collect(),
-        None => setting_keys().into_iter().map(str::to_owned).collect(),
+        None => known_setting_keys().map(str::to_owned).collect(),
     };
     let unknown: Vec<&str> = keys
         .iter()
@@ -115,14 +129,12 @@ fn shortcuts_input() -> Value {
 
 fn schema(_: &AppCoordinator, _: u64, _: &Value) -> Result<Value, ControlError> {
     let defaults = Settings::default();
-    let rows: Vec<Value> = setting_keys()
-        .into_iter()
+    let rows: Vec<Value> = known_setting_keys()
         .map(|key| {
-            let old_row = old::setting_row(key);
             let schema = if key == "shortcuts" {
                 shortcuts_input()
             } else {
-                old_row.map_or(json!({}), |row| row["schema"].clone())
+                setting_row(key).map_or_else(|| json!({}), |row| row["schema"].clone())
             };
             let mut row = json!({
                 "key": key,
@@ -185,7 +197,7 @@ fn needs_webkit(
 ) -> Result<Vec<(String, Value)>, String> {
     shaped(settings, key, value, || {
         let default = value_of(&Settings::default(), key);
-        if WEBKIT_HERE || same_value(value, &default) {
+        if AppCoordinator::SUPPORTS_WEBKIT || same_value(value, &default) {
             then()
         } else {
             Err(format!("{key}: {NO_WEBKIT}"))
@@ -231,7 +243,7 @@ fn rule(
     let one = |v: Value| Ok(vec![(key.to_owned(), v)]);
     match key {
         "pageEngine" => shaped(settings, key, value, || {
-            if value == "webkit" && !WEBKIT_HERE {
+            if value == "webkit" && !AppCoordinator::SUPPORTS_WEBKIT {
                 Err(format!("pageEngine: {NO_WEBKIT}"))
             } else {
                 one(value.clone())
@@ -480,12 +492,7 @@ fn engine_of(s: &BrowserState, value: Option<&Value>) -> Result<Value, ControlEr
     engine_rows(s)
         .into_iter()
         .find(|e| value.is_some_and(|v| e["id"] == *v))
-        .ok_or_else(|| {
-            ControlError::new(
-                "no_window",
-                format!("There's no search engine {}.", shown(value)),
-            )
-        })
+        .ok_or_else(|| no_window(format!("There's no search engine {}.", shown(value))))
 }
 
 fn engines(c: &AppCoordinator, _: u64, _: &Value) -> Result<Value, ControlError> {
@@ -653,12 +660,7 @@ fn site_of(s: &BrowserState, value: Option<&Value>) -> Result<Value, ControlErro
     site_rows(s)
         .into_iter()
         .find(|site| value.is_some_and(|v| site["id"] == *v))
-        .ok_or_else(|| {
-            ControlError::new(
-                "no_window",
-                format!("There's no site search {}.", shown(value)),
-            )
-        })
+        .ok_or_else(|| no_window(format!("There's no site search {}.", shown(value))))
 }
 
 fn sites(c: &AppCoordinator, _: u64, _: &Value) -> Result<Value, ControlError> {
@@ -731,156 +733,123 @@ fn remove_site(c: &AppCoordinator, _: u64, p: &Value) -> Result<Value, ControlEr
 }
 
 pub const METHODS: &[SocketMethod] = &[
-    SocketMethod {
-        name: "settings.get",
-        mutates: false,
-        description: "Settings and their values: every one, or the keys given",
-        params: || old::params("settings.get"),
-        result: "{key: value}",
-        run: Run::Now(get),
-        wait: None,
+    method! {
+        "settings.get", false, Now(get), "{key: value}",
+        "Settings and their values: every one, or the keys given",
+        obj(json!({ "keys": ids("Setting keys", 200) }), &[])
     },
-    SocketMethod {
-        name: "settings.schema",
-        mutates: false,
-        description: "Every setting: its JSON schema, default, whether the command can set it, and whether it syncs",
-        params: || old::params("settings.schema"),
-        result: "[{key, schema, default, writable, why?, synced}]",
-        run: Run::Now(schema),
-        wait: None,
+    method! {
+        "settings.schema", false, Now(schema), "[{key, schema, default, writable, why?, synced}]",
+        "Every setting: its JSON schema, default, whether the command can set it, and whether it syncs",
+        empty()
     },
-    SocketMethod {
-        name: "settings.set",
-        mutates: true,
-        description: "Change settings, as the Settings window does; the keys and values config.json takes. Nothing changes unless every value is valid",
-        params: || old::params("settings.set"),
-        result: "{changed, values}",
-        run: Run::Now(set),
-        wait: None,
-    },
-    SocketMethod {
-        name: "settings.reset",
-        mutates: true,
-        description: "Put settings back to their defaults",
-        params: || old::params("settings.reset"),
-        result: "{changed, values}",
-        run: Run::Now(reset),
-        wait: None,
-    },
-    SocketMethod {
-        name: "search.engines",
-        mutates: false,
-        description: "Search engines: built in, added in Settings and from extensions; default marks the one searches use, and controlledBy names the extension that set it",
-        params: || old::params("search.engines"),
-        result: "[{id, name, keyword, url, custom, default, controlledBy?}]",
-        run: Run::Now(engines),
-        wait: None,
-    },
-    SocketMethod {
-        name: "search.setDefault",
-        mutates: true,
-        description: "Make a search engine the default; refused while an extension controls it, as Settings disables the picker",
-        params: || old::params("search.setDefault"),
-        result: "engine",
-        run: Run::Now(set_default),
-        wait: None,
-    },
-    SocketMethod {
-        name: "search.add",
-        mutates: true,
-        description: "Add a search engine",
-        params: || old::params("search.add"),
-        result: "engine",
-        run: Run::Now(add),
-        wait: None,
-    },
-    SocketMethod {
-        name: "search.update",
-        mutates: true,
-        description: "Change a search engine added in Settings",
-        params: || old::params("search.update"),
-        result: "engine",
-        run: Run::Now(update),
-        wait: None,
-    },
-    SocketMethod {
-        name: "search.remove",
-        mutates: true,
-        description: "Remove a search engine added in Settings",
-        params: || old::params("search.remove"),
-        result: "{ok}",
-        run: Run::Now(remove),
-        wait: None,
-    },
-    SocketMethod {
-        name: "search.sites",
-        mutates: false,
-        description: "Custom Tab-to-search site shortcuts added in Settings",
-        params: || json!({ "type": "object", "properties": {}, "additionalProperties": false }),
-        result: "[{id, name, keyword, url, host, brandColor?}]",
-        run: Run::Now(sites),
-        wait: None,
-    },
-    SocketMethod {
-        name: "search.addSite",
-        mutates: true,
-        description: "Add a Tab-to-search site shortcut without changing the default search engine",
-        params: || {
+    method! {
+        "settings.set", true, Now(set), "{changed, values}",
+        "Change settings, as the Settings window does; the keys and values config.json takes. Nothing changes unless every value is valid",
+        obj(
             json!({
-                "type": "object",
-                "properties": {
-                    "name": { "type": "string", "description": "Its name" },
-                    "keyword": { "type": "string", "description": "The shortcut or host for Tab-to-search" },
-                    "url": { "type": "string", "description": "Its search URL, with %s for the query" },
-                    "brandColor": { "type": "string", "description": "Optional hex brand colour for the Tab-to-search pulse" }
-                },
-                "required": ["name", "keyword", "url"],
-                "additionalProperties": false
-            })
-        },
-        result: "site",
-        run: Run::Now(add_site),
-        wait: None,
+                "values": {"type": "object", "description": "Setting key to new value (settings.schema lists them)"}
+            }),
+            &["values"],
+        )
     },
-    SocketMethod {
-        name: "search.updateSite",
-        mutates: true,
-        description: "Change a custom Tab-to-search site shortcut",
-        params: || {
-            json!({
-                "type": "object",
-                "properties": {
-                    "id": { "type": "string", "description": "A site search id" },
-                    "name": { "type": "string", "description": "Its name" },
-                    "keyword": { "type": "string", "description": "The shortcut or host for Tab-to-search" },
-                    "url": { "type": "string", "description": "Its search URL, with %s for the query" },
-                    "brandColor": { "type": "string", "description": "Optional hex brand colour, or empty string to clear" }
-                },
-                "required": ["id"],
-                "additionalProperties": false
-            })
-        },
-        result: "site",
-        run: Run::Now(update_site),
-        wait: None,
+    method! {
+        "settings.reset", true, Now(reset), "{changed, values}",
+        "Put settings back to their defaults",
+        obj(json!({ "keys": ids("Setting keys", 200) }), &["keys"])
     },
-    SocketMethod {
-        name: "search.removeSite",
-        mutates: true,
-        description: "Remove a custom Tab-to-search site shortcut",
-        params: || {
+    method! {
+        "search.engines", false, Now(engines), "[{id, name, keyword, url, custom, default, controlledBy?}]",
+        "Search engines: built in, added in Settings and from extensions; default marks the one searches use, and controlledBy names the extension that set it",
+        empty()
+    },
+    method! {
+        "search.setDefault", true, Now(set_default), "engine",
+        "Make a search engine the default; refused while an extension controls it, as Settings disables the picker",
+        obj(
+            json!({ "id": id("An engine id from search.engines") }),
+            &["id"],
+        )
+    },
+    method! {
+        "search.add", true, Now(add), "engine",
+        "Add a search engine",
+        obj(
             json!({
-                "type": "object",
-                "properties": {
-                    "id": { "type": "string", "description": "A site search id" }
-                },
-                "required": ["id"],
-                "additionalProperties": false
-            })
-        },
-        result: "{ok}",
-        run: Run::Now(remove_site),
-        wait: None,
+                "name": text("Its name"),
+                "keyword": text("The keyword that searches it from the address bar"),
+                "url": text("Its search URL, with %s for the query"),
+                "brandColor": text("Optional hex brand colour for Tab-to-search (for example #D97757)")
+            }),
+            &["name", "keyword", "url"],
+        )
+    },
+    method! {
+        "search.update", true, Now(update), "engine",
+        "Change a search engine added in Settings",
+        obj(
+            json!({
+                "id": text("An engine id"),
+                "name": text("Its name"),
+                "keyword": text("The keyword that searches it from the address bar"),
+                "url": text("Its search URL, with %s for the query"),
+                "brandColor": text("Optional hex brand colour for Tab-to-search, or empty string to clear")
+            }),
+            &["id"],
+        )
+    },
+    method! {
+        "search.remove", true, Now(remove), "{ok}",
+        "Remove a search engine added in Settings",
+        obj(json!({ "id": text("An engine id") }), &["id"])
+    },
+    method! {
+        "search.sites", false, Now(sites), "[{id, name, keyword, url, host, brandColor?}]",
+        "Custom Tab-to-search site shortcuts added in Settings",
+        json!({ "type": "object", "properties": {}, "additionalProperties": false })
+    },
+    method! {
+        "search.addSite", true, Now(add_site), "site",
+        "Add a Tab-to-search site shortcut without changing the default search engine",
+        json!({
+            "type": "object",
+            "properties": {
+                "name": { "type": "string", "description": "Its name" },
+                "keyword": { "type": "string", "description": "The shortcut or host for Tab-to-search" },
+                "url": { "type": "string", "description": "Its search URL, with %s for the query" },
+                "brandColor": { "type": "string", "description": "Optional hex brand colour for the Tab-to-search pulse" }
+            },
+            "required": ["name", "keyword", "url"],
+            "additionalProperties": false
+        })
+    },
+    method! {
+        "search.updateSite", true, Now(update_site), "site",
+        "Change a custom Tab-to-search site shortcut",
+        json!({
+            "type": "object",
+            "properties": {
+                "id": { "type": "string", "description": "A site search id" },
+                "name": { "type": "string", "description": "Its name" },
+                "keyword": { "type": "string", "description": "The shortcut or host for Tab-to-search" },
+                "url": { "type": "string", "description": "Its search URL, with %s for the query" },
+                "brandColor": { "type": "string", "description": "Optional hex brand colour, or empty string to clear" }
+            },
+            "required": ["id"],
+            "additionalProperties": false
+        })
+    },
+    method! {
+        "search.removeSite", true, Now(remove_site), "{ok}",
+        "Remove a custom Tab-to-search site shortcut",
+        json!({
+            "type": "object",
+            "properties": {
+                "id": { "type": "string", "description": "A site search id" }
+            },
+            "required": ["id"],
+            "additionalProperties": false
+        })
     },
 ];
 
@@ -889,28 +858,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn writable_settings_and_reasons_match_the_old_socket() {
+    fn setting_schemas_match_writability_reasons_and_sync_policy() {
+        assert!(setting_keys().count() >= 130);
         for key in setting_keys() {
-            let old_row = old::setting_row(key).expect("old row");
+            let info = Settings::info(key).unwrap_or_else(|| panic!("unknown setting {key}"));
+            let row = setting_row(key).expect("setting schema");
+            assert_eq!(row["writable"], why_not(key).is_none(), "{key} writable");
             assert_eq!(
-                old_row["writable"],
-                why_not(key).is_none(),
-                "{key} writable"
-            );
-            assert_eq!(
-                old_row.get("why").cloned(),
+                row.get("why").cloned(),
                 why_not(key).map(Value::from),
                 "{key} why"
             );
-            assert_eq!(
-                old_row["synced"],
-                Settings::info(key).is_some_and(|i| i.synced),
-                "{key} synced"
-            );
+            assert_eq!(row["synced"], info.synced, "{key} synced");
         }
-        let missing: Vec<&str> = old::setting_keys()
-            .filter(|k| Settings::info(k).is_none())
-            .collect();
-        assert!(missing.is_empty(), "settings the port lacks: {missing:?}");
     }
 }

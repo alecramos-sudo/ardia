@@ -8,10 +8,12 @@
 #include <utility>
 #include <vector>
 
+#include "ardia/desktop/ac_desktop_memory_policy.h"
 #include "ardia/linux/ac_linux_app_launch_policy.h"
 #include "ardia/linux/ac_linux_cast_core.h"
 #include "ardia/linux/ac_linux_hand_off_launch.h"
 #include "ardia/linux/ac_linux_launch_config.h"
+#include "ardia/linux/ac_linux_open_urls.h"
 #include "base/base_paths.h"
 #include "base/command_line.h"
 #include "base/environment.h"
@@ -29,8 +31,16 @@ namespace ardiacore {
 namespace {
 
 constexpr size_t kVersionFileLimit = 256;
+constexpr char kEnableFeaturesSwitch[] = "enable-features";
 constexpr char kDisableFeaturesSwitch[] = "disable-features";
 constexpr char kApprovalDebuggingFeature[] = "DevToolsAcceptDebuggingConnections";
+constexpr char kFrozenTabMemoryPollFeature[] = "MemoryMeasurementInFreezingPolicy";
+constexpr char kV8HighPriorityFeatures[] =
+    "V8ConcurrentSparkplug,V8ConcurrentSparkplugHighPriorityThreads,"
+    "V8ConcurrentMaglevHighPriorityThreads,"
+    "V8ConcurrentMarkingHighPriorityThreads";
+constexpr char kCanvasDeferredFlushFeature[] = "Canvas2dDeferredFlush";
+constexpr char kProfileDiskCacheBytes[] = "536870912";
 constexpr size_t kVersionLimit = 64;
 
 LinuxPackageInfo& PackageStorage() {
@@ -302,15 +312,129 @@ void CaptureLinuxLaunchArgs() {
   }
 }
 
-void MergeLinuxFeatures(base::CommandLine* command_line,
-                        std::string_view list,
-                        std::string_view features) {
+namespace {
+
+std::string_view TrimTrailingASCII(std::string_view entry) {
+  const size_t last = entry.find_last_not_of(" \t\r\n\v\f");
+  return last == std::string_view::npos ? std::string_view()
+                                        : entry.substr(0, last + 1);
+}
+
+std::string_view FeatureName(std::string_view list, std::string_view entry) {
+  const std::string_view delimiters = list == kEnableFeaturesSwitch
+                                          ? ":<."
+                                          : (list == kDisableFeaturesSwitch ? "<" : "");
+  if (delimiters.empty()) {
+    return entry;
+  }
+  entry = base::TrimWhitespaceASCII(entry, base::TRIM_ALL);
+  if (!entry.empty() && entry.front() == '*') {
+    entry.remove_prefix(1);
+  }
+  const size_t cut = entry.find_first_of(delimiters);
+  const std::string_view name =
+      cut == std::string_view::npos ? entry : entry.substr(0, cut);
+  return list == kEnableFeaturesSwitch ? TrimTrailingASCII(name) : name;
+}
+
+std::vector<std::string> AllLinuxFeatureEntries(
+    const base::CommandLine& command_line,
+    std::string_view list,
+    size_t* occurrences) {
+  std::vector<std::string> entries;
+  size_t count = 0;
+  const auto& argv = command_line.argv();
+  for (size_t i = 1; i < argv.size(); ++i) {
+    std::string_view arg(argv[i]);
+    if (arg == "--") {
+      break;
+    }
+    if (arg.starts_with("--")) {
+      arg.remove_prefix(2);
+    } else if (arg.starts_with("-")) {
+      arg.remove_prefix(1);
+    } else {
+      continue;
+    }
+    const size_t eq = arg.find('=');
+    const std::string_view name =
+        eq == std::string_view::npos ? arg : arg.substr(0, eq);
+    if (name != list) {
+      continue;
+    }
+    ++count;
+    if (eq == std::string_view::npos) {
+      continue;
+    }
+    const std::string_view raw_value = arg.substr(eq + 1);
+    if (!base::IsStringASCII(raw_value)) {
+      continue;
+    }
+    for (std::string& part : base::SplitString(
+             raw_value, ",", base::TRIM_WHITESPACE,
+             base::SPLIT_WANT_NONEMPTY)) {
+      entries.push_back(std::move(part));
+    }
+  }
+  if (count > 1) {
+    std::vector<std::string> deduped;
+    deduped.reserve(entries.size());
+    for (auto it = entries.rbegin(); it != entries.rend(); ++it) {
+      const std::string_view name = FeatureName(list, *it);
+      const bool seen = std::any_of(
+          deduped.begin(), deduped.end(),
+          [list, name](const std::string& kept) {
+            return FeatureName(list, kept) == name;
+          });
+      if (!seen) {
+        deduped.push_back(std::move(*it));
+      }
+    }
+    std::reverse(deduped.begin(), deduped.end());
+    entries = std::move(deduped);
+  }
+  if (count == 0) {
+    entries = base::SplitString(command_line.GetSwitchValueASCII(list), ",",
+                                base::TRIM_WHITESPACE,
+                                base::SPLIT_WANT_NONEMPTY);
+  }
+  if (occurrences) {
+    *occurrences = count;
+  }
+  return entries;
+}
+
+void MergeLinuxFeaturesUnlessListed(base::CommandLine* command_line,
+                                    std::string_view list,
+                                    std::string_view features,
+                                    std::string_view opposite_list) {
   std::vector<std::string> merged =
-      base::SplitString(command_line->GetSwitchValueASCII(list), ",",
-                        base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY);
+      AllLinuxFeatureEntries(*command_line, list, nullptr);
+  size_t opposite_count = 0;
+  const std::vector<std::string> opposite =
+      opposite_list.empty()
+          ? std::vector<std::string>()
+          : AllLinuxFeatureEntries(*command_line, opposite_list,
+                                   &opposite_count);
+  if (opposite_count > 1) {
+    command_line->RemoveSwitch(opposite_list);
+    if (!opposite.empty()) {
+      command_line->AppendSwitchASCII(opposite_list,
+                                      base::JoinString(opposite, ","));
+    }
+  }
   for (std::string& feature : base::SplitString(
            features, ",", base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY)) {
-    if (std::find(merged.begin(), merged.end(), feature) == merged.end()) {
+    const std::string_view name = FeatureName(list, feature);
+    const bool present = std::any_of(
+        merged.begin(), merged.end(),
+        [list, name](const std::string& existing) { return FeatureName(list, existing) == name; });
+    const bool overridden = std::any_of(
+        opposite.begin(), opposite.end(),
+        [opposite_list, name](const std::string& other) {
+          return FeatureName(opposite_list, other) == name;
+        });
+    if (!present && !overridden) {
       merged.push_back(std::move(feature));
     }
   }
@@ -318,6 +442,14 @@ void MergeLinuxFeatures(base::CommandLine* command_line,
   if (!merged.empty()) {
     command_line->AppendSwitchASCII(list, base::JoinString(merged, ","));
   }
+}
+
+}
+
+void MergeLinuxFeatures(base::CommandLine* command_line,
+                        std::string_view list,
+                        std::string_view features) {
+  MergeLinuxFeaturesUnlessListed(command_line, list, features, "");
 }
 
 void InitializeLinuxLaunchConfig() {
@@ -360,7 +492,10 @@ void InitializeLinuxLaunchConfig() {
     if (linux_app::ShouldLoadAppLibrary(launch_env)) {
       AppLibraryStorage().active = true;
       AppLibraryStorage().path = library_path;
-      command->AppendSwitch(switches::kNoStartupWindow);
+      if (!command->HasSwitch(switches::kNoStartupWindow)) {
+        command->AppendSwitch(switches::kNoStartupWindow);
+        command->AppendSwitch(ardia::linux_open_urls::kAddedNoStartupWindow);
+      }
       command->AppendSwitch(switches::kNoFirstRun);
       command->AppendSwitch(switches::kNoDefaultBrowserCheck);
       command->AppendSwitch(switches::kHideCrashRestoreBubble);
@@ -403,7 +538,26 @@ void InitializeLinuxLaunchConfig() {
       command->AppendSwitchNative("ardia-hyprland-runtime-dir", *runtime);
     }
   }
+  MergeLinuxFeatures(command, kEnableFeaturesSwitch, kV8HighPriorityFeatures);
+  MergeLinuxFeaturesUnlessListed(command, kEnableFeaturesSwitch,
+                                 kCanvasDeferredFlushFeature,
+                                 kDisableFeaturesSwitch);
   MergeLinuxFeatures(command, kDisableFeaturesSwitch, kApprovalDebuggingFeature);
+  MergeLinuxFeaturesUnlessListed(command, kDisableFeaturesSwitch,
+                                 kFrozenTabMemoryPollFeature,
+                                 kEnableFeaturesSwitch);
+  ardia::desktop_memory::Apply(
+      command, [](base::CommandLine* line, std::string_view features) {
+        MergeLinuxFeaturesUnlessListed(line, kDisableFeaturesSwitch, features,
+                                       kEnableFeaturesSwitch);
+      });
+  if (!command->HasSwitch(switches::kDiskCacheSize)) {
+    command->AppendSwitchASCII(switches::kDiskCacheSize,
+                               kProfileDiskCacheBytes);
+  }
+  if (!command->HasSwitch("energy-saver-fps-limit")) {
+    command->AppendSwitchASCII("energy-saver-fps-limit", "9001");
+  }
   const bool isolated = command->HasSwitch(switches::kUserDataDir);
   ReadPackage(*environment, isolated);
   ReadCliEnvironment(*environment, isolated);

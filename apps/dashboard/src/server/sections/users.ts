@@ -1,8 +1,32 @@
+import { lastWeekStickiness } from "../../lib/stickiness";
 import { DATA_START_MS, windowFor, type RangeKey } from "../../lib/range";
 import { compareVersions, DAILY_COUNT_SINCE, DAILY_COUNT_START_MS, isNightly, sendsDailyCount } from "../../lib/versions";
 import { num, query, str } from "../clickhouse";
 import { github, type Release } from "../github";
-import { APP, APP_SOURCE, ARDIA_VERSION, DAILY, FIRST, bucket, compareStart, dayBucket, isCurrent, isPrevious, prop, since } from "../sql";
+import {
+  APP,
+  APP_EVENTS_SQL,
+  APP_SOURCE,
+  OTEL_APP,
+  OTEL_APP_SOURCE,
+  OTEL_ARDIA_VERSION,
+  OTEL_DAILY,
+  OTEL_FIRST,
+  OTEL_VALID,
+  POSTHOG_CUTOFF_MS,
+  bucket,
+  compareStart,
+  isCurrent,
+  isPrevious,
+  otelBucket,
+  otelDateSpan,
+  otelDayBucket,
+  otelIsCurrent,
+  otelIsPrevious,
+  prop,
+  since,
+  otelLogs,
+} from "../sql";
 import { dayBuckets, fill, floorDay, windowInfo } from "../series";
 
 const DAY = 86_400_000;
@@ -14,10 +38,10 @@ export type CheckRow = { day: number; version: string; checks: number; first: nu
 
 export async function dailyRows(signal?: AbortSignal): Promise<DailyRow[]> {
   const rows = await query(
-    `SELECT ${dayBucket} AS d, pair.1 AS dim, pair.2 AS key, count(), countIf(properties['first'] = 'true'), countIf(properties['weekly'] = 'true'), countIf(properties['monthly'] = 'true')
-     FROM telemetry.events
-     ARRAY JOIN [('all', ''), ('version', ${prop("$app_version")}), ('channel', properties['channel']), ('os', properties['os_major']), ('arch', properties['arch'])] AS pair
-     WHERE ${DAILY} AND ${since(DAILY_COUNT_START_MS)}
+    `SELECT ${otelDayBucket} AS d, pair.1 AS dim, pair.2 AS key, count(), countIf(LogAttributes['first'] = 'true'), countIf(LogAttributes['weekly'] = 'true'), countIf(LogAttributes['monthly'] = 'true')
+     FROM telemetry.otel_logs FINAL
+     ARRAY JOIN [('all', ''), ('version', AppVersion), ('channel', LogAttributes['channel']), ('os', LogAttributes['os_major']), ('arch', LogAttributes['arch'])] AS pair
+     WHERE ${OTEL_DAILY} AND ${otelDateSpan(DAILY_COUNT_START_MS)}
      GROUP BY d, dim, key`,
     signal,
   );
@@ -26,9 +50,9 @@ export async function dailyRows(signal?: AbortSignal): Promise<DailyRow[]> {
 
 export async function checkRows(signal?: AbortSignal): Promise<CheckRow[]> {
   const rows = await query(
-    `SELECT ${dayBucket} AS d, ${prop("version")} AS v, count(), countIf(${FIRST})
-     FROM telemetry.events
-     WHERE event = 'update_check' AND ${since(DATA_START_MS)} AND ${ARDIA_VERSION}
+    `SELECT ${otelDayBucket} AS d, Version AS v, count(), countIf(${OTEL_FIRST})
+     FROM ${otelLogs(DATA_START_MS)}
+     WHERE Event = 'update_check' AND ${OTEL_VALID} AND ${otelDateSpan(DATA_START_MS)} AND ${OTEL_ARDIA_VERSION}
      GROUP BY d, v`,
     signal,
   );
@@ -112,6 +136,7 @@ export function activeSummary(byDay: DayCount[], end: number) {
     today: current ? { dau: current.dau, newInstalls: current.newInstalls } : null,
     wau: { value: sum(week, end + 1, (d) => d.weekly), previous: sum(week - 7 * DAY, week, (d) => d.weekly), since: week },
     mau: { value: sum(month, end + 1, (d) => d.monthly), since: month },
+    stickiness: lastWeekStickiness(byDay, week),
     nightlyShare: yesterday && yesterday.dau ? yesterday.nightly / yesterday.dau : null,
   };
 }
@@ -125,6 +150,10 @@ export async function usersActive(range: RangeKey, signal?: AbortSignal) {
   const windowDay = floorDay(w.start);
   const prevDay = w.prevStart === null ? null : floorDay(w.prevStart);
   const inRange = (f: (d: DayCount) => number) => byDay.filter((d) => d.day >= windowDay).reduce((s, d) => s + f(d), 0);
+  const todayDay = floorDay(Date.now());
+  const completeSpan = Math.max(0, todayDay - windowDay);
+  const completeFrom = windowDay - completeSpan;
+  const sumDays = (from: number, to: number, f: (d: DayCount) => number) => byDay.filter((d) => d.day >= from && d.day < to).reduce((s, d) => s + f(d), 0);
   const inPrevious = (f: (d: DayCount) => number) =>
     prevDay === null ? null : byDay.filter((d) => d.day >= prevDay && d.day < windowDay).reduce((s, d) => s + f(d), 0);
   const summary = activeSummary(byDay, w.end);
@@ -148,6 +177,10 @@ export async function usersActive(range: RangeKey, signal?: AbortSignal) {
     ...summary,
     installs: {
       newInstalls: { value: inRange((d) => d.newInstalls), previous: inPrevious((d) => d.newInstalls) },
+      completeDays: {
+        value: completeSpan > 0 ? sumDays(windowDay, todayDay, (d) => d.newInstalls) : null,
+        previous: completeSpan > 0 && w.prevStart !== null && completeFrom >= DAILY_COUNT_START_MS ? sumDays(completeFrom, windowDay, (d) => d.newInstalls) : null,
+      },
       firstLaunches: { value: inRange((d) => d.firstLaunches), previous: inPrevious((d) => d.firstLaunches) },
       comparable: prevDay !== null && prevDay >= DAILY_COUNT_START_MS,
     },
@@ -266,11 +299,17 @@ export async function usersVersions(range: RangeKey, signal?: AbortSignal) {
 
 export async function usersOptedIn(range: RangeKey, signal?: AbortSignal) {
   const w = windowFor(range);
+  const start = compareStart(w);
   const rows = await query(
-    `SELECT ${bucket(w)} AS b, uniq(distinct_id), uniqIf(distinct_id, ${isCurrent(w)}), uniqIf(distinct_id, ${isPrevious(w)})
-     FROM telemetry.events
-     WHERE ${APP} AND ${since(compareStart(w))}
-     GROUP BY GROUPING SETS ((b), ())`,
+    start >= POSTHOG_CUTOFF_MS
+      ? `SELECT ${otelBucket(w)} AS b, uniq(DistinctId), uniqIf(DistinctId, ${otelIsCurrent(w)}), uniqIf(DistinctId, ${otelIsPrevious(w)})
+         FROM telemetry.otel_logs FINAL
+         WHERE ${OTEL_APP} AND ${otelDateSpan(start)}
+         GROUP BY GROUPING SETS ((b), ())`
+      : `SELECT ${bucket(w)} AS b, uniq(distinct_id), uniqIf(distinct_id, ${isCurrent(w)}), uniqIf(distinct_id, ${isPrevious(w)})
+         FROM telemetry.events
+         WHERE ${APP} AND ${since(start)}
+         GROUP BY GROUPING SETS ((b), ())`,
     signal,
   );
   const total = (rows.find((r) => num(r[0]) === 0) ?? []).map(num);
@@ -313,30 +352,54 @@ const NAMES: Record<string, string> = {
 
 export async function usersUsage(range: RangeKey, signal?: AbortSignal) {
   const w = windowFor(range);
-  const minutes = "toFloat64OrZero(properties['duration_minutes'])";
+  const fast = w.start >= POSTHOG_CUTOFF_MS;
+  const minutes = fast ? "toFloat64OrZero(LogAttributes['duration_minutes'])" : "toFloat64OrZero(properties['duration_minutes'])";
   const rows = await query(
-    `SELECT dim, key, uniq(distinct_id) AS people, count() AS n, max(toUnixTimestamp64Milli(timestamp))
-     FROM (
-       SELECT distinct_id, timestamp, 'event' AS dim, event AS key
-       FROM telemetry.events
-       WHERE ${APP} AND ${since(w.start)}
-       UNION ALL
-       SELECT distinct_id, timestamp, pair.1 AS dim, pair.2 AS key
-       FROM (
-         SELECT distinct_id, timestamp,
-           multiIf(
-             event = 'settings_section_opened', ('section', properties['section']),
-             event = 'suggestion_chosen', ('suggestion', properties['type']),
-             event = 'app_updated', ('update', concat(properties['from_version'], ' → ', ${prop("$app_version")})),
-             ('session', multiIf(${minutes} < 5, '0|< 5 min', ${minutes} < 30, '1|5–30 min', ${minutes} < 120, '2|30 min–2 h', ${minutes} < 480, '3|2–8 h', '4|8 h +'))
-           ) AS pair
-         FROM telemetry.events
-         WHERE event IN ('settings_section_opened', 'suggestion_chosen', 'app_updated', 'app_session_ended') AND ${APP_SOURCE} AND ${since(w.start)}
-       )
-     )
-     GROUP BY dim, key
-     ORDER BY dim, n DESC, key
-     LIMIT 30 BY dim`,
+    fast
+      ? `SELECT dim, key, uniq(DistinctId) AS people, count() AS n, max(toUnixTimestamp64Milli(Timestamp))
+         FROM (
+           SELECT DistinctId, Timestamp, 'event' AS dim, toString(Event) AS key
+           FROM telemetry.otel_logs FINAL
+           WHERE Event IN (${APP_EVENTS_SQL}) AND ${OTEL_APP_SOURCE} AND ${otelDateSpan(w.start)}
+           UNION ALL
+           SELECT DistinctId, Timestamp, pair.1 AS dim, pair.2 AS key
+           FROM (
+             SELECT DistinctId, Timestamp,
+               multiIf(
+                 Event = 'settings_section_opened', ('section', LogAttributes['section']),
+                 Event = 'suggestion_chosen', ('suggestion', LogAttributes['type']),
+                 Event = 'app_updated', ('update', concat(LogAttributes['from_version'], ' → ', AppVersion)),
+                 ('session', multiIf(${minutes} < 5, '0|< 5 min', ${minutes} < 30, '1|5–30 min', ${minutes} < 120, '2|30 min–2 h', ${minutes} < 480, '3|2–8 h', '4|8 h +'))
+               ) AS pair
+             FROM telemetry.otel_logs FINAL
+             WHERE Event IN ('settings_section_opened', 'suggestion_chosen', 'app_updated', 'app_session_ended') AND ${OTEL_APP_SOURCE} AND ${otelDateSpan(w.start)}
+           )
+         )
+         GROUP BY dim, key
+         ORDER BY dim, n DESC, key
+         LIMIT 30 BY dim`
+      : `SELECT dim, key, uniq(distinct_id) AS people, count() AS n, max(toUnixTimestamp64Milli(timestamp))
+         FROM (
+           SELECT distinct_id, timestamp, 'event' AS dim, event AS key
+           FROM telemetry.events
+           WHERE ${APP} AND ${since(w.start)}
+           UNION ALL
+           SELECT distinct_id, timestamp, pair.1 AS dim, pair.2 AS key
+           FROM (
+             SELECT distinct_id, timestamp,
+               multiIf(
+                 event = 'settings_section_opened', ('section', properties['section']),
+                 event = 'suggestion_chosen', ('suggestion', properties['type']),
+                 event = 'app_updated', ('update', concat(properties['from_version'], ' → ', ${prop("$app_version")})),
+                 ('session', multiIf(${minutes} < 5, '0|< 5 min', ${minutes} < 30, '1|5–30 min', ${minutes} < 120, '2|30 min–2 h', ${minutes} < 480, '3|2–8 h', '4|8 h +'))
+               ) AS pair
+             FROM telemetry.events
+             WHERE event IN ('settings_section_opened', 'suggestion_chosen', 'app_updated', 'app_session_ended') AND ${APP_SOURCE} AND ${since(w.start)}
+           )
+         )
+         GROUP BY dim, key
+         ORDER BY dim, n DESC, key
+         LIMIT 30 BY dim`,
     signal,
   );
   const of = (dim: string) =>

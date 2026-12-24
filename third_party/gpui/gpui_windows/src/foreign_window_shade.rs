@@ -487,6 +487,7 @@ mod tests {
     use std::cell::Cell;
     use windows::Win32::{
         Graphics::Dwm::DwmFlush,
+        System::Threading::{CreateMutexW, INFINITE, ReleaseMutex, WaitForSingleObject},
         UI::Input::KeyboardAndMouse::{GetActiveWindow, GetFocus},
     };
 
@@ -529,9 +530,35 @@ mod tests {
         });
     }
 
+    struct ScreenTurn(HANDLE);
+
+    impl ScreenTurn {
+        fn take() -> Self {
+            let turn =
+                unsafe { CreateMutexW(None, false, w!("Local\\GpuiForeignWindowShadeTestScreen")) }
+                    .expect("the test screen's machine-wide turn");
+            let waited = unsafe { WaitForSingleObject(turn, INFINITE) };
+            assert!(
+                waited == WAIT_OBJECT_0 || waited == WAIT_ABANDONED,
+                "waiting for the test screen: {waited:?}"
+            );
+            Self(turn)
+        }
+    }
+
+    impl Drop for ScreenTurn {
+        fn drop(&mut self) {
+            unsafe {
+                ReleaseMutex(self.0).ok();
+                CloseHandle(self.0).ok();
+            }
+        }
+    }
+
     struct Scene {
         owner: HWND,
         page: HWND,
+        _turn: ScreenTurn,
     }
 
     impl Drop for Scene {
@@ -568,6 +595,7 @@ mod tests {
     }
 
     fn scene() -> Scene {
+        let turn = ScreenTurn::take();
         register_test_classes();
         let owner = popup(w!("ForeignShadeTestOwner"), None, [60, 60, 480, 400]);
         unsafe {
@@ -589,7 +617,11 @@ mod tests {
             Some(owner),
             [origin.x + PAGE[0], origin.y + PAGE[1], PAGE[2], PAGE[3]],
         );
-        Scene { owner, page }
+        Scene {
+            owner,
+            page,
+            _turn: turn,
+        }
     }
 
     fn page_shade(opacity: f32) -> ForeignWindowShade {

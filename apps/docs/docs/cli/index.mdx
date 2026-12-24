@@ -23,79 +23,80 @@ The `ardia` command drives the Ardia you're running from your terminal, shell sc
 
 ## Install it
 
-<Tabs>
-  <TabContent title="macOS">
-    On macOS the command comes with the official **Command Line** plugin.
+On macOS and Linux the command comes with the official **Command Line** plugin.
 
-    <Steps>
-      <Step title="Open Settings › Plugins">
-        Find **Command Line** under **Official**. Onboarding offers it too.
-      </Step>
-      <Step title="Click Install… and confirm">
-        Ardia downloads the plugin, checks it against the copy this version of Ardia was released with, and shows what it gets. Installing it turns on **Let programs control Ardia**, unless you turned that off yourself.
-      </Step>
-      <Step title="Open a new terminal window and check">
-        ```bash
-        ardia --version
-        ardia tabs
-        ```
-      </Step>
-    </Steps>
+<Steps>
+  <Step title="Open Settings › Plugins">
+    Find **Command Line** under **Official**. Onboarding offers it too.
+  </Step>
+  <Step title="Click Install… and confirm">
+    Ardia downloads the plugin, checks it against the copy this version of Ardia was released with, and turns it on. Its page in Settings › Plugins lists what it gets.
+  </Step>
+  <Step title="Check that its switch is on">
+    Command Line's switch in Settings › Plugins should read on. In safe mode Ardia installs the plugin but leaves it off, and the switch can't turn it on until safe mode ends: click **Open Plugin Inspector** in Settings › Plugins, choose **Exit Safe Mode**, then turn Command Line on before you go on.
+  </Step>
+  <Step title="Open a new terminal window and check">
+    ```bash
+    ardia --version
+    ardia skills status
+    ```
+  </Step>
+</Steps>
 
-    Ardia links the command at `~/.local/bin/ardia`. **Settings › Advanced › Command line and automation › Programs on your PATH** shows whether it's on your PATH, or why not, with **Try Again**.
+Ardia links the command at `~/.local/bin/ardia`. Command Line's page in **Settings › Plugins** shows whether it's on your PATH, or why not, with **Try Again**.
 
-    The command updates with Ardia: when a new Ardia brings a new version and it asks for nothing new, it installs by itself. To remove it, open Command Line in Settings › Plugins and click **Remove…**.
-  </TabContent>
-  <TabContent title="Linux">
-    <Steps>
-      <Step title="Open Settings › Advanced">
-        Go to **Command line and automation**.
-      </Step>
-      <Step title="Turn on ardia command">
-        Ardia installs the command from its own package and links it at `~/.local/bin/ardia`. If something goes wrong, the row shows why, with **Try Again**.
-      </Step>
-      <Step title="Check it works">
-        ```bash
-        ardia --version
-        ardia tabs
-        ```
-      </Step>
-    </Steps>
-  </TabContent>
-</Tabs>
+The command updates with Ardia: when a new Ardia brings a new version and it asks for nothing new, it installs by itself. To remove it, open Command Line in Settings › Plugins and click **Remove…**.
 
 <Callout type="note">
   If your shell says `ardia: command not found`, `~/.local/bin` isn't on your PATH yet. Open a new terminal window, or add `export PATH="$HOME/.local/bin:$PATH"` to your shell's startup file.
 </Callout>
 
+## Set up a coding agent
+
+During onboarding, choose **Set up agents** with Command Line selected, or install Command Line later in Settings. Review the permissions before approving. Ardia looks for Claude Code, Codex, Cursor and OpenCode and installs the skill for each one it finds, skipping custom folders and skills you removed. If none are present it uses `~/.agents/skills/ardia`.
+
+Once the command is linked, choose **Copy Prompt** on its Settings page and paste it into a new agent session:
+
+> Use Ardia to read the title of example.com in a temporary tab, then close it.
+
+Expect **Example Domain**. To try the same read-only task from a terminal with Command Line 0.11.0:
+
+```bash
+ardia browse script --close -e "return await withTab('https://example.com', p => p.title())"
+```
+
+If the command reports an unknown flag, check `ardia --version` and update Ardia to get the latest Command Line plugin.
+
+If your agent doesn't see the skill, run `ardia skills status`. After adding an agent, run `ardia skills install --auto` and restart its session. See [multi-step scripts](/cli/browse#multi-step-tasks) for a comparison across pages.
+
 ## The control switch
 
-The command only reaches Ardia while **Settings › Advanced › Command line and automation › Let programs control Ardia** is on. With it off, commands that talk to Ardia exit with code `2` and say that Ardia can't be reached. Commands that only work on files (`ardia config`, `ardia theme`, `ardia plugins check`) work either way.
+The command reaches Ardia while control is on. Where Command Line is installed, control is its switch in **Settings › Plugins**. Where Command Line isn't offered, or a profile had control on before Command Line was installed, the switch is **Settings › Advanced › Let programs control Ardia**. Ardia's control socket checks that switch, not whether the plugin is installed. With it off, commands that talk to Ardia exit with code `2` and say that Ardia can't be reached. Commands that only work on files (`ardia config`, `ardia theme`, `ardia plugins check`) work either way.
 
 <Callout type="warning">
   While control is on, any program you run can fully control Ardia: every tab and page, your signed-in sites and their cookies, and uploads and downloads of any file on your computer. Turn it off when you don't need it.
 </Callout>
 
-An Off you chose stays off across restarts, and installing or updating a plugin doesn't turn it back on.
+An Off you chose stays off across restarts, and updating the plugin doesn't turn it back on. The control pill's **Stop** turns the switch off too. A program that isn't part of Ardia still asks before it can control Ardia, and the ones you allowed are listed on Command Line's page in **Settings › Plugins**.
 
 ### The control pill
 
-While a program drives Ardia, a pill at the bottom of the page says so ("The ardia command is controlling Ardia"), with a **Stop** button.
+While a program drives Ardia, a small pill at the bottom of the page shows its icon and a **Stop** button. Point at the icon to see which program it is.
 
 - **Stop** turns control off at once. Whatever the command was doing ends, and it reports the outcome as unknown.
-- The pill's close button hides it without stopping control.
-- **Settings › Advanced › Show the control pill** turns the pill off for good, and **Show the control pill as an icon and Stop** makes it smaller.
+- Point at the pill and a close button slides out next to **Stop**. It hides the pill without stopping control.
+- **Show the control pill** on Command Line's page in **Settings › Plugins** turns the pill off for good. Where Command Line isn't installed, the same switch is in **Settings › Advanced**.
 
 Reading commands like `ardia tabs`, `ardia windows` and `ardia events` don't show the pill, so a hook runner connected all day doesn't keep it up.
 
 ### Other programs (macOS)
 
-The bundled `ardia` gets in at once. Any other program that connects to Ardia's control socket has to ask first: Ardia shows "A program wants to control Ardia" with the program's name, who signed it and its path. You choose **Allow Once**, **Allow for 30 Minutes**, **Always Allow** or **Don't Allow**. The programs you allowed are listed in **Settings › Advanced › Programs you let in**, where removing one also closes its open connections.
+The bundled `ardia` gets in at once. Any other program that connects to Ardia's control socket has to ask first: Ardia shows "A program wants to control Ardia" with the program's name, who signed it and its path. You choose **Allow Once**, **Allow for 30 Minutes**, **Always Allow** or **Don't Allow**. A program that runs or forwards what it is given (a shell, an interpreter such as `python3` or `node`, a debugger or emulator, or a relay such as `nc`, `socat` or `ssh`) only gets **Allow Once**, because anything it runs or forwards would get in under the same approval. The programs you allowed are listed on Command Line's page in **Settings › Plugins**, where removing one also closes its open connections.
 
 ## First commands
 
 ```bash
-ardia --help                       # every command
+ardia --help-all                   # every command
 ardia tabs                         # your windows, spaces, pinned tabs and groups
 ardia windows                      # windows and their tabs
 ardia commands                     # Ardia commands you can run
@@ -105,7 +106,7 @@ ardia history --days 1             # what you visited today
 ardia methods                      # everything ardia call can reach
 ```
 
-Every command has its own help: `ardia <command> --help`, and for pages `ardia browse <command> --help`.
+Use `ardia <command> --help` for command options and `ardia browse <command> --help` for page commands. For script examples, run `ardia guide script`.
 
 ## How it reaches the browser
 

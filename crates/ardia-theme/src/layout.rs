@@ -1,7 +1,6 @@
 use serde::{Deserialize, Serialize};
 
 pub const CARD_INSET: f32 = 9.0;
-pub const DIA_CARD_INSET: f32 = 6.0;
 pub const DEFAULT_WINDOW_CORNER_RADIUS: f32 = 16.0;
 pub const PAGE_FRAME_MIN: u8 = 0;
 pub const PAGE_FRAME_MAX: u8 = 12;
@@ -20,6 +19,17 @@ pub const LITTLE_ARDIA_MIN_SIZE: [f32; 2] = [420.0, 300.0];
 pub const LITTLE_ARDIA_MAX_SHARE: f32 = 0.8;
 pub const LITTLE_ARDIA_BAR_HEIGHT: f32 = 38.0;
 
+pub fn card_inset() -> f32 {
+    crate::dev_tokens::f32_or(crate::dev_tokens::TokenSlot::CardInset, CARD_INSET)
+}
+
+pub fn window_corner_radius() -> f32 {
+    crate::dev_tokens::f32_or(
+        crate::dev_tokens::TokenSlot::WindowCornerRadius,
+        DEFAULT_WINDOW_CORNER_RADIUS,
+    )
+}
+
 const SIDEBAR_PAGE_ROOM: f32 = MIN_WINDOW_WIDTH - DEFAULT_SIDEBAR_WIDTH;
 
 pub fn sidebar_width_limit(window_width: Option<f32>) -> f32 {
@@ -33,10 +43,6 @@ pub fn sidebar_width_limit(window_width: Option<f32>) -> f32 {
 
 pub fn shown_sidebar_width(saved: f32, window_width: Option<f32>) -> f32 {
     saved.min(sidebar_width_limit(window_width))
-}
-
-pub const fn valid_page_frame(value: i64) -> bool {
-    value >= PAGE_FRAME_MIN as i64 && value <= PAGE_FRAME_MAX as i64
 }
 
 pub fn little_ardia_size(saved: [f32; 2], visible: [f32; 2]) -> [f32; 2] {
@@ -95,7 +101,7 @@ impl PageFrame {
     }
 
     pub fn default_window(inset: f32) -> Self {
-        Self::concentric(inset, DEFAULT_WINDOW_CORNER_RADIUS)
+        Self::concentric(inset, window_corner_radius())
     }
 
     fn with_corner(inset: f32, radius: f32, corner: f32) -> Self {
@@ -140,32 +146,84 @@ pub fn concentric_radius(outer_radius: f32, gap: f32) -> f32 {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum SidebarTextSize {
-    #[default]
-    Default,
-    Large,
-    Larger,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SidebarTextSize(u8);
+
+impl Default for SidebarTextSize {
+    fn default() -> Self {
+        SidebarTextSize::DEFAULT
+    }
 }
 
 impl SidebarTextSize {
-    pub const ALL: [SidebarTextSize; 3] = [
-        SidebarTextSize::Default,
-        SidebarTextSize::Large,
-        SidebarTextSize::Larger,
+    pub const MIN_POINTS: u8 = 11;
+    pub const MAX_POINTS: u8 = 20;
+    pub const DEFAULT: SidebarTextSize = SidebarTextSize(13);
+    pub const LARGE: SidebarTextSize = SidebarTextSize(15);
+    pub const LARGER: SidebarTextSize = SidebarTextSize(17);
+    pub const PRESETS: [(SidebarTextSize, &'static str); 3] = [
+        (SidebarTextSize::DEFAULT, "default"),
+        (SidebarTextSize::LARGE, "large"),
+        (SidebarTextSize::LARGER, "larger"),
     ];
 
-    pub const fn scale(self) -> f32 {
-        match self {
-            SidebarTextSize::Default => 1.0,
-            SidebarTextSize::Large => 15.0 / 13.0,
-            SidebarTextSize::Larger => 17.0 / 13.0,
+    pub fn of_points(points: f64) -> Option<SidebarTextSize> {
+        let range = f64::from(Self::MIN_POINTS)..=f64::from(Self::MAX_POINTS);
+        (points.is_finite() && points.fract() == 0.0 && range.contains(&points))
+            .then_some(SidebarTextSize(points as u8))
+    }
+
+    pub fn nearest(points: f64) -> SidebarTextSize {
+        if !points.is_finite() {
+            return SidebarTextSize::DEFAULT;
         }
+        let clamped = points
+            .round()
+            .clamp(f64::from(Self::MIN_POINTS), f64::from(Self::MAX_POINTS));
+        SidebarTextSize(clamped as u8)
+    }
+
+    pub fn of_name(name: &str) -> Option<SidebarTextSize> {
+        Self::PRESETS
+            .iter()
+            .find(|(_, preset)| *preset == name)
+            .map(|(size, _)| *size)
+    }
+
+    pub fn name(self) -> Option<&'static str> {
+        Self::PRESETS
+            .iter()
+            .find(|(size, _)| *size == self)
+            .map(|(_, name)| *name)
+    }
+
+    pub fn all() -> impl Iterator<Item = SidebarTextSize> {
+        (Self::MIN_POINTS..=Self::MAX_POINTS).map(SidebarTextSize)
+    }
+
+    pub const fn pt(self) -> u8 {
+        self.0
+    }
+
+    pub fn stepped(self, by: i32) -> SidebarTextSize {
+        Self::nearest(f64::from(self.0) + f64::from(by))
+    }
+
+    pub fn fraction(self) -> f32 {
+        f32::from(self.0 - Self::MIN_POINTS) / f32::from(Self::MAX_POINTS - Self::MIN_POINTS)
+    }
+
+    pub fn at_fraction(fraction: f32) -> SidebarTextSize {
+        let span = f64::from(Self::MAX_POINTS - Self::MIN_POINTS);
+        Self::nearest(f64::from(Self::MIN_POINTS) + f64::from(fraction.clamp(0.0, 1.0)) * span)
+    }
+
+    pub fn scale(self) -> f32 {
+        f32::from(self.0) / f32::from(Self::DEFAULT.0)
     }
 
     pub fn points(self, value: f32) -> f32 {
-        if self == SidebarTextSize::Default {
+        if self == SidebarTextSize::DEFAULT {
             value
         } else {
             (value * self.scale()).round()
@@ -173,32 +231,57 @@ impl SidebarTextSize {
     }
 
     pub fn icon_points(self, value: f32) -> f32 {
-        if self == SidebarTextSize::Default {
+        if self == SidebarTextSize::DEFAULT {
             value
         } else {
             (value * self.scale() / 2.0).round() * 2.0
         }
     }
 
-    pub const fn clear_divider_height(self) -> f32 {
-        match self {
-            SidebarTextSize::Default => 21.0,
-            SidebarTextSize::Large => 23.0,
-            SidebarTextSize::Larger => 25.0,
+    pub fn clear_divider_height(self) -> f32 {
+        21.0 + f32::from(self.0) - f32::from(Self::DEFAULT.0)
+    }
+}
+
+impl Serialize for SidebarTextSize {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.name() {
+            Some(name) => serializer.serialize_str(name),
+            None => serializer.serialize_u8(self.0),
         }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SidebarTextSizeWire {
+    Name(String),
+    Points(f64),
+}
+
+impl<'de> Deserialize<'de> for SidebarTextSize {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let size = match SidebarTextSizeWire::deserialize(deserializer)? {
+            SidebarTextSizeWire::Name(name) => SidebarTextSize::of_name(&name),
+            SidebarTextSizeWire::Points(points) => SidebarTextSize::of_points(points),
+        };
+        size.ok_or_else(|| {
+            serde::de::Error::custom(
+                "sidebar text size must be default, large, larger or a whole number of points from 11 to 20",
+            )
+        })
     }
 }
 
 pub mod sidebar {
     pub const HEADER: f32 = 46.0;
     pub const INSET: f32 = super::CARD_INSET;
-    pub const DIA_INSET: f32 = 6.0;
     pub const PINNED_TOP: f32 = 54.0;
     pub const PINNED_TILE_HEIGHT: f32 = 41.0;
     pub const PINNED_TILE_GAP: f32 = 6.0;
-    pub const PINNED_TILE_RADIUS: f32 = 10.0;
+    pub const ROW_RADIUS: f32 = 10.0;
+    pub const PINNED_TILE_RADIUS: f32 = ROW_RADIUS;
     pub const PINNED_RESTING_HAIRLINE: f32 = 0.5;
-    pub const SELECTED_RING_WIDTH: f32 = 3.0;
     pub const ROW_HEIGHT: f32 = 34.0;
     pub const ROW_GAP: f32 = 3.0;
     pub const ROW_PITCH: f32 = ROW_HEIGHT + ROW_GAP;
@@ -207,30 +290,20 @@ pub mod sidebar {
     pub const ROW_FAVICON: f32 = 16.0;
     pub const ROW_TITLE_GAP: f32 = 5.0;
     pub const DIA_ROW_TITLE_GAP: f32 = 7.0;
-    pub const ROW_CLOSE_SLOT: f32 = 22.0;
     pub const ROW_SELECTED_HAIRLINE: f32 = 0.5;
     pub const GROUP_INDENT: f32 = 16.0;
     pub const GROUP_BORDER: f32 = 0.5;
-    pub const GROUP_RADIUS: f32 = 12.0;
     pub const GROUP_INSET: f32 = 3.0;
-    pub const PINNED_DIVIDER_BAND: f32 = 14.0;
     pub const SCROLL_EDGE_LINE: f32 = 1.0;
     pub const FOOTER_HEIGHT: f32 = 41.0;
     pub const SWITCHER_BAND_HEIGHT: f32 = 28.0;
-    pub const SWITCHER_SIDE_INSET: f32 = 31.0;
     pub const SWITCHER_DOT: f32 = 6.0;
     pub const SWITCHER_ITEM: f32 = 12.0;
-    pub const SWITCHER_MAX_WIDTH: f32 = 84.0;
     pub const SWITCHER_ALPHA_SELECTED: f32 = 0.85;
     pub const SWITCHER_ALPHA_HOVERED: f32 = 0.4;
     pub const SWITCHER_ALPHA_REST: f32 = 0.2;
     pub const PROFILE_NAME_MIN_TRUNCATED: f32 = 52.0;
-    pub const DOWNLOADS_BUTTON_CENTER: [f32; 2] = [166.0, 26.0];
     pub const SPINNER_SIZE: f32 = 12.0;
-    pub const SPINNER_LINE: f32 = 1.5;
-    pub const SPINNER_STROKE_END: f32 = 0.72;
-    pub const SPINNER_TRACK_ALPHA: f32 = 0.18;
-    pub const SPINNER_MIN_ROW_WIDTH: f32 = 48.0;
 
     pub const MINIMALISM_ROW_HEIGHT: f32 = 28.0;
     pub const MINIMALISM_ROW_GAP: f32 = 2.0;
@@ -248,12 +321,6 @@ pub mod sidebar {
             row_height: ROW_HEIGHT,
             row_gap: ROW_GAP,
             pinned_height: PINNED_TILE_HEIGHT,
-        };
-
-        pub const MINIMALISM: RowMetrics = RowMetrics {
-            row_height: MINIMALISM_ROW_HEIGHT,
-            row_gap: MINIMALISM_ROW_GAP,
-            pinned_height: MINIMALISM_PINNED_TILE_HEIGHT,
         };
 
         pub fn of(minimalism: bool, text_size: super::SidebarTextSize) -> RowMetrics {
@@ -324,8 +391,16 @@ pub mod sidebar {
         row_metrics().pinned_height
     }
 
+    pub fn group_radius() -> f32 {
+        crate::tokens::radius::card().min(crate::tokens::capsule(row_height()))
+    }
+
+    pub fn group_inner_radius() -> f32 {
+        crate::tokens::concentric(group_radius(), GROUP_BORDER)
+    }
+
     pub fn row_radius(height: f32) -> f32 {
-        (height / 3.0).min(10.0)
+        (height / 3.0).min(ROW_RADIUS)
     }
 
     pub fn header_of(address_bar_in_sidebar: bool, lights_y: f32) -> f32 {
@@ -356,7 +431,6 @@ pub mod lights {
     pub const TOP_STRIP_CENTER: [f32; 2] = [20.75, 20.75];
     pub const DIA_SIDEBAR_CENTERS: [[f32; 2]; 3] = [[24.75, 26.75], [47.75, 26.75], [70.75, 26.75]];
     pub const LITTLE_ARDIA_CENTER: [f32; 2] = [20.0, LITTLE_ARDIA_BAR_HEIGHT / 2.0];
-    pub const SPACING: f32 = 23.0;
     pub const REACH: f32 = 80.0;
 
     pub fn center(frame: f32, compact: bool) -> [f32; 2] {
@@ -367,26 +441,12 @@ pub mod lights {
         };
         [X, frame + BELOW_CARD_TOP - lift]
     }
-
-    pub fn sidebar_center(trailing: bool, window_width: f32, offset: f32, frame: f32) -> [f32; 2] {
-        let [x, y] = center(frame, false);
-        if trailing {
-            [window_width - (x + offset), y]
-        } else {
-            [x - offset, y]
-        }
-    }
-
-    pub fn off_window(x: f32, trailing: bool) -> bool {
-        if trailing {
-            x <= -REACH / 4.0
-        } else {
-            x + REACH <= 0.0
-        }
-    }
 }
 
 pub mod toolbar {
+    pub const BUTTON_GAP: f32 = crate::tokens::space::XS;
+    pub const BUTTON_PITCH: f32 = REGULAR.button_pitch();
+
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub struct ToolbarRow {
         pub height: f32,
@@ -398,44 +458,106 @@ pub mod toolbar {
         pub field_button: f32,
         pub field_button_radius: f32,
         pub extension_button: f32,
+        pub item_gap: f32,
+    }
+
+    impl ToolbarRow {
+        pub const fn button_pitch(&self) -> f32 {
+            self.button + self.item_gap
+        }
+
+        pub const fn icon_centers(&self, sidebar_toggle: bool) -> [f32; 4] {
+            let pitch = self.button_pitch();
+            let first = if sidebar_toggle { 21.0 } else { 21.0 - pitch };
+            [
+                first,
+                first + pitch,
+                first + 2.0 * pitch,
+                first + 3.0 * pitch,
+            ]
+        }
+
+        pub const fn field_left(&self, sidebar_toggle: bool) -> f32 {
+            self.icon_centers(sidebar_toggle)[3] + self.button / 2.0 + self.item_gap
+        }
+
+        pub const fn field_button_inset(&self) -> f32 {
+            crate::tokens::centered_inset(self.field, self.field_button)
+        }
     }
 
     pub const REGULAR: ToolbarRow = ToolbarRow {
         height: 41.0,
         center: 21.2,
-        button: 30.0,
-        button_radius: 7.0,
+        button: crate::tokens::icon_button::TOOLBAR.box_size,
+        button_radius: crate::tokens::radius::TOOLBAR,
         field: 30.0,
-        field_radius: 8.0,
+        field_radius: crate::tokens::radius::CONTROL,
         field_button: 24.0,
-        field_button_radius: 5.0,
-        extension_button: 28.0,
+        field_button_radius: crate::tokens::concentric(crate::tokens::radius::CONTROL, 3.),
+        extension_button: crate::tokens::icon_button::TOOLBAR.box_size,
+        item_gap: BUTTON_GAP,
     };
 
     pub const COMPACT: ToolbarRow = ToolbarRow {
         height: 28.0,
         center: 14.0,
         button: 22.0,
-        button_radius: 4.0,
+        button_radius: crate::tokens::radius::BADGE,
         field: 22.0,
-        field_radius: 4.0,
+        field_radius: crate::tokens::radius::BADGE,
         field_button: 18.0,
-        field_button_radius: 2.0,
+        field_button_radius: crate::tokens::concentric(crate::tokens::radius::BADGE, 2.),
         extension_button: 22.0,
+        item_gap: crate::tokens::space::XXS,
     };
 
-    pub const ICON_CENTERS: [f32; 4] = [21.0, 56.0, 92.0, 127.0];
-    pub const GLYPH: f32 = 13.0;
-    pub const BREADCRUMB_X: f32 = 153.0;
-    pub const HOVER_SQUARE: f32 = 30.0;
-    pub const HOVER_RADIUS: f32 = 7.0;
-    pub const URL_PILL_RADIUS: f32 = 8.0;
+    pub const ICON_CENTERS: [f32; 4] = REGULAR.icon_centers(true);
+    pub const GLYPH: f32 = crate::tokens::icon_button::TOOLBAR.glyph;
+    pub const STOP_GLYPH: f32 = 20.0;
     pub const EXTENSION_ICON: f32 = 16.0;
-    pub const EXTENSION_PITCH: f32 = 30.25;
-    pub const ITEM_GAP: f32 = 2.0;
 
     pub const fn row(compact: bool) -> &'static ToolbarRow {
         if compact { &COMPACT } else { &REGULAR }
+    }
+
+    pub fn themed_row(compact: bool) -> ToolbarRow {
+        use crate::tokens::{capsule, icon_button, radius};
+        let stock = *row(compact);
+        let scale = if compact { 0.5 } else { 1.0 };
+        let field_radius = (radius::field() * scale).min(capsule(stock.field));
+        ToolbarRow {
+            button_radius: (radius::toolbar() * scale).min(capsule(stock.button)),
+            field_radius,
+            field_button_radius: icon_button::nested_radius(
+                field_radius,
+                stock.field_button_inset(),
+                stock.field_button,
+            ),
+            ..stock
+        }
+    }
+
+    pub fn live_row(compact: bool) -> ToolbarRow {
+        use crate::dev_tokens::{TokenSlot, f32_or};
+        let stock = themed_row(compact);
+        let slot = if compact {
+            TokenSlot::ToolbarCompactHeight
+        } else {
+            TokenSlot::ToolbarRegularHeight
+        };
+        ToolbarRow {
+            height: f32_or(slot, stock.height),
+            ..stock
+        }
+    }
+
+    pub fn regular_height() -> f32 {
+        live_row(false).height
+    }
+
+    pub fn compact_height() -> f32 {
+        live_row(true).height
     }
 
     pub fn compact_lift(row: &ToolbarRow) -> f32 {
@@ -449,10 +571,15 @@ pub mod toolbar {
 
 pub mod panel {
     pub const INSET: f32 = 16.0;
-    pub const RADIUS: f32 = 12.0;
+    pub const RADIUS: f32 = crate::tokens::radius::CARD;
     pub const ROW_INSET: f32 = 6.0;
     pub const ROW_PADDING: f32 = INSET - ROW_INSET;
-    pub const ROW_RADIUS: f32 = RADIUS - ROW_INSET;
+    pub fn row_radius() -> f32 {
+        crate::tokens::concentric(crate::tokens::radius::card(), ROW_INSET)
+    }
+    pub fn footer_radius() -> f32 {
+        crate::tokens::radius::card().min(crate::tokens::capsule(ROW_HEIGHT))
+    }
     pub const ROW_HEIGHT: f32 = 32.0;
     pub const ICON_SLOT: f32 = 20.0;
     pub const ICON_SIZE: f32 = 13.0;
@@ -462,125 +589,51 @@ pub mod panel {
     pub const HEADER_GAP: f32 = 8.0;
     pub const SEPARATOR_GAP: f32 = 5.0;
     pub const POPOVER_MARGIN: f32 = 8.0;
+    pub const NATIVE_POINTER_CLEARANCE: f32 = 48.0;
+
+    pub fn inset() -> f32 {
+        crate::dev_tokens::f32_or(crate::dev_tokens::TokenSlot::PanelInset, INSET)
+    }
+
+    pub fn radius() -> f32 {
+        crate::dev_tokens::f32_or(crate::dev_tokens::TokenSlot::PanelRadius, RADIUS)
+    }
+
+    pub fn row_height() -> f32 {
+        crate::dev_tokens::f32_or(crate::dev_tokens::TokenSlot::PanelRowHeight, ROW_HEIGHT)
+    }
 }
 
 pub mod command_bar {
-    pub const NTP_RADIUS: f32 = 20.0;
+    pub const FOOTER_EDGE: f32 = 14.0;
+    pub const NTP_RADIUS: f32 =
+        crate::tokens::hairline::PANEL + FOOTER_EDGE + crate::tokens::pill_height::BAR / 2.0;
     pub const NTP_HEIGHT: f32 = 112.0;
     pub const NTP_MIN_X: f32 = 14.0;
-    pub const NTP_LOGO_SIZE: f32 = 76.0;
-    pub const NTP_LOGO_ABOVE_BAR: f32 = 48.6;
-    pub const NTP_LOGO_VIEW: f32 = 84.0;
-    pub const URL_PANEL_RADIUS: f32 = 16.0;
-    pub const URL_INPUT_ROW: f32 = 54.0;
-    pub const URL_SUGGESTION_ROW: f32 = 36.0;
-    pub const URL_FOOTER_ROW: f32 = 53.0;
-    pub const URL_SELECTED_RADIUS: f32 = 10.0;
-    pub const URL_SELECTED_INSET: f32 = 4.0;
-    pub const URL_TEXT_LEFT: f32 = 48.0;
-    pub const URL_ICON_CENTER: f32 = 30.0;
-    pub const URL_PANEL_OUTSET: f32 = 41.0;
-
-    pub fn ntp_width(view_width: f32) -> f32 {
-        if view_width < 708.0 {
-            (view_width - 20.0).min(616.0)
-        } else if view_width <= 1700.0 {
-            652.0
-        } else {
-            774.0
-        }
-    }
-
-    pub fn ntp_x(mid_x: f32, width: f32) -> f32 {
-        (mid_x - width / 2.0).max(NTP_MIN_X)
-    }
-
-    pub fn ntp_top(content_height: f32, reserves_upsell: bool) -> f32 {
-        (content_height / 2.0 - 158.0).max(100.0) + 38.0 - if reserves_upsell { 80.0 } else { 0.0 }
-    }
 }
 
 pub mod tab_strip {
     pub const CARD_TOP: f32 = 42.0;
-    pub const SIDE_INSET: f32 = 6.0;
-    pub const CENTER_Y: f32 = 21.0;
-    pub const PINNED_GROUP_X: f32 = 86.0;
-    pub const PINNED_ITEM: f32 = 34.0;
-    pub const PINNED_ITEM_GAP: f32 = 2.0;
     pub const ITEM_HEIGHT: f32 = 32.0;
-    pub const ITEM_RADIUS: f32 = 10.0;
-    pub const TAB_WIDTH: f32 = 173.0;
-    pub const TAB_PITCH: f32 = 177.0;
-    pub const TAB_MIN_WITH_FAVICON: f32 = 32.0;
-    pub const TAB_MIN_SHARED_FAVICON: f32 = 64.0;
-    pub const TAB_MIN_SELECTED: f32 = 128.0;
-    pub const TAB_FAVICON_ONLY_BELOW: f32 = 52.0;
-    pub const TAB_CLOSE_MIN_WIDTH: f32 = 84.0;
-    pub const SELECTED_TOP: f32 = 3.0;
-    pub const SELECTED_FLARE: f32 = 15.0;
-    pub const PLUS_BUTTON: f32 = 32.0;
     pub const EDGE_FADE: f32 = 88.0;
-    pub const EDGE_FADE_OPACITY: f32 = 0.25;
     pub const GROUP_GAP: f32 = 8.0;
 
-    pub fn pinned_group_width(count: usize) -> f32 {
-        if count == 0 {
-            0.0
-        } else {
-            count as f32 * PINNED_ITEM + (count - 1) as f32 * PINNED_ITEM_GAP
-        }
+    pub fn card_top() -> f32 {
+        crate::dev_tokens::f32_or(crate::dev_tokens::TokenSlot::TabStripCardTop, CARD_TOP)
     }
 
-    pub fn tab_widths(room: f32, minimums: &[f32]) -> Vec<f32> {
-        let count = minimums.len();
-        if count == 0 {
-            return Vec::new();
-        }
-        let free_room = room - (TAB_PITCH - TAB_WIDTH) * (count - 1) as f32;
-        let mut fixed = vec![false; count];
-        let mut share = TAB_WIDTH;
-        loop {
-            let held: f32 = minimums
-                .iter()
-                .zip(&fixed)
-                .filter(|(_, f)| **f)
-                .map(|(m, _)| m.min(TAB_WIDTH))
-                .sum();
-            let free = fixed.iter().filter(|f| !**f).count();
-            if free == 0 {
-                break;
-            }
-            share = ((free_room - held) / free as f32).clamp(0.0, TAB_WIDTH);
-            let mut grew = false;
-            for (i, &min) in minimums.iter().enumerate() {
-                if !fixed[i] && min > share {
-                    fixed[i] = true;
-                    grew = true;
-                }
-            }
-            if !grew {
-                break;
-            }
-        }
-        minimums
-            .iter()
-            .zip(&fixed)
-            .map(|(&min, &f)| if f { min.min(TAB_WIDTH) } else { share })
-            .collect()
+    pub fn item_height() -> f32 {
+        crate::dev_tokens::f32_or(
+            crate::dev_tokens::TokenSlot::TabStripItemHeight,
+            ITEM_HEIGHT,
+        )
     }
 }
 
 pub mod split_target {
     pub const REST: [f32; 2] = [0.132, 0.383];
-    pub const GROWN: [f32; 2] = [0.215, 0.611];
     pub const HOVERED: [f32; 2] = [0.241, 0.69];
-    pub const REST_SIDE: f32 = 37.5;
-    pub const GROWN_SIDE: f32 = 30.0;
-    pub const LEAN: f32 = 0.43;
-    pub const RADIUS: f32 = 20.0;
-    pub const DASH_INSET: f32 = 9.5;
-    pub const SHOW_DISTANCE: f32 = 26.0;
-    pub const DRAG_CARD: [f32; 2] = [209.0, 110.0];
+    pub const RADIUS: f32 = crate::tokens::radius::SHEET;
 }
 
 #[cfg(test)]
@@ -734,15 +787,15 @@ mod tests {
             row_gap: 3.0,
             pinned_height: 41.0,
         });
-        let plain = RowMetrics::of_with(themed, false, SidebarTextSize::Default);
+        let plain = RowMetrics::of_with(themed, false, SidebarTextSize::DEFAULT);
         assert_eq!((plain.row_height, plain.row_gap), (30.0, 3.0));
-        let minimal = RowMetrics::of_with(themed, true, SidebarTextSize::Default);
+        let minimal = RowMetrics::of_with(themed, true, SidebarTextSize::DEFAULT);
         assert_eq!(
             (minimal.row_height, minimal.row_gap, minimal.pinned_height),
             (30.0, 2.0, 34.0),
             "a themed value wins over minimalism, an untouched one takes minimalism's"
         );
-        let larger = RowMetrics::of_with(themed, false, SidebarTextSize::Larger);
+        let larger = RowMetrics::of_with(themed, false, SidebarTextSize::LARGER);
         assert_eq!(larger.row_height, (30.0_f32 * 17.0 / 13.0).round());
     }
 
@@ -753,20 +806,161 @@ mod tests {
             let r = RowMetrics::of(min, size);
             (r.row_height, r.row_gap, r.pinned_height)
         };
-        assert_eq!(m(false, SidebarTextSize::Default), (34.0, 3.0, 41.0));
-        assert_eq!(m(false, SidebarTextSize::Large), (39.0, 3.0, 47.0));
-        assert_eq!(m(false, SidebarTextSize::Larger), (44.0, 4.0, 54.0));
-        assert_eq!(m(true, SidebarTextSize::Default), (28.0, 2.0, 34.0));
-        assert_eq!(m(true, SidebarTextSize::Large), (32.0, 2.0, 39.0));
-        assert_eq!(m(true, SidebarTextSize::Larger), (37.0, 3.0, 44.0));
+        assert_eq!(m(false, SidebarTextSize::DEFAULT), (34.0, 3.0, 41.0));
+        assert_eq!(m(false, SidebarTextSize::LARGE), (39.0, 3.0, 47.0));
+        assert_eq!(m(false, SidebarTextSize::LARGER), (44.0, 4.0, 54.0));
+        assert_eq!(m(true, SidebarTextSize::DEFAULT), (28.0, 2.0, 34.0));
+        assert_eq!(m(true, SidebarTextSize::LARGE), (32.0, 2.0, 39.0));
+        assert_eq!(m(true, SidebarTextSize::LARGER), (37.0, 3.0, 44.0));
         assert!(sidebar::set_row_metrics(RowMetrics::of(
             true,
-            SidebarTextSize::Default
+            SidebarTextSize::DEFAULT
         )));
         assert_eq!(sidebar::row_pitch(), 30.0);
-        assert!(!sidebar::set_row_metrics(RowMetrics::MINIMALISM));
+        assert!(!sidebar::set_row_metrics(RowMetrics::of(
+            true,
+            SidebarTextSize::DEFAULT
+        )));
         sidebar::set_row_metrics(RowMetrics::BASE);
         assert_eq!(sidebar::row_height(), sidebar::ROW_HEIGHT);
+    }
+
+    #[test]
+    fn sidebar_text_size_keeps_preset_names_and_takes_whole_points_from_11_to_20() {
+        use serde_json::{Value, from_value, json, to_value};
+        for (size, name, points) in [
+            (SidebarTextSize::DEFAULT, "default", 13),
+            (SidebarTextSize::LARGE, "large", 15),
+            (SidebarTextSize::LARGER, "larger", 17),
+        ] {
+            assert_eq!(size.pt(), points);
+            assert_eq!(to_value(size).ok(), Some(json!(name)));
+            assert_eq!(from_value::<SidebarTextSize>(json!(name)).ok(), Some(size));
+            assert_eq!(
+                from_value::<SidebarTextSize>(json!(points)).ok(),
+                Some(size)
+            );
+        }
+        for points in [11, 12, 14, 16, 18, 19, 20] {
+            let size = from_value::<SidebarTextSize>(json!(points)).expect("whole points");
+            assert_eq!((size.pt(), size.name()), (points, None));
+            assert_eq!(to_value(size).ok(), Some(json!(points)));
+            assert_eq!(
+                from_value::<SidebarTextSize>(json!(f64::from(points))).ok(),
+                Some(size)
+            );
+        }
+        for bad in [
+            json!(10),
+            json!(21),
+            json!(0),
+            json!(-13),
+            json!(14.5),
+            json!(1e300),
+            json!("huge"),
+            json!("Default"),
+            json!("14"),
+            json!(""),
+            json!(null),
+            json!(true),
+            json!([13]),
+            json!({"pt": 13}),
+        ] {
+            assert!(from_value::<SidebarTextSize>(bad.clone()).is_err(), "{bad}");
+        }
+        for bad in [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            -0.5,
+            10.999,
+            20.001,
+        ] {
+            assert_eq!(SidebarTextSize::of_points(bad), None, "{bad}");
+        }
+        assert_eq!(SidebarTextSize::default(), SidebarTextSize::DEFAULT);
+        assert_eq!(
+            to_value(SidebarTextSize::default()).ok(),
+            Some(Value::from("default"))
+        );
+    }
+
+    #[test]
+    fn sidebar_text_size_clamps_steps_and_maps_the_slider_track() {
+        let nearest = SidebarTextSize::nearest;
+        assert_eq!(nearest(f64::NAN), SidebarTextSize::DEFAULT);
+        assert_eq!(nearest(f64::INFINITY), SidebarTextSize::DEFAULT);
+        assert_eq!(nearest(-40.0).pt(), 11);
+        assert_eq!(nearest(400.0).pt(), 20);
+        assert_eq!(nearest(14.4).pt(), 14);
+        assert_eq!(SidebarTextSize::DEFAULT.stepped(1).pt(), 14);
+        assert_eq!(SidebarTextSize::DEFAULT.stepped(-5).pt(), 11);
+        assert_eq!(SidebarTextSize::LARGER.stepped(9).pt(), 20);
+        let all: Vec<u8> = SidebarTextSize::all().map(SidebarTextSize::pt).collect();
+        assert_eq!(all, (11..=20).collect::<Vec<u8>>());
+        for size in SidebarTextSize::all() {
+            assert_eq!(SidebarTextSize::at_fraction(size.fraction()), size);
+        }
+        assert_eq!(
+            SidebarTextSize::at_fraction(f32::NAN),
+            SidebarTextSize::DEFAULT
+        );
+        assert_eq!(SidebarTextSize::at_fraction(-1.0).pt(), 11);
+        assert_eq!(SidebarTextSize::at_fraction(2.0).pt(), 20);
+    }
+
+    #[test]
+    fn every_sidebar_text_size_scales_rows_icons_and_titles_without_clipping() {
+        use sidebar::RowMetrics;
+        let mut last: Option<(f32, f32, f32, f32)> = None;
+        for size in SidebarTextSize::all() {
+            let title = size.points(13.0);
+            let icon = size.icon_points(sidebar::ROW_FAVICON);
+            let plain = RowMetrics::of_with(None, false, size);
+            let minimal = RowMetrics::of_with(None, true, size);
+            assert_eq!(title, f32::from(size.pt()), "{size:?}");
+            assert_eq!(
+                icon % 2.0,
+                0.0,
+                "{size:?} icon lands on whole device pixels"
+            );
+            assert!(
+                plain.row_height >= title * 2.0 + 2.0,
+                "{size:?} rows hold a title with room"
+            );
+            assert!(
+                minimal.row_height >= (title * 1.25 + 6.0).max(icon + 6.0),
+                "{size:?} minimalism rows hold a title line and its favicon"
+            );
+            assert!(
+                plain.row_height - icon >= 12.0,
+                "{size:?} favicon fits its row"
+            );
+            assert!(plain.pinned_height > plain.row_height, "{size:?}");
+            assert!(plain.row_gap >= 2.0 && minimal.row_gap >= 2.0, "{size:?}");
+            assert!(size.clear_divider_height() >= title + 6.0, "{size:?}");
+            let shown = (title, icon, plain.row_height, size.clear_divider_height());
+            if let Some(before) = last {
+                assert!(shown.0 > before.0 && shown.1 >= before.1, "{size:?}");
+                assert!(shown.2 > before.2 && shown.3 > before.3, "{size:?}");
+            }
+            last = Some(shown);
+        }
+        let m = |size: SidebarTextSize| {
+            let r = RowMetrics::of_with(None, false, size);
+            (
+                r.row_height,
+                r.row_gap,
+                r.pinned_height,
+                size.icon_points(16.0),
+            )
+        };
+        assert_eq!(m(SidebarTextSize::nearest(11.0)), (29.0, 3.0, 35.0, 14.0));
+        assert_eq!(m(SidebarTextSize::DEFAULT), (34.0, 3.0, 41.0, 16.0));
+        assert_eq!(m(SidebarTextSize::nearest(14.0)), (37.0, 3.0, 44.0, 18.0));
+        assert_eq!(m(SidebarTextSize::nearest(20.0)), (52.0, 5.0, 63.0, 24.0));
+        assert_eq!(SidebarTextSize::nearest(11.0).clear_divider_height(), 19.0);
+        assert_eq!(SidebarTextSize::nearest(20.0).clear_divider_height(), 28.0);
     }
 
     #[test]
@@ -781,29 +975,17 @@ mod tests {
         assert_eq!(sidebar::header_of(false, 30.0), 46.0);
         assert_eq!(sidebar::header_of(false, 21.0), 37.0);
         assert_eq!(sidebar::first_row_top(false, 30.0), 54.0);
-        assert_eq!(SidebarTextSize::Large.clear_divider_height(), 23.0);
-        assert_eq!(SidebarTextSize::Larger.points(13.0), 17.0);
-        assert_eq!(SidebarTextSize::Large.icon_points(16.0), 18.0);
+        assert_eq!(SidebarTextSize::LARGE.clear_divider_height(), 23.0);
+        assert_eq!(SidebarTextSize::LARGER.points(13.0), 17.0);
+        assert_eq!(SidebarTextSize::LARGE.icon_points(16.0), 18.0);
     }
 
     #[test]
     fn panel_grid_lands_titles_on_one_column() {
         assert_eq!(panel::TEXT_COLUMN, 46.0);
         assert_eq!(panel::LIST_PADDING, 10.0);
-        assert_eq!(panel::ROW_RADIUS, 6.0);
+        assert_eq!(panel::row_radius(), 6.0);
         assert_eq!(panel::ROW_PADDING, 10.0);
-    }
-
-    #[test]
-    fn new_tab_bar_geometry_follows_the_binary() {
-        assert_eq!(command_bar::ntp_width(1315.0), 652.0);
-        assert_eq!(command_bar::ntp_width(1800.0), 774.0);
-        assert_eq!(command_bar::ntp_width(600.0), 580.0);
-        assert_eq!(command_bar::ntp_width(700.0), 616.0);
-        assert_eq!(command_bar::ntp_x(657.5, 652.0), 331.5);
-        assert_eq!(command_bar::ntp_top(895.0, false), 327.5);
-        assert_eq!(command_bar::ntp_top(200.0, false), 138.0);
-        assert_eq!(command_bar::ntp_top(895.0, true), 247.5);
     }
 
     #[test]
@@ -813,12 +995,6 @@ mod tests {
         assert_eq!(sidebar_width_limit(Some(300.0)), 160.0);
         assert_eq!(sidebar_width_limit(Some(f32::NAN)), 400.0);
         assert_eq!(shown_sidebar_width(233.3, Some(1512.0)), 233.3);
-        assert!(
-            valid_page_frame(0)
-                && valid_page_frame(12)
-                && !valid_page_frame(13)
-                && !valid_page_frame(-1)
-        );
     }
 
     #[test]
@@ -835,23 +1011,5 @@ mod tests {
             little_ardia_size([100.0, 100.0], [1512.0, 949.0]),
             [420.0, 300.0]
         );
-    }
-
-    #[test]
-    fn strip_widths_share_room_down_to_each_minimum() {
-        assert_eq!(tab_strip::pinned_group_width(2), 70.0);
-        assert_eq!(
-            tab_strip::tab_widths(1000.0, &[32.0, 128.0]),
-            vec![173.0, 173.0]
-        );
-        let tight = tab_strip::tab_widths(200.0, &[32.0, 128.0, 64.0]);
-        assert_eq!(tight, vec![32.0, 128.0, 64.0]);
-        let roomy = tab_strip::tab_widths(400.0, &[32.0, 128.0, 64.0]);
-        assert!(
-            roomy.iter().all(|&w| (w - 392.0 / 3.0).abs() < 1e-3),
-            "{roomy:?}"
-        );
-        let mixed = tab_strip::tab_widths(300.0, &[32.0, 128.0, 32.0]);
-        assert_eq!(mixed, vec![82.0, 128.0, 82.0]);
     }
 }

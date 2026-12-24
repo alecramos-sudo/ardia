@@ -122,6 +122,7 @@ object PictureInPicture {
         this.sink = sink
         this.fullscreen = fullscreen
         fullscreen.onLayout = rule::layoutChanged
+        fullscreen.onFloat = { pageId -> rule.request(pageId) }
         fullscreen.onChanged = { pageId, shown ->
             lab("full screen ${if (shown) "shown" else "ended"}, floatable ${rule.canFloat(pageId)}")
             if (shown) rule.fullscreenShown(pageId) else rule.fullscreenEnded(pageId)
@@ -170,12 +171,14 @@ object PictureInPicture {
 
     internal fun settingsChanged() = rule.settingsChanged()
 
-    internal fun detached(activity: Activity) {
+    internal fun detached(activity: Activity, stillHosted: Boolean = false) {
         val host = fullscreen
         host?.leaveBehind(activity)
-        if ((listening != null && listening !== activity) || host?.isShowing == true) return
-        listening?.let { runCatching { it.unregisterReceiver(actions) } }
-        listening = null
+        if (listening === activity) {
+            runCatching { activity.unregisterReceiver(actions) }
+            listening = null
+        }
+        if (stillHosted || listening != null || host?.isShowing == true) return
         sentParams = null
         sentRect = null
         target.clear()

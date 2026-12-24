@@ -23,7 +23,7 @@ void InstallMenuMonitor() {
                                                   handler:^NSEvent *(NSEvent *event) {
                                                     ArdiaPiPController *controller =
                                                         event.window ? [ArdiaPiPController forWindow:event.window] : nil;
-                                                    if (!controller) return event;
+                                                    if (!controller.acceptsInput) return event;
                                                     [NSMenu popUpContextMenu:[controller menu] withEvent:event forView:controller.overlay];
                                                     return nil;
                                                   }];
@@ -44,10 +44,22 @@ BOOL OnStashHandle(NSWindow *window, NSEvent *event) {
 
 ardia_pip_click::CentreClickMemory gCentreClick;
 
-ardia_pip_click::Press PressOf(NSWindow *window, NSEvent *event, BOOL followsCentreClick) {
+ardia_pip_click::FocusMemory gFocus;
+
+void LoseFocusWhenFocusLeaves() {
+  NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+  [center addObserverForName:NSApplicationDidResignActiveNotification object:nil queue:nil usingBlock:^(NSNotification *) {
+    ardia_pip_click::LoseFocus(gFocus);
+  }];
+  [center addObserverForName:NSWindowDidBecomeKeyNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
+    if (![ArdiaPiPController forWindow:note.object]) ardia_pip_click::LoseFocus(gFocus);
+  }];
+}
+
+ardia_pip_click::Press PressOf(NSWindow *window, NSEvent *event, BOOL followsCentreClick, BOOL focuses) {
   ArdiaPiPController *controller = [ArdiaPiPController forWindow:window];
   return {event.clickCount, ClickSkipSeconds(window, event.locationInWindow), (bool)OnStashHandle(window, event),
-          controller.stashedEdge != ArdiaPiPEdgeNone, (bool)followsCentreClick};
+          controller.stashedEdge != ArdiaPiPEdgeNone, (bool)followsCentreClick, (bool)focuses};
 }
 
 NSString *WhyPressPasses(NSWindow *window, NSEvent *event, const ardia_pip_click::Press &press) {
@@ -61,9 +73,9 @@ NSString *WhyPressPasses(NSWindow *window, NSEvent *event, const ardia_pip_click
   return ardia_pip_click::PassesDoubleClick(press) ? @"double click" : nil;
 }
 
-void NotePress(NSWindow *window, NSEvent *event, NSString *outcome) {
-  NoteGesture(@"press window=%ld clicks=%ld appActive=%d key=%d -> %@", (long)window.windowNumber, (long)event.clickCount, NSApp.isActive,
-              window.keyWindow, outcome);
+void NotePress(NSWindow *window, NSEvent *event, BOOL focuses, NSString *outcome) {
+  NoteGesture(@"press window=%ld clicks=%ld appActive=%d key=%d focuses=%d -> %@", (long)window.windowNumber, (long)event.clickCount,
+              NSApp.isActive, window.keyWindow, focuses, outcome);
 }
 
 __weak ArdiaPiPController *gDragged;
@@ -84,24 +96,27 @@ void NoteGrabTravel(NSEvent *event) {
 void InstallDragMonitor() {
   static id monitor;
   if (monitor) return;
+  LoseFocusWhenFocusLeaves();
   monitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskLeftMouseDown | NSEventMaskLeftMouseDragged | NSEventMaskLeftMouseUp
                                                   handler:^NSEvent *(NSEvent *event) {
                                                     if ([ArdiaPiPZoom continueEdgeResize:event]) return nil;
                                                     if (event.type == NSEventTypeLeftMouseDown) {
                                                       NSWindow *window = event.window;
                                                       ArdiaPiPController *pressed = window ? [ArdiaPiPController forWindow:window] : nil;
+                                                      if (pressed && !pressed.acceptsInput) return nil;
                                                       const BOOL followsCentreClick = ardia_pip_click::TakeCentreClick(gCentreClick, window.windowNumber);
+                                                      const BOOL focuses = ardia_pip_click::PressFocuses(gFocus, pressed ? window.windowNumber : 0);
                                                       if ([ArdiaPiPZoom beginEdgeResize:window event:event]) {
-                                                        NotePress(window, event, @"edge resize");
+                                                        NotePress(window, event, focuses, @"edge resize");
                                                         ActivateWithOnlyPictureInPicture(pressed, NO);
                                                         return nil;
                                                       }
-                                                      const auto press = pressed ? PressOf(window, event, followsCentreClick) : ardia_pip_click::Press{};
+                                                      const auto press = pressed ? PressOf(window, event, followsCentreClick, focuses) : ardia_pip_click::Press{};
                                                       NSString *passes = pressed ? WhyPressPasses(window, event, press) : @"";
                                                       ArdiaPiPController *grabbed = passes ? nil : pressed;
                                                       gDragged = grabbed;
                                                       if (pressed)
-                                                        NotePress(window, event,
+                                                        NotePress(window, event, focuses,
                                                                   passes ? [@"passed: " stringByAppendingString:passes]
                                                                          : ardia_pip_click::BacksToTab(press) ? @"grab, back to tab on release"
                                                                                                               : @"grab");
@@ -117,14 +132,19 @@ void InstallDragMonitor() {
                                                     }
                                                     ArdiaPiPController *dragged = gDragged;
                                                     if (!dragged) return event;
+                                                    if (!dragged.acceptsInput) {
+                                                      gDragged = nil;
+                                                      return nil;
+                                                    }
                                                     NoteGrabTravel(event);
                                                     if (event.type == NSEventTypeLeftMouseUp) {
                                                       gDragged = nil;
                                                       [dragged dragEnded:event];
                                                       ardia_pip_click::NoteRelease(gCentreClick, dragged.window.windowNumber, gGrab, gGrabTravel);
                                                       const auto release = ardia_pip_click::ReleaseOf(gGrab, gGrabTravel);
-                                                      NoteGesture(@"release window=%ld travel=%.0f click=%d skip=%+.0f handle=%d back=%d", (long)dragged.window.windowNumber,
-                                                                  gGrabTravel, ardia_pip_seek::IsClick(gGrabTravel), gGrab.skipSeconds, gGrab.onHandle,
+                                                      NoteGesture(@"release window=%ld travel=%.0f click=%d skip=%+.0f focuses=%d handle=%d back=%d",
+                                                                  (long)dragged.window.windowNumber, gGrabTravel, ardia_pip_seek::IsClick(gGrabTravel), gGrab.skipSeconds,
+                                                                  gGrab.focuses, gGrab.onHandle,
                                                                   release == ardia_pip_click::Release::BackToTab);
                                                       if (release == ardia_pip_click::Release::Skip)
                                                         [dragged skipDraggedBy:gGrab.skipSeconds at:gGrabLocal clickCount:gGrab.clickCount];
@@ -197,9 +217,11 @@ bool Attach(ACPiPSource *view, NSString *host, ACPiPStamp *stamp, NSWindow *wind
     if (fresh) controller = [[ArdiaPiPController alloc] initWithWindow:window];
     controller.view = view;
     controller.host = host;
+    [view attachCaptionOverlay:controller.overlay];
     [controller roundCorners];
     JoinFullScreenSpaces(window);
     PreventActivation(window);
+    [view keepBrowserKeyOnEntry:window];
     if (fresh) NoteGesture(@"video window=%ld size=%.0fx%.0f", (long)window.windowNumber, NSWidth(window.frame), NSHeight(window.frame));
     if (fresh) [view emit:@"pictureInPicture" payload:[stamp onto:@{@"kind" : @"video", @"active" : @YES, @"fullScreenSpaces" : @(JoinsFullScreenSpaces(window)), @"leftApp" : @(view.leftAppInPictureInPicture), @"leftTab" : @(!view.seenByUser)}]];
     if (ardia_host::Background()) {
@@ -331,9 +353,14 @@ void RefreshPinchesFromOtherApps() {
 
 BOOL FollowsPinchesFromOtherApps() { return gOtherAppPinchMonitor != nil; }
 
+void CancelPressOn(NSWindow *window) {
+  if (gDragged.window == window) gDragged = nil;
+  if (gCentreClick.window == window.windowNumber) gCentreClick = {};
+}
+
 NSWindow *GrabbedWindow() { return gDragged.window; }
 
-BOOL TabRequestedActivation(ACPiPSource *view, BOOL *fromOtherApp) {
+BOOL TabRequestedActivation(ACPiPSource *view, BOOL chromePictureInPicture, BOOL *fromOtherApp) {
   *fromOtherApp = NO;
   for (NSWindow *window in NSApp.windows)
     if ([ArdiaPiPController forWindow:window].view == view && window.visible) {
@@ -343,7 +370,10 @@ BOOL TabRequestedActivation(ACPiPSource *view, BOOL *fromOtherApp) {
       *fromOtherApp = ActivateApp(@"Back to Tab (Chrome's button)");
       return YES;
     }
-  return NO;
+  if (!chromePictureInPicture || !view.showsDocument) return NO;
+  NoteGesture(@"Back to Tab from the document window");
+  *fromOtherApp = ActivateApp(@"Back to Tab (document window)");
+  return YES;
 }
 
 namespace {
@@ -356,7 +386,9 @@ void LookForVideoWindow(__weak ACPiPSource *weakView, NSUInteger session, NSStri
                         int tries) {
   ACPiPSource *strongView = weakView;
   NSWindow *window = weakWindow;
-  if (!window || !SessionLive(strongView, session) || Attach(strongView, host, stamp, window) || tries >= 19) return;
+  if (!window || !SessionLive(strongView, session) || strongView.showsDocument || Attach(strongView, host, stamp, window) ||
+      tries >= 19)
+    return;
   dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
     LookForVideoWindow(weakView, session, host, stamp, weakWindow, tries + 1);
   });
@@ -371,6 +403,8 @@ void LookForDocumentWindow(__weak ACPiPSource *weakView, NSUInteger session, ACP
   if (strongView && found) {
     NoteGesture(@"document window=%ld size=%.0fx%.0f", (long)found.windowNumber, NSWidth(found.frame), NSHeight(found.frame));
     JoinFullScreenSpaces(found);
+    PreventActivation(found);
+    [strongView keepBrowserKeyOnEntry:found];
     InstallZoomMonitor();
     [strongView emit:@"pictureInPicture" payload:[stamp onto:@{@"kind" : @"document", @"active" : @YES, @"fullScreenSpaces" : @(JoinsFullScreenSpaces(found)), @"leftApp" : @(strongView.leftAppInPictureInPicture), @"leftTab" : @(!strongView.seenByUser)}]];
   }

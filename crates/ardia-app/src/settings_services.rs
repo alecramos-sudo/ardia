@@ -1,3 +1,5 @@
+mod extensions;
+
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
@@ -9,6 +11,7 @@ use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
 use crate::coordinator::AppCoordinator;
+use crate::path_picker::{PathRequest, read_picked, write_picked};
 
 fn shown_error(error: ardia_engine::EngineError) -> String {
     match error {
@@ -57,10 +60,18 @@ impl SettingsValues {
 pub struct SettingsServices {
     values: SettingsValues,
     asked: HashSet<SettingsQuery>,
+    extension_generations: HashMap<ProfileId, u64>,
     unlocked: HashMap<ProfileId, Instant>,
 }
 
 impl SettingsServices {
+    fn extension_generation(&self, profile: &ProfileId) -> u64 {
+        self.extension_generations
+            .get(profile)
+            .copied()
+            .unwrap_or_default()
+    }
+
     pub fn unlocked(&self, profile: &ProfileId, now: Instant) -> bool {
         self.unlocked
             .get(profile)
@@ -79,6 +90,7 @@ impl SettingsServices {
             .entries
             .retain(|query, _| query.profile() != Some(profile));
         self.asked.retain(|query| query.profile() != Some(profile));
+        self.extension_generations.remove(profile);
         self.unlocked.remove(profile);
     }
 }
@@ -204,6 +216,12 @@ impl AppCoordinator {
             let expected_folder =
                 crate::reconcile::canonical_profile_folder(&me.store().snapshot(), &profile);
             let expected_gen = me.bridge.lock().profile_generation(&profile);
+            let extension_generation = matches!(query, SettingsQuery::Extensions(_)).then(|| {
+                me.bridge
+                    .lock()
+                    .settings_services
+                    .extension_generation(&profile)
+            });
             let services = ardia_engine::Services::new(engine.as_ref(), &dir);
             let asked_at = Instant::now();
             let reply = match &query {
@@ -214,7 +232,32 @@ impl AppCoordinator {
                 SettingsQuery::SiteOrigins(_) => services.sites().origins().await,
                 SettingsQuery::Site(_, origin) => services.sites().settings(origin).await,
                 SettingsQuery::Zooms(_) => services.sites().zoom_levels().await,
-                SettingsQuery::Extensions(_) => services.extensions().list().await,
+                SettingsQuery::Extensions(_) => match services.extensions().list().await {
+                    Ok(listed) => {
+                        let listed = crate::extension_package::localized_listing(
+                            listed,
+                            std::path::Path::new(&dir),
+                        );
+                        let ids = enabled_extension_ids(&listed);
+                        let grants = if ids.is_empty() {
+                            None
+                        } else {
+                            services
+                                .extensions()
+                                .active_grants(&ids)
+                                .await
+                                .inspect_err(|problem| {
+                                    log::debug!("extension grants weren't read: {problem}")
+                                })
+                                .ok()
+                        };
+                        Ok(match grants {
+                            Some(grants) => with_api_permissions(listed, &grants),
+                            None => listed,
+                        })
+                    }
+                    failed => failed,
+                },
                 SettingsQuery::PasswordsUnlocked(_)
                 | SettingsQuery::SavedInstallId
                 | SettingsQuery::ControlApprovals
@@ -232,6 +275,11 @@ impl AppCoordinator {
                     return;
                 }
                 let services = &mut bridge.settings_services;
+                if extension_generation
+                    .is_some_and(|generation| generation != services.extension_generation(&profile))
+                {
+                    return;
+                }
                 match reply {
                     Ok(value) => {
                         if matches!(query, SettingsQuery::Passwords(_)) {
@@ -270,6 +318,11 @@ impl AppCoordinator {
 
     pub(crate) fn refresh_settings_values(&self, queries: Vec<SettingsQuery>) {
         self.bridge.lock().settings_services.forget(&queries);
+        self.refetch_settings_queries(queries);
+        self.signal.emit(HostTopics::SYNC);
+    }
+
+    fn refetch_settings_queries(&self, queries: impl IntoIterator<Item = SettingsQuery>) {
         for query in queries {
             if !matches!(query, SettingsQuery::PasswordsUnlocked(_)) {
                 self.bridge
@@ -279,31 +332,6 @@ impl AppCoordinator {
                     .insert(query.clone());
                 self.fetch_settings_value(query);
             }
-        }
-        self.signal.emit(HostTopics::SYNC);
-    }
-
-    pub(crate) fn refresh_extension_settings(&self) {
-        let known: Vec<SettingsQuery> = {
-            let bridge = self.bridge.lock();
-            let services = &bridge.settings_services;
-            services
-                .values
-                .keys()
-                .chain(services.asked.iter())
-                .filter(|query| matches!(query, SettingsQuery::Extensions(_)))
-                .cloned()
-                .collect::<HashSet<_>>()
-                .into_iter()
-                .collect()
-        };
-        for query in known {
-            self.bridge
-                .lock()
-                .settings_services
-                .asked
-                .insert(query.clone());
-            self.fetch_settings_value(query);
         }
     }
 
@@ -449,86 +477,47 @@ impl AppCoordinator {
         reply
     }
 
-    fn add_extension_from_link(&self, profile: &ProfileId) -> CallReply {
-        #[cfg(target_os = "macos")]
-        {
-            use ardia_engine::macos::dialogs::Alert;
-            let asked = Alert::prompt(
-                "Add Extension from a Link",
-                "Paste a Chrome Web Store link or extension ID.",
-                "",
-                "chromewebstore.google.com/detail/…",
-                "Add",
-            )
-            .show(None);
-            let (answer, reply) = oneshot::channel();
-            let me = self.weak();
-            let profile = profile.clone();
-            let consent = crate::counted::token();
-            self.spawn(async move {
-                let typed = asked
-                    .await
-                    .ok()
-                    .filter(|response| response.chose(0))
-                    .and_then(|response| response.entered_text().map(str::to_owned))
-                    .map(|text| text.trim().to_owned())
-                    .filter(|text| !text.is_empty());
-                let Some(typed) = typed else {
-                    let _ = answer.send(Ok(json!({})));
-                    return;
-                };
-                let result = match ardia_state::extension_rules::web_store_extension_id(&typed) {
-                    None => Err(ardia_state::extension_rules::NOT_A_STORE_LINK.to_owned()),
-                    Some(id) => {
-                        if let Some(me) = me.upgrade() {
-                            ardia_telemetry::counts::counting_under(consent, || {
-                                me.open_in_extension_profile(
-                                    &profile,
-                                    &[ardia_state::extension_rules::web_store_detail_url(&id)],
-                                )
-                            });
-                        }
-                        Ok(json!({ "opened": id }))
-                    }
-                };
-                let _ = answer.send(result);
-            });
-            reply
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = profile;
-            refused("adding extensions from a link isn't supported here yet")
-        }
+    fn add_extension_from_link(&self, profile: &ProfileId, link: &str) -> CallReply {
+        let (answer, reply) = oneshot::channel();
+        let result = match ardia_state::extension_rules::web_store_extension_id(link) {
+            None => Err(ardia_state::extension_rules::NOT_A_STORE_LINK.to_owned()),
+            Some(id) => {
+                self.open_in_extension_profile(
+                    profile,
+                    &[ardia_state::extension_rules::web_store_detail_url(&id)],
+                );
+                Ok(json!({ "opened": id }))
+            }
+        };
+        let _ = answer.send(result);
+        reply
     }
 
     fn choose_unpacked_extension(&self) -> CallReply {
-        #[cfg(target_os = "macos")]
-        {
-            use ardia_engine::macos::dialogs::FilePanel;
-            let chosen = FilePanel::open_folder(None, None).show(None);
-            let (answer, reply) = oneshot::channel();
-            self.spawn(async move {
-                let folder = chosen.await.ok().and_then(|paths| paths.into_iter().next());
-                let Some(folder) = folder else {
+        let chosen = self.choose_path(crate::path_picker::PathRequest::OpenFolder);
+        let (answer, reply) = oneshot::channel();
+        self.spawn(async move {
+            let folder = match chosen.await {
+                Ok(Ok(Some(folder))) => folder,
+                Ok(Err(problem)) => {
+                    let _ = answer.send(Err(problem));
+                    return;
+                }
+                Ok(Ok(None)) | Err(_) => {
                     let _ = answer.send(Ok(json!({})));
                     return;
-                };
-                let (found, read) = oneshot::channel();
-                std::thread::spawn(move || {
-                    let _ = found.send(crate::extension_package::inspect_unpacked(&folder));
-                });
-                let info = read
-                    .await
-                    .unwrap_or_else(|_| json!({ "error": "the folder couldn't be read" }));
-                let _ = answer.send(Ok(info));
+                }
+            };
+            let (found, read) = oneshot::channel();
+            std::thread::spawn(move || {
+                let _ = found.send(crate::extension_package::inspect_unpacked(&folder));
             });
-            reply
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            refused("loading unpacked extensions isn't supported here yet")
-        }
+            let info = read
+                .await
+                .unwrap_or_else(|_| json!({ "error": "the folder couldn't be read" }));
+            let _ = answer.send(Ok(info));
+        });
+        reply
     }
 
     fn fetch_control_approvals(&self) {
@@ -590,7 +579,7 @@ impl AppCoordinator {
         reply
     }
 
-    pub(crate) fn run_settings_call(&self, call: SettingsCall) -> CallReply {
+    pub(crate) fn settings_call_in(&self, call: SettingsCall, dir: Option<String>) -> CallReply {
         match &call {
             SettingsCall::ExportBookmarks(profile) => {
                 return self.export_bookmarks_for_settings(profile);
@@ -642,8 +631,8 @@ impl AppCoordinator {
             } => {
                 return self.save_user_filters_for_settings(profile, expected, text);
             }
-            SettingsCall::AddExtensionFromLink(profile) => {
-                return self.add_extension_from_link(profile);
+            SettingsCall::AddExtensionFromLink(profile, link) => {
+                return self.add_extension_from_link(profile, link);
             }
             SettingsCall::ChooseUnpackedExtension(_) => {
                 return self.choose_unpacked_extension();
@@ -678,7 +667,7 @@ impl AppCoordinator {
         let Some(profile) = call.profile().cloned() else {
             return refused("no profile");
         };
-        let (Some(engine), Some(dir)) = (self.engine(), self.service_profile_dir(&profile)) else {
+        let (Some(engine), Some(dir)) = (self.engine(), dir) else {
             return refused("the profile isn't open");
         };
         if let SettingsCall::RevealPassword { .. } = &call
@@ -760,8 +749,20 @@ impl AppCoordinator {
                     .allow(&origin)
                     .await
                     .map_err(shown_error),
-                SettingsCall::ImportPasswords(_) => import_passwords_csv(services).await,
-                SettingsCall::ExportPasswords(_) => export_passwords_csv(services).await,
+                SettingsCall::ImportPasswords(_) => {
+                    import_passwords_csv(
+                        services,
+                        choose_from(&me, PathRequest::open_file(&["csv"])),
+                    )
+                    .await
+                }
+                SettingsCall::ExportPasswords(_) => {
+                    export_passwords_csv(
+                        services,
+                        choose_from(&me, PathRequest::save(PASSWORDS_FILE_NAME)),
+                    )
+                    .await
+                }
                 SettingsCall::SaveAddress { address, .. } => services
                     .autofill()
                     .save_address(address)
@@ -789,14 +790,20 @@ impl AppCoordinator {
                     kind,
                     value,
                     ..
-                } => services
-                    .sites()
-                    .set_setting(&origin, &kind, &value)
-                    .await
-                    .map_err(shown_error),
-                SettingsCall::ResetSite { origin, .. } => {
-                    services.sites().reset(&origin).await.map_err(shown_error)
-                }
+                } => match me.upgrade() {
+                    Some(me) => me
+                        .write_site_setting(services, &origin, Some((&kind, &value)))
+                        .await
+                        .map_err(shown_error),
+                    None => Err("the profile isn't open".to_owned()),
+                },
+                SettingsCall::ResetSite { origin, .. } => match me.upgrade() {
+                    Some(me) => me
+                        .write_site_setting(services, &origin, None)
+                        .await
+                        .map_err(shown_error),
+                    None => Err("the profile isn't open".to_owned()),
+                },
                 SettingsCall::ClearSiteData { origin, .. } => match me.upgrade() {
                     Some(me) => me
                         .clear_one_site(
@@ -804,6 +811,7 @@ impl AppCoordinator {
                             dir.clone(),
                             carry_profile,
                             origin,
+                            crate::webkit::site_data::SiteReach::EveryContainer,
                         )
                         .await
                         .map_err(|_| "the clear did not finish".to_owned())
@@ -846,7 +854,7 @@ impl AppCoordinator {
                 | SettingsCall::RestoreHiddenElements { .. }
                 | SettingsCall::ReadUserFilters(_)
                 | SettingsCall::SaveUserFilters { .. }
-                | SettingsCall::AddExtensionFromLink(_)
+                | SettingsCall::AddExtensionFromLink(..)
                 | SettingsCall::ChooseUnpackedExtension(_) => Err("unreachable".to_owned()),
             };
             if let Some(me) = me.upgrade() {
@@ -860,7 +868,7 @@ impl AppCoordinator {
                     ardia_telemetry::counts::count("unpacked_extension_installs");
                 }
                 if result.is_ok() && changes_extensions {
-                    me.refresh_toolbar_extensions();
+                    me.refresh_toolbar_extensions(Some(&dir));
                 }
             }
             let _ = answer.send(result);
@@ -900,29 +908,21 @@ impl AppCoordinator {
         let Some(html) = html else {
             return answered(json!({}));
         };
-        #[cfg(target_os = "macos")]
-        {
-            use ardia_engine::macos::dialogs::FilePanel;
-            let chosen =
-                FilePanel::save(crate::bookmark_actions::EXPORT_FILE_NAME, &["html"]).show(None);
-            let (answer, reply) = oneshot::channel();
-            self.spawn(async move {
-                let path = chosen.await.ok().and_then(|paths| paths.into_iter().next());
-                let result = match path {
-                    None => Ok(json!({})),
-                    Some(path) => std::fs::write(&path, html.as_bytes())
-                        .map(|()| json!({ "path": path.to_string_lossy() }))
-                        .map_err(|problem| problem.to_string()),
-                };
-                let _ = answer.send(result);
-            });
-            reply
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = html;
-            refused("exporting bookmarks isn't supported here yet")
-        }
+        let chosen = self.choose_path(crate::path_picker::PathRequest::save(
+            crate::bookmark_actions::EXPORT_FILE_NAME,
+        ));
+        let (answer, reply) = oneshot::channel();
+        self.spawn(async move {
+            let result = match chosen.await {
+                Ok(Ok(Some(path))) => write_picked(path, html)
+                    .await
+                    .map(|path| json!({ "path": path.to_string_lossy() })),
+                Ok(Err(problem)) => Err(problem),
+                Ok(Ok(None)) | Err(_) => Ok(json!({})),
+            };
+            let _ = answer.send(result);
+        });
+        reply
     }
 }
 
@@ -1022,86 +1022,82 @@ pub fn reset_install_id(data_dir: &std::path::Path) -> Result<Value, String> {
     Ok(json!({ "installId": id }))
 }
 
+fn choose_from(
+    me: &std::sync::Weak<AppCoordinator>,
+    request: PathRequest,
+) -> oneshot::Receiver<crate::path_picker::Picked> {
+    match me.upgrade() {
+        Some(me) => me.choose_path(request),
+        None => {
+            let (answer, reply) = oneshot::channel();
+            let _ = answer.send(Ok(None));
+            reply
+        }
+    }
+}
+
+async fn chosen_csv(
+    chosen: oneshot::Receiver<crate::path_picker::Picked>,
+) -> Result<Option<std::path::PathBuf>, String> {
+    chosen
+        .await
+        .unwrap_or_else(|_| Err("the file picker closed without an answer".to_owned()))
+}
+
 async fn import_passwords_csv<E: ardia_engine::BrowserEngine + ?Sized>(
     services: ardia_engine::Services<'_, E>,
+    chosen: oneshot::Receiver<crate::path_picker::Picked>,
 ) -> Result<Value, String> {
-    #[cfg(target_os = "macos")]
-    {
-        use ardia_engine::macos::dialogs::FilePanel;
-        let panel = FilePanel {
-            extensions: vec!["csv".to_owned()],
-            ..FilePanel::default()
-        };
-        let chosen = panel.show(None).await.map_err(shown_error)?;
-        let Some(path) = chosen.into_iter().next() else {
-            return Ok(json!({ "cancelled": true }));
-        };
-        let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
-        let credentials = crate::import_readers::csv::passwords(&text)?;
-        let total = credentials.len();
-        let mut saved = 0usize;
-        for credential in credentials {
-            let origin = origin_of_login(&credential.url);
-            if origin.is_empty() || credential.password.is_empty() {
-                continue;
-            }
-            if services
-                .passwords()
-                .add(&origin, &credential.username, credential.password.clone())
-                .await
-                .is_ok()
-            {
-                saved += 1;
-            }
+    let Some(path) = chosen_csv(chosen).await? else {
+        return Ok(json!({ "cancelled": true }));
+    };
+    let credentials = read_picked(path, crate::import_readers::csv::passwords).await?;
+    let total = credentials.len();
+    let mut saved = 0usize;
+    for credential in credentials {
+        let origin = origin_of_login(&credential.url);
+        if origin.is_empty() || credential.password.is_empty() {
+            continue;
         }
-        Ok(json!({ "saved": saved, "skipped": total - saved }))
+        if services
+            .passwords()
+            .add(&origin, &credential.username, credential.password.clone())
+            .await
+            .is_ok()
+        {
+            saved += 1;
+        }
     }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = services;
-        Err("importing passwords isn't supported here yet".to_owned())
-    }
+    Ok(json!({ "saved": saved, "skipped": total - saved }))
 }
 
 async fn export_passwords_csv<E: ardia_engine::BrowserEngine + ?Sized>(
     services: ardia_engine::Services<'_, E>,
+    chosen: oneshot::Receiver<crate::path_picker::Picked>,
 ) -> Result<Value, String> {
-    #[cfg(target_os = "macos")]
-    {
-        use ardia_engine::macos::dialogs::FilePanel;
-        let consent = crate::counted::token();
-        let chosen = FilePanel::save(PASSWORDS_FILE_NAME, &["csv"])
-            .show(None)
-            .await
-            .map_err(shown_error)?;
-        let Some(path) = chosen.into_iter().next() else {
-            return Ok(json!({ "status": "cancelled" }));
-        };
-        let path = path.to_string_lossy().into_owned();
-        let reply = services.passwords().export(&path).await.map_err(|e| {
-            ardia_telemetry::counts::add_for(consent.as_ref(), "password_export_failures", 1);
-            e.to_string()
-        })?;
-        let mut answer = reply.expose().clone();
-        match answer.get("status").and_then(Value::as_str) {
-            Some("succeeded") => {
-                ardia_telemetry::counts::add_for(consent.as_ref(), "password_exports", 1)
-            }
-            Some("writeFailed") => {
-                ardia_telemetry::counts::add_for(consent.as_ref(), "password_export_failures", 1)
-            }
-            _ => {}
+    let consent = crate::counted::token();
+    let Some(path) = chosen_csv(chosen).await? else {
+        return Ok(json!({ "status": "cancelled" }));
+    };
+    let path = path.to_string_lossy().into_owned();
+    let reply = services.passwords().export(&path).await.map_err(|e| {
+        ardia_telemetry::counts::add_for(consent.as_ref(), "password_export_failures", 1);
+        e.to_string()
+    })?;
+    let mut answer = reply.expose().clone();
+    match answer.get("status").and_then(Value::as_str) {
+        Some("succeeded") => {
+            ardia_telemetry::counts::add_for(consent.as_ref(), "password_exports", 1)
         }
-        if answer.get("path").is_none() {
-            answer["path"] = Value::from(path);
+        Some("writeFailed") => {
+            ardia_telemetry::counts::add_for(consent.as_ref(), "password_export_failures", 1)
         }
-        Ok(answer)
+        _ => {}
     }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = services;
-        Err("exporting passwords isn't supported here yet".to_owned())
+    if answer.get("path").is_none() {
+        answer["path"] = Value::from(path);
     }
+    Ok(answer)
 }
 
 fn note_password_list_shown(value: &Value, took: std::time::Duration) {
@@ -1116,6 +1112,68 @@ fn note_password_list_shown(value: &Value, took: std::time::Duration) {
     if took.as_millis() >= 1000 {
         ardia_telemetry::counts::count("password_list_slow_shows");
     }
+}
+
+pub(crate) fn enabled_extension_ids(listed: &Value) -> Vec<String> {
+    listed
+        .get("extensions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|row| row.get("enabled").and_then(Value::as_bool) == Some(true))
+        .filter_map(|row| row.get("id").and_then(Value::as_str))
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+pub(crate) fn with_api_permissions(mut listed: Value, grants: &Value) -> Value {
+    let apis: HashMap<&str, &Value> = grants
+        .get("grants")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|grant| {
+            let id = grant.get("id").and_then(Value::as_str)?;
+            let apis = grant.get("apis").filter(|apis| apis.is_array())?;
+            Some((id, apis))
+        })
+        .collect();
+    let rows = listed
+        .get_mut("extensions")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object_mut);
+    for row in rows {
+        let found = row
+            .get("id")
+            .and_then(Value::as_str)
+            .and_then(|id| apis.get(id));
+        if let Some(found) = found {
+            row.insert("apis".to_owned(), (*found).clone());
+        }
+    }
+    listed
+}
+
+pub(crate) fn grants_differ(listed: &Value, grants: &Value) -> bool {
+    let Some(id) = grants.get("id").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(apis) = grants.get("apis").filter(|apis| apis.is_array()) else {
+        return false;
+    };
+    listed
+        .get("extensions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .find(|row| row.get("id").and_then(Value::as_str) == Some(id))
+        .is_some_and(|row| {
+            row.get("enabled").and_then(Value::as_bool) == Some(true)
+                && row.get("apis") != Some(apis)
+        })
 }
 
 pub(crate) fn shaped_reply(query: &SettingsQuery, value: serde_json::Value) -> serde_json::Value {
@@ -1136,6 +1194,82 @@ pub(crate) fn shaped_reply(query: &SettingsQuery, value: serde_json::Value) -> s
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_enabled_extensions_are_asked_for_their_grants() {
+        let listed = json!({"extensions": [
+            {"id": "icloud", "enabled": true},
+            {"id": "paused", "enabled": false},
+            {"id": "", "enabled": true},
+            {"name": "no id", "enabled": true}
+        ]});
+        assert_eq!(super::enabled_extension_ids(&listed), vec!["icloud"]);
+        assert!(super::enabled_extension_ids(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn only_a_grant_change_the_list_hasnt_seen_needs_a_refetch() {
+        let listed = json!({"extensions": [
+            {"id": "icloud", "enabled": true, "apis": ["privacy", "storage"]},
+            {"id": "bitwarden", "enabled": true, "apis": ["storage"]},
+            {"id": "older", "enabled": true},
+            {"id": "paused", "enabled": false}
+        ]});
+        let grants = |id: &str, apis: Value| json!({"id": id, "apis": apis});
+        assert!(!super::grants_differ(
+            &listed,
+            &grants("icloud", json!(["privacy", "storage"]))
+        ));
+        assert!(super::grants_differ(
+            &listed,
+            &grants("bitwarden", json!(["privacy", "storage"]))
+        ));
+        assert!(super::grants_differ(
+            &listed,
+            &grants("older", json!(["privacy"]))
+        ));
+        assert!(!super::grants_differ(
+            &listed,
+            &grants("paused", json!(["privacy"]))
+        ));
+        assert!(!super::grants_differ(
+            &listed,
+            &grants("loading", json!(["privacy"]))
+        ));
+        assert!(!super::grants_differ(&listed, &json!({"id": "bitwarden"})));
+        assert!(!super::grants_differ(
+            &listed,
+            &json!({"apis": ["privacy"]})
+        ));
+    }
+
+    #[test]
+    fn active_api_permissions_join_the_extension_rows_by_id() {
+        let listed = json!({"extensions": [
+            {"id": "icloud", "name": "iCloud Passwords", "enabled": true,
+                "permissions": ["Ändern Ihrer datenschutzbezogenen Einstellungen"]},
+            {"id": "reader", "name": "Reader", "enabled": true},
+            {"id": "paused", "name": "Paused", "enabled": false},
+            "not a row"
+        ]});
+        let grants = json!({"grants": [
+            {"id": "icloud", "apis": ["nativeMessaging", "privacy"], "hosts": []},
+            {"id": "reader", "apis": "not a list"},
+            {"apis": ["privacy"]}
+        ]});
+        let merged = super::with_api_permissions(listed, &grants);
+        assert_eq!(
+            merged["extensions"][0]["apis"],
+            json!(["nativeMessaging", "privacy"])
+        );
+        assert_eq!(
+            merged["extensions"][0]["permissions"],
+            json!(["Ändern Ihrer datenschutzbezogenen Einstellungen"])
+        );
+        assert!(merged["extensions"][1].get("apis").is_none());
+        assert!(merged["extensions"][2].get("apis").is_none());
+        assert_eq!(merged["extensions"][3], json!("not a row"));
+    }
+
     #[test]
     fn an_engine_refusal_reaches_settings_as_its_own_words() {
         let refused = ardia_engine::services::parse_service_reply(
@@ -1174,6 +1308,27 @@ mod tests {
     }
 
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_password_file_on_a_slow_drive_never_holds_the_main_thread() {
+        use futures::FutureExt;
+        let engine = ardia_engine::MockBrowserEngine::started();
+        engine.set_service_handler("ac_passwords_add", |_, _| Ok(json!({ "ok": true })));
+        let mut file = crate::path_picker::slow_file_tests::SlowFile::holding(
+            "url,username,password\nhttps://a.example/,alex,pw\n",
+        );
+        let (answer, chosen) = oneshot::channel();
+        answer.send(Ok(Some(file.path()))).unwrap();
+        let services = ardia_engine::Services::new(&engine, "/mock/Default");
+        let mut import = std::pin::pin!(import_passwords_csv(services, chosen));
+        assert_eq!(import.as_mut().now_or_never(), None);
+        file.answer();
+        assert_eq!(
+            futures::executor::block_on(import),
+            Ok(json!({ "saved": 1, "skipped": 0 }))
+        );
+    }
 
     #[test]
     fn logins_reduce_to_their_origin_like_the_old_import() {

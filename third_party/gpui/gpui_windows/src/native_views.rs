@@ -8,8 +8,9 @@ use std::{
 };
 
 use gpui::{
-    Bounds, KeyDownEvent, MouseButton, MouseDownEvent, MouseUpEvent, NativeViewId,
-    NavigationDirection, PaintNativeView, Pixels, PlatformInput, Point, ScaledPixels, Scene,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseUpEvent,
+    NativeViewDevicePlacement as NativeViewPlacement, NativeViewId, NavigationDirection, Pixels,
+    PlatformInput, Point, Scene,
 };
 use windows::{
     Win32::{
@@ -28,57 +29,6 @@ type FocusedCallback = Box<dyn FnMut(NativeViewId)>;
 type KeyDownBeforeCallback = Box<dyn FnMut(KeyDownEvent) -> bool>;
 
 const NATIVE_VIEW_HOST_CLASS_NAME: PCWSTR = w!("Zed::NativeViewHost");
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct NativeViewPlacement {
-    pub(crate) container: [i32; 4],
-    pub(crate) view: [i32; 4],
-}
-
-impl NativeViewPlacement {
-    pub(crate) fn new(native_view: &PaintNativeView) -> Option<Self> {
-        let bounds = native_view.bounds;
-        let visible = bounds.intersect(&native_view.content_mask.bounds);
-        if visible.is_empty() {
-            return None;
-        }
-        let container = device_rect(visible);
-        if container[2] <= 0 || container[3] <= 0 {
-            return None;
-        }
-        let [x, y, width, height] = device_rect(bounds);
-        Some(Self {
-            container,
-            view: [
-                x.saturating_sub(container[0]),
-                y.saturating_sub(container[1]),
-                width.max(1),
-                height.max(1),
-            ],
-        })
-    }
-
-    pub(crate) fn contains(&self, client_point: POINT) -> bool {
-        let [x, y, width, height] = self.container;
-        client_point.x >= x
-            && client_point.y >= y
-            && client_point.x < x + width
-            && client_point.y < y + height
-    }
-}
-
-fn device_rect(bounds: Bounds<ScaledPixels>) -> [i32; 4] {
-    let left = bounds.origin.x.0.round() as i32;
-    let top = bounds.origin.y.0.round() as i32;
-    let right = (bounds.origin.x + bounds.size.width).0.round() as i32;
-    let bottom = (bounds.origin.y + bounds.size.height).0.round() as i32;
-    [
-        left,
-        top,
-        right.saturating_sub(left),
-        bottom.saturating_sub(top),
-    ]
-}
 
 struct AttachedView {
     id: NativeViewId,
@@ -188,6 +138,9 @@ impl NativeViews {
                 return None;
             }
         };
+        if has_no_redirection_surface(parent) && !has_no_redirection_surface(view) {
+            give_own_surface(container);
+        }
         let original_parent = unsafe { GetAncestor(view, GA_PARENT) };
         let original_parent = (!original_parent.is_invalid()
             && original_parent != unsafe { GetDesktopWindow() })
@@ -301,7 +254,7 @@ impl NativeViews {
             if !known {
                 continue;
             }
-            if let Some(placement) = NativeViewPlacement::new(native_view) {
+            if let Some(placement) = NativeViewPlacement::new(native_view, i32::saturating_sub) {
                 shown_order.push(native_view.id);
                 placements.push((native_view.id, placement));
             }
@@ -457,6 +410,22 @@ impl NativeViews {
         let count = pressed.len();
         pressed.retain(|pressed| *pressed != button);
         pressed.len() != count
+    }
+}
+
+fn has_no_redirection_surface(hwnd: HWND) -> bool {
+    let style = unsafe { get_window_long(hwnd, GWL_EXSTYLE) };
+    WINDOW_EX_STYLE(style as u32).contains(WS_EX_NOREDIRECTIONBITMAP)
+}
+
+fn give_own_surface(container: HWND) {
+    unsafe {
+        let style = get_window_long(container, GWL_EXSTYLE);
+        set_window_long(container, GWL_EXSTYLE, style | WS_EX_LAYERED.0 as isize);
+        if let Err(error) = SetLayeredWindowAttributes(container, COLORREF(0), 255, LWA_ALPHA) {
+            log::error!("giving a native view host its own surface: {error}");
+            set_window_long(container, GWL_EXSTYLE, style);
+        }
     }
 }
 
@@ -716,10 +685,9 @@ impl WindowsWindowInner {
         let position = logical_point(client_point.x as f32, client_point.y as f32, scale_factor);
         match self.native_views.hit_test(position) {
             Some(id)
-                if self
-                    .native_views
-                    .placement_of(id)
-                    .is_some_and(|placement| placement.contains(client_point)) =>
+                if self.native_views.placement_of(id).is_some_and(|placement| {
+                    placement.contains(client_point.x, client_point.y)
+                }) =>
             {
                 NativeViewRoute::View(id)
             }

@@ -1,6 +1,6 @@
 --- a/chrome/browser/devtools/devtools_window.cc
 +++ b/chrome/browser/devtools/devtools_window.cc
-@@ -143,6 +143,13 @@
+@@ -149,6 +149,13 @@ using content::DevToolsAgentHost;
  using content::GlobalRenderFrameHostId;
  using content::WebContents;
  
@@ -14,8 +14,8 @@
  namespace {
  
  typedef std::vector<DevToolsWindow*> DevToolsWindows;
-@@ -2141,9 +2148,25 @@
-     // destination, so the navigation is treated as cross-site.
+@@ -2288,9 +2295,25 @@ void DevToolsWindow::OpenInNewTab(
+   } else {
      params.initiator_origin = url::Origin();
    }
 +#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_WIN)

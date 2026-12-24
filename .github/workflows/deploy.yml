@@ -15,6 +15,8 @@ on:
       - "pnpm-lock.yaml"
       - "pnpm-workspace.yaml"
       - "patches/**"
+      - "infra/docs/**"
+      - "apps/docs/**"
       - "infra/dashboard/**"
       - "apps/dashboard/**"
       - "packages/core/src/anonymousIdentity.ts"
@@ -27,7 +29,7 @@ on:
       service:
         description: Deploy this one now, changed or not
         type: choice
-        options: [site, dashboard, telemetry]
+        options: [site, docs, dashboard, telemetry]
 
 permissions:
   contents: read
@@ -37,15 +39,20 @@ env:
 
 jobs:
   changes:
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     outputs:
       site: ${{ steps.filter.outputs.site == 'true' || inputs.service == 'site' }}
+      docs: ${{ steps.filter.outputs.docs == 'true' || inputs.service == 'docs' }}
       dashboard: ${{ steps.filter.outputs.dashboard == 'true' || inputs.service == 'dashboard' }}
       telemetry-group: ${{ steps.filter.outputs.telemetry-group == 'true' || inputs.service == 'telemetry' }}
       clickhouse: ${{ steps.filter.outputs.clickhouse }}
       collector: ${{ steps.filter.outputs.collector }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: github.event_name == 'push'
+        with:
+          persist-credentials: false
+          sparse-checkout: .github
       - id: filter
         if: github.event_name == 'push'
         uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d
@@ -63,6 +70,9 @@ jobs:
               - "pnpm-lock.yaml"
               - "pnpm-workspace.yaml"
               - "patches/**"
+            docs:
+              - "infra/docs/**"
+              - "apps/docs/**"
             dashboard:
               - "infra/dashboard/**"
               - "apps/dashboard/**"
@@ -75,67 +85,82 @@ jobs:
             collector:
               - "infra/telemetry/collector/**"
 
-  site-build:
-    needs: changes
-    if: needs.changes.outputs.site == 'true'
-    runs-on: blacksmith-4vcpu-ubuntu-2404
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
-        with:
-          node-version: 24
-          cache: pnpm
-          cache-dependency-path: |
-            pnpm-lock.yaml
-            apps/site/pnpm-lock.yaml
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm -C apps/site install --frozen-lockfile
-      - run: infra/site/deploy.sh build
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: site-dist
-          path: infra/site/dist
-          retention-days: 1
-
   site:
-    needs: site-build
-    runs-on: blacksmith-2vcpu-ubuntu-2404
-    timeout-minutes: 30
+    needs: [changes, docs]
+    if: ${{ !cancelled() && needs.changes.outputs.site == 'true' && (needs.docs.result == 'success' || needs.docs.result == 'skipped') }}
     concurrency:
       group: deploy-site
       cancel-in-progress: false
+    uses: ./.github/workflows/deploy-site.yml
+    secrets:
+      HEXCLAVE_SECRET_SERVER_KEY: ${{ secrets.HEXCLAVE_SECRET_SERVER_KEY }}
+
+  docs:
+    needs: changes
+    if: needs.changes.outputs.docs == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    concurrency:
+      group: deploy-docs
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
-          name: site-dist
-          path: infra/site/dist
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+          persist-credentials: false
+          sparse-checkout: |
+            infra
+            apps/docs
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: 24
-      - run: npm ci --prefix infra/hexclave-cli --ignore-scripts --no-audit --no-fund
-      - run: infra/site/deploy.sh deploy
+      - id: hexclave-deps
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: infra/hexclave-cli/node_modules
+          key: deploy-hexclave-nm-${{ runner.os }}-node24-${{ hashFiles('infra/hexclave-cli/package-lock.json') }}
+      - if: steps.hexclave-deps.outputs.cache-hit != 'true'
+        run: npm ci --prefix infra/hexclave-cli --ignore-scripts --no-audit --no-fund
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        if: ${{ github.event_name == 'push' && steps.hexclave-deps.outputs.cache-hit != 'true' }}
+        with:
+          path: infra/hexclave-cli/node_modules
+          key: deploy-hexclave-nm-${{ runner.os }}-node24-${{ hashFiles('infra/hexclave-cli/package-lock.json') }}
+      - run: infra/docs/deploy.sh
         env:
           HEXCLAVE_SECRET_SERVER_KEY: ${{ secrets.HEXCLAVE_SECRET_SERVER_KEY }}
 
   dashboard:
     needs: changes
     if: needs.changes.outputs.dashboard == 'true'
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     concurrency:
       group: deploy-dashboard
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            infra
+            apps/dashboard
+            apps/site/src/data
+            packages/core/src
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: 24
-      - run: npm ci --prefix infra/hexclave-cli --ignore-scripts --no-audit --no-fund
+      - id: hexclave-deps
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: infra/hexclave-cli/node_modules
+          key: deploy-hexclave-nm-${{ runner.os }}-node24-${{ hashFiles('infra/hexclave-cli/package-lock.json') }}
+      - if: steps.hexclave-deps.outputs.cache-hit != 'true'
+        run: npm ci --prefix infra/hexclave-cli --ignore-scripts --no-audit --no-fund
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        if: ${{ github.event_name == 'push' && steps.hexclave-deps.outputs.cache-hit != 'true' }}
+        with:
+          path: infra/hexclave-cli/node_modules
+          key: deploy-hexclave-nm-${{ runner.os }}-node24-${{ hashFiles('infra/hexclave-cli/package-lock.json') }}
       - run: infra/dashboard/deploy.sh
         env:
           HEXCLAVE_SECRET_SERVER_KEY: ${{ secrets.HEXCLAVE_SECRET_SERVER_KEY }}
@@ -143,17 +168,31 @@ jobs:
   telemetry:
     needs: changes
     if: needs.changes.outputs.telemetry-group == 'true' || needs.changes.outputs.clickhouse == 'true' || needs.changes.outputs.collector == 'true'
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     concurrency:
       group: deploy-telemetry
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          persist-credentials: false
+          sparse-checkout: infra
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: 24
-      - run: npm ci --prefix infra/hexclave-cli --ignore-scripts --no-audit --no-fund
+      - id: hexclave-deps
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: infra/hexclave-cli/node_modules
+          key: deploy-hexclave-nm-${{ runner.os }}-node24-${{ hashFiles('infra/hexclave-cli/package-lock.json') }}
+      - if: steps.hexclave-deps.outputs.cache-hit != 'true'
+        run: npm ci --prefix infra/hexclave-cli --ignore-scripts --no-audit --no-fund
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        if: ${{ github.event_name == 'push' && steps.hexclave-deps.outputs.cache-hit != 'true' }}
+        with:
+          path: infra/hexclave-cli/node_modules
+          key: deploy-hexclave-nm-${{ runner.os }}-node24-${{ hashFiles('infra/hexclave-cli/package-lock.json') }}
       - name: Deploy
         working-directory: infra/telemetry
         env:

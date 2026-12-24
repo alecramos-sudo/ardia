@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 use crate::msg::{Emit, Msg};
 use crate::sidebar::drag::{
-    DragKind, DragState, DragSubject, DropContext, DropSpot, LiftPhase, PaneDrag, SplitHalf,
+    ActiveDrag, DragKind, DragSubject, DropContext, DropSpot, LiftPhase, PaneDrag, SplitHalf,
     page_of, split_row_key,
 };
 use crate::sidebar::model::{Entry, sections};
@@ -146,7 +146,7 @@ fn context(state: &BrowserState, window: &WindowId, hold: TabHold) -> DropContex
         current,
         selection: Rc::new(w.chrome.selection.clone()),
         splits,
-        hold_groups: hold == TabHold::Group,
+        tab_hold: hold,
         folded,
     }
 }
@@ -399,8 +399,8 @@ fn drag_state(
     state: &BrowserState,
     source: &Source,
     target: &Target,
-) -> (TabId, DragState) {
-    let mut s = DragState::default();
+) -> (TabId, ActiveDrag) {
+    let mut subject = DragSubject::Tab;
     let (tab, kind) = match source {
         Source::Row(id) | Source::Split(id) => (id.clone(), DragKind::Row),
         Source::Tile(id) => (id.clone(), DragKind::Tile),
@@ -412,7 +412,7 @@ fn drag_state(
                 .find(|id| group.tab_ids.contains(id))
                 .cloned()
                 .expect("a member");
-            s.subject = DragSubject::Group {
+            subject = DragSubject::Group {
                 id: g.clone(),
                 members: Rc::new(group.tab_ids.iter().cloned().collect()),
                 height: 0.0,
@@ -420,17 +420,15 @@ fn drag_state(
             (lead, DragKind::Group)
         }
     };
-    s.dragging = Some(tab.clone());
-    s.kind = Some(kind);
-    s.lift = LiftPhase::Lifted;
-    s.order = ctx.order.clone();
-    s.moving = Rc::new(ctx.moving_with(&tab));
-    s.hold_groups = target.hold == TabHold::Group;
-    s.spot = target.spot.clone();
+    let mut s = ActiveDrag::for_test(tab.clone(), kind, ctx);
+    s.subject = subject;
+    s.grip.lift = LiftPhase::Lifted;
+    s.tab_hold = target.hold;
+    s.aim.spot = target.spot.clone();
     (tab, s)
 }
 
-fn reachable(source: &Source, target: &Target, s: &DragState) -> bool {
+fn reachable(source: &Source, target: &Target, s: &ActiveDrag) -> bool {
     let row = matches!(source, Source::Row(_));
     let split_ready = s.moving.len() < 2 && !matches!(source, Source::Split(_));
     match &target.spot {
@@ -439,7 +437,7 @@ fn reachable(source: &Source, target: &Target, s: &DragState) -> bool {
             !matches!(source, Source::Group(_) | Source::Split(_))
         }
         Some(DropSpot::Split(..)) => row && split_ready,
-        Some(DropSpot::Group(_)) => row && s.hold_groups,
+        Some(DropSpot::Group(_)) => row && s.tab_hold == TabHold::Group,
         Some(DropSpot::Pane(..)) => false,
         Some(
             DropSpot::BeforeRow(_)
@@ -843,15 +841,13 @@ fn a_folder_dropped_in_another_profiles_rows_moves_its_tabs_to_that_profile() {
         .expect("a folder");
     let ctx = context(&state, &window, TabHold::Split);
     assert!(ctx.current && ctx.order.contains(&t3) && !ctx.pins.contains_key(&t1));
-    let mut drag = DragState::default();
-    drag.dragging = Some(t1.clone());
-    drag.kind = Some(DragKind::Tile);
-    drag.lift = LiftPhase::Lifted;
+    let mut drag = ActiveDrag::for_test(t1.clone(), DragKind::Tile, &ctx);
+    drag.grip.lift = LiftPhase::Lifted;
     drag.subject = DragSubject::Folder {
         id: folder,
         members: Rc::new(vec![t1.clone(), t2.clone()]),
     };
-    drag.spot = Some(DropSpot::BeforeRow(t3.clone()));
+    drag.aim.spot = Some(DropSpot::BeforeRow(t3.clone()));
     let messages = ctx.messages(&t1, &drag);
     let refused = apply(&mut replay, &window, messages);
     assert!(refused.is_empty(), "{refused:?}");
@@ -968,12 +964,9 @@ fn drops_above_a_group_led_by_a_reversed_split_land_above_the_whole_group() {
         let state = replay.store().snapshot();
         let ctx = context(&state, &window, TabHold::Split);
         let header = crate::sidebar::drag_motion::group_row_key(&group);
-        let mut drag = DragState::default();
-        drag.dragging = Some(tab.clone());
-        drag.kind = Some(DragKind::Row);
-        drag.lift = LiftPhase::Lifted;
-        drag.order = ctx.order.clone();
-        drag.spot = Some(DropSpot::BeforeRow(header));
+        let mut drag = ActiveDrag::for_test(tab.clone(), DragKind::Row, &ctx);
+        drag.grip.lift = LiftPhase::Lifted;
+        drag.aim.spot = Some(DropSpot::BeforeRow(header));
         if tab != t3 {
             let shown: Vec<TabId> = ctx
                 .order
@@ -1012,4 +1005,73 @@ fn drops_above_a_group_led_by_a_reversed_split_land_above_the_whole_group() {
     let (order, joined, [t1, t2, t3]) = drop(false, "t1");
     assert_eq!(order, vec![t1, t2, t3]);
     assert_eq!(joined, None);
+}
+
+#[test]
+fn split_and_folder_drops_beside_flattened_tabs_stay_in_the_visible_parent() {
+    let mut replay = scene_replay(
+        r#"[
+        {"op":"newTab","w":"w0","bg":true,"opener":null,"url":"https://n1.test/"},
+        {"op":"newTab","w":"w0","bg":true,"opener":null,"url":"https://n2.test/"},
+        {"op":"newTab","w":"w0","bg":true,"opener":null,"url":"https://n3.test/"},
+        {"op":"newTab","w":"w0","bg":true,"opener":null,"url":"https://n4.test/"},
+        {"op":"newTab","w":"w0","bg":true,"opener":null,"url":"https://n5.test/"},
+        {"op":"newTab","w":"w0","bg":true,"opener":null,"url":"https://n6.test/"},
+        {"op":"group","ts":["t1","t2","t3"],"pinned":false},
+        {"op":"groupInside","g":"g0","ts":["t2","t3"]},
+        {"op":"split","ts":["t4","t5"]},
+        {"op":"group","ts":["t6"],"pinned":false}
+    ]"#,
+    );
+    let window = window_of(&replay);
+    let id = |label: &str| TabId::from(replay.id_of('t', label).unwrap().as_str());
+    let [first, target, hidden, left, right, last] = ["t1", "t2", "t3", "t4", "t5", "t6"].map(id);
+    let state = replay.store().snapshot();
+    let inner = state.group_of(target.as_str()).unwrap();
+    let outer = inner.parent_id.clone().unwrap();
+    let split = state.split_of(left.as_str()).unwrap();
+    let folder = state.group_of(last.as_str()).unwrap();
+    let now = replay.now() + 1000;
+    for action in [
+        Action::ActivateTab {
+            tab: target.clone(),
+        },
+        Action::UpdateGroup {
+            group: outer.clone(),
+            patch: GroupPatch {
+                collapsed: Some(true),
+                ..Default::default()
+            },
+        },
+    ] {
+        replay.store().dispatch_at(action, now).unwrap();
+    }
+    replay.settle();
+    for (source, spot) in [
+        (
+            Source::Split(split_row_key(split.id.as_str())),
+            DropSpot::AfterRow(target.clone()),
+        ),
+        (
+            Source::Group(folder.id.clone()),
+            DropSpot::BeforeRow(target.clone()),
+        ),
+    ] {
+        let state = replay.store().snapshot();
+        let ctx = context(&state, &window, TabHold::Split);
+        let aim = Target {
+            abstract_: Value::Null,
+            spot: Some(spot),
+            hold: TabHold::Split,
+        };
+        let (tab, drag) = drag_state(&ctx, &state, &source, &aim);
+        assert!(apply(&mut replay, &window, ctx.messages(&tab, &drag)).is_empty());
+    }
+    let after = replay.store().snapshot();
+    assert_eq!(after.groups[&folder.id].parent_id.as_ref(), Some(&outer));
+    assert_eq!(after.groups[&inner.id].tab_ids, inner.tab_ids);
+    assert_eq!(
+        after.groups[&outer].tab_ids,
+        [first, last, target, hidden, left, right]
+    );
 }

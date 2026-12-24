@@ -3,15 +3,12 @@ use std::time::Duration;
 
 use ardia_state::windows::WindowKind;
 use ardia_state::{Action, BrowserState, ProfileId, TabId, WindowId};
-use ardia_ui::host::UiHost;
+use ardia_ui::host::{HostCommand, UiHost};
 use futures::FutureExt;
 use futures::future::LocalBoxFuture;
 use serde_json::Value;
 
 use crate::coordinator::AppCoordinator;
-
-#[cfg(target_os = "macos")]
-pub mod mac;
 
 pub const JAVASCRIPT_OFF: &str = "Executing JavaScript through AppleScript is turned off. To turn it on, from the menu bar, go to View > Developer > Allow JavaScript from Apple Events.";
 pub const JAVASCRIPT_OFF_NUMBER: isize = 12;
@@ -448,17 +445,7 @@ pub fn new_tab_index(
 }
 
 fn has_page(coordinator: &AppCoordinator, tab: &TabId) -> bool {
-    coordinator.engine_tab(tab).is_some() || webkit_page(tab)
-}
-
-#[cfg(target_os = "macos")]
-fn webkit_page(tab: &TabId) -> bool {
-    crate::webkit::page::has(tab)
-}
-
-#[cfg(not(target_os = "macos"))]
-fn webkit_page(_tab: &TabId) -> bool {
-    false
+    coordinator.engine_tab(tab).is_some() || crate::webkit::page::has(tab)
 }
 
 fn ready(result: ScriptResult) -> LocalBoxFuture<'static, ScriptResult> {
@@ -563,7 +550,7 @@ fn perform(coordinator: &AppCoordinator, request: ScriptRequest) -> ScriptResult
             if runs_script(&state, &url) {
                 coordinator.run_bookmarklet_in(&tab, &script_url_as_chromium_reads_it(&url));
             } else {
-                UiHost::navigate(coordinator, window, tab, url);
+                UiHost::send(coordinator, HostCommand::Navigate(window, tab, url));
             }
             coordinator.mark_dirty();
             Ok(ScriptReply::Done)
@@ -587,13 +574,13 @@ fn perform(coordinator: &AppCoordinator, request: ScriptRequest) -> ScriptResult
         ScriptRequest::Reload { tab } => {
             let (tab, window) = existing_tab(&state, &tab)?;
             if has_page(coordinator, &tab) {
-                UiHost::reload(coordinator, tab, false);
+                UiHost::send(coordinator, HostCommand::Reload(tab, false));
             } else if let Some(url) = state
                 .tab(tab.as_str())
                 .map(|t| t.url.clone())
                 .filter(|u| !u.is_empty())
             {
-                UiHost::navigate(coordinator, window, tab, url);
+                UiHost::send(coordinator, HostCommand::Navigate(window, tab, url));
             }
             coordinator.mark_dirty();
             Ok(ScriptReply::Done)
@@ -603,7 +590,7 @@ fn perform(coordinator: &AppCoordinator, request: ScriptRequest) -> ScriptResult
             if !has_page(coordinator, &tab) {
                 return Err(ScriptError::failed(NOT_LOADED));
             }
-            UiHost::go_back(coordinator, tab);
+            UiHost::send(coordinator, HostCommand::GoBack(tab));
             coordinator.mark_dirty();
             Ok(ScriptReply::Done)
         }
@@ -612,7 +599,7 @@ fn perform(coordinator: &AppCoordinator, request: ScriptRequest) -> ScriptResult
             if !has_page(coordinator, &tab) {
                 return Err(ScriptError::failed(NOT_LOADED));
             }
-            UiHost::go_forward(coordinator, tab);
+            UiHost::send(coordinator, HostCommand::GoForward(tab));
             coordinator.mark_dirty();
             Ok(ScriptReply::Done)
         }
@@ -696,7 +683,7 @@ fn execute(
 mod tests {
     use super::*;
     use ardia_engine::{BrowserEngine, MockBrowserEngine};
-    use ardia_state::BrowserStore;
+
     use ardia_state::ids::IdGen;
     use ardia_state::persistence::session::{LoadOptions, SessionData};
     use futures::executor::block_on;
@@ -748,13 +735,9 @@ mod tests {
     ];
 
     fn app() -> (Arc<AppCoordinator>, Arc<MockBrowserEngine>, WindowId) {
-        let store = Arc::new(BrowserStore::in_memory(
-            BrowserState::from_session(
-                SessionData::fresh(LoadOptions::default()),
-                1_795_000_000_000,
-            ),
-            IdGen::with_launch("script"),
-        ));
+        let store = Arc::new(crate::test_fixtures::fresh_store(IdGen::with_launch(
+            "script",
+        )));
         let mock = Arc::new(MockBrowserEngine::started());
         let engine: Arc<dyn BrowserEngine> = mock.clone();
         let app = AppCoordinator::new(

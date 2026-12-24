@@ -1,29 +1,21 @@
 use ardia_engine::Services;
 use serde_json::{Value, json};
 
-use super::kit::{EngineTarget, didnt, engine_failed, engine_target, failed, later, now};
-use super::old;
-use super::table::{Done, Run, SocketMethod};
+use super::kit::{
+    EngineTarget, didnt, engine_failed, engine_target, failed, later, no_window, now, or_done,
+};
+use super::schema;
+use super::table::{Done, SocketMethod, method};
 use crate::coordinator::AppCoordinator;
 use crate::ipc::ControlError;
 
 fn manager_title(c: &AppCoordinator, t: &EngineTarget) -> Option<String> {
-    use ardia_ui::UiHost;
+    use ardia_ui::settings::extras::{choice_plugin, effective_choice, host_manager_plugins};
     let s = now(c);
-    let plugins: Vec<ardia_ui::settings::extras::ManagerPlugin> = c
-        .plugin_rows()
-        .into_iter()
-        .filter_map(|row| c.plugin_detail(&row.name))
-        .filter(|d| d.active && d.password_manager)
-        .map(|d| ardia_ui::settings::extras::ManagerPlugin {
-            name: d.name,
-            title: d.title,
-            built_in: d.official,
-        })
-        .collect();
+    let plugins = host_manager_plugins(c);
     let stored = ardia_ui::settings::extras::stored_choice(&s, &t.profile);
-    let effective = ardia_ui::settings::extras::effective_choice(stored.as_deref(), &plugins);
-    let name = ardia_ui::settings::extras::choice_plugin(&effective)?;
+    let effective = effective_choice(stored.as_deref(), &plugins);
+    let name = choice_plugin(&effective)?;
     plugins
         .into_iter()
         .find(|p| p.name == name)
@@ -41,16 +33,6 @@ fn ardia_keeps_passwords(c: &AppCoordinator, t: &EngineTarget) -> Result<(), Con
             "This profile's passwords are kept by {title}; Ardia's own password store isn't used."
         ),
     ))
-}
-
-fn target(c: &AppCoordinator, p: &Value, done: Done) -> Option<(EngineTarget, Done)> {
-    match engine_target(c, p) {
-        Ok(t) => Some((t, done)),
-        Err(e) => {
-            done(Err(e));
-            None
-        }
-    }
 }
 
 fn logins(reply: &Value) -> Vec<Value> {
@@ -71,9 +53,7 @@ fn logins(reply: &Value) -> Vec<Value> {
 }
 
 fn passwords_list(c: &AppCoordinator, _: u64, p: Value, done: Done) {
-    let Some((t, done)) = target(c, &p, done) else {
-        return;
-    };
+    let t = or_done!(engine_target(c, &p), done);
     if let Err(e) = ardia_keeps_passwords(c, &t) {
         return done(Err(e));
     }
@@ -84,9 +64,7 @@ fn passwords_list(c: &AppCoordinator, _: u64, p: Value, done: Done) {
 }
 
 fn passwords_remove(c: &AppCoordinator, connection: u64, p: Value, done: Done) {
-    let Some((t, done)) = target(c, &p, done) else {
-        return;
-    };
+    let t = or_done!(engine_target(c, &p), done);
     if let Err(e) = ardia_keeps_passwords(c, &t) {
         return done(Err(e));
     }
@@ -106,8 +84,7 @@ fn passwords_remove(c: &AppCoordinator, connection: u64, p: Value, done: Done) {
                 .map_err(engine_failed)?,
         );
         if !saved(&before) {
-            return Err(ControlError::new(
-                "no_window",
+            return Err(no_window(
                 "There's no saved login with that origin and username.",
             ));
         }
@@ -138,9 +115,7 @@ fn passwords_remove(c: &AppCoordinator, connection: u64, p: Value, done: Done) {
 }
 
 fn autofill_list(c: &AppCoordinator, _: u64, p: Value, done: Done) {
-    let Some((t, done)) = target(c, &p, done) else {
-        return;
-    };
+    let t = or_done!(engine_target(c, &p), done);
     let addresses = Services::new(t.engine.as_ref(), &t.dir)
         .autofill()
         .addresses();
@@ -175,31 +150,23 @@ fn autofill_list(c: &AppCoordinator, _: u64, p: Value, done: Done) {
 }
 
 pub const METHODS: &[SocketMethod] = &[
-    SocketMethod {
-        name: "passwords.list",
-        mutates: false,
-        description: "Saved logins: origin and username only, never the password",
-        params: || old::params("passwords.list"),
-        result: "[{origin, username, created, modified}]",
-        run: Run::Later(passwords_list),
-        wait: None,
+    method! {
+        "passwords.list", false, Later(passwords_list), "[{origin, username, created, modified}]",
+        "Saved logins: origin and username only, never the password",
+        schema::optional_profile()
     },
-    SocketMethod {
-        name: "passwords.remove",
-        mutates: true,
-        description: "Delete a saved login",
-        params: || old::params("passwords.remove"),
-        result: "{ok}",
-        run: Run::Later(passwords_remove),
-        wait: None,
+    method! {
+        "passwords.remove", true, Later(passwords_remove), "{ok}",
+        "Delete a saved login",
+        schema::obj(json!({
+            "profile": schema::profile(),
+            "origin": schema::text("Its origin, as passwords.list gives it"),
+            "username": schema::text("Its username")
+        }), &["origin", "username"])
     },
-    SocketMethod {
-        name: "autofill.list",
-        mutates: false,
-        description: "Saved addresses, and cards by network, last four digits and expiry, never the number",
-        params: || old::params("autofill.list"),
-        result: "{addresses, cards}",
-        run: Run::Later(autofill_list),
-        wait: None,
+    method! {
+        "autofill.list", false, Later(autofill_list), "{addresses, cards}",
+        "Saved addresses, and cards by network, last four digits and expiry, never the number",
+        schema::optional_profile()
     },
 ];

@@ -1,8 +1,10 @@
+import { crashedVersionSql, type BuildVersions } from "../lib/crash-version.ts";
 import { identityOf } from "../lib/identity";
 import { THRESHOLDS } from "../lib/thresholds";
 import { compareVersions, isNightly } from "../lib/versions";
+import { buildVersions } from "./build-versions";
 import { num, query, str } from "./clickhouse";
-import { APP_SOURCE, prop } from "./sql";
+import { OTEL_APP_SOURCE, otelLogs, otelRecentDays } from "./sql";
 
 export type Channel = "stable" | "nightly";
 
@@ -45,30 +47,31 @@ export const REGRESSION_METRICS: MetricDef[] = [
   { key: "store_write", source: "store_write", label: "Local store write p95", group: "Telemetry store", unit: "ms", stat: "p50", hint: "Median of each hourly report's write time p95" },
 ];
 
-const USABLE = "toFloat64OrZero(properties['usable_ms'])";
-const WARM_LAUNCH = "(properties['first_of_version'] = 'false' AND properties['cold'] != 'true')";
-const FIRST_COLD_LAUNCH = "(properties['first_of_version'] = 'false' AND properties['cold_nth'] = '1')";
-const STORE_WRITE = "toFloat64OrZero(if(properties['write_p95_ms'] != '', properties['write_p95_ms'], properties['write_ms_p95']))";
-const VERSION = `if(event = '$exception' AND properties['crashed_version'] != '', properties['crashed_version'], ${prop("$app_version")})`;
+const USABLE = "toFloat64OrZero(LogAttributes['usable_ms'])";
+const WARM_LAUNCH = "(LogAttributes['first_of_version'] = 'false' AND LogAttributes['cold'] != 'true')";
+const FIRST_COLD_LAUNCH = "(LogAttributes['first_of_version'] = 'false' AND LogAttributes['cold_nth'] = '1')";
+const STORE_WRITE = "toFloat64OrZero(if(LogAttributes['write_p95_ms'] != '', LogAttributes['write_p95_ms'], LogAttributes['write_ms_p95']))";
+export const versionSql = (builds: BuildVersions) => `if(Event = '$exception', ${crashedVersionSql(builds)}, toString(AppVersion))`;
 
-const SAMPLES = `
-  SELECT v, distinct_id, t.1 AS metric, t.2 AS x
+const samples = (builds: BuildVersions) => `
+  SELECT v, DistinctId AS distinct_id, t.1 AS metric, t.2 AS x
   FROM (
-    SELECT ${VERSION} AS v, distinct_id,
+    SELECT ${versionSql(builds)} AS v, DistinctId,
       arrayJoin(multiIf(
-        event = 'perf_journeys', [('j2', toFloat64OrZero(properties['j2_typeable_p95'])), ('j3', toFloat64OrZero(properties['j3_total_p95'])), ('j4', toFloat64OrZero(properties['j4_fcp_p95']))],
-        event = 'perf_launch', [('launch_warm', if(${WARM_LAUNCH} AND ${USABLE} < 600000, ${USABLE}, 0)), ('launch_cold1', if(${FIRST_COLD_LAUNCH} AND ${USABLE} < 600000, ${USABLE}, 0))],
-        event = 'perf_memory', [('memory', toFloat64OrZero(properties['total_mb'])), ('cpu', toFloat64OrZero(properties['browser_cpu_pct'])), ('wakeups', toFloat64OrZero(properties['browser_wakeups_per_s']))],
-        event = 'telemetry_local_store', [('store_bytes', toFloat64OrZero(properties['bytes_recorded'])), ('store_write', ${STORE_WRITE})],
-        event = 'app_launched', [('sessions', 1.)],
-        event = '$exception' AND properties['source'] = 'native_crash', [('crash', 1.)],
-        event = '$exception' AND properties['source'] NOT IN ('native_crash', 'helper_crash'), [('exception', 1.)],
-        event = 'page_process_gone', [('gone', 1.)],
+        Event = 'perf_journeys', [('j2', toFloat64OrZero(LogAttributes['j2_typeable_p95'])), ('j3', toFloat64OrZero(LogAttributes['j3_total_p95'])), ('j4', toFloat64OrZero(LogAttributes['j4_fcp_p95']))],
+        Event = 'perf_launch', [('launch_warm', if(${WARM_LAUNCH} AND ${USABLE} < 600000, ${USABLE}, 0)), ('launch_cold1', if(${FIRST_COLD_LAUNCH} AND ${USABLE} < 600000, ${USABLE}, 0))],
+        Event = 'perf_memory', [('memory', toFloat64OrZero(LogAttributes['total_mb'])), ('cpu', toFloat64OrZero(LogAttributes['browser_cpu_pct'])), ('wakeups', toFloat64OrZero(LogAttributes['browser_wakeups_per_s']))],
+        Event = 'telemetry_local_store', [('store_bytes', toFloat64OrZero(LogAttributes['bytes_recorded'])), ('store_write', ${STORE_WRITE})],
+        Event = 'app_launched', [('sessions', 1.)],
+        Event = '$exception' AND LogAttributes['source'] = 'native_crash', [('crash', 1.)],
+        Event = '$exception' AND LogAttributes['source'] NOT IN ('native_crash', 'helper_crash'), [('exception', 1.)],
+        Event = 'page_process_gone', [('gone', 1.)],
         [('none', 0.)]
       )) AS t
-    FROM telemetry.events
-    WHERE ${APP_SOURCE} AND timestamp >= now() - INTERVAL ${LOOKBACK_DAYS} DAY
-      AND event IN ('perf_journeys', 'perf_launch', 'perf_memory', 'telemetry_local_store', 'app_launched', '$exception', 'page_process_gone')
+    FROM ${otelLogs(Date.now() - LOOKBACK_DAYS * 86_400_000)}
+    WHERE ${OTEL_APP_SOURCE} AND ${otelRecentDays(LOOKBACK_DAYS)}
+      AND Event IN ('perf_journeys', 'perf_launch', 'perf_memory', 'telemetry_local_store', 'app_launched', '$exception', 'page_process_gone')
+      AND (AppVersion IN ({latest:String}, {previous:String}) OR (Event = '$exception' AND ${crashedVersionSql(builds)} IN ({latest:String}, {previous:String})))
   )
   WHERE v IN ({latest:String}, {previous:String}) AND t.2 > 0`;
 
@@ -92,10 +95,10 @@ export type RegressionRow = {
 
 export async function versionsOn(channel: Channel, signal?: AbortSignal) {
   const rows = await query(
-    `SELECT ${prop("$app_version")} AS v, uniq(distinct_id), countIf(event = 'app_launched'), max(toUnixTimestamp64Milli(timestamp))
-     FROM telemetry.events
-     WHERE ${APP_SOURCE} AND timestamp >= now() - INTERVAL ${LOOKBACK_DAYS} DAY AND v != ''
-       AND event IN ('app_launched', 'perf_memory', 'perf_launch', 'usage_counts')
+    `SELECT toString(AppVersion) AS v, uniq(DistinctId), countIf(Event = 'app_launched'), max(toUnixTimestamp64Milli(Timestamp))
+     FROM ${otelLogs(Date.now() - LOOKBACK_DAYS * 86_400_000)}
+     WHERE ${OTEL_APP_SOURCE} AND ${otelRecentDays(LOOKBACK_DAYS)} AND AppVersion != ''
+       AND Event IN ('app_launched', 'perf_memory', 'perf_launch', 'usage_counts')
      GROUP BY v`,
     signal,
   );
@@ -111,12 +114,13 @@ export async function getRegressions(input: { channel: Channel; latest?: string;
   const latest = input.latest && known.has(input.latest) ? input.latest : versions[0]?.version ?? null;
   const older = versions.filter((v) => latest && compareVersions(v.version, latest) < 0);
   const previous = input.previous && known.has(input.previous) && latest && compareVersions(input.previous, latest) < 0 ? input.previous : older[0]?.version ?? null;
-  if (!latest || !previous) return { channel: input.channel, versions, latest, previous, sessions: { latest: 0, previous: 0 }, people: { latest: 0, previous: 0 }, rows: [] as RegressionRow[] };
+  if (!latest || !previous) return { channel: input.channel, versions, latest, previous, buildsProblem: "", sessions: { latest: 0, previous: 0 }, people: { latest: 0, previous: 0 }, rows: [] as RegressionRow[] };
 
   const params = { latest, previous };
+  const { builds, problem: buildsProblem } = await buildVersions();
   const [byVersion, byPerson] = await Promise.all([
-    query(`SELECT v, metric, count(), quantiles(0.5, 0.95)(x), uniq(distinct_id) FROM (${SAMPLES}) GROUP BY v, metric`, signal, undefined, params),
-    query(`SELECT metric, distinct_id, count(), quantiles(0.5, 0.95)(x) FROM (${SAMPLES}) WHERE v = {latest:String} GROUP BY metric, distinct_id`, signal, undefined, params),
+    query(`SELECT v, metric, count(), quantiles(0.5, 0.95)(x), uniq(distinct_id) FROM (${samples(builds)}) GROUP BY v, metric`, signal, undefined, params),
+    query(`SELECT metric, distinct_id, count(), quantiles(0.5, 0.95)(x) FROM (${samples(builds)}) WHERE v = {latest:String} GROUP BY metric, distinct_id`, signal, undefined, params),
   ]);
 
   const cell = (v: string, metric: string) => {
@@ -185,6 +189,7 @@ export async function getRegressions(input: { channel: Channel; latest?: string;
   });
 
   return {
+    buildsProblem,
     channel: input.channel,
     versions,
     latest,

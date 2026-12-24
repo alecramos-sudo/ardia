@@ -90,13 +90,7 @@ impl FallbackBackdrop {
     }
 
     pub fn material(&self) -> Rgba {
-        let grey = ardia_theme::profile_theme::backdrop_under_grey(0.0, self.dark()) as f32;
-        Rgba {
-            r: grey,
-            g: grey,
-            b: grey,
-            a: 1.0,
-        }
+        self.spec.appearance.opaque_material()
     }
 
     pub fn overlay_opacity(&self) -> f32 {
@@ -108,16 +102,9 @@ impl FallbackBackdrop {
     }
 
     pub fn base_gradient(&self, size: [f32; 2]) -> BackdropGradient {
-        self.gradients.base.unwrap_or_else(|| {
-            let (start, end) = spec_gradient_points(self.spec.gradient_angle, size[0], size[1]);
-            BackdropGradient::new(
-                [self.spec.top, self.spec.mid, self.spec.bottom]
-                    .into_iter()
-                    .zip(self.spec.gradient_stops),
-                start,
-                end,
-            )
-        })
+        self.gradients
+            .base
+            .unwrap_or_else(|| crate::window::backdrop::spec_gradient(&self.spec, size))
     }
 
     pub fn color_at(&self, at: [f32; 2], size: [f32; 2]) -> Rgba {
@@ -486,8 +473,14 @@ mod tests {
             spec: clear_spec(BackdropAppearance::Light),
             ..dark
         };
-        assert!(dark.material().r < 0.3, "{:?}", dark.material());
-        assert!(light.material().r > 0.8, "{:?}", light.material());
+        assert_eq!(
+            dark.material(),
+            crate::primitives::theme_bridge::vibrancy_under(true)
+        );
+        assert_eq!(
+            light.material(),
+            crate::primitives::theme_bridge::vibrancy_under(false)
+        );
         assert!(close(dark.color_at([600.0, 380.0], SIZE), dark.material()));
         assert!(close(light.color_at([10.0, 10.0], SIZE), light.material()));
     }

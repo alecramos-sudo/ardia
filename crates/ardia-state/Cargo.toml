@@ -5,24 +5,32 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[lib]
+doctest = false
+
 [dependencies]
+arc-swap = "1.8"
+ardia-platform.workspace = true
 ardia-profile.workspace = true
 ardia-theme.workspace = true
+ardia-sync-merge.workspace = true
+ardia-browsing-core.workspace = true
+ardia-omnibox.workspace = true
 ardia-sync-core = { workspace = true, features = ["rustcrypto"] }
 ardia-import-core.workspace = true
-ardia-update-core = { workspace = true, features = ["rustcrypto"] }
-ardia-shell-migration.workspace = true
 serde = { workspace = true, features = ["rc"] }
 serde_json = { workspace = true, features = ["preserve_order"] }
 thiserror.workspace = true
 zeroize.workspace = true
 url.workspace = true
 percent-encoding = "2"
+memchr = "2"
 idna = "1"
-icu_normalizer = { version = "2.4", default-features = false, features = ["compiled_data"] }
-icu_properties = { version = "2.4", default-features = false, features = ["compiled_data"] }
+unicode-segmentation = "1"
 unicode-script = "0.5.9"
 parking_lot.workspace = true
+hashbrown = { version = "0.17", default-features = false }
+foldhash = "0.2"
 indexmap = { version = "2", features = ["serde"] }
 sha2.workspace = true
 
@@ -39,7 +47,12 @@ winapi-util = "0.1"
 test-hooks = []
 
 [dev-dependencies]
+ardia-mobile-store.workspace = true
+ardia-update-core = { workspace = true, features = ["rustcrypto"] }
+ardia-shell-migration.workspace = true
 proptest = "1"
+rayon = "1.12"
+stateright = "0.31"
 tempfile = "3"
 
 [lints]

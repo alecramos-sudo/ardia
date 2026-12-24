@@ -1,6 +1,6 @@
 import { dateValueMs, REPLAY_FIELDS, type ReplayCondition, type ReplayField, type ReplayMatch, type ReplayOp, type ReplaySort } from "../lib/replay-query.ts";
 import type { QueryParams } from "./clickhouse.ts";
-import { prop, since } from "./sql.ts";
+import { fastEventsFrom, prop, since } from "./sql.ts";
 
 export const REPLAY_PAGE_SIZE = 50;
 
@@ -74,7 +74,7 @@ function whereSql(conditions: ReplayCondition[], match: ReplayMatch, params: Par
 }
 
 const chunkFilter = (from: number) => `event = '$replay_chunk' AND ${since(from)} AND session_id != ''`;
-const replaySessions = (from: number) => `session_id IN (SELECT session_id FROM telemetry.events WHERE ${chunkFilter(from)})`;
+const replaySessions = (from: number) => `session_id IN (SELECT session_id FROM ${fastEventsFrom(from)} WHERE ${chunkFilter(from)})`;
 
 export function buildReplayList(input: { from: number; conditions: ReplayCondition[]; match: ReplayMatch; sort: ReplaySort; page: number }) {
   const params = new Params();
@@ -82,21 +82,22 @@ export function buildReplayList(input: { from: number; conditions: ReplayConditi
   const pageMatches = params.pageMatches.map((sql) => ` ${sql},`).join("");
   const pageMatchNames = params.pageMatches.map((_, i) => ` page_match_${i},`).join("");
   const offset = (Math.max(1, Math.floor(input.page)) - 1) * REPLAY_PAGE_SIZE;
+  const source = fastEventsFrom(input.from);
   const sql = `WITH chunks AS (
     SELECT session_id, min(toInt64OrZero(properties['first_timestamp'])) AS start_ms, max(toInt64OrZero(properties['last_timestamp'])) AS end_ms,
       sum(toUInt32OrZero(properties['clicks'])) AS clicks, sum(toUInt64OrZero(properties['bytes'])) AS bytes
-    FROM telemetry.events WHERE ${chunkFilter(input.from)}
+    FROM ${source} WHERE ${chunkFilter(input.from)}
     GROUP BY session_id
   ), views AS (
     SELECT session_id, count() AS pages, argMin(properties['$current_url'], timestamp) AS first_url,${pageMatches}
       any(${prop("$device_type")}) AS device_type_raw, any(${prop("$os")}) AS os_name, any(${prop("$browser")}) AS browser, any(${prop("$geoip_country_code")}) AS country,
       argMin(${prop("$referring_domain")}, timestamp) AS referrer_domain
-    FROM telemetry.events
+    FROM ${source}
     WHERE event = '$pageview' AND ${since(input.from)} AND session_id != ''
     GROUP BY session_id
   ), marks AS (
     SELECT session_id, max(event = '${DOWNLOAD_EVENT}') AS downloaded, max(event = '${CUSTOMIZE_EVENT}') AS customized
-    FROM telemetry.events
+    FROM ${source}
     WHERE event IN ('${DOWNLOAD_EVENT}', '${CUSTOMIZE_EVENT}') AND ${since(input.from)} AND session_id != ''
     GROUP BY session_id
   )
@@ -116,6 +117,6 @@ export function buildReplayList(input: { from: number; conditions: ReplayConditi
 export function buildReplayOptions(from: number) {
   const device = DEVICE_SQL(prop("$device_type"), prop("$os"));
   return `SELECT topK(40)(${device}), topK(40)(${prop("$browser")}), topK(40)(${prop("$os")}), topK(80)(${prop("$geoip_country_code")}), topK(60)(${REFERRER_SQL(prop("$referring_domain"))})
-    FROM telemetry.events
+    FROM ${fastEventsFrom(from)}
     WHERE event = '$pageview' AND ${since(from)} AND ${replaySessions(from)}`;
 }

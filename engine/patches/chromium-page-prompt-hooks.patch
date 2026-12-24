@@ -27,7 +27,7 @@ hook, so no Chromium target depends on an Ardia header.
  
  bool ShouldShowPermissionPromptEvenIfOmniboxEditedOrEmpty(
      content::WebContents* web_contents) {
-@@ -314,6 +325,17 @@
+@@ -313,6 +324,17 @@
  std::unique_ptr<permissions::PermissionPrompt> CreatePermissionPrompt(
      content::WebContents* web_contents,
      permissions::PermissionPrompt::Delegate* delegate) {
@@ -47,7 +47,7 @@ hook, so no Chromium target depends on an Ardia header.
      return nullptr;
 --- a/components/permissions/permission_request_manager.cc
 +++ b/components/permissions/permission_request_manager.cc
-@@ -71,7 +71,19 @@
+@@ -73,7 +73,19 @@
  #include "components/permissions/android/android_permission_util.h"
  #endif
  
@@ -67,7 +67,7 @@ hook, so no Chromium target depends on an Ardia header.
  
  const char kAbusiveNotificationRequestsEnforcementMessage[] =
      "Chrome is blocking notification permission requests on this site because "
-@@ -669,11 +681,15 @@
+@@ -672,11 +684,15 @@
  void PermissionRequestManager::OnVisibilityChanged(
      content::Visibility visibility) {
    // If `tab_subscriptions_` isn't empty, defer to those listeners instead.
@@ -85,7 +85,7 @@ hook, so no Chromium target depends on an Ardia header.
    if (prior_tab_is_active_ != tab_is_active_) {
      OnTabActiveChanged();
    }
-@@ -2089,7 +2105,8 @@
+@@ -2083,7 +2099,8 @@
    if (tab_insert_subscription_ || !tab_interface) {
      return;
    }
@@ -95,7 +95,7 @@ hook, so no Chromium target depends on an Ardia header.
    tab_insert_subscription_ = tab_interface->RegisterDidInsert(
        base::BindRepeating(&PermissionRequestManager::OnTabAttached,
                            weak_factory_.GetWeakPtr()));
-@@ -2122,7 +2139,7 @@
+@@ -2116,7 +2133,7 @@
      bool is_active,
      tabs::TabInterface* tab_interface) {
    const bool prior_tab_is_active_ = tab_is_active_;
@@ -154,7 +154,7 @@ hook, so no Chromium target depends on an Ardia header.
  namespace {
  
  // Anti-flood protection controls whether we accept requests for launching
-@@ -142,6 +157,12 @@
+@@ -148,6 +163,12 @@
      const std::u16string& program_name,
      ExternalProtocolHandler::Delegate* delegate) {
    CHECK(web_contents, base::NotFatalUntil::M161);

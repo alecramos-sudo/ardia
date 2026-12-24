@@ -6,6 +6,7 @@ import {
   copyFileSync,
   cpSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -88,13 +89,24 @@ before(() => {
   chmodSync(join(bin, "sleep"), 0o755);
   noGpg = join(root, "no-gpg");
   mkdirSync(noGpg);
+  const occupied = (path) => {
+    try {
+      lstatSync(path);
+      return true;
+    } catch {
+      return false;
+    }
+  };
   for (const folder of ["/usr/local/bin", "/opt/homebrew/bin", "/usr/bin", "/bin"]) {
     if (!existsSync(folder)) continue;
     for (const tool of readdirSync(folder)) {
+      const source = join(folder, tool);
       const link = join(noGpg, tool);
-      if (!tool.startsWith("gpg") && !existsSync(link)) symlinkSync(join(folder, tool), link);
+      if (!tool.startsWith("gpg") && existsSync(source) && !occupied(link)) symlinkSync(source, link);
     }
   }
+  const dangling = readdirSync(noGpg).filter((tool) => !existsSync(join(noGpg, tool)));
+  assert.deepEqual(dangling, [], "every tool on the no-gpg PATH resolves, so a broken link never shadows a working one");
 });
 
 after(() => {
@@ -446,4 +458,48 @@ test("a new stable ships its own repository alone when the last one's won't down
 
 test("the gpg homedir keeps its agent socket under macOS's 104-byte limit", () => {
   assert.ok(Buffer.byteLength(join(gnupg, "S.gpg-agent.extra")) < 104, gnupg);
+});
+
+test("arm64 uploads only native packages and requires the CLI unless its pin is unavailable", (t) => {
+  const dir = scratchDir(t);
+  const run = () => spawnSync("bash", [join(root, "scripts/linux/release-assets.sh"), dir, version, "--cpu", "arm64"], { encoding: "utf8" });
+  const provenance = join(dir, "provenance.txt");
+  writeFileSync(provenance, `engine key ${key} (exact, this commit's ${key})\nrpm dropped: no tools\nflatpak dropped: no tools\n`);
+  const assets = [`ardia-bin-${version}-arm64.src.tar.gz`, ...["tar.xz", "AppImage", "deb"].map((ext) => `Ardia-${version}-linux-arm64.${ext}`)];
+  for (const name of assets) {
+    writeFileSync(join(dir, name), name);
+    writeFileSync(join(dir, `${name}.sha256`), `${sha256(name)}  ${name}\n`);
+  }
+  assert.match(run().stderr, /has no ardia-cli-.*-linux-arm64/);
+  writeFileSync(provenance, "cli dropped: no pin\n", { flag: "a" });
+  const result = run();
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(listed(result).sort(), assets.flatMap((name) => [join(dir, name), join(dir, `${name}.sha256`)]).sort());
+  unlinkSync(join(dir, assets[1]));
+  assert.match(run().stderr, /has no Ardia-.*-linux-arm64.tar.xz/);
+});
+
+test("a build whose provenance names the app library's symbols ships them, and refuses to go without them", (t) => {
+  const dir = build(t);
+  const symbols = `Ardia-${version}-linux-x64-symbols.tar.xz`;
+  writeFileSync(join(dir, symbols), symbols);
+  writeFileSync(join(dir, `${symbols}.sha256`), `${sha256(symbols)}  ${symbols}\n`);
+  writeFileSync(join(dir, "provenance.txt"), `${readFileSync(join(dir, "provenance.txt"), "utf8")}symbols ${sha256(symbols)}  ${symbols}\n`);
+  const run = check(dir);
+  assert.equal(run.status, 0, run.stderr);
+  assert.ok(listed(run).includes(join(dir, symbols)));
+  assert.ok(listed(run).includes(join(dir, `${symbols}.sha256`)));
+  unlinkSync(join(dir, symbols));
+  const missing = check(dir);
+  assert.notEqual(missing.status, 0);
+  assert.match(missing.stderr, /has no Ardia-0\.2\.50-linux-x64-symbols\.tar\.xz/);
+});
+
+test("a build that dropped the app library's symbols says so and ships the rest", (t) => {
+  const dir = build(t);
+  writeFileSync(join(dir, "provenance.txt"), `${readFileSync(join(dir, "provenance.txt"), "utf8")}symbols dropped: no app.debug beside the app library\n`);
+  const run = check(dir);
+  assert.equal(run.status, 0, run.stderr);
+  assert.match(run.stderr, /ships without the app library's symbols/);
+  assert.ok(!listed(run).some((path) => path.includes("-symbols.tar.xz")));
 });

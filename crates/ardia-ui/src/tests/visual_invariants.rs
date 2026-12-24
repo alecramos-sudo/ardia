@@ -1,6 +1,5 @@
 use std::io::Cursor;
 use std::sync::Arc;
-use std::time::Duration;
 
 use ardia_state::actions::ProfilePatch;
 use ardia_state::downloads::{Download, DownloadState};
@@ -16,20 +15,21 @@ use gpui::{
     Size, TestAppContext, VisualTestContext, WindowAppearance, WindowHandle, point, px, size,
 };
 
-use super::support::{Browser, tab_row_selector};
+use super::a11y_scenes_onboarding as onboarding_scenes;
+use super::support::settings_window;
+use super::support::{Browser, FRAME, InWindow, OpenWindow, dot_selector, tab_row_selector};
 use crate::host::{AppIconChoice, LoginItemState, UpdateChannel, UpdaterState};
 use crate::host_data::{SyncStatus, SyncedProfile};
 use crate::look::Look;
 use crate::mock::MockUiHost;
+use crate::onboarding::flow::QuestionId;
 use crate::settings::SettingsWindowView;
-use crate::settings::panes as settings_panes;
 use crate::settings::rows::Pane;
-use crate::{UiHost, bind_global_keybindings, open_settings_window};
+use crate::{UiHost, bind_global_keybindings};
 
 const NORMAL_TEXT_CONTRAST: f32 = 4.5;
 const LARGE_UI_CONTRAST: f32 = 3.0;
 const BOUNDS_TOLERANCE: f32 = 1.5;
-const FRAME: Duration = Duration::from_micros(16_667);
 
 const SATURATED_THEMES: [(&str, u32, &str); 10] = [
     ("bright-green-dark", 0x5BD982, "dark"),
@@ -175,15 +175,24 @@ fn check_active_switcher_icon(
     room: f32,
 ) -> Result<(), String> {
     let icon_cell = crate::sidebar::footer::switcher_cell(true);
+    let icon_min = crate::sidebar::footer::SWITCHER_ICON_CELL_MIN;
     let dot_cell = crate::sidebar::footer::switcher_cell(false);
-    let total_needed = dot_cell * inactive_widths.len() as f32 + icon_cell;
-    if total_needed <= room + 0.5 && (active_width - icon_cell).abs() > 0.5 {
+    let total_needed = dot_cell * inactive_widths.len() as f32 + icon_min;
+    if total_needed <= room + 0.5 && !(icon_min - 0.5..=icon_cell + 0.5).contains(&active_width) {
         return Err(format!(
-            "active profile fell back to {active_width:.1}pt instead of icon cell {icon_cell:.1}pt (room={room:.1}pt, needed={total_needed:.1}pt)"
+            "active profile fell back to {active_width:.1}pt instead of an icon cell of {icon_min:.1}-{icon_cell:.1}pt (room={room:.1}pt, needed={total_needed:.1}pt)"
         ));
     }
-    let all_icons_needed = icon_cell * (inactive_widths.len() + 1) as f32;
-    if all_icons_needed > room + 0.5 {
+    let all_icons_needed = icon_min * (inactive_widths.len() + 1) as f32;
+    if all_icons_needed <= room + 0.5 {
+        for (idx, width) in inactive_widths.iter().enumerate() {
+            if !(icon_min - 0.5..=icon_cell + 0.5).contains(width) {
+                return Err(format!(
+                    "inactive profile {idx} drew {width:.1}pt instead of an icon cell of {icon_min:.1}-{icon_cell:.1}pt"
+                ));
+            }
+        }
+    } else {
         for (idx, width) in inactive_widths.iter().enumerate() {
             if (*width - dot_cell).abs() > 0.5 {
                 return Err(format!(
@@ -219,7 +228,7 @@ fn check_hover_decode_budget(
     Ok(())
 }
 
-fn encoded_png(side: u32, r: u8, g: u8, b: u8) -> Arc<Image> {
+fn patterned_image(side: u32, r: u8, g: u8, b: u8) -> image::RgbaImage {
     let mut img = image::RgbaImage::new(side, side);
     for (x, y, pixel) in img.enumerate_pixels_mut() {
         let accent = ((x ^ y) & 0x1F) as u8;
@@ -230,6 +239,11 @@ fn encoded_png(side: u32, r: u8, g: u8, b: u8) -> Arc<Image> {
             255,
         ]);
     }
+    img
+}
+
+fn encoded_png(side: u32, r: u8, g: u8, b: u8) -> Arc<Image> {
+    let img = patterned_image(side, r, g, b);
     let mut bytes = Vec::new();
     img.write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)
         .expect("png encodes");
@@ -331,33 +345,26 @@ fn open_settings_at(
         .expect("main window");
     stage_rich_settings_host(&host, appearance, theme);
     let shared: Arc<dyn UiHost> = host.clone();
-    let handle = cx
-        .update(|cx| open_settings_window(shared, cx))
-        .expect("settings window")
-        .downcast::<SettingsWindowView>()
-        .expect("settings view");
+    let handle = settings_window(cx, shared);
     let visual = VisualTestContext::from_window(handle.into(), cx);
     visual.simulate_resize(size(px(width), px(height)));
     visual.run_until_parked();
-    handle
-        .update(cx, |_, window, cx| {
-            window.activate_a11y_for_tests();
-            window.refresh();
-            cx.notify();
-        })
-        .expect("open");
+    handle.with_view(cx, |_, window, cx| {
+        window.activate_a11y_for_tests();
+        window.refresh();
+        cx.notify();
+    });
     cx.run_until_parked();
     (host, handle)
 }
 
 fn draw_and_measure_primitives(cx: &mut TestAppContext, window: AnyWindowHandle) -> usize {
-    cx.update_window(window, |_, window, cx| {
+    cx.in_window(window, |_, window, cx| {
         window.refresh();
         window.draw(cx).clear(cx);
         let scene = window.rendered_scene().flatten_groups();
         scene.quads.len() + scene.monochrome_sprites.len() + scene.polychrome_sprites.len()
     })
-    .expect("open")
 }
 
 fn interactive_role(role: Role) -> bool {
@@ -424,6 +431,7 @@ fn seed_downloads_for_all_profiles(host: &MockUiHost) {
                 path: "/tmp/archive.zip".into(),
                 filename: "archive.zip".into(),
                 state: DownloadState::Finished,
+                failure_reason: None,
                 paused: false,
                 dangerous: None,
                 received: 1024.0,
@@ -435,6 +443,7 @@ fn seed_downloads_for_all_profiles(host: &MockUiHost) {
                 staging: None,
                 start_time: None,
                 file: None,
+                tab: None,
                 extra: Default::default(),
             }),
         });
@@ -481,10 +490,19 @@ fn settings_panes_fit_without_clipping_or_overflow_across_widths_and_themes(
         let (_host, handle) = open_settings_at(cx, width, height, appearance, theme);
         let viewport = size(px(width), px(height));
 
-        for pane in Pane::ALL {
+        use crate::settings::subpages::{Detail, Preferences};
+        let roots = Pane::ALL.into_iter().map(|pane| (pane, None));
+        let nested = Preferences::ALL
+            .into_iter()
+            .map(|page| (page.pane(), Some(page)));
+        for (pane, page) in roots.chain(nested) {
+            let case_name = format!("{case_name}/{}", page.map_or("root", Preferences::key));
             handle
                 .update(cx, |view, window, cx| {
                     view.select(pane, cx);
+                    if let Some(page) = page {
+                        view.visit_detail(Some(Detail::Preferences(page)), cx);
+                    }
                     window.refresh();
                     cx.notify();
                 })
@@ -526,11 +544,9 @@ fn settings_panes_fit_without_clipping_or_overflow_across_widths_and_themes(
                 violations.push(err);
             }
 
-            let (tree, scale) = handle
-                .update(cx, |_, window, _| {
-                    (window.a11y_tree_for_tests(), window.scale_factor())
-                })
-                .expect("open");
+            let (tree, scale) = handle.with_view(cx, |_, window, _| {
+                (window.a11y_tree_for_tests(), window.scale_factor())
+            });
             if let Some(update) = tree {
                 for (_, node) in &update.nodes {
                     if !(interactive_role(node.role()) || node.supports_action(A11yAction::Click)) {
@@ -571,11 +587,9 @@ fn settings_panes_fit_without_clipping_or_overflow_across_widths_and_themes(
                 }
             }
 
-            let (quads, scale) = handle
-                .update(cx, |_, window, _| {
-                    (window.painted_quads(), window.scale_factor())
-                })
-                .expect("open");
+            let (quads, scale) = handle.with_view(cx, |_, window, _| {
+                (window.painted_quads(), window.scale_factor())
+            });
             let card_right = f32::from(card.right());
             for quad in &quads {
                 let q = quad.bounds;
@@ -599,9 +613,7 @@ fn settings_panes_fit_without_clipping_or_overflow_across_widths_and_themes(
             }
         }
 
-        handle
-            .update(cx, |_, window, _| window.remove_window())
-            .expect("open");
+        handle.with_view(cx, |_, window, _| window.remove_window());
         cx.run_until_parked();
     }
 
@@ -610,6 +622,86 @@ fn settings_panes_fit_without_clipping_or_overflow_across_widths_and_themes(
         "Settings bounds/overflow violations:\n{}",
         violations.join("\n")
     );
+}
+
+fn add_switcher_icons(host: &MockUiHost, names: &[&str]) {
+    let first_profile = host.store().snapshot().profile_order[0].clone();
+    host.dispatch(Action::UpdateProfile {
+        profile: first_profile,
+        patch: ProfilePatch {
+            icon: Some(Some("⭐".into())),
+            ..ProfilePatch::default()
+        },
+    });
+    for &name in names {
+        host.dispatch(Action::CreateProfile {
+            name: name.into(),
+            color: Some(ProfileColor::Blue),
+            icon: Some("🏠".into()),
+        });
+    }
+}
+
+#[gpui::test]
+fn profile_icons_stay_put_when_only_one_profile_has_downloads(cx: &mut TestAppContext) {
+    let browser = Browser::open_with(cx, |host| {
+        seed_downloads_for_all_profiles(host);
+        add_switcher_icons(host, &["Work", "Home", "Gym", "Music", "Travel"]);
+    });
+    browser.patch(
+        cx,
+        SettingsPatch::new()
+            .set("sidebarWidth", 230.0)
+            .set("addressBar", "sidebar"),
+    );
+    let order = browser.state().profile_order.clone();
+    let cells = |cx: &mut TestAppContext| {
+        order
+            .iter()
+            .map(|id| browser.drawn(cx, dot_selector(id)))
+            .collect::<Vec<_>>()
+    };
+    let downloads = browser.drawn(cx, "downloads-button");
+    let original = cells(cx);
+    assert!(original[0].left() >= downloads.right());
+    for cell in &original {
+        assert_eq!(
+            cell.size.width,
+            px(crate::sidebar::footer::SWITCHER_ICON_CELL)
+        );
+    }
+    browser.click(cx, dot_selector(&order[1]));
+    assert_eq!(browser.profile(), order[1]);
+    assert!(browser.bounds(cx, "downloads-button").is_none());
+    assert_eq!(cells(cx), original);
+
+    browser.act(cx, Action::ClearDownloads { window: None });
+    let centered = cells(cx);
+    assert!(centered[0].left() < original[0].left());
+    assert_eq!(
+        centered[0].left() + centered[5].right(),
+        browser.drawn(cx, "sidebar").center().x * 2.0
+    );
+}
+
+#[gpui::test]
+fn profile_icons_stay_icons_whichever_side_the_address_bar_is_on(cx: &mut TestAppContext) {
+    let browser = Browser::open_with(cx, |host| {
+        seed_downloads_for_all_profiles(host);
+        add_switcher_icons(host, &["Work", "Home", "Gym", "Music", "Travel"]);
+    });
+    let order = browser.state().profile_order.clone();
+    let dot_cell = crate::sidebar::footer::switcher_cell(false);
+    for address in ["toolbar", "sidebar"] {
+        browser.patch(cx, SettingsPatch::new().set("addressBar", address));
+        for id in order.iter() {
+            let width = f32::from(browser.drawn(cx, dot_selector(id)).size.width);
+            assert!(
+                width > dot_cell,
+                "{address}: profile {id} fell back to a {width}pt dot"
+            );
+        }
+    }
 }
 
 #[gpui::test]
@@ -629,24 +721,13 @@ fn chrome_surfaces_and_narrow_sidebar_never_overflow_or_clip(cx: &mut TestAppCon
                         .set("interfaceStyle", "classic"),
                     from_sync: false,
                 });
-                let first_profile = host.store().snapshot().profile_order[0].clone();
-                host.dispatch(Action::UpdateProfile {
-                    profile: first_profile,
-                    patch: ProfilePatch {
-                        icon: Some(Some("⭐".into())),
-                        ..ProfilePatch::default()
-                    },
-                });
-                for name in ["Work", "Home", "Gym", "Music", "Travel", "Games", "Study"] {
-                    host.dispatch(Action::CreateProfile {
-                        name: name.into(),
-                        color: Some(ProfileColor::Blue),
-                        icon: Some("🏠".into()),
-                    });
-                }
+                add_switcher_icons(
+                    host,
+                    &["Work", "Home", "Gym", "Music", "Travel", "Games", "Study"],
+                );
                 seed_downloads_for_all_profiles(host);
             });
-            let visual = VisualTestContext::from_window(browser.handle.into(), cx);
+            let visual = browser.visual(cx);
             visual.simulate_resize(size(px(1024.0), px(700.0)));
             visual.run_until_parked();
 
@@ -655,13 +736,7 @@ fn chrome_surfaces_and_narrow_sidebar_never_overflow_or_clip(cx: &mut TestAppCon
 
             for &active_idx in &[0usize, order.len() / 2, order.len() - 1] {
                 let active = order[active_idx].clone();
-                browser.act(
-                    cx,
-                    Action::SwitchProfile {
-                        window: browser.window.clone(),
-                        profile: active.clone(),
-                    },
-                );
+                browser.switch_profile(cx, &active);
                 browser.new_tab(cx, "https://example.com/");
                 browser.redraw(cx);
                 let sidebar = browser
@@ -707,12 +782,11 @@ fn chrome_surfaces_and_narrow_sidebar_never_overflow_or_clip(cx: &mut TestAppCon
                 }
 
                 let downloads_in_footer = placement == "sidebar";
-                let side_room = if downloads_in_footer {
-                    crate::sidebar::footer::side_room_beside_downloads()
+                let room = if downloads_in_footer {
+                    sidebar_w - crate::sidebar::footer::side_room_beside_downloads()
                 } else {
-                    ardia_theme::layout::sidebar::INSET
+                    sidebar_w - 2.0 * ardia_theme::layout::sidebar::INSET
                 };
-                let room = sidebar_w - 2.0 * side_room;
                 if let Err(err) = check_active_switcher_icon(
                     f32::from(active_bounds.size.width),
                     &inactive_widths,
@@ -758,8 +832,8 @@ fn chrome_surfaces_and_narrow_sidebar_never_overflow_or_clip(cx: &mut TestAppCon
                     let (fitting, _) =
                         crate::sidebar::header::nav_buttons_fitting(sidebar_w, true, false);
                     assert!(
-                        !fitting.is_empty(),
-                        "expected at least one Arc nav button at {sidebar_w}pt"
+                        fitting.contains(&crate::sidebar::header::HeaderButton::Reload),
+                        "expected Reload to remain visible at {sidebar_w}pt, got {fitting:?}"
                     );
                     for button in fitting {
                         let sel = match button {
@@ -845,10 +919,7 @@ fn chrome_surfaces_and_narrow_sidebar_never_overflow_or_clip(cx: &mut TestAppCon
                 }
             }
 
-            browser
-                .handle
-                .update(cx, |_, window, _| window.remove_window())
-                .expect("open");
+            browser.update(cx, |_, window, _| window.remove_window());
             cx.run_until_parked();
         }
     }
@@ -862,24 +933,18 @@ fn chrome_surfaces_and_narrow_sidebar_never_overflow_or_clip(cx: &mut TestAppCon
     for i in 0..8 {
         strip_browser.new_tab(cx, &format!("https://tab{i}.example/"));
     }
-    let visual = VisualTestContext::from_window(strip_browser.handle.into(), cx);
+    let visual = strip_browser.visual(cx);
     visual.simulate_resize(size(px(900.0), px(640.0)));
     visual.run_until_parked();
-    strip_browser
-        .handle
-        .update(cx, |_, window, cx| {
-            window.activate_a11y_for_tests();
-            window.refresh();
-            cx.notify();
-        })
-        .expect("open");
+    strip_browser.update(cx, |_, window, cx| {
+        window.activate_a11y_for_tests();
+        window.refresh();
+        cx.notify();
+    });
     cx.run_until_parked();
-    let (strip_tree, strip_scale) = strip_browser
-        .handle
-        .update(cx, |_, window, _| {
-            (window.a11y_tree_for_tests(), window.scale_factor())
-        })
-        .expect("open");
+    let (strip_tree, strip_scale) = strip_browser.update(cx, |_, window, _| {
+        (window.a11y_tree_for_tests(), window.scale_factor())
+    });
     if let Some(update) = strip_tree {
         let viewport = size(px(900.0), px(640.0));
         for (_, node) in &update.nodes {
@@ -917,6 +982,50 @@ fn chrome_surfaces_and_narrow_sidebar_never_overflow_or_clip(cx: &mut TestAppCon
         "Chrome / narrow sidebar layout violations:\n{}",
         violations.join("\n")
     );
+}
+
+#[test]
+fn settings_preview_pages_and_tab_marks_stay_visible_across_profile_themes() {
+    let marks = |ink: &str| serde_json::json!({"rowSelected": ink, "iconDisabled": ink});
+    let near_window = serde_json::json!({"light": marks("#EEE8D5"), "dark": marks("#2A2A2A")});
+    let near_page = serde_json::json!({"light": marks("#FFFFFF"), "dark": marks("#111111")});
+    for file in [serde_json::json!({}), near_window, near_page] {
+        let parsed = ardia_theme::theme_file::parse_theme_file("custom.json", &file.to_string());
+        assert!(parsed.problems.is_empty(), "{:?}", parsed.problems);
+        let _theme = ardia_theme::theme_file::base_theme_here(parsed.roles);
+        for dark in [false, true] {
+            let mode = if dark { "dark" } else { "light" };
+            let presets = ProfileColor::ALL.into_iter().map(|color| (color, None));
+            let customs = [0x007AFF, 0x141F4D, 0x000000, 0xFFFFFF, 0xF8F8F8]
+                .map(|hex| (ProfileColor::Neutral, Some(custom_theme(hex, mode))));
+            for (color, custom) in customs.into_iter().chain(presets) {
+                let theme =
+                    Theme::for_profile(color, custom.as_ref(), dark, LookSource::Utility, true);
+                let app = Look::gallery(theme, None);
+                let preview = crate::settings::mini_window::Look::settings(&app.p);
+                let window = hsla_to_rgba(preview.window);
+                let page = hsla_to_rgba(preview.page).over(window);
+                let contrast = |role: &str, ink, ground, minimum| {
+                    let ratio = effective_contrast(ink, ground);
+                    assert!(
+                        ratio >= minimum,
+                        "{file} {mode} {color:?} {custom:?} {role} contrast {ratio} on {ground:?}"
+                    );
+                };
+                contrast("page", page, window, 1.1);
+                for ground in [window, page] {
+                    for (role, mark, minimum) in [
+                        ("accent", preview.accent.unwrap(), LARGE_UI_CONTRAST),
+                        ("bar", preview.bar, 1.15),
+                        ("closed", preview.closed.unwrap(), 1.9),
+                    ] {
+                        contrast(role, hsla_to_rgba(mark), ground, minimum);
+                    }
+                }
+                assert_eq!((preview.window.s, preview.page.s), (0., 0.));
+            }
+        }
+    }
 }
 
 #[gpui::test]
@@ -1014,7 +1123,7 @@ fn wcag_contrast_holds_across_light_dark_and_saturated_themes(cx: &mut TestAppCo
         });
         let state = host.store().snapshot();
         let look = Look::new(&state, "", window_app);
-        let bg = hsla_to_rgba(settings_panes::window_fill(look.p.dark));
+        let bg = hsla_to_rgba(look.p.canvas());
         for (name, fg, min) in [
             (
                 "settings.text",
@@ -1106,15 +1215,12 @@ fn wcag_contrast_holds_across_light_dark_and_saturated_themes(cx: &mut TestAppCo
                 (quads, scale, tint)
             })
             .expect("open");
-        let (backdrop, viewport) = browser
-            .handle
-            .update(cx, |view, window, _| {
-                (
-                    view.backdrop().fallback_backdrop(window),
-                    window.viewport_size(),
-                )
-            })
-            .expect("open");
+        let (backdrop, viewport) = browser.update(cx, |view, window, _| {
+            (
+                view.backdrop().fallback_backdrop(window),
+                window.viewport_size(),
+            )
+        });
         let backdrop = backdrop.expect("a test window paints its own backdrop");
         let viewport = [f32::from(viewport.width), f32::from(viewport.height)];
         let labels = crate::primitives::fade_label::take_painted_labels();
@@ -1147,10 +1253,7 @@ fn wcag_contrast_holds_across_light_dark_and_saturated_themes(cx: &mut TestAppCo
             }
         }
 
-        browser
-            .handle
-            .update(cx, |_, window, _| window.remove_window())
-            .expect("open");
+        browser.update(cx, |_, window, _| window.remove_window());
         cx.run_until_parked();
     }
 
@@ -1165,13 +1268,11 @@ fn wcag_contrast_holds_across_light_dark_and_saturated_themes(cx: &mut TestAppCo
 fn the_app_icon_picker_says_so_when_the_desktop_keeps_its_own_window_icon(cx: &mut TestAppContext) {
     let (host, handle) = open_settings_at(cx, 820.0, 640.0, "light", None);
     let note_shown = |cx: &mut TestAppContext| {
-        handle
-            .update(cx, |view, window, cx| {
-                view.select(Pane::Appearance, cx);
-                window.refresh();
-                cx.notify();
-            })
-            .expect("open");
+        handle.with_view(cx, |view, window, cx| {
+            view.select(Pane::Appearance, cx);
+            window.refresh();
+            cx.notify();
+        });
         cx.run_until_parked();
         let _ = draw_and_measure_primitives(cx, handle.into());
         let mut visual = VisualTestContext::from_window(handle.into(), cx);
@@ -1180,8 +1281,7 @@ fn the_app_icon_picker_says_so_when_the_desktop_keeps_its_own_window_icon(cx: &m
             visual.debug_bounds("app-icon-note").is_some(),
         );
         let tree = handle
-            .update(cx, |_, window, _| window.a11y_tree_for_tests())
-            .expect("open")
+            .with_view(cx, |_, window, _| window.a11y_tree_for_tests())
             .expect("a11y tree");
         let read_out = tree.nodes.iter().any(|(_, node)| {
             node.role() == Role::Label
@@ -1197,17 +1297,65 @@ fn the_app_icon_picker_says_so_when_the_desktop_keeps_its_own_window_icon(cx: &m
 }
 
 #[gpui::test]
+fn onboarding_app_icon_row_keeps_its_title_and_every_icon_inside_the_card(cx: &mut TestAppContext) {
+    let (host, handle) = onboarding_scenes::onboarding_window(cx);
+    let icons = stage_rich_app_icons(&host, 14);
+    onboarding_scenes::show_question(cx, handle, QuestionId::LookMore);
+    let _ = draw_and_measure_primitives(cx, handle.into());
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    let bounds = |visual: &mut VisualTestContext, selector: &str| {
+        visual
+            .update(|window, _| window.debug_bounds(selector))
+            .unwrap_or_else(|| panic!("{selector} is drawn"))
+    };
+    let card = bounds(&mut visual, "onboarding-app-icon");
+    let title = bounds(&mut visual, "onboarding-app-icon:title");
+    let bar_title = bounds(&mut visual, "onboarding-bookmarks-bar:title");
+    let bar_choice = bounds(&mut visual, "onboarding-bookmarks-bar:0");
+    let mut violations = Vec::new();
+    if title.size.height > bar_title.size.height + px(BOUNDS_TOLERANCE) {
+        violations.push(format!(
+            "App icon title wraps: {:?} tall against one line of {:?}",
+            title.size, bar_title.size
+        ));
+    }
+    if let Err(err) = check_horizontal_containment("App icon title", title, card) {
+        violations.push(err);
+    }
+    for index in 0..icons.len() {
+        let label = format!("onboarding-app-icon:{index}");
+        let icon = bounds(&mut visual, &label);
+        if let Err(err) = check_horizontal_containment(&label, icon, card) {
+            violations.push(err);
+        }
+        if icon.top() < card.top() - px(BOUNDS_TOLERANCE)
+            || icon.bottom() > card.bottom() + px(BOUNDS_TOLERANCE)
+        {
+            violations.push(format!("{label}: {icon:?} spills out of the card {card:?}"));
+        }
+    }
+    let bar_title_middle = f32::from(bar_title.center().y);
+    let bar_choice_middle = f32::from(bar_choice.center().y);
+    if (bar_title_middle - bar_choice_middle).abs() > BOUNDS_TOLERANCE
+        || bar_choice.left() < bar_title.right()
+    {
+        violations.push(format!(
+            "Bookmarks bar title {bar_title:?} and choices {bar_choice:?} left one shared line"
+        ));
+    }
+    assert!(violations.is_empty(), "{}", violations.join("\n"));
+}
+
+#[gpui::test]
 fn hover_sweeps_trigger_zero_repeated_image_decodes_and_bounded_primitives(
     cx: &mut TestAppContext,
 ) {
     let (_host, handle) = open_settings_at(cx, 820.0, 640.0, "light", None);
-    handle
-        .update(cx, |view, window, cx| {
-            view.select(Pane::Appearance, cx);
-            window.refresh();
-            cx.notify();
-        })
-        .expect("open");
+    handle.with_view(cx, |view, window, cx| {
+        view.select(Pane::Appearance, cx);
+        window.refresh();
+        cx.notify();
+    });
     cx.run_until_parked();
 
     let mut visual = VisualTestContext::from_window(handle.into(), cx);
@@ -1238,9 +1386,7 @@ fn hover_sweeps_trigger_zero_repeated_image_decodes_and_bounded_primitives(
         targets.push(bounds.center());
     }
 
-    let loads_before = handle
-        .update(cx, |_, window, _| window.pending_asset_loads())
-        .expect("open");
+    let loads_before = handle.with_view(cx, |_, window, _| window.pending_asset_loads());
     let mut peak = baseline;
     let mut first_pass_peak = 0usize;
     let mut last_pass_peak = 0usize;
@@ -1261,9 +1407,7 @@ fn hover_sweeps_trigger_zero_repeated_image_decodes_and_bounded_primitives(
         last_pass_peak = pass_peak;
     }
 
-    let loads_after = handle
-        .update(cx, |_, window, _| window.pending_asset_loads())
-        .expect("open");
+    let loads_after = handle.with_view(cx, |_, window, _| window.pending_asset_loads());
     check_hover_decode_budget(
         "settings-app-icon-picker",
         loads_before,
@@ -1277,38 +1421,34 @@ fn hover_sweeps_trigger_zero_repeated_image_decodes_and_bounded_primitives(
         "settings hover sweep primitives drifted from {first_pass_peak} to {last_pass_peak}"
     );
 
-    handle
-        .update(cx, |_, window, _| window.remove_window())
-        .expect("open");
+    handle.with_view(cx, |_, window, _| window.remove_window());
     cx.run_until_parked();
 
     let browser = Browser::open(cx);
     let mut tabs = Vec::new();
     for i in 0..8 {
         let favicon_url = format!("https://site{i}.example/favicon.png");
-        browser
-            .host
-            .set_favicon_image(&favicon_url, encoded_png(64, (i * 29) as u8, 120, 200));
+        browser.host.set_favicon_image(
+            &favicon_url,
+            crate::primitives::favicon::favicon_from_rgba(patterned_image(
+                64,
+                (i * 29) as u8,
+                120,
+                200,
+            )),
+        );
         let tab = browser.new_tab(cx, &format!("https://site{i}.example/"));
-        browser.act(
+        browser.update_page(
             cx,
-            Action::UpdatePage {
-                tab: tab.clone(),
-                update: ardia_state::PageUpdate {
-                    favicon: Some(Some(favicon_url)),
-                    title: Some(format!("Tab {i}")),
-                    ..Default::default()
-                },
+            &tab,
+            ardia_state::PageUpdate {
+                favicon: Some(Some(favicon_url)),
+                title: Some(format!("Tab {i}")),
+                ..Default::default()
             },
         );
         if i == 0 {
-            browser.act(
-                cx,
-                Action::SetPin {
-                    tab: tab.clone(),
-                    pin: Some(TabPin::TILE),
-                },
-            );
+            browser.set_pin(cx, &tab, Some(TabPin::TILE));
         }
         tabs.push(tab);
     }
@@ -1329,24 +1469,18 @@ fn hover_sweeps_trigger_zero_repeated_image_decodes_and_bounded_primitives(
         row_centers.len()
     );
 
-    let sidebar_loads_before = browser
-        .handle
-        .update(cx, |_, window, _| window.pending_asset_loads())
-        .expect("open");
+    let sidebar_loads_before = browser.update(cx, |_, window, _| window.pending_asset_loads());
     let mut sidebar_peak = sidebar_baseline;
     for _ in 0..3 {
         for &pos in &row_centers {
-            let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+            let mut visual = browser.visual(cx);
             visual.simulate_mouse_move(pos, None, Modifiers::none());
             visual.run_until_parked();
             let count = draw_and_measure_primitives(cx, browser.handle.into());
             sidebar_peak = sidebar_peak.max(count);
         }
     }
-    let sidebar_loads_after = browser
-        .handle
-        .update(cx, |_, window, _| window.pending_asset_loads())
-        .expect("open");
+    let sidebar_loads_after = browser.update(cx, |_, window, _| window.pending_asset_loads());
     check_hover_decode_budget(
         "sidebar-rows",
         sidebar_loads_before,
@@ -1356,9 +1490,325 @@ fn hover_sweeps_trigger_zero_repeated_image_decodes_and_bounded_primitives(
     )
     .expect("sidebar hover budget");
 
-    browser
-        .handle
-        .update(cx, |_, window, _| window.remove_window())
-        .expect("open");
+    browser.update(cx, |_, window, _| window.remove_window());
     cx.run_until_parked();
+}
+
+#[test]
+fn tab_switcher_inks_keep_text_contrast_on_both_panels() {
+    for dark in [false, true] {
+        let colors = crate::sidebar::tab_switcher::switcher_colors(dark);
+        let roles = ardia_theme::tokens::roles(dark);
+        for panel in [roles.panel, roles.popover_fill.over(roles.panel)] {
+            for (label, ink) in [("title", colors.title), ("on_panel", colors.on_panel)] {
+                if let Err(err) = check_wcag_contrast(
+                    &format!("tab switcher {label} dark={dark}"),
+                    hsla_to_rgba(ink),
+                    panel,
+                    4.5,
+                ) {
+                    panic!("{err}");
+                }
+            }
+            let focused = hsla_to_rgba(colors.focus_fill).over(panel);
+            if let Err(err) = check_wcag_contrast(
+                &format!("tab switcher focused title dark={dark}"),
+                hsla_to_rgba(colors.title),
+                focused,
+                4.5,
+            ) {
+                panic!("{err}");
+            }
+        }
+        for page in [RgbaColor::WHITE, RgbaColor::BLACK] {
+            let ink = if page.is_light() {
+                colors.on_page
+            } else {
+                colors.on_dark
+            };
+            if let Err(err) =
+                check_wcag_contrast("tab switcher page glyph", hsla_to_rgba(ink), page, 3.0)
+            {
+                panic!("{err}");
+            }
+        }
+    }
+}
+
+const SITE_GROUNDS: [u32; 16] = [
+    0xFFFFFF, 0xFBFBFB, 0xF7F7F7, 0xEEEEEE, 0xE8E8E8, 0xDDDDFA, 0xF0E6FF, 0xC8C8C8, 0xFFEB3B,
+    0x444444, 0x222222, 0x1E3A8A, 0x0D1117, 0x0A0A0A, 0x050505, 0x000000,
+];
+
+#[test]
+fn the_url_path_stays_readable_one_step_below_the_host_on_any_site_color() {
+    let mut violations = Vec::new();
+    for ground in SITE_GROUNDS {
+        let site = RgbaColor::hex(ground);
+        let ink = crate::content::toolbar::site_ink(site);
+        let host = effective_contrast(hsla_to_rgba(ink.text), site);
+        let path = effective_contrast(hsla_to_rgba(ink.secondary), site);
+        let floor = if host >= 6.5 {
+            NORMAL_TEXT_CONTRAST
+        } else if host >= NORMAL_TEXT_CONTRAST {
+            LARGE_UI_CONTRAST
+        } else {
+            continue;
+        };
+        if path + 0.01 < floor {
+            violations.push(format!(
+                "#{ground:06X}: path {path:.2}:1 is below {floor:.1}:1 (host {host:.2}:1)"
+            ));
+        }
+        if path >= host {
+            violations.push(format!(
+                "#{ground:06X}: path {path:.2}:1 no longer reads below the host {host:.2}:1"
+            ));
+        }
+    }
+    assert!(violations.is_empty(), "{}", violations.join("\n"));
+}
+
+#[test]
+fn the_find_bars_no_results_text_reads_on_its_tinted_bar() {
+    let mut violations = Vec::new();
+    for dark in [false, true] {
+        for color in ProfileColor::ALL {
+            let theme = Theme::preset(ardia_theme::ThemeFamily::Preset(color), dark);
+            for (contrast, theme) in [
+                ("", theme.clone()),
+                (" increased contrast", theme.high_contrast()),
+            ] {
+                let p =
+                    crate::look::Palette::new(&theme, &theme.treatment(), theme.roles.text_primary);
+                let ink = crate::content::find_bar::no_results_ink(&p);
+                if let Err(err) = check_wcag_contrast(
+                    &format!("{color:?} dark={dark}{contrast}: No results"),
+                    hsla_to_rgba(ink),
+                    hsla_to_rgba(p.theme_panel),
+                    NORMAL_TEXT_CONTRAST,
+                ) {
+                    violations.push(err);
+                }
+            }
+        }
+    }
+    assert!(violations.is_empty(), "{}", violations.join("\n"));
+}
+
+fn warning_ink_palettes() -> Vec<(String, crate::look::Palette)> {
+    let mut themes = Vec::new();
+    for dark in [false, true] {
+        for color in ProfileColor::ALL {
+            themes.push((
+                format!("{color:?} dark={dark}"),
+                Theme::preset(ardia_theme::ThemeFamily::Preset(color), dark),
+            ));
+        }
+        for (name, hex, mode) in SATURATED_THEMES {
+            themes.push((
+                format!("custom-{name} dark={dark}"),
+                Theme::custom(
+                    &custom_theme(hex, mode),
+                    ProfileColor::Neutral,
+                    dark,
+                    LookSource::Own,
+                    true,
+                ),
+            ));
+        }
+    }
+    themes
+        .into_iter()
+        .flat_map(|(name, theme)| {
+            [
+                (name.clone(), theme.clone()),
+                (format!("{name} increased contrast"), theme.high_contrast()),
+            ]
+        })
+        .map(|(name, theme)| {
+            let p = crate::look::Palette::new(&theme, &theme.treatment(), theme.roles.text_primary);
+            (name, p)
+        })
+        .collect()
+}
+
+#[test]
+fn warning_text_and_glyphs_read_on_every_ground_they_draw_on() {
+    use crate::primitives::controls::{NoticeTone, notice_look};
+    let mut violations = Vec::new();
+    for (name, p) in warning_ink_palettes() {
+        let base = hsla_to_rgba(p.theme_panel).opaque();
+        let panel = hsla_to_rgba(p.panel).over(base);
+        let group = hsla_to_rgba(p.group_fill).over(panel);
+        let card = hsla_to_rgba(p.card).over(panel);
+        let window = if p.dark {
+            ardia_theme::tokens::system::WINDOW_GROUND_DARK
+        } else {
+            ardia_theme::tokens::system::WINDOW_GROUND_LIGHT
+        };
+        let notice = notice_look(&p, NoticeTone::Warning);
+        let notice_fill = hsla_to_rgba(notice.fill);
+        let live = crate::live::card::live_colors(&p);
+        let ink = hsla_to_rgba(p.panel_text.warning);
+        let glyph = hsla_to_rgba(p.panel_text.warning_glyph);
+        let uses = [
+            (
+                "notice glyph on group",
+                hsla_to_rgba(notice.ink),
+                notice_fill.over(group),
+                LARGE_UI_CONTRAST,
+            ),
+            (
+                "notice glyph on panel",
+                hsla_to_rgba(notice.ink),
+                notice_fill.over(panel),
+                LARGE_UI_CONTRAST,
+            ),
+            (
+                "live pending clock",
+                hsla_to_rgba(live.pending),
+                panel,
+                LARGE_UI_CONTRAST,
+            ),
+            (
+                "live conflict glyph",
+                hsla_to_rgba(live.conflict),
+                panel,
+                LARGE_UI_CONTRAST,
+            ),
+            ("settings warning note", ink, group, NORMAL_TEXT_CONTRAST),
+            (
+                "inspector stderr and warn lines",
+                ink,
+                card,
+                NORMAL_TEXT_CONTRAST,
+            ),
+            ("sync iCloud glyph", glyph, group, LARGE_UI_CONTRAST),
+            (
+                "import failed stage glyph",
+                glyph,
+                window,
+                LARGE_UI_CONTRAST,
+            ),
+        ];
+        for (site, fg, ground, minimum) in uses {
+            if let Err(err) = check_wcag_contrast(&format!("{name}: {site}"), fg, ground, minimum) {
+                violations.push(err);
+            }
+        }
+        for (role, color) in [("text", ink), ("glyph", glyph)] {
+            let hue = color.to_hsl();
+            if !(20.0 / 360.0..=50.0 / 360.0).contains(&hue.h) || hue.s < 0.6 {
+                violations.push(format!(
+                    "{name}: warning {role} ink {color:?} no longer reads as amber ({hue:?})"
+                ));
+            }
+        }
+        if !p.dark && glyph.to_hsl().l < ink.to_hsl().l {
+            violations.push(format!(
+                "{name}: the warning glyph {glyph:?} is darker than its text ink {ink:?}"
+            ));
+        }
+    }
+    assert!(violations.is_empty(), "{}", violations.join("\n"));
+}
+
+fn field_looks() -> Vec<(String, Look)> {
+    let mut looks = Vec::new();
+    for dark in [false, true] {
+        for preset in ProfileColor::ALL {
+            let theme = Theme::preset(ardia_theme::ThemeFamily::Preset(preset), dark);
+            looks.push((
+                format!("preset-{preset:?}/dark={dark}"),
+                Look::gallery(theme, None),
+            ));
+        }
+        for (name, hex, mode) in SATURATED_THEMES {
+            let theme = Theme::custom(
+                &custom_theme(hex, mode),
+                ProfileColor::Neutral,
+                dark,
+                LookSource::Own,
+                true,
+            );
+            looks.push((
+                format!("custom-{name}/dark={dark}"),
+                Look::gallery(theme, None),
+            ));
+        }
+    }
+    looks
+}
+
+#[test]
+fn field_placeholders_read_against_the_field_fill_in_every_theme() {
+    let mut violations = Vec::new();
+    for (name, look) in field_looks() {
+        let p = &look.p;
+        let fill = hsla_to_rgba(p.field).over(hsla_to_rgba(p.canvas()).opaque());
+        let ink = crate::primitives::controls::field_inks(p);
+        for (role, fg, min) in [
+            ("placeholder", ink.placeholder, LARGE_UI_CONTRAST),
+            ("text", ink.text, NORMAL_TEXT_CONTRAST),
+        ] {
+            if let Err(err) =
+                check_wcag_contrast(&format!("{name}/field {role}"), hsla_to_rgba(fg), fill, min)
+            {
+                violations.push(err);
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "field ink violations:\n{}",
+        violations.join("\n")
+    );
+}
+
+struct FramedField {
+    input: gpui::Entity<crate::primitives::text_input::TextInput>,
+    p: crate::look::Palette,
+}
+
+impl gpui::Render for FramedField {
+    fn render(
+        &mut self,
+        _: &mut gpui::Window,
+        _: &mut gpui::Context<Self>,
+    ) -> impl gpui::IntoElement {
+        use gpui::ParentElement as _;
+        crate::primitives::controls::search_field_box(&self.input, &self.p)
+            .child(self.input.clone())
+    }
+}
+
+#[gpui::test]
+fn a_framed_field_repaints_its_inks_when_the_palette_changes(cx: &mut TestAppContext) {
+    use crate::primitives::text_input::{InputStyle, TextInput};
+    let theme = |dark| {
+        Theme::preset(
+            ardia_theme::ThemeFamily::Preset(ProfileColor::Neutral),
+            dark,
+        )
+    };
+    let light = Look::gallery(theme(false), None).p;
+    let dark = Look::gallery(theme(true), None).p;
+    let (view, cx) = cx.add_window_view(|_, cx| {
+        let input = cx.new(|cx| {
+            let mut input = TextInput::new("Search history", cx);
+            input.set_style(InputStyle::palette(&light), cx);
+            input
+        });
+        FramedField { input, p: light }
+    });
+    cx.run_until_parked();
+    view.update(cx, |field, cx| {
+        field.p = dark;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let style = view.read_with(cx, |field, cx| *field.input.read(cx).style());
+    let ink = crate::primitives::controls::field_inks(&dark);
+    assert_eq!([style.text, style.placeholder], [ink.text, ink.placeholder]);
 }

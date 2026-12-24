@@ -235,6 +235,7 @@ pub const ELEMENT_METHODS: &[(&str, &str)] = &[
     ("onMouseUp", "(handler: Handler<MousePayload>): this"),
     ("onMouseMove", "(handler: Handler<MousePayload>): this"),
     ("onHover", "(handler: Handler<HoverPayload>): this"),
+    ("onPinch", "(handler: Handler<PinchPayload>): this"),
     ("onScroll", "(handler: Handler<ScrollPayload>): this"),
     ("onKeyDown", "(handler: Handler<KeyPayload>): this"),
     ("key", "(key: string | number): this"),
@@ -332,15 +333,12 @@ class El {
   child(node) { pushChild(this.$c, node); return this; }
   children(...nodes) { pushChild(this.$c, nodes); return this; }
   on(name, handler) { if (typeof handler === "function") { if (!this.$h) this.$h = {}; this.$h[String(name)] = handler; } return this; }
-  onClick(handler) { return this.on("click", handler); }
-  onMouseDown(handler) { return this.on("mouseDown", handler); }
-  onMouseUp(handler) { return this.on("mouseUp", handler); }
-  onMouseMove(handler) { return this.on("mouseMove", handler); }
-  onHover(handler) { return this.on("hover", handler); }
-  onScroll(handler) { return this.on("scroll", handler); }
-  onKeyDown(handler) { return this.on("keyDown", handler); }
   key(value) { this.$kv = value == null ? null : String(value); return this; }
   id(value) { return this.key(value); }
+}
+for (const event of ["click", "mouseDown", "mouseUp", "mouseMove", "hover", "pinch", "scroll", "keyDown"]) {
+  const method = "on" + event[0].toUpperCase() + event.slice(1);
+  Object.defineProperty(El.prototype, method, { value(handler) { return this.on(event, handler); }, writable: true, configurable: true });
 }
 for (const [name, template, kind] of FLUENT) {
   El.prototype[name] = kind === 0
@@ -664,7 +662,84 @@ const host = Object.freeze({
     }
     return jsonStringify(failures);
   },
+  fireTimer(id, nowMs) {
+    const entry = timers.get(id);
+    if (!entry) return "[]";
+    if (entry.owner && !views.has(entry.owner.id)) {
+      cancelTimer(id);
+      return "[]";
+    }
+    if (!entry.repeat) {
+      timers.delete(id);
+      if (entry.owner && entry.off) entry.owner.subs.delete(entry.off);
+    }
+    const previous = current;
+    current = entry.owner;
+    const failures = [];
+    try {
+      if (entry.raf) {
+        entry.callback(nowMs);
+      } else {
+        entry.callback(...entry.args);
+      }
+    } catch (error) {
+      if (entry.repeat) cancelTimer(id);
+      if (entry.owner) {
+        for (const [tid, other] of [...timers.entries()]) {
+          if (other.owner === entry.owner) cancelTimer(tid);
+        }
+      }
+      let message = "timer callback threw";
+      let stack = null;
+      try {
+        const raw = error && typeof error === "object" ? error.message : undefined;
+        message = String(typeof raw === "string" ? raw : error).slice(0, 4096);
+      } catch {}
+      try {
+        const raw = error && typeof error === "object" ? error.stack : undefined;
+        if (typeof raw === "string") stack = raw.slice(0, 16384);
+      } catch {}
+      failures.push({
+        view: entry.owner ? entry.owner.id : null,
+        message,
+        stack,
+      });
+    } finally {
+      current = previous;
+    }
+    return jsonStringify(failures);
+  },
 });
+const MAX_TIMERS = 4096;
+let nextTimer = 1;
+const timers = new Map();
+const cancelTimer = (id) => {
+  const num = Number(id);
+  const entry = timers.get(num);
+  if (!entry) return;
+  timers.delete(num);
+  if (entry.owner && entry.off) entry.owner.subs.delete(entry.off);
+  N.clearTimer(num);
+};
+const scheduleTimer = (callback, delay, repeat, raf, args) => {
+  if (typeof callback !== "function") throw new TypeError("timer callback must be a function");
+  if (timers.size >= MAX_TIMERS) throw new RangeError("ardia: too many active timers");
+  const id = nextTimer++;
+  const owner = current;
+  const ms = Number.isFinite(Number(delay)) ? Math.max(0, Math.floor(Number(delay))) : 0;
+  const off = () => cancelTimer(id);
+  timers.set(id, { callback, args, repeat, raf, owner, off });
+  if (owner) owner.subs.add(off);
+  N.setTimer(id, ms, repeat);
+  return id;
+};
+const setTimeout = (callback, delay = 0, ...args) => scheduleTimer(callback, delay, false, false, args);
+const clearTimeout = (id) => cancelTimer(id);
+const setInterval = (callback, delay = 0, ...args) => scheduleTimer(callback, delay, true, false, args);
+const clearInterval = (id) => cancelTimer(id);
+const requestAnimationFrame = (callback) => scheduleTimer(callback, 16, false, true, []);
+const cancelAnimationFrame = (id) => cancelTimer(id);
+const performance = Object.freeze({ now: () => N.nowMs() });
 const show = (args) => args.map((value) => typeof value === "string" ? value : (() => { try { return jsonStringify(value); } catch { return String(value); } })()).join(" ");
 const console = Object.freeze({
   log: (...args) => N.log("info", show(args)),
@@ -673,7 +748,18 @@ const console = Object.freeze({
   error: (...args) => N.log("error", show(args)),
   debug: (...args) => N.log("debug", show(args)),
 });
-for (const [name, value] of [["__ardiaUi", ui], ["__ardiaHost", host], ["console", console]]) {
+for (const [name, value] of [
+  ["__ardiaUi", ui],
+  ["__ardiaHost", host],
+  ["console", console],
+  ["setTimeout", setTimeout],
+  ["clearTimeout", clearTimeout],
+  ["setInterval", setInterval],
+  ["clearInterval", clearInterval],
+  ["requestAnimationFrame", requestAnimationFrame],
+  ["cancelAnimationFrame", cancelAnimationFrame],
+  ["performance", performance],
+]) {
   Object.defineProperty(G, name, { value, writable: false, configurable: false, enumerable: false });
 }
 })();

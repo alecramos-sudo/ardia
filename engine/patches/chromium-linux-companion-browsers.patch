@@ -36,7 +36,7 @@ companion or a host.
        TabRestoreServiceFactory::GetForProfile(browser_->GetProfile());
 --- a/chrome/browser/ui/unload_controller.cc
 +++ b/chrome/browser/ui/unload_controller.cc
-@@ -70,6 +70,9 @@
+@@ -72,6 +72,9 @@
  
  DEFINE_USER_DATA(UnloadController);
  
@@ -46,7 +46,7 @@ companion or a host.
  namespace {
  
  // Returns a pair [last_window, last_window_for_profile] indicating if `browser`
-@@ -84,7 +87,8 @@ std::pair<bool, bool> IsLastWindow(const BrowserWindowInterface* browser) {
+@@ -86,7 +89,8 @@
          // closing. Window closing may be delayed, and windows that are in the
          // process of closing don't count against our totals.
          if (other_browser == browser ||
@@ -56,7 +56,7 @@ companion or a host.
            return true;
          }
  
-@@ -237,7 +241,8 @@ void UnloadController::OnWindowClosing() {
+@@ -239,7 +243,8 @@
        (browser_type == BrowserWindowInterface::Type::TYPE_APP_POPUP);
  #endif
  
@@ -66,7 +66,7 @@ companion or a host.
      tab_restore_service->BrowserClosing(BrowserLiveTabContext::From(browser_));
    }
  
-@@ -1312,7 +1317,7 @@ UnloadController::MaybeWarnBeforeClosing(
+@@ -1389,7 +1394,7 @@
    // before-unload handlers by setting `force_skip_warning_user_on_close_` to
    // true or there are no pending downloads we need to prompt about) then
    // there's no need to warn.
@@ -75,23 +75,23 @@ companion or a host.
      return WarnBeforeClosingResult::kOkToClose;
    }
  
-@@ -1423,7 +1428,14 @@ bool UnloadController::CanCloseWithMultipleTabs() {
+@@ -1500,7 +1505,14 @@
    if (!base::CommandLine::ForCurrentProcess()->HasSwitch("close-confirmation"))
      return true;
  
--  if (browser_->tab_strip_model()->count() == 0)
+-  if (browser_->GetTabStripModel()->count() == 0)
 +  const int window_tab_count =
 +      g_ardia_linux_window_tab_count
 +          ? g_ardia_linux_window_tab_count(browser_.get())
 +          : -1;
 +  const int tab_count = window_tab_count >= 0
 +                            ? window_tab_count
-+                            : browser_->tab_strip_model()->count();
++                            : browser_->GetTabStripModel()->count();
 +  if (tab_count == 0)
      return true;
  
    // If we've prompted, we need to hear from the user before we
-@@ -1442,7 +1454,8 @@ bool UnloadController::CanCloseWithMultipleTabs() {
+@@ -1519,7 +1531,8 @@
      // Don't count this browser window or any other in the process of closing.
      // Window closing may be delayed, and windows that are in the process of
      // closing don't count against our totals.
@@ -101,18 +101,18 @@ companion or a host.
        total_window_count++;
      }
      return true;
-@@ -1452,7 +1465,7 @@ bool UnloadController::CanCloseWithMultipleTabs() {
+@@ -1529,7 +1542,7 @@
    bool show_confirmation_last_window = flag_value == "last";
  
    if (show_confirmation_last_window) {
--    if (total_window_count >= 1 || browser_->tab_strip_model()->count() <= 1)
+-    if (total_window_count >= 1 || browser_->GetTabStripModel()->count() <= 1)
 +    if (total_window_count >= 1 || tab_count <= 1)
        return true;
    } else {
      if (total_window_count == 0)
 --- a/chrome/browser/ui/views/frame/browser_view.cc
 +++ b/chrome/browser/ui/views/frame/browser_view.cc
-@@ -442,6 +442,13 @@ using content::WebContents;
+@@ -440,6 +440,13 @@ using content::WebContents;
  using input::NativeWebKeyboardEvent;
  using web_modal::WebContentsModalDialogHost;
  
@@ -126,7 +126,7 @@ companion or a host.
  namespace {
  
  bool ArdiaLinuxBackgroundInstance() {
-@@ -2358,6 +2365,11 @@ void BrowserView::Show() {
+@@ -1833,6 +1840,11 @@ void BrowserView::Show() {
      return;
    }
  
@@ -138,7 +138,7 @@ companion or a host.
    if (auto* manager = InitialWebUIManager::From(browser())) {
      if (manager->RequestDeferShow(base::BindOnce(
              &BrowserView::Show, weak_ptr_factory_.GetWeakPtr()))) {
-@@ -2432,6 +2444,10 @@ void BrowserView::Show() {
+@@ -1907,6 +1919,10 @@ void BrowserView::Show() {
  }
  
  void BrowserView::ShowInactive() {
@@ -149,7 +149,7 @@ companion or a host.
    if (!browser_widget_->IsVisible()) {
      browser_widget_->ShowInactive();
    }
-@@ -2446,6 +2462,10 @@ bool BrowserView::IsVisible() const {
+@@ -1921,6 +1937,10 @@ bool BrowserView::IsVisible() const {
  }
  
  void BrowserView::SetBounds(const gfx::Rect& bounds) {
@@ -160,7 +160,7 @@ companion or a host.
    if (BrowserWindowFullscreenController::From(browser())->IsForceFullscreen()) {
      return;
    }
-@@ -2477,6 +2497,11 @@ void BrowserView::Activate() {
+@@ -1957,6 +1977,11 @@ void BrowserView::Activate() {
      return;
    }
  
@@ -172,7 +172,7 @@ companion or a host.
    if (auto* manager = InitialWebUIManager::From(browser())) {
      if (manager->RequestDeferShow(base::BindOnce(
              &BrowserView::Activate, weak_ptr_factory_.GetWeakPtr()))) {
-@@ -2495,6 +2520,10 @@ void BrowserView::Activate() {
+@@ -1986,6 +2011,10 @@ void BrowserView::Activate() {
  }
  
  void BrowserView::Deactivate() {
@@ -183,7 +183,7 @@ companion or a host.
    browser_widget_->Deactivate();
  }
  
-@@ -2503,6 +2532,10 @@ bool BrowserView::IsActive() const {
+@@ -1994,6 +2023,10 @@ bool BrowserView::IsActive() const {
  }
  
  void BrowserView::FlashFrame(bool flash) {
@@ -194,7 +194,7 @@ companion or a host.
    browser_widget_->FlashFrame(flash);
  }
  
-@@ -2980,14 +3013,26 @@ bool BrowserView::IsMinimized() const {
+@@ -2471,14 +2504,26 @@ bool BrowserView::IsMinimized() const {
  }
  
  void BrowserView::Maximize() {
@@ -221,7 +221,7 @@ companion or a host.
    browser_widget_->Restore();
  }
  
-@@ -4213,11 +4258,30 @@ std::unique_ptr<FindBar> BrowserView::CreateFindBar() {
+@@ -3746,11 +3791,30 @@ std::unique_ptr<FindBar> BrowserView::CreateFindBar() {
  }
  
  WebContentsModalDialogHost* BrowserView::GetWebContentsModalDialogHost() {
@@ -252,7 +252,7 @@ companion or a host.
    ContentsContainerView* const contents_container_view =
        multi_contents_view_->GetContentsContainerViewFor(web_contents);
    // `contents_container_view` can be null in cases where a modal dialog is
-@@ -6422,6 +6486,10 @@ void BrowserView::PrepareFullscreen(bool fullscreen) {
+@@ -5993,7 +6057,11 @@ void BrowserView::PrepareFullscreen(bool fullscreen) {
  
  void BrowserView::ProcessFullscreen(bool fullscreen, const int64_t display_id) {
    CHECK(!base::FeatureList::IsEnabled(features::kAsyncFullscreenWindowState));
@@ -261,9 +261,10 @@ companion or a host.
 +    return;
 +  }
  
-   if (in_process_fullscreen_) {
+   if (in_process_fullscreen_ || !browser_widget_ ||
+       browser_widget_->IsClosed() || browser_->IsDeleteScheduled()) {
      return;
-@@ -6466,6 +6534,10 @@ void BrowserView::ProcessFullscreen(bool fullscreen, const int64_t display_id) {
+@@ -6044,6 +6112,10 @@ void BrowserView::ProcessFullscreen(bool fullscreen, const int64_t display_id) {
  }
  
  void BrowserView::RequestFullscreen(bool fullscreen, int64_t display_id) {
@@ -286,7 +287,7 @@ companion or a host.
  namespace {
  
  constexpr UrlIdentity::TypeSet allowed_types = {
-@@ -347,6 +350,12 @@ BrowserWindowInterface* PermissionPromptBaseView::GetBrowser() {
+@@ -370,6 +373,12 @@ BrowserWindowInterface* PermissionPromptBaseView::GetBrowser() {
  
  gfx::NativeWindow PermissionPromptBaseView::GetNativeWindow() {
    BrowserWindowInterface* browser = GetBrowser();

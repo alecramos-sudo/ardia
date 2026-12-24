@@ -27,7 +27,7 @@ def parse(text):
         return None
 disk = shutil.disk_usage(os.path.expanduser("~"))
 rosetta = subprocess.run(["arch", "-x86_64", "/usr/bin/true"], capture_output=True).returncode == 0
-tools = {name: shutil.which(name) is not None for name in ["ffmpeg", "jq", "node", "python3", "gh", "git", "tart", "sshpass", "qemu-system-aarch64", "swtpm", "shellcheck"]}
+tools = {name: shutil.which(name) is not None for name in ["ffmpeg", "jq", "node", "python3", "gh", "git", "tart", "qemu-system-aarch64", "swtpm", "shellcheck"]}
 print(json.dumps({
     "host": platform.node().split(".")[0],
     "arch": platform.machine(),
@@ -55,7 +55,7 @@ failed=0
 for host in "${hosts[@]}"; do
   host="$(lab_host "$host")"
   if [ "$host" = local ]; then local_status; continue; fi
-  if ! tar -C "$repo_root" -cf - scripts/test-lab | lab_ssh "$host" 'd="$(mktemp -d)" && tar -C "$d" -xf - && "$d/scripts/test-lab/status.sh" --local; s=$?; rm -rf "$d"; exit $s'; then
+  if ! tar -C "$repo_root" -cf - scripts/test-lab scripts/lib/launchservices.sh | lab_ssh "$host" 'd="$(mktemp -d)" && tar -C "$d" -xf - && "$d/scripts/test-lab/status.sh" --local; s=$?; rm -rf "$d"; exit $s'; then
     printf '{"host":"%s","reachable":false}\n' "$host"
     failed=1
   fi

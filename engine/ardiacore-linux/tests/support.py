@@ -1,3 +1,5 @@
+import atexit
+import functools
 import hashlib
 import json
 import os
@@ -12,7 +14,11 @@ import tempfile
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-LINUX = ROOT / 'src/ardia/linux'
+REPO = ROOT.parents[1]
+SOURCE = ROOT / 'src'
+LINUX = SOURCE / 'ardia/linux'
+DESKTOP_SOURCE = ROOT.parent / 'ardiacore-desktop/src'
+DESKTOP = DESKTOP_SOURCE / 'ardia/desktop'
 FIXTURES = ROOT / 'tests/fixtures'
 CORE_RS = ROOT.parents[1] / 'packages/core-rs'
 
@@ -299,6 +305,29 @@ def method(source, signature):
     return source[start:end]
 
 
+def between(text, start, end):
+    begin = text.index(start)
+    return text[begin:text.index(end, begin)]
+
+
+def inline_body(source, signature):
+    start = source.index(signature)
+    return source[start:source.index('\n  }\n', start)]
+
+
+def run_ok_program(test, source):
+    with tempfile.TemporaryDirectory(prefix='ardia-' + source.removesuffix('_test.cc').replace('_', '-') + '-') as directory:
+        binary = pathlib.Path(directory) / 'program'
+        subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++20', '-Wall', '-Wextra', '-Werror', '-g',
+                        '-fsanitize=address,undefined', '-fno-omit-frame-pointer', '-I', str(SOURCE), '-I', str(DESKTOP_SOURCE),
+                        str(ROOT / 'tests' / source), '-o', str(binary)],
+                       check=True, text=True, timeout=180)
+        result = subprocess.run([str(binary)], text=True, timeout=60, capture_output=True,
+                                env={**os.environ, 'UBSAN_OPTIONS': 'halt_on_error=1'})
+        test.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        test.assertEqual(result.stdout, 'ok\n')
+
+
 def compile_and_run(test, name, sources, args=(), extra_includes=()):
     compiler = shutil.which('clang++') or shutil.which('c++')
     if compiler is None:
@@ -309,7 +338,7 @@ def compile_and_run(test, name, sources, args=(), extra_includes=()):
         compiled = subprocess.run([
             compiler, '-std=c++20', '-Wall', '-Wextra', '-Werror', '-g',
             '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
-            *[f'-I{path}' for path in extra_includes], '-I', str(ROOT / 'src'), '-I', str(ROOT.parent / 'ardiacore-desktop' / 'src'),
+            *[f'-I{path}' for path in extra_includes], '-I', str(SOURCE), '-I', str(DESKTOP_SOURCE),
             *[str(source) for source in sources], '-o', str(executable),
         ], capture_output=True, text=True, timeout=120)
         test.assertEqual(compiled.returncode, 0, compiled.stderr)
@@ -452,29 +481,32 @@ def folder(name, children):
 class ImportFixture(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        cls.binary = ImportFixture.build_scenarios()
+
+    @staticmethod
+    @functools.cache
+    def build_scenarios():
         compiler = shutil.which('clang++') or shutil.which('c++')
         if compiler is None or shutil.which('openssl') is None:
             raise unittest.SkipTest('C++ compiler or openssl is unavailable')
-        cls.build = tempfile.TemporaryDirectory(prefix='ardia-import-build-')
-        root = pathlib.Path(cls.build.name)
+        build = tempfile.TemporaryDirectory(prefix='ardia-import-build-')
+        atexit.register(build.cleanup)
+        root = pathlib.Path(build.name)
         include = root / 'include'
         for name, text in SHIMS.items():
             (include / name).parent.mkdir(parents=True, exist_ok=True)
             (include / name).write_text(text)
         shutil.copy(FIXTURES / 'import_base.h', include / 'import_base.h')
-        cls.binary = root / 'import-scenarios'
+        binary = root / 'import-scenarios'
         compiled = subprocess.run([
             compiler, '-std=c++20', '-Wall', '-Wextra', '-Werror', '-g', '-fsanitize=address,undefined',
-            '-fno-omit-frame-pointer', f'-I{include}', '-I', str(ROOT / 'src'), '-I', str(ROOT.parent / 'ardiacore-desktop' / 'src'),
+            '-fno-omit-frame-pointer', f'-I{include}', '-I', str(SOURCE), '-I', str(DESKTOP_SOURCE),
             *[str(LINUX / name) for name in IMPORT_SOURCES],
-            str(FIXTURES / 'import_scenarios.cc'), '-lsqlite3', '-lcrypto', '-ldl', '-o', str(cls.binary),
+            str(FIXTURES / 'import_scenarios.cc'), '-lsqlite3', '-lcrypto', '-ldl', '-o', str(binary),
         ], capture_output=True, text=True, timeout=300)
         if compiled.returncode != 0:
             raise AssertionError(compiled.stderr)
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.build.cleanup()
+        return binary
 
     def setUp(self):
         self.scratch = tempfile.TemporaryDirectory(prefix='ardia-import-')

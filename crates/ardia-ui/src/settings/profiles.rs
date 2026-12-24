@@ -1,3 +1,5 @@
+use crate::primitives::controls::TabControl;
+use crate::primitives::tokens::typography::TextRole;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -9,8 +11,8 @@ use ardia_state::profiles::Profile;
 use ardia_state::{Action, ProfileId};
 use ardia_theme::motion::Spring;
 use gpui::{
-    AnyElement, App, Bounds, DispatchPhase, ElementId, Entity, FocusHandle, FontWeight, Hsla,
-    IntoElement, KeyDownEvent, Keystroke, MouseButton, MouseMoveEvent, MouseUpEvent, OngoingScroll,
+    AnyElement, App, Bounds, DispatchPhase, ElementId, Entity, FocusHandle, Hsla, IntoElement,
+    KeyDownEvent, Keystroke, MouseButton, MouseMoveEvent, MouseUpEvent, OngoingScroll,
     ParentElement, Pixels, Point, RenderOnce, ScrollHandle, SharedString, Styled, Window, canvas,
     deferred, div, point, prelude::*, rgba,
 };
@@ -20,34 +22,35 @@ use crate::icon_picker::Anchor;
 use crate::icon_picker::symbols::icon_symbol;
 use crate::look::Palette;
 use crate::msg::{Emit, Msg};
-use crate::primitives::a11y::Accessible;
+
 use crate::primitives::controls::{
     IconButton, PushButton, Toggle, focus_ring, keyboard_focus, presses_focused_button,
 };
 use crate::primitives::icons::Icon;
 use crate::primitives::theme_bridge::hsla;
 use crate::primitives::tokens::{Curve, SpringPair, Tween, duration};
+use crate::primitives::tokens::{capsule, space};
 use crate::profiles::layer::{PeopleMsg, ProfilePlace};
 use crate::profiles::{PROFILE_SYMBOLS, profile_badge, tokens as profile_tokens};
+use crate::reorder_row::trade_index;
 use crate::scale::px;
 use crate::settings::SettingsWindowView;
-use crate::settings::panes::{ROW_MIN_HEIGHT, ROW_PAD_X, ROW_PAD_Y, selected_profile};
+use crate::settings::panes::selected_profile;
+use crate::sidebar::motion_clock;
 
-pub const PILL_HEIGHT: f32 = 28.0;
+pub const PILL_HEIGHT: f32 = ardia_theme::tokens::pill_height::PROMPT;
 pub const PILL_BADGE: f32 = 18.0;
-pub const PILL_PLUS_GLYPH: f32 = 13.0;
-pub const PILL_GAP: f32 = 2.0;
+pub const PILL_GAP: f32 = ardia_theme::tokens::space::XXS;
 pub const PILL_NAME_MAX: f32 = 160.0;
-pub const TRAY_PAD: f32 = 2.0;
+pub const TRAY_PAD: f32 = ardia_theme::tokens::space::XXS;
 pub const BAR_TOP: f32 = 20.0;
 pub const DRAG_SLOP: f32 = 3.0;
 pub const LAYOUT_SLACK: f32 = 0.5;
 pub const HEAD_BADGE: f32 = 64.0;
-pub const HEAD_GAP: f32 = 10.0;
-pub const HEAD_NAME_LINE: f32 = 18.0;
-pub const HEAD_LINE_GAP: f32 = 1.0;
+pub const HEAD_GAP: f32 = ardia_theme::tokens::space::ML;
+
 pub const STACK_DOT: f32 = 14.0;
-pub const THUMB_SPRING: Spring = Spring::new(0.2, 0.9);
+pub const THUMB_SPRING: Spring = Spring::SPLIT_SIZE;
 pub const BADGE_ANCHOR: &str = "profile-head-badge";
 pub const CHANGE_ANCHOR: &str = "profile-icon-change";
 const TRAY_KEY: &str = "settings-profile-tray";
@@ -118,7 +121,11 @@ pub fn description(view: &SettingsWindowView, id: &str) -> Option<String> {
     let profile = selected_profile(view)?;
     let sharing = profile_circles::shared_with(state, &profile).len() > 1;
     match id {
-        "profiles.icon" => Some(icon_title(state.profile(profile.as_str())?.icon.as_deref())),
+        "profiles.icon" => state
+            .profile(profile.as_str())?
+            .icon
+            .as_deref()
+            .map(|icon| icon_title(Some(icon))),
         "profiles.syncThisProfile" if sharing => Some(
             "Its tabs sync here; the data it shares syncs with the profile that owns it."
                 .to_owned(),
@@ -184,40 +191,18 @@ fn extra_row(
 ) -> AnyElement {
     let selector = id.clone();
     div()
-        .id(SharedString::from(id))
         .debug_selector(move || selector)
-        .min_h(px(ROW_MIN_HEIGHT))
-        .px(px(ROW_PAD_X))
-        .py(px(ROW_PAD_Y))
-        .flex()
-        .items_center()
-        .gap(px(12.))
-        .children(leading)
         .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .text_size(px(crate::primitives::tokens::type_size::body()))
-                        .line_height(px(crate::primitives::tokens::line_height::body()))
+            crate::primitives::list::Row::new(SharedString::from(id), p)
+                .title_element(
+                    crate::settings::panes::body_text()
                         .text_color(p.text)
                         .child(title),
                 )
-                .when_some(detail, |this, detail| {
-                    this.child(
-                        div()
-                            .mt(px(2.))
-                            .text_size(px(crate::primitives::tokens::type_size::caption()))
-                            .line_height(px(crate::primitives::tokens::line_height::caption()))
-                            .text_color(p.text_secondary)
-                            .child(detail),
-                    )
-                }),
+                .when_some(leading, |row, leading| row.icon(leading))
+                .when_some(detail, |row, detail| row.description(detail))
+                .children(control.map(|control| div().flex_none().child(control))),
         )
-        .children(control.map(|control| div().flex_none().child(control)))
         .into_any_element()
 }
 
@@ -240,7 +225,6 @@ fn row_toggle(
                 &view.look.p,
             )
             .label(label)
-            .native(true)
             .disabled(disabled)
             .on_toggle(move |value, window, cx| send_all(&emit, msgs(value), window, cx)),
         )
@@ -293,7 +277,7 @@ pub fn icon_control(view: &SettingsWindowView) -> AnyElement {
     div()
         .flex()
         .items_center()
-        .gap(px(6.))
+        .gap(px(space::S))
         .children(remove)
         .child(change)
         .into_any_element()
@@ -321,10 +305,10 @@ pub fn shared_data_rows(view: &SettingsWindowView) -> Vec<AnyElement> {
         &p,
         "profile-shared-data".to_owned(),
         Some(color_stack(&colors, p.dark)),
-        SharedString::new_static("Shared data"),
-        Some(format!(
-            "{} share Cookies, Passwords, Extensions, Bookmarks, and History. Each keeps its own tabs.",
-            list_of(&names, "and")
+        SharedString::new_static(crate::i18n::t("Shared data")),
+        Some(crate::i18n::tf(
+            "{profiles} share cookies, passwords, extensions, bookmarks and history. Each keeps its own tabs.",
+            &[("profiles", &list_of(&names, "and"))],
         )),
         None,
     )]
@@ -397,10 +381,16 @@ pub fn sync_tab_rows(view: &SettingsWindowView) -> Vec<AnyElement> {
         &p,
         "setting:profiles.syncTabs".to_owned(),
         None,
-        SharedString::new_static("Sync All Open Tabs"),
+        SharedString::new_static(crate::i18n::t("Sync All Open Tabs")),
         Some(
-            "Every open tab in this profile, not just pinned ones, is the same on all your Macs."
-                .to_owned(),
+            if tabs_type {
+                crate::i18n::t(
+                    "Every open tab in this profile, not just pinned ones, is the same on all your devices.",
+                )
+            } else {
+                crate::i18n::t("Turn on Open Tabs under What syncs in General settings to use this.")
+            }
+            .to_owned(),
         ),
         Some(toggle),
     )]
@@ -456,48 +446,34 @@ pub fn head(view: &SettingsWindowView) -> Option<AnyElement> {
             .items_center()
             .gap(px(HEAD_GAP))
             .child(
-                div()
-                    .id("profile-head-badge")
-                    .a11y_button("Change Icon")
-                    .debug_selector(|| "profile-head-badge".into())
-                    .relative()
-                    .cursor_pointer()
-                    .tooltip(crate::primitives::controls::tooltip(
-                        SharedString::new_static("Change Icon"),
-                        &p,
-                    ))
-                    .child(measured(BADGE_ANCHOR.to_owned()))
-                    .child(profile_badge(&*view.host, found, HEAD_BADGE))
-                    .on_click(move |_, window, cx| {
+                crate::primitives::controls::PushButton::surface(
+                    "profile-head-badge",
+                    "Change Icon",
+                    move |_, window, cx| {
                         send_all(
                             &emit,
                             icon_picker_msgs(&target, anchor_of(BADGE_ANCHOR)),
                             window,
                             cx,
                         )
-                    }),
+                    },
+                )
+                .debug_selector(|| "profile-head-badge".into())
+                .relative()
+                .cursor_pointer()
+                .tooltip(crate::primitives::controls::tooltip(
+                    SharedString::new_static("Change Icon"),
+                    &p,
+                ))
+                .child(measured(BADGE_ANCHOR.to_owned()))
+                .child(profile_badge(&*view.host, found, HEAD_BADGE)),
             )
             .child(
-                div()
+                TextRole::Supporting
+                    .apply(div())
                     .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(HEAD_LINE_GAP))
-                    .child(
-                        div()
-                            .text_size(px(crate::primitives::tokens::type_size::title()))
-                            .line_height(px(HEAD_NAME_LINE))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.text)
-                            .child(found.name.clone()),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(crate::primitives::tokens::type_size::small()))
-                            .line_height(px(crate::primitives::tokens::line_height::small()))
-                            .text_color(p.text_secondary)
-                            .child(crate::settings::panes::profile_stats(&view.state, &profile)),
-                    ),
+                    .text_color(p.text_secondary)
+                    .child(crate::settings::panes::profile_stats(view, &profile)),
             )
             .into_any_element(),
     )
@@ -585,17 +561,10 @@ impl TrayMotion {
     }
 
     fn settling(&self, now: Instant) -> bool {
-        self.thumb.running(now, THUMB_SPRING)
-            || self.offsets.values().any(|tween| tween.running(now))
+        self.thumb.running(now) || self.offsets.values().any(|tween| tween.running(now))
     }
 
-    fn sync(
-        &mut self,
-        ids: &[ProfileId],
-        selected: Option<&ProfileId>,
-        now: Instant,
-        reduce: bool,
-    ) {
+    fn sync(&mut self, ids: &[ProfileId], selected: Option<&ProfileId>, now: Instant) {
         if self.order_seen != ids {
             self.order_seen = ids.to_vec();
             self.offsets.clear();
@@ -608,16 +577,16 @@ impl TrayMotion {
         };
         match &self.shown {
             Some(shown) if shown == selected => {
-                if !self.thumb.running(now, THUMB_SPRING) && self.thumb.to != to {
+                if !self.thumb.running(now) && self.thumb.to != to {
                     self.thumb.jump(to);
                 }
             }
-            Some(_) if !reduce => {
-                let from = self.thumb.value(now, THUMB_SPRING);
+            Some(_) => {
+                let from = self.thumb.value(now);
                 self.thumb.jump(from);
                 self.thumb.retarget(to, now, THUMB_SPRING);
             }
-            _ => self.thumb.jump(to),
+            None => self.thumb.jump(to),
         }
         self.shown = Some(selected.clone());
     }
@@ -701,16 +670,12 @@ impl TrayMotion {
         };
         let shift = drag_shift(slot, first, last, dx);
         self.offsets.insert(press.id.clone(), Tween::at(shift));
-        let center = slot.0 + slot.1 / 2.0 + shift;
-        let to = ids
+        let known: Vec<&ProfileId> = ids.iter().filter(|id| self.slot(id).is_some()).collect();
+        let cells: Vec<(f32, f32)> = known.iter().filter_map(|id| self.slot(id)).collect();
+        let to = known
             .iter()
-            .filter(|other| {
-                **other != press.id
-                    && self
-                        .slot(other)
-                        .is_some_and(|(sx, sw)| sx + sw / 2.0 < center)
-            })
-            .count();
+            .position(|id| **id == press.id)
+            .map_or(press.to, |from| trade_index(&cells, from, shift));
         let moved = to != press.to;
         if moved {
             press.to = to;
@@ -724,7 +689,7 @@ impl TrayMotion {
                     .offsets
                     .entry(other.clone())
                     .or_insert_with(|| Tween::at(0.0));
-                tween.retarget(target, duration::BASE, Curve::Enter, now);
+                tween.retarget(target, duration::base(), Curve::Enter, now);
             }
         }
         self.press = Some(press);
@@ -733,7 +698,7 @@ impl TrayMotion {
 
     fn settle_all(&mut self, now: Instant) {
         for tween in self.offsets.values_mut() {
-            tween.retarget(0.0, duration::BASE, Curve::Enter, now);
+            tween.retarget(0.0, duration::base(), Curve::Enter, now);
         }
     }
 }
@@ -891,8 +856,7 @@ pub fn profile_bar(view: &SettingsWindowView) -> AnyElement {
         emit: view.emit.clone(),
     };
     let create = IconButton::new("profile-create", Icon::Plus, &p)
-        .square(PILL_HEIGHT, PILL_HEIGHT / 2.)
-        .glyph(PILL_PLUS_GLYPH)
+        .square(PILL_HEIGHT, capsule(PILL_HEIGHT))
         .tooltip("Create Profile", &p)
         .on_click({
             let create = view.emit.click(Msg::People(PeopleMsg::CreateProfile));
@@ -903,13 +867,12 @@ pub fn profile_bar(view: &SettingsWindowView) -> AnyElement {
             }
         });
     div()
-        .debug_selector(|| "setting:profiles.profiles".into())
         .child(
             div()
                 .mt(px(BAR_TOP))
                 .flex()
                 .items_center()
-                .gap(px(6.))
+                .gap(px(space::S))
                 .child(tray)
                 .child(
                     div()
@@ -929,7 +892,7 @@ fn end_press(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let now = Instant::now();
+    let now = motion_clock::now();
     let (press, order) = state.update(cx, |motion, _| {
         (motion.press.take(), motion.order_seen.clone())
     });
@@ -952,8 +915,7 @@ fn end_press(
 
 impl RenderOnce for ProfileTray {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let now = Instant::now();
-        let reduce = cx.reduce_motion();
+        let now = motion_clock::now();
         let p = self.p;
         let ids: Vec<ProfileId> = self.profiles.iter().map(|found| found.id.clone()).collect();
         let selected = self.selected.clone();
@@ -974,13 +936,13 @@ impl RenderOnce for ProfileTray {
             .filter(|_| window.last_input_was_keyboard());
         let (content_left, view_width, scroll, thumb, offsets, press, settling, measured_all) =
             state.update(cx, |motion, _| {
-                motion.sync(&ids, selected.as_ref(), now, reduce);
+                motion.sync(&ids, selected.as_ref(), now);
                 motion.reveal(selected.as_ref(), focused.as_ref());
                 let thumb = selected
                     .as_ref()
                     .and_then(|id| motion.slot(id).map(|_| id))
                     .map(|id| {
-                        let (x, w) = motion.thumb.value(now, THUMB_SPRING);
+                        let (x, w) = motion.thumb.value(now);
                         (x + motion.offset(id, now), w)
                     });
                 let offsets: HashMap<ProfileId, f32> = ids
@@ -1020,7 +982,7 @@ impl RenderOnce for ProfileTray {
                     if phase != DispatchPhase::Bubble {
                         return;
                     }
-                    let now = Instant::now();
+                    let now = motion_clock::now();
                     let x = crate::scale::points(event.position.x);
                     let (moved, was_dragging, is_dragging) = moving.update(cx, |motion, _| {
                         let was = motion.press.as_ref().is_some_and(|press| press.dragging);
@@ -1052,6 +1014,10 @@ impl RenderOnce for ProfileTray {
         let content_origin = Rc::clone(&content_left);
         let width_cell = Rc::clone(&view_width);
         let width_asked = Rc::clone(&state.read(cx).width_asked);
+        let pill_palette = Palette {
+            pinned_selected_fill: p.form_accent,
+            ..p
+        };
         let pills = self.profiles.iter().enumerate().map(|(index, found)| {
             let id = found.id.clone();
             let chosen = selected.as_ref() == Some(&id);
@@ -1063,123 +1029,116 @@ impl RenderOnce for ProfileTray {
             let measure_id = id.clone();
             let anchor_key = pill_anchor_key(id.as_str());
             let press_state = state.clone();
-            let hover = p.row_hover;
-            let fill = if chosen {
-                None
-            } else if is_lifted {
-                Some(p.panel)
-            } else {
-                None
-            };
-            let pill = div()
-                .id(SharedString::from(format!("profile-pill:{id}")))
-                .a11y_raw(crate::primitives::a11y::Role::Tab, found.name.clone())
-                .aria_selected(chosen)
-                .debug_selector({
-                    let id = id.clone();
-                    move || format!("profile-pill:{id}")
-                })
-                .relative()
-                .left(px(offset))
-                .flex_none()
-                .h(px(PILL_HEIGHT))
-                .rounded(px(PILL_HEIGHT / 2.))
-                .when(chosen && thumb.is_none(), |this| this.bg(p.form_accent))
-                .when_some(fill, |this, fill| this.bg(fill))
-                .when(!chosen && !dragging, |this| {
-                    this.hover(move |style| style.bg(hover))
-                })
-                .track_focus(&focus[index])
-                .on_key_down({
-                    let focus = Rc::clone(&focus);
-                    let emit = self.emit.clone();
-                    let id = id.clone();
-                    move |event: &KeyDownEvent, window, cx| match pill_key(
-                        &event.keystroke,
-                        index,
-                        focus.len(),
-                    ) {
-                        Some(PillKey::Focus(to)) => {
-                            cx.stop_propagation();
-                            window.focus(&focus[to], cx);
-                        }
-                        Some(PillKey::Pick) => {
-                            cx.stop_propagation();
-                            if !chosen {
-                                pick_profile(&emit, &id, window, cx);
-                            }
-                        }
-                        None => {}
+            let pill = TabControl::pill(
+                SharedString::from(format!("profile-pill:{id}")),
+                found.name.clone(),
+                chosen,
+                PILL_HEIGHT,
+                !dragging,
+                &p,
+            )
+            .debug_selector({
+                let id = id.clone();
+                move || format!("profile-pill:{id}")
+            })
+            .left(px(offset))
+            .when(chosen && thumb.is_none(), |pill| {
+                TabControl::selected_fill(pill, chosen, &pill_palette)
+            })
+            .when(!chosen && is_lifted, |pill| {
+                TabControl::backing(pill, p.panel)
+            })
+            .track_focus(&focus[index])
+            .on_key_down({
+                let focus = Rc::clone(&focus);
+                let emit = self.emit.clone();
+                let id = id.clone();
+                move |event: &KeyDownEvent, window, cx| match pill_key(
+                    &event.keystroke,
+                    index,
+                    focus.len(),
+                ) {
+                    Some(PillKey::Focus(to)) => {
+                        cx.stop_propagation();
+                        window.focus(&focus[to], cx);
                     }
-                })
-                .on_mouse_down(MouseButton::Left, {
-                    let id = id.clone();
-                    move |event, window, cx| {
-                        let x = crate::scale::points(event.position.x);
-                        press_state.update(cx, |motion, _| {
-                            motion.press = Some(Press {
-                                id: id.clone(),
-                                start_x: x,
-                                from: index,
-                                to: index,
-                                dragging: false,
-                            });
+                    Some(PillKey::Pick) => {
+                        cx.stop_propagation();
+                        if !chosen {
+                            pick_profile(&emit, &id, window, cx);
+                        }
+                    }
+                    None => {}
+                }
+            })
+            .on_mouse_down(MouseButton::Left, {
+                let id = id.clone();
+                move |event, window, cx| {
+                    let x = crate::scale::points(event.position.x);
+                    press_state.update(cx, |motion, _| {
+                        motion.press = Some(Press {
+                            id: id.clone(),
+                            start_x: x,
+                            from: index,
+                            to: index,
+                            dragging: false,
                         });
-                        window.refresh();
-                    }
-                })
-                .on_mouse_down(
-                    MouseButton::Right,
-                    self.emit.on(Msg::Command(SharedString::from(format!(
-                        "settings:profileMenu:{id}"
-                    )))),
+                    });
+                    window.refresh();
+                }
+            })
+            .on_mouse_down(
+                MouseButton::Right,
+                self.emit.on(Msg::Command(SharedString::from(format!(
+                    "settings:profileMenu:{id}"
+                )))),
+            )
+            .child(
+                canvas(
+                    move |bounds, window, cx| {
+                        let left = crate::scale::points(bounds.origin.x) - content_left.get();
+                        let width = crate::scale::points(bounds.size.width);
+                        let slot = (left - offset, width);
+                        let moved = measured.update(cx, |motion, _| {
+                            motion.slots.insert(measure_id, slot) != Some(slot)
+                        });
+                        if moved {
+                            window.request_animation_frame();
+                        }
+                        remember_anchor(anchor_key, bounds);
+                    },
+                    |_, _, _, _| {},
                 )
-                .child(
-                    canvas(
-                        move |bounds, window, cx| {
-                            let left = crate::scale::points(bounds.origin.x) - content_left.get();
-                            let width = crate::scale::points(bounds.size.width);
-                            let slot = (left - offset, width);
-                            let moved = measured.update(cx, |motion, _| {
-                                motion.slots.insert(measure_id, slot) != Some(slot)
-                            });
-                            if moved {
-                                window.request_animation_frame();
-                            }
-                            remember_anchor(anchor_key, bounds);
-                        },
-                        |_, _, _, _| {},
-                    )
-                    .absolute()
-                    .size_full(),
-                )
-                .child(
-                    div()
-                        .h_full()
-                        .pl(px(4.))
-                        .pr(px(8.))
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .child(profile_badge(&*self.host, found, PILL_BADGE))
-                        .child(
-                            div()
-                                .max_w(px(PILL_NAME_MAX))
-                                .truncate()
-                                .text_size(px(crate::primitives::tokens::type_size::body()))
-                                .text_color(if chosen { p.on_accent } else { p.text })
-                                .child(found.name.clone()),
-                        ),
-                )
-                .when(ringed, |this| {
-                    this.child(
+                .absolute()
+                .size_full(),
+            )
+            .child(
+                div()
+                    .h_full()
+                    .pl(px(space::XS))
+                    .pr(px(space::M))
+                    .flex()
+                    .items_center()
+                    .gap(px(space::S))
+                    .child(profile_badge(&*self.host, found, PILL_BADGE))
+                    .child(
                         div()
-                            .debug_selector(|| "profile-pill-ring".into())
-                            .absolute()
-                            .inset_0()
-                            .child(focus_ring(p.form_accent, PILL_HEIGHT / 2., true)),
-                    )
-                });
+                            .max_w(px(PILL_NAME_MAX))
+                            .truncate()
+                            .text_size(px(crate::primitives::tokens::type_size::body()))
+                            .text_color(if chosen { p.on_accent } else { p.text })
+                            .child(found.name.clone()),
+                    ),
+            )
+            .when(ringed, |this| {
+                this.child(
+                    div()
+                        .debug_selector(|| "profile-pill-ring".into())
+                        .absolute()
+                        .inset_0()
+                        .child(focus_ring(p.form_accent, capsule(PILL_HEIGHT), true)),
+                )
+            });
             if is_lifted {
                 deferred(pill).with_priority(1).into_any_element()
             } else {
@@ -1191,7 +1150,7 @@ impl RenderOnce for ProfileTray {
             .debug_selector(|| "profile-tray".into())
             .flex_1()
             .min_w_0()
-            .rounded(px((PILL_HEIGHT + TRAY_PAD * 2.) / 2.))
+            .rounded(px(capsule(PILL_HEIGHT + TRAY_PAD * 2.)))
             .bg(p.group_fill)
             .border(px(crate::primitives::tokens::THICK_HAIRLINE))
             .border_color(p.group_border)
@@ -1213,8 +1172,9 @@ impl RenderOnce for ProfileTray {
                             let raw = event.delta.pixel_delta(window.line_height());
                             let mut locked = raw;
                             if event.delta.precise() {
+                                let now = cx.background_executor().now();
                                 gesture.update(cx, |motion, _| {
-                                    motion.gesture.filter(&mut locked, event.touch_phase)
+                                    motion.gesture.filter(&mut locked, event.touch_phase, now)
                                 });
                             }
                             if scroll.max_offset().x > Pixels::ZERO && claims_sideways(raw, locked)
@@ -1264,7 +1224,7 @@ impl RenderOnce for ProfileTray {
                                             .left(px(x))
                                             .w(px(width))
                                             .h(px(PILL_HEIGHT))
-                                            .rounded(px(PILL_HEIGHT / 2.))
+                                            .rounded(px(capsule(PILL_HEIGHT)))
                                             .bg(p.form_accent),
                                     )
                                 })
@@ -1419,6 +1379,7 @@ mod tests {
 
     fn claims(gesture: &[(f32, f32)]) -> Vec<bool> {
         let mut lock = OngoingScroll::default();
+        let at = motion_clock::now();
         gesture
             .iter()
             .enumerate()
@@ -1430,7 +1391,7 @@ mod tests {
                 } else {
                     gpui::TouchPhase::Moved
                 };
-                lock.filter(&mut locked, phase);
+                lock.filter(&mut locked, phase, at);
                 claims_sideways(raw, locked)
             })
             .collect()

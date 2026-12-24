@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use ardia_engine::{
     BrowsingDataKind, EngineEvent, EngineProfileId, EngineTabId, EngineWindowId, OpenTab,
-    ProfileCommand, ProfileFlag, Rect, TabCommand, WindowCommand,
+    ProfileCommand, ProfileFlag, Rect, TabCommand,
 };
 use ardia_state::ProfileId;
 use futures::channel::oneshot;
@@ -393,31 +393,19 @@ impl AppCoordinator {
         }
     }
 
-    fn crawler_window(&self, profile: EngineProfileId) -> Result<HiddenReservation, String> {
-        let engine = self.engine().ok_or("unavailable")?;
-        let mut made_error = None;
+    async fn crawler_window(
+        &self,
+        profile: EngineProfileId,
+        limit: Duration,
+    ) -> Result<HiddenReservation, String> {
         self.reserve_hidden(
             profile,
             Purpose::Crawler,
-            || match engine.create_window(Rect {
-                x: 0.0,
-                y: 0.0,
-                width: 400.0,
-                height: 300.0,
-            }) {
-                Ok(window) => Some(window),
-                Err(problem) => {
-                    made_error = Some(problem.to_string());
-                    None
-                }
-            },
-            |window| {
-                engine
-                    .window_command(window, WindowCommand::SetInternal { on: true })
-                    .is_ok()
-            },
+            Rect::new(0.0, 0.0, 400.0, 300.0),
+            self.clock_now() + limit,
+            || Ok(()),
         )
-        .ok_or_else(|| made_error.unwrap_or_else(|| "no hidden window".to_owned()))
+        .await
     }
 
     fn crawler_page(
@@ -445,6 +433,7 @@ impl AppCoordinator {
                     url: bridge::page_url(),
                     profile: id,
                     foreground: true,
+                    container: None,
                 },
             )
             .map_err(|problem| problem.to_string())?;
@@ -981,7 +970,10 @@ async fn run_selftest(
     let engine = coordinator
         .engine()
         .ok_or_else(|| other("the engine isn't running"))?;
-    let reservation = coordinator.crawler_window(id).map_err(other)?;
+    let reservation = coordinator
+        .crawler_window(id, SELFTEST_DEADLINE)
+        .await
+        .map_err(other)?;
     let tab = engine
         .open_tab(
             reservation.window,
@@ -989,6 +981,7 @@ async fn run_selftest(
                 url: selftest::URL.to_owned(),
                 profile: id,
                 foreground: true,
+                container: None,
             },
         )
         .map_err(|problem| other(format!("the self-test tab didn't open ({problem})")))?;
@@ -1164,7 +1157,8 @@ async fn call_built<T>(
             held = None;
         }
         if held.is_none() {
-            held = Some(coordinator.crawler_window(id)?);
+            let left = deadline.saturating_duration_since(Instant::now());
+            held = Some(coordinator.crawler_window(id, left).await?);
         }
         let window = held
             .as_ref()

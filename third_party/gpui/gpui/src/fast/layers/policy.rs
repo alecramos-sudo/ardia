@@ -131,6 +131,40 @@ pub(crate) struct LayerPolicy {
 }
 
 impl LayerPolicy {
+    pub(super) fn can_present(
+        &self,
+        window: &Window,
+        id: &GlobalElementId,
+        layer: &Layer,
+        offset: Point<Pixels>,
+    ) -> bool {
+        let Some(context) = self.painted_in.as_ref() else {
+            return false;
+        };
+        let Some(record) = layer.record.as_ref() else {
+            return false;
+        };
+        self.last_seen_frame + 1 == window.fast_layers.frame
+            && context.scale_factor == window.scale_factor()
+            && context.composition_surface.is_none()
+            && !self.work.over_budget()
+            && eligible(window, id, self, record)
+            && (layer.rows.list
+                || (fits(window, record)
+                    && covers(record, context.bounds, context.content_size, offset)))
+    }
+
+    pub(super) fn presented(&mut self, frame: u64, offset: Point<Pixels>) {
+        self.last_scrolled_frame = Some(frame);
+        self.scrolled_streak = self.scrolled_streak.saturating_add(1);
+        self.last_seen_frame = frame;
+        self.last_offset = Some(offset);
+        self.last_decision = Some(Decision::Composite);
+        self.change_history <<= 1;
+        self.owner_notifies_at = self.owner.as_ref().map_or(0, OwnerWatch::notifies);
+        self.work.note(frame, 0.);
+    }
+
     /// How often `owner` was notified since the container was last looked
     /// at, if it held the container then.
     pub(crate) fn owner_notifies_since(&self, owner: EntityId) -> Option<u64> {
@@ -319,6 +353,15 @@ pub(crate) fn decide(
             // are rendered again, and the rows the layer holds besides as
             // they come to show (see `lists::LayerRows::rerendered`).
             rerendered = true;
+            Decision::Composite
+        }
+        Some(record)
+            if policy.painted_in.as_ref() == Some(&context)
+                && layer.rows.rows_are_views()
+                && invalidate::rows_handed_anew(window, cx, id, record) =>
+        {
+            rerendered = true;
+            changed = true;
             Decision::Composite
         }
         Some(_) => {
@@ -517,6 +560,9 @@ pub(crate) fn note_work(window: &mut Window, id: &GlobalElementId, work: f32) {
 /// and the tiles covering its viewport fit the budget.
 /// A layer whose content does not is demoted.
 fn fits(window: &Window, record: &LayerRecord) -> bool {
+    if record.background.a == 0. {
+        return true;
+    }
     let scale_factor = window.scale_factor();
     // A viewport straddles one more tile than it spans on each axis.
     let tiles = |extent: Pixels| (extent.0 * scale_factor / TILE_SIZE as f32).ceil() as u64 + 1;

@@ -1,28 +1,29 @@
 import { windowFor, type RangeKey } from "../../lib/range";
 import { num, query, str } from "../clickhouse";
-import { APP_SOURCE, prop, since } from "../sql";
+import { OTEL_APP_SOURCE, otelDateSpan, otelLogs } from "../sql";
 import { PROTECTED_VIDEO_COUNTS, protectedVideoRows } from "./protected-video-rows";
 
 const CDM = "setting_widevine_installed";
 
 export async function healthProtectedVideo(range: RangeKey, signal?: AbortSignal) {
   const w = windowFor(range);
-  const sums = PROTECTED_VIDEO_COUNTS.map((field) => `sum(toFloat64OrZero(properties['${field}']))`).join(", ");
+  const span = otelDateSpan(w.start);
+  const sums = PROTECTED_VIDEO_COUNTS.map((field) => `sum(toFloat64OrZero(LogAttributes['${field}']))`).join(", ");
   const [usage, cdm] = await Promise.all([
     query(
-      `SELECT if(${prop("$app_version")} = '', 'unknown', ${prop("$app_version")}) AS v, uniq(distinct_id), ${sums}
-       FROM telemetry.events
-       WHERE event = 'usage_counts' AND ${APP_SOURCE} AND ${since(w.start)}
+      `SELECT if(AppVersion = '', 'unknown', toString(AppVersion)) AS v, uniq(DistinctId), ${sums}
+       FROM ${otelLogs(w.start)}
+       WHERE Event = 'usage_counts' AND ${OTEL_APP_SOURCE} AND ${span}
        GROUP BY GROUPING SETS ((v), ())`,
       signal,
     ),
     query(
       `SELECT countIf(installed = 'true'), count()
        FROM (
-         SELECT distinct_id, argMax(properties['${CDM}'], timestamp) AS installed
-         FROM telemetry.events
-         WHERE event = 'settings_snapshot' AND ${APP_SOURCE} AND ${since(w.start)} AND properties['${CDM}'] != ''
-         GROUP BY distinct_id
+         SELECT DistinctId, argMax(LogAttributes['${CDM}'], Timestamp) AS installed
+         FROM ${otelLogs(w.start)}
+         WHERE Event = 'settings_snapshot' AND ${OTEL_APP_SOURCE} AND ${span} AND LogAttributes['${CDM}'] != ''
+         GROUP BY DistinctId
        )`,
       signal,
     ),

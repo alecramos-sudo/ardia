@@ -2,7 +2,7 @@ import { DATA_START_MS, windowFor, type RangeKey } from "../../lib/range";
 import { compareVersions, isNightly } from "../../lib/versions";
 import { num, query } from "../clickhouse";
 import { github } from "../github";
-import { ACTIVITY_EVENTS, APP_SOURCE, MAC, PHONE, SITE, at, compareStart, since } from "../sql";
+import { ACTIVITY_EVENTS, OTEL_APP_SOURCE, OTEL_MAC, OTEL_PHONE, OTEL_SITE, at, compareStart, otelDateSpan, otelLogs } from "../sql";
 import { floorDay } from "../series";
 import { checkRows } from "./users";
 
@@ -31,30 +31,30 @@ type Counts = Record<(typeof STEPS)[number], number>;
 
 export async function funnelsSite(range: RangeKey, signal?: AbortSignal) {
   const w = windowFor(range);
-  const outcome = (o: string) => `max(event = 'send_to_mac_clicked' AND properties['outcome'] = '${o}')`;
+  const outcome = (o: string) => `max(Event = 'send_to_mac_clicked' AND LogAttributes['outcome'] = '${o}')`;
   const rows = await query(
     `SELECT period, ${STEPS.map((s) => `countIf(${s})`).join(", ")}
      FROM (
-       SELECT distinct_id, timestamp >= ${at(w.start)} AS period,
-         max(event = '$pageview' AND ${MAC}) AS macVisitors,
-         max(event = 'download_clicked' AND ${MAC}) AND macVisitors AS macClickers,
-         max(event = '$pageview' AND ${PHONE}) AS phoneVisitors,
-         max(event = 'send_to_mac_clicked') AS tappers,
+       SELECT DistinctId, Timestamp >= ${at(w.start)} AS period,
+         max(Event = '$pageview' AND ${OTEL_MAC}) AS macVisitors,
+         max(Event = 'download_clicked' AND ${OTEL_MAC}) AND macVisitors AS macClickers,
+         max(Event = '$pageview' AND ${OTEL_PHONE}) AS phoneVisitors,
+         max(Event = 'send_to_mac_clicked') AS tappers,
          ${outcome("cancelled")} AS cancelled,
          ${outcome("shared")} AS shared,
          ${outcome("copied")} AS copied,
          ${outcome("blocked")} AS blocked,
          ${outcome("error")} AS failed,
          shared OR copied AS succeeded,
-         max(event = 'mac_link_visit') AS macLinks,
-         max(event = 'demo_customize') AS demoCustomize,
-         max(event = 'demo_setup_code_shown') AND demoCustomize AS demoShown,
-         max(event = 'demo_setup_code_copied') AND demoCustomize AS demoCopied,
-         max(event = 'download_clicked') AND demoCustomize AS demoDownload
-       FROM telemetry.events
-       WHERE event IN ('$pageview', 'download_clicked', 'send_to_mac_clicked', 'mac_link_visit', 'demo_customize', 'demo_setup_code_shown', 'demo_setup_code_copied')
-         AND ${since(compareStart(w))} AND ${SITE}
-       GROUP BY distinct_id, period
+         max(Event = 'mac_link_visit') AS macLinks,
+         max(Event = 'demo_customize') AS demoCustomize,
+         max(Event = 'demo_setup_code_shown') AND demoCustomize AS demoShown,
+         max(Event = 'demo_setup_code_copied') AND demoCustomize AS demoCopied,
+         max(Event = 'download_clicked') AND demoCustomize AS demoDownload
+       FROM ${otelLogs(compareStart(w))}
+       WHERE Event IN ('$pageview', 'download_clicked', 'send_to_mac_clicked', 'mac_link_visit', 'demo_customize', 'demo_setup_code_shown', 'demo_setup_code_copied')
+         AND ${otelDateSpan(compareStart(w))} AND ${OTEL_SITE}
+       GROUP BY DistinctId, period
      )
      GROUP BY period`,
     signal,
@@ -90,10 +90,10 @@ export async function funnelsRetention(range: RangeKey, signal?: AbortSignal) {
   const rows = await query(
     `SELECT d0, count(), countIf(has(days, d0 + 1)), countIf(has(days, d0 + 3)), countIf(has(days, d0 + 7)), countIf(length(days) > 1)
      FROM (
-       SELECT distinct_id, min(toDate(timestamp)) AS d0, groupUniqArray(toDate(timestamp)) AS days
-       FROM telemetry.events
-       WHERE event IN (${ACTIVITY_EVENTS}) AND ${since(DATA_START_MS)} AND ${APP_SOURCE}
-       GROUP BY distinct_id
+       SELECT DistinctId, min(toDate(Timestamp)) AS d0, groupUniqArray(toDate(Timestamp)) AS days
+       FROM ${otelLogs(DATA_START_MS)}
+       WHERE Event IN (${ACTIVITY_EVENTS}) AND ${otelDateSpan(DATA_START_MS)} AND ${OTEL_APP_SOURCE}
+       GROUP BY DistinctId
      )
      GROUP BY d0 ORDER BY d0`,
     signal,

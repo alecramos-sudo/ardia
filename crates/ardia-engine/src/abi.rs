@@ -2,18 +2,16 @@ use std::ffi::{CStr, CString, c_char, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::LazyLock;
 
-#[cfg(any(target_os = "macos", test))]
-use parking_lot::RwLock;
 use serde_json::Value;
 use zeroize::Zeroize;
 
 use crate::error::{EngineError, EngineResult};
 use crate::events::EngineEvent;
-#[cfg(any(target_os = "macos", test))]
-use crate::events::EventBus;
 use crate::reply::{Completion, CompletionStatus, PendingRequests, Reply};
 use crate::services::{SecretValue, ServiceArgs, ServiceName, decode_reply};
 use crate::types::{DownloadEvent, DownloadItem, ServiceEvent, decode};
+
+pub(crate) use crate::platform::services::*;
 
 pub type AcEngineReply = unsafe extern "C" fn(context: *mut c_void, json: *const c_char);
 pub type AcEngineCall = unsafe extern "C" fn(
@@ -37,28 +35,8 @@ pub type AcEngineSetEventSink =
 pub const SET_EVENT_SINK_SYMBOL: &str = "ac_engine_set_event_sink";
 pub const DISPATCH_SYMBOL: &str = "ac_engine_call";
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum ServiceRoute {
-    Dispatch(AcEngineDispatch),
-    #[cfg(any(target_os = "macos", test))]
-    Direct(AcEngineCall),
-}
-
-static SERVICE_REPLIES: LazyLock<PendingRequests> = LazyLock::new(PendingRequests::new);
+pub(crate) static SERVICE_REPLIES: LazyLock<PendingRequests> = LazyLock::new(PendingRequests::new);
 pub(crate) static HOST_REPLIES: LazyLock<PendingRequests> = LazyLock::new(PendingRequests::new);
-
-#[cfg(target_os = "macos")]
-pub(crate) fn service_replies() -> &'static PendingRequests {
-    &SERVICE_REPLIES
-}
-
-pub fn pending_service_replies() -> usize {
-    SERVICE_REPLIES.len()
-}
-
-pub fn pending_host_replies() -> usize {
-    HOST_REPLIES.len()
-}
 
 pub(crate) fn text_of(text: *const c_char) -> Option<String> {
     if text.is_null() {
@@ -91,22 +69,34 @@ pub(crate) unsafe extern "C" fn service_replied(context: *mut c_void, json: *con
     replied(&SERVICE_REPLIES, context, json);
 }
 
+unsafe extern "C" fn raw_service_replied(context: *mut c_void, json: *const c_char) {
+    let request = context as usize as u64;
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        SERVICE_REPLIES.complete_with(request, || Completion {
+            status: CompletionStatus::Ok,
+            json: None,
+            bytes: (!json.is_null()).then(|| unsafe { CStr::from_ptr(json) }.to_bytes().to_vec()),
+        });
+    }));
+}
+
 unsafe extern "C" fn host_replied(context: *mut c_void, json: *const c_char) {
     replied(&HOST_REPLIES, context, json);
 }
 
 fn service_answer(label: &str, completion: &Completion, secret: bool) -> EngineResult<Value> {
-    match completion.status {
-        CompletionStatus::Ok => decode_reply(label, completion.json.as_deref(), secret),
+    check_status(label, completion.status)?;
+    decode_reply(label, completion.json.as_deref(), secret)
+}
+
+fn check_status(label: &str, status: CompletionStatus) -> EngineResult<()> {
+    match status {
+        CompletionStatus::Ok => Ok(()),
         CompletionStatus::Cancelled => Err(EngineError::Cancelled),
         CompletionStatus::Error => Err(EngineError::failed(format!(
             "{label} failed before the engine answered"
         ))),
     }
-}
-
-pub fn abandoned_host_opens() -> usize {
-    HOST_REPLIES.abandoned()
 }
 
 pub(crate) fn abandon_host_calls(owner: u64) -> usize {
@@ -162,7 +152,7 @@ pub(crate) fn call_owned(
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(test)]
 pub(crate) fn call_service(
     route: ServiceRoute,
     name: &ServiceName,
@@ -172,30 +162,49 @@ pub(crate) fn call_service(
     call_service_for(0, route, name, profile_dir, args)
 }
 
-pub(crate) fn call_service_for(
+pub(crate) trait ServiceReply: Sized + Send + 'static {
+    const CALLBACK: AcEngineReply = service_replied;
+    fn from_reply(label: &str, completion: &mut Completion) -> EngineResult<Self>;
+}
+
+impl ServiceReply for Value {
+    fn from_reply(label: &str, completion: &mut Completion) -> EngineResult<Self> {
+        service_answer(label, completion, false)
+    }
+}
+
+impl ServiceReply for SecretValue {
+    fn from_reply(label: &str, completion: &mut Completion) -> EngineResult<Self> {
+        service_answer(label, completion, true).map(SecretValue::new)
+    }
+}
+
+impl ServiceReply for Vec<u8> {
+    const CALLBACK: AcEngineReply = raw_service_replied;
+
+    fn from_reply(label: &str, completion: &mut Completion) -> EngineResult<Self> {
+        check_status(label, completion.status)?;
+        completion
+            .bytes
+            .take()
+            .ok_or_else(|| EngineError::BadReply(format!("{label} answered with nothing")))
+    }
+}
+
+pub(crate) fn call_service_for<T: ServiceReply>(
     owner: u64,
     route: ServiceRoute,
     name: &ServiceName,
     profile_dir: &str,
     args: ServiceArgs,
-) -> Reply<Value> {
+) -> Reply<T> {
     if args.is_secret() || name.is_secret() {
         return Reply::err(EngineError::bad_argument(format!(
             "{} carries secrets: use call_service_secret",
             name.as_str()
         )));
     }
-    invoke_service(owner, route, name, profile_dir, args, |value| value)
-}
-
-#[cfg(any(target_os = "macos", test))]
-pub(crate) fn call_service_secret(
-    route: ServiceRoute,
-    name: &ServiceName,
-    profile_dir: &str,
-    args: ServiceArgs,
-) -> Reply<SecretValue> {
-    call_service_secret_for(0, route, name, profile_dir, args)
+    invoke_service(owner, route, name, profile_dir, args)
 }
 
 pub(crate) fn call_service_secret_for(
@@ -205,16 +214,38 @@ pub(crate) fn call_service_secret_for(
     profile_dir: &str,
     args: ServiceArgs,
 ) -> Reply<SecretValue> {
-    invoke_service(owner, route, name, profile_dir, args, SecretValue::new)
+    invoke_service(owner, route, name, profile_dir, args)
 }
 
-fn invoke_service<T: Send + 'static>(
+pub(crate) struct ServiceCall<'a> {
+    name: &'a ServiceName,
+    pub(crate) profile: &'a CStr,
+    pub(crate) args: &'a CStr,
+    pub(crate) reply: AcEngineReply,
+    pub(crate) context: *mut c_void,
+}
+
+impl ServiceCall<'_> {
+    pub(crate) unsafe fn dispatch(self, dispatch: AcEngineDispatch) {
+        let name = CString::new(self.name.as_str()).expect("service names are validated");
+        unsafe {
+            dispatch(
+                name.as_ptr(),
+                self.profile.as_ptr(),
+                self.args.as_ptr(),
+                self.reply,
+                self.context,
+            );
+        }
+    }
+}
+
+fn invoke_service<T: ServiceReply>(
     owner: u64,
     route: ServiceRoute,
     name: &ServiceName,
     profile_dir: &str,
     args: ServiceArgs,
-    wrap: fn(Value) -> T,
 ) -> Reply<T> {
     let profile = match c_string(profile_dir, "the profile folder") {
         Ok(profile) => profile,
@@ -227,7 +258,7 @@ fn invoke_service<T: Send + 'static>(
     };
     let service = name.as_str().to_owned();
     let (request, reply) = SERVICE_REPLIES.register_owned_reply(owner, move |mut completion| {
-        let answer = service_answer(&service, &completion, secret).map(wrap);
+        let answer = T::from_reply(&service, &mut completion);
         if secret && let Some(text) = completion.json.as_mut() {
             text.zeroize();
         }
@@ -235,22 +266,13 @@ fn invoke_service<T: Send + 'static>(
     });
     let context = request as usize as *mut c_void;
     let outcome = catch_unwind(AssertUnwindSafe(|| unsafe {
-        match route {
-            ServiceRoute::Dispatch(dispatch) => {
-                let name = CString::new(name.as_str()).expect("service names are validated");
-                dispatch(
-                    name.as_ptr(),
-                    profile.as_ptr(),
-                    args.as_ptr(),
-                    service_replied,
-                    context,
-                );
-            }
-            #[cfg(any(target_os = "macos", test))]
-            ServiceRoute::Direct(call) => {
-                call(profile.as_ptr(), args.as_ptr(), service_replied, context)
-            }
-        }
+        route.invoke(ServiceCall {
+            name,
+            profile: &profile,
+            args: &args,
+            reply: T::CALLBACK,
+            context,
+        });
     }));
     if secret {
         let mut bytes = std::mem::take(&mut args).into_bytes_with_nul();
@@ -282,64 +304,19 @@ pub(crate) fn pending_service_calls(owner: u64) -> usize {
     SERVICE_REPLIES.count(owner, false)
 }
 
-#[cfg(any(target_os = "macos", test))]
-pub(crate) struct ServiceSink {
-    bus: RwLock<Option<EventBus>>,
-}
-
-#[cfg(target_os = "macos")]
-pub(crate) static SERVICE_SINK: ServiceSink = ServiceSink {
-    bus: RwLock::new(None),
-};
-
-#[cfg(any(target_os = "macos", test))]
-impl ServiceSink {
-    pub(crate) fn attach(&self, bus: EventBus) {
-        *self.bus.write() = Some(bus);
+impl ServiceEvent {
+    pub fn is_tab_strip(&self) -> bool {
+        self.topic == "tabs.strip"
     }
-
-    pub(crate) fn detach(&self) {
-        *self.bus.write() = None;
-    }
-
-    pub(crate) fn context(&'static self) -> *mut c_void {
-        self as *const Self as *mut c_void
-    }
-
-    fn deliver(&self, topic: &str, json: &str) {
-        let bus = self.bus.read().clone();
-        if let Some(bus) = bus {
-            bus.publish(decode_service_event(topic, json));
-        }
-    }
-}
-
-#[cfg(any(target_os = "macos", test))]
-pub(crate) unsafe extern "C" fn service_event(
-    context: *mut c_void,
-    topic: *const c_char,
-    json: *const c_char,
-) {
-    if context.is_null() || topic.is_null() {
-        return;
-    }
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        let sink = unsafe { &*(context as *const ServiceSink) };
-        let topic = unsafe { CStr::from_ptr(topic) }.to_string_lossy();
-        let json = text_of(json).unwrap_or_else(|| "{}".into());
-        sink.deliver(&topic, &json);
-    }));
-}
-
-#[cfg(target_os = "macos")]
-pub(crate) fn install_service_sink(set_sink: AcEngineSetEventSink, bus: EventBus) {
-    SERVICE_SINK.attach(bus);
-    unsafe { set_sink(Some(service_event), SERVICE_SINK.context()) };
 }
 
 pub fn decode_service_event(topic: &str, json: &str) -> EngineEvent {
     let payload: Value =
         serde_json::from_str(json).unwrap_or_else(|_| Value::Object(Default::default()));
+    decode_service_value(topic, payload)
+}
+
+pub(crate) fn decode_service_value(topic: &str, payload: Value) -> EngineEvent {
     let profile = payload
         .get("profile")
         .and_then(Value::as_str)
@@ -376,6 +353,7 @@ pub fn decode_service_event(topic: &str, json: &str) -> EngineEvent {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::events::EventBus;
     use crate::services::ServiceArgs;
     use futures::executor::block_on;
     use parking_lot::Mutex;
@@ -455,6 +433,43 @@ pub(crate) mod tests {
         let call = calls.iter().rev().find(|(n, _, _)| n == "ac_echo").unwrap();
         assert_eq!(call.1, "/tmp/Default");
         assert_eq!(call.2, "{\"maxUrls\":5}");
+    }
+
+    #[test]
+    fn raw_service_replies_preserve_the_buffer_and_reject_secrets() {
+        unsafe extern "C" fn raw(
+            _: *const c_char,
+            _: *const c_char,
+            reply: AcEngineReply,
+            context: *mut c_void,
+        ) {
+            unsafe { reply(context, c"not parsed\xff".as_ptr()) };
+        }
+        let call = |service| {
+            call_service_for::<Vec<u8>>(
+                0,
+                ServiceRoute::Direct(raw),
+                &name(service),
+                "",
+                ServiceArgs::empty(),
+            )
+        };
+        assert_eq!(
+            block_on(call("ac_history_query")).unwrap(),
+            b"not parsed\xff"
+        );
+        assert!(matches!(
+            block_on(call("ac_passwords_reveal")),
+            Err(EngineError::BadArgument(_))
+        ));
+        let null = call_service_for::<Vec<u8>>(
+            0,
+            ServiceRoute::Dispatch(fake_dispatch),
+            &name("ac_null"),
+            "",
+            ServiceArgs::empty(),
+        );
+        assert!(matches!(block_on(null), Err(EngineError::BadReply(_))));
     }
 
     #[test]
@@ -602,6 +617,15 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn tab_group_membership_changes_survive_event_pressure() {
+        let event = decode_service_event(
+            "tabs.strip",
+            r#"{"window":17,"tabs":[{"tab":2,"group":null}],"groups":[]}"#,
+        );
+        assert!(!event.is_droppable());
+    }
+
+    #[test]
     fn service_events_decode_downloads_and_topics() {
         let changed = decode_service_event(
             "downloads.changed",
@@ -645,9 +669,7 @@ pub(crate) mod tests {
 
     #[test]
     fn sink_trampoline_publishes_to_the_attached_bus() {
-        static SINK: ServiceSink = ServiceSink {
-            bus: RwLock::new(None),
-        };
+        static SINK: ServiceSink = ServiceSink::new();
         let bus = EventBus::new();
         let events = bus.subscribe();
         SINK.attach(bus);

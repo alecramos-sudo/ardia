@@ -4,19 +4,16 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use ardia_state::windows::WindowKind;
-use ardia_state::{Action, BrowserStore, TabId};
 use ardia_ui::UiHost;
 use ardia_ui::chrome_slots::{self, Composition, SlotId};
 use ardia_ui::keybindings::plugins::{chord_starts_with_modifier, parse_sequence, reserved};
 use ardia_ui::plugins::disclosure::AccessToggle;
 use gpui::TestAppContext;
-use parking_lot::Mutex;
-use serde_json::Value;
 
-use super::env::{DevtoolsOp, Done, Guard, V3Env, Watcher};
 use super::manager::{Manager, ManagerConfig};
 use super::manifest;
-use super::ui::{UiOp, UiSink, UiState};
+use super::test_support::{Recorded, StoreEnv};
+use super::ui::{UiOp, UiState};
 
 const ZEN: &str = "zen-tiling-shell";
 const OWNER: &str = "plugin:zen-tiling-shell";
@@ -27,60 +24,6 @@ const COMMANDS: [&str; 4] = [
     "zen.focusNext",
     "zen.focusPrevious",
 ];
-
-struct StoreEnv {
-    store: Arc<BrowserStore>,
-}
-
-impl V3Env for StoreEnv {
-    fn state(&self) -> Option<Arc<ardia_state::BrowserState>> {
-        Some(self.store.snapshot())
-    }
-
-    fn watch(&self, changed: Watcher) -> Option<Guard> {
-        let subscription = self.store.subscribe(
-            ardia_state::Interest::Topics(ardia_state::Topics::ALL),
-            move |update| changed(Arc::clone(&update.state)),
-        );
-        Some(Box::new(subscription))
-    }
-
-    fn dispatch(&self, action: Action) -> Result<Option<TabId>, String> {
-        self.store
-            .dispatch(action)
-            .map(|outcome| outcome.tab)
-            .map_err(|error| error.to_string())
-    }
-
-    fn control(&self, method: &str, _params: Value, done: Done) {
-        done(Err(format!("{method} isn't served in tests")));
-    }
-
-    fn devtools(&self, _op: DevtoolsOp, done: Done) {
-        done(Err("DevTools aren't served in tests".into()));
-    }
-
-    fn changed(&self) {}
-
-    fn toast(&self, _title: &str, _message: &str) {}
-}
-
-#[derive(Default)]
-struct Recorded {
-    ops: Mutex<Vec<UiOp>>,
-}
-
-impl UiSink for Recorded {
-    fn send(&self, op: UiOp) {
-        self.ops.lock().push(op);
-    }
-}
-
-impl Recorded {
-    fn take(&self) -> Vec<UiOp> {
-        std::mem::take(&mut *self.ops.lock())
-    }
-}
 
 struct World {
     _host: Arc<ardia_ui::MockUiHost>,
@@ -102,12 +45,7 @@ impl World {
         let data = tempfile::tempdir().unwrap();
         let config = tempfile::tempdir().unwrap();
         let manager = Manager::new(
-            ManagerConfig {
-                data_dir: data.path().to_path_buf(),
-                config_dir: config.path().to_path_buf(),
-                isolated: true,
-                persist_grants: false,
-            },
+            ManagerConfig::isolated(data.path(), config.path(), false),
             env,
             sink.clone(),
         );
@@ -132,10 +70,25 @@ fn the_zen_tiling_shell_manifest_replaces_the_window_root_with_live_tab_panes() 
     assert_eq!(parsed.id, ZEN);
     assert_eq!(parsed.main.as_deref(), Some("src/main.ts"));
     let caps = &parsed.capabilities;
-    assert!(caps.window_root, "it asks to replace the whole window");
-    assert!(caps.tab_viewport, "it asks to show live tabs in its panes");
-    assert!(caps.ui_overrides && caps.chrome && caps.tabs && caps.shortcuts);
-    assert!(caps.process.is_none() && !caps.cdp && !caps.private_windows);
+    assert!(
+        caps.has(manifest::Capability::WindowRoot),
+        "it asks to replace the whole window"
+    );
+    assert!(
+        caps.has(manifest::Capability::TabViewport),
+        "it asks to show live tabs in its panes"
+    );
+    assert!(
+        caps.has(manifest::Capability::UiOverrides)
+            && caps.has(manifest::Capability::Chrome)
+            && caps.has(manifest::Capability::Tabs)
+            && caps.has(manifest::Capability::Shortcuts)
+    );
+    assert!(
+        caps.process.is_none()
+            && !caps.has(manifest::Capability::Cdp)
+            && !caps.has(manifest::Capability::PrivateWindows)
+    );
     assert!(parsed.docks.is_empty());
     assert_eq!(parsed.slots.len(), 1);
     let root = &parsed.slots[0];
@@ -172,17 +125,10 @@ fn zen_tiling_shell_mounts_the_window_root_and_leaves_nothing_behind_when_disabl
         .install_from(&zen_source())
         .expect("the reference plugin installs");
     assert_eq!(id, ZEN);
-    for toggle in [
-        AccessToggle::Enabled,
-        AccessToggle::WindowRoot,
-        AccessToggle::TabViewport,
-    ] {
-        assert_eq!(
-            world.manager.set_grant(&id, toggle, true),
-            Ok(true),
-            "{toggle:?}"
-        );
-    }
+    assert_eq!(
+        world.manager.set_grant(&id, AccessToggle::Enabled, true),
+        Ok(true)
+    );
     world.manager.enable(&id).expect("the plugin starts");
     let ctx = world.manager.running(&id).expect("the plugin runs");
     assert!(ctx.effective.window_root && ctx.effective.tab_viewport && ctx.effective.ui_overrides);

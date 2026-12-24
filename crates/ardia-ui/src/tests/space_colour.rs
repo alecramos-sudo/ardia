@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use ardia_state::{Action, ProfileId};
-use gpui::{Modifiers, TestAppContext, VisualTestContext};
+use gpui::{Modifiers, TestAppContext};
 
 use super::support::Browser;
 use crate::sidebar::motion_clock;
@@ -27,14 +27,7 @@ fn three_profiles(cx: &mut TestAppContext) -> (Browser, Vec<ProfileId>) {
         ("Work", ardia_theme::ProfileColor::Green),
         ("School", ardia_theme::ProfileColor::Orange),
     ] {
-        browser.act(
-            cx,
-            Action::CreateProfile {
-                name: name.into(),
-                color: Some(color),
-                icon: None,
-            },
-        );
+        browser.create_profile(cx, name, Some(color));
     }
     let order = browser.state().profile_order.to_vec();
     motion_clock::step_by_hand();
@@ -109,13 +102,7 @@ fn a_profile_shortcut_cross_fades_the_window_colour(cx: &mut TestAppContext) {
     let (browser, order) = three_profiles(cx);
     let next = order[1].clone();
     let trace = film(&browser, cx, |browser, cx| {
-        browser.act(
-            cx,
-            Action::SwitchProfile {
-                window: browser.window.clone(),
-                profile: next,
-            },
-        );
+        browser.switch_profile(cx, &next);
     });
     motion_clock::run_freely();
     assert_cross_fades(&trace, "shortcut");
@@ -126,22 +113,16 @@ fn clicking_a_far_profile_dot_fades_through_each_profile_it_passes(cx: &mut Test
     let (browser, order) = three_profiles(cx);
     let (first, middle, far) = (order[0].clone(), order[1].clone(), order[2].clone());
     let switch_to = |profile: &ProfileId, cx: &mut TestAppContext| {
-        browser.act(
-            cx,
-            Action::SwitchProfile {
-                window: browser.window.clone(),
-                profile: profile.clone(),
-            },
-        );
+        browser.switch_profile(cx, profile);
         settle(&browser, cx);
     };
     switch_to(&middle, cx);
     let middle_colour = top(&browser, cx);
     switch_to(&first, cx);
     let selector: &'static str = Box::leak(format!("profile-dot:{far}").into_boxed_str());
-    let dot = browser.bounds(cx, selector).expect("the far profile's dot");
+    let dot = browser.drawn(cx, selector);
     let trace = film(&browser, cx, |browser, cx| {
-        let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+        let mut visual = browser.visual(cx);
         visual.simulate_click(dot.center(), Modifiers::none());
     });
     motion_clock::run_freely();
@@ -234,4 +215,69 @@ fn with_reduced_motion_a_profile_shortcut_shows_the_page_at_once(cx: &mut TestAp
         Some(order[1].clone())
     );
     assert!(seen.is_empty(), "the sidebar doesn't slide (seen {seen:?})");
+}
+
+#[gpui::test]
+fn the_window_losing_key_mid_switch_keeps_the_profile_cross_fade_running(cx: &mut TestAppContext) {
+    let (browser, order) = three_profiles(cx);
+    let theme: std::sync::Arc<ardia_theme::ProfileTheme> = std::sync::Arc::new(
+        serde_json::from_value(serde_json::json!({
+            "angle": 135, "grain": 0.6, "intensity": 1, "mode": "dark", "texture": "grain",
+            "translucency": 0,
+            "stops": [
+                {"color": {"a": 1, "r": 0.47, "g": 0.22, "b": 0.45}, "x": 0.1, "y": 0.5},
+                {"color": {"a": 1, "r": 0.1, "g": 0.45, "b": 0.42}, "x": 0.9, "y": 0.5}
+            ]
+        }))
+        .expect("a profile theme"),
+    );
+    browser.act(
+        cx,
+        Action::UpdateProfile {
+            profile: order[1].clone(),
+            patch: ardia_state::actions::ProfilePatch {
+                theme: Some(Some(theme)),
+                ..Default::default()
+            },
+        },
+    );
+    browser.toggle_sidebar(cx);
+    settle(&browser, cx);
+    browser.switch_profile(cx, &order[1]);
+    for _ in 0..3 {
+        browser.redraw(cx);
+        motion_clock::advance(Duration::from_millis(16));
+    }
+    let (key_shown, key_target) = browser.view(cx, |view| {
+        (
+            view.backdrop.shown().copied(),
+            view.backdrop.target().copied(),
+        )
+    });
+    assert_ne!(key_shown, key_target, "the switch is still cross-fading");
+    browser.visual(cx).deactivate_window();
+    browser.redraw(cx);
+    let (shown, target) = browser.view(cx, |view| {
+        (
+            view.backdrop.shown().copied(),
+            view.backdrop.target().copied(),
+        )
+    });
+    assert_ne!(
+        target, key_target,
+        "leaving key restyles the custom theme's backdrop"
+    );
+    assert_ne!(
+        shown, target,
+        "the profile cross-fade keeps running toward the restyled look instead of snapping to it"
+    );
+    settle(&browser, cx);
+    let (shown, target) = browser.view(cx, |view| {
+        (
+            view.backdrop.shown().copied(),
+            view.backdrop.target().copied(),
+        )
+    });
+    assert_eq!(shown, target, "the fade still settles on the restyled look");
+    motion_clock::run_freely();
 }

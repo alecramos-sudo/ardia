@@ -2,9 +2,9 @@ use std::sync::Arc;
 
 use ardia_theme::tokens::space;
 use gpui::{
-    AnyElement, App, Context, CursorStyle, DispatchPhase, FontWeight, Hsla, ImageSource,
-    KeyDownEvent, MouseButton, MouseExitEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
-    RenderImage, ScrollEvent, SharedString, Window, canvas, div, img, prelude::*,
+    AnyElement, App, Context, CursorStyle, DispatchPhase, ImageSource, KeyDownEvent, MouseButton,
+    MouseExitEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, RenderImage, ScrollEvent,
+    SharedString, Window, canvas, div, img, prelude::*,
 };
 
 use crate::keybindings::Dismiss;
@@ -16,6 +16,7 @@ use crate::window::layout::Rect;
 use crate::window::page_overlays::{
     HAIRLINE, HudShape, NOTICE_HEIGHT, STATUS_HEIGHT, hud_plate, window_colors,
 };
+use crate::window::place_at::PlaceAt;
 
 use super::model::{CaptureMsg, CaptureRect};
 use super::pane_points;
@@ -32,13 +33,11 @@ pub fn capture_block_hint_on(platform: ardia_state::shortcuts::Platform) -> &'st
     }
 }
 pub(super) const RING: f32 = 4.0;
-pub(super) const LENS_PADDING: f32 = 6.0;
+pub(super) const LENS_PADDING: f32 = ardia_theme::tokens::space::S;
 const HINT_TOP: f32 = 12.0;
-const BADGE_GAP: f32 = 6.0;
+const BADGE_GAP: f32 = ardia_theme::tokens::space::S;
 const BADGE_EDGE_ROOM: f32 = 60.0;
-const CORNER: f32 = 7.0;
-const WASH: f32 = 0.25;
-const DARK_RING: u32 = 0x151C30;
+const CORNER: f32 = ardia_theme::tokens::radius::CONTROL;
 
 pub struct LensScene {
     pub outer: CaptureRect,
@@ -55,14 +54,6 @@ pub struct CaptureScene {
 
 fn page_px(points: f32) -> gpui::Pixels {
     gpui::px(points)
-}
-
-fn ring_color(dark: bool) -> Hsla {
-    if dark {
-        gpui::rgb(DARK_RING).into()
-    } else {
-        gpui::white()
-    }
 }
 
 fn pane_corners<E: Styled>(element: E, c: &Chrome) -> E {
@@ -87,11 +78,7 @@ impl BrowserWindowView {
         div()
             .id("capture-overlay")
             .debug_selector(|| "capture-overlay".into())
-            .absolute()
-            .left(px(pane.x))
-            .top(px(pane.y))
-            .w(px(pane.w))
-            .h(px(pane.h))
+            .place_at(pane)
             .overflow_hidden()
             .occlude()
             .cursor(CursorStyle::Crosshair)
@@ -129,7 +116,13 @@ impl BrowserWindowView {
                 c,
             ))
             .child(pane_corners(
-                div().absolute().inset_0().bg(gpui::black().opacity(WASH)),
+                div()
+                    .absolute()
+                    .inset_0()
+                    .bg(crate::primitives::theme_bridge::hsla(
+                        ardia_theme::tokens::media::BACKDROP,
+                    )
+                    .opacity(crate::primitives::tokens::opacity::MARKER)),
                 c,
             ))
             .children(scene.lens.map(|shown| lens(c, &scene.picture, shown, size)))
@@ -180,7 +173,7 @@ fn lens(c: &Chrome, picture: &Arc<RenderImage>, shown: LensScene, pane: (f32, f3
                 .h(page_px(outer.h))
                 .debug_selector(|| "capture-lens".into())
                 .border(px(RING))
-                .border_color(ring_color(c.look.dark))
+                .border_color(c.p.panel)
                 .rounded(fits(CORNER + RING, outer)),
         )
         .children(shown.label.map(|label| size_badge(c, inner, pane, label)))
@@ -249,14 +242,13 @@ fn hint(c: &Chrome, blocks: bool) -> AnyElement {
         })
         .child(
             hud_plate(HudShape::Capsule, NOTICE_HEIGHT, c.look.dark).child(
-                div()
+                crate::primitives::tokens::typography::TextRole::SupportingStrong
+                    .apply(div())
                     .debug_selector(|| "capture-hint".into())
                     .h(px(NOTICE_HEIGHT))
                     .px(px(space::L))
                     .flex()
                     .items_center()
-                    .text_size(px(type_size::small()))
-                    .font_weight(FontWeight::SEMIBOLD)
                     .text_color(c.p.text)
                     .whitespace_nowrap()
                     .child(if blocks {

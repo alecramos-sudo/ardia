@@ -1,3 +1,7 @@
+mod added;
+mod after_events;
+pub(crate) mod deferred;
+
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -19,6 +23,7 @@ use crate::wire::{
     self, EVENTS_SCOPE, LOGS_SCOPE, Level, LogRecord, Outcome, QueuedEvent, event_record,
     log_record, logs_request,
 };
+use added::{Added, Timer, TimerHook};
 
 pub const LOGS_URL: &str = "https://ardia.dev/otel/v1/logs";
 pub const INGEST_KEY_HEADER: &str = "X-Ardia-Key";
@@ -31,20 +36,15 @@ pub const MAX_LOGS: usize = 200;
 pub const BATCH_SIZE: usize = 100;
 pub const FLUSH_DELAY: Duration = Duration::from_secs(30);
 pub const URGENT_FLUSH_DELAY: Duration = Duration::from_secs(3);
+const URGENT_LOCAL_DELAY: Duration = Duration::from_millis(150);
 pub const MAX_BACKOFF: Duration = Duration::from_secs(30 * 60);
 const FIRST_BACKOFF: Duration = Duration::from_secs(30);
 const PERSIST_DELAY: Duration = Duration::from_secs(2);
 const CHANNEL_CAPACITY: usize = 4096;
 const QUIT_SAVE_DEADLINE: Duration = Duration::from_secs(1);
+const LONGEST_STOP: Duration = Duration::from_secs(60);
 pub const LOCAL_KEEP_DAYS: i64 = 7;
-pub const COUNT_EVENTS: [&str; 6] = [
-    "usage_counts",
-    "tab_presses",
-    "perf_omnibox",
-    "perf_memory",
-    "telemetry_local_store",
-    "password_import",
-];
+pub use crate::local::COUNT_EVENTS;
 
 pub trait Poster: Send + Sync {
     fn post(&self, url: &str, headers: &[(&str, &str)], body: &[u8]) -> u16;
@@ -173,16 +173,6 @@ pub struct DevState {
     pub dry_runs: u64,
 }
 
-type Hook = Arc<dyn Fn() + Send + Sync>;
-type ReadingHook = Arc<dyn Fn(LocalReading, u64, Option<Consent>) + Send + Sync>;
-
-#[derive(Clone)]
-enum TimerHook {
-    Plain(Hook),
-    WithLocalReading(ReadingHook),
-    Rescheduling(Arc<dyn Fn() -> Option<Duration> + Send + Sync>),
-}
-
 pub const WATCH_DAYS: i64 = 14;
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 const WATCH_CHECK_EVERY: Duration = Duration::from_secs(60 * 60);
@@ -208,11 +198,11 @@ enum Msg {
     Local {
         day: String,
         line: String,
+        after_clears: u64,
     },
     SaveChoice,
     PeriodChanged,
     Flush(Option<SyncSender<()>>),
-    Schedule(Duration),
     Posted {
         generation: u64,
         status: u16,
@@ -220,14 +210,9 @@ enum Msg {
     Persist {
         ack: Option<SyncSender<bool>>,
     },
-    Timer {
-        first: Duration,
-        every: Option<Duration>,
-        hook: TimerHook,
-    },
+    WorkAdded,
     State(SyncSender<DevState>),
     LocalReading(SyncSender<(LocalReading, u64)>),
-    ClearLocal(SyncSender<()>),
     Shutdown(SyncSender<bool>),
 }
 
@@ -240,8 +225,11 @@ pub struct Client {
     written: Mutex<u64>,
     watch_steady: Mutex<Option<Instant>>,
     session: Mutex<String>,
+    history: RwLock<deferred::History>,
     upcoming_id: Mutex<Option<String>>,
     tx: SyncSender<Msg>,
+    added: Added,
+    clears: Mutex<deferred::Clears>,
     send: SendRule,
     poster: Option<Arc<dyn Poster>>,
     continuing: bool,
@@ -249,6 +237,7 @@ pub struct Client {
     dropped_full: AtomicU64,
     ending: AtomicBool,
     gate: crate::gate::WriteGate,
+    pub(crate) layout_note_lock: Mutex<()>,
     requests: AtomicU64,
     dry_runs: AtomicU64,
     post_stats: Mutex<Option<PostStats>>,
@@ -290,15 +279,13 @@ pub fn start(config: Config) -> (Arc<Client>, ClientSession) {
         let client = client.clone();
         let results = client.tx.clone();
         let scope = client.scope.clone();
-        let _ = std::thread::Builder::new()
-            .name("ardia-telemetry-upload".into())
-            .spawn(move || scope.run(|| upload_loop(client, job_rx, results)));
+        scope.start_utility("ardia-telemetry-upload", move || {
+            upload_loop(client, job_rx, results)
+        });
     }
     let worker = Worker::new(client.clone(), jobs);
     let scope = client.scope.clone();
-    let _ = std::thread::Builder::new()
-        .name("ardia-telemetry".into())
-        .spawn(move || scope.run(|| worker.run(rx)));
+    scope.start_utility("ardia-telemetry", move || worker.run(rx));
     set_current(Some(client.clone()));
     if let Some((reason, turned_sharing_on)) = ended {
         client.capture_watch_ended(reason, turned_sharing_on, None);
@@ -325,8 +312,11 @@ fn build(config: Config) -> (Arc<Client>, Receiver<Msg>) {
         written: Mutex::new(0),
         watch_steady: Mutex::new(None),
         session: Mutex::new(String::new()),
+        history: RwLock::default(),
         upcoming_id: Mutex::new(None),
         tx,
+        added: Added::default(),
+        clears: Mutex::default(),
         send,
         poster: config.poster,
         continuing: config.continuing,
@@ -334,6 +324,7 @@ fn build(config: Config) -> (Arc<Client>, Receiver<Msg>) {
         dropped_full: AtomicU64::new(0),
         ending: AtomicBool::new(false),
         gate: crate::gate::WriteGate::default(),
+        layout_note_lock: Mutex::new(()),
         requests: AtomicU64::new(0),
         dry_runs: AtomicU64::new(0),
         post_stats: Mutex::new(None),
@@ -391,15 +382,15 @@ fn schedule_watch_check(client: &Arc<Client>) {
         return;
     };
     let watched = Arc::downgrade(client);
-    let _ = client.tx.send(Msg::Timer {
-        first: delay,
-        every: None,
-        hook: TimerHook::Rescheduling(Arc::new(move || {
+    client.add_timer(
+        delay,
+        None,
+        TimerHook::Rescheduling(Arc::new(move || {
             let client = watched.upgrade()?;
             client.check_watch(now_ms());
             client.watch_check_delay(now_ms())
         })),
-    });
+    );
 }
 
 impl Client {
@@ -655,14 +646,6 @@ impl Client {
         self.info.read().clone()
     }
 
-    pub fn set_engine_version(&self, version: String) {
-        self.info.write().engine_version = Some(version);
-    }
-
-    pub fn send_rule(&self) -> &SendRule {
-        &self.send
-    }
-
     pub fn shown(&self) -> Shown {
         self.saved.lock().shown()
     }
@@ -696,11 +679,7 @@ impl Client {
     }
 
     fn post_in(&self, kind: PostKind, body: &[u8], epoch: &str) -> u16 {
-        if !self.send.allows(kind) {
-            self.dry_runs.fetch_add(1, Ordering::Relaxed);
-            return 200;
-        }
-        let Some(poster) = &self.poster else {
+        let Some(poster) = self.poster.as_ref().filter(|_| self.send.allows(kind)) else {
             self.dry_runs.fetch_add(1, Ordering::Relaxed);
             return 200;
         };
@@ -757,12 +736,10 @@ impl Client {
     }
 
     pub fn local_reading(&self) -> Option<(LocalReading, u64)> {
-        if ON_WORKER.with(std::cell::Cell::get) {
+        if ON_WORKER.try_with(std::cell::Cell::get).unwrap_or(false) {
             return None;
         }
-        let (ask, answer) = mpsc::sync_channel(1);
-        self.tx.send(Msg::LocalReading(ask)).ok()?;
-        answer.recv_timeout(Duration::from_secs(3)).ok()
+        self.ask_by(Msg::LocalReading, Instant::now() + Duration::from_secs(3))
     }
 
     fn deliver(&self, msg: Msg) -> bool {
@@ -840,17 +817,25 @@ impl Client {
         consent: Option<&Consent>,
         options: CaptureOptions,
     ) -> bool {
+        self.capture_event(event, props, consent, options, None)
+    }
+
+    fn capture_event(
+        &self,
+        event: &'static str,
+        props: &Map<String, Value>,
+        consent: Option<&Consent>,
+        options: CaptureOptions,
+        deferred: Option<deferred::Delivery>,
+    ) -> bool {
         let sharing = consent::still_valid(consent);
         if !sharing && COUNT_EVENTS.contains(&event) {
             self.dropped_while_off.fetch_add(1, Ordering::Relaxed);
             return false;
         }
-        let (install_id, watch) = {
-            let saved = self.saved.lock();
-            (saved.install_id(), saved.watch_report_now(now_ms()))
-        };
+        let (install_id, delivery) = self.event_delivery(deferred, sharing);
         let at = options.at.unwrap_or_else(now_ms);
-        let mut properties = self.info.read().context(&self.session_id(), watch);
+        let mut properties = self.info.read().context(&self.session_id(), delivery.watch);
         for (key, value) in clean_properties(props) {
             properties.insert(key, value);
         }
@@ -862,32 +847,15 @@ impl Client {
         let record = QueuedEvent {
             uuid: options.uuid.clone().unwrap_or_else(uuidv7),
             event: event.to_owned(),
-            distinct_id: install_id.clone().unwrap_or_default(),
+            distinct_id: install_id.unwrap_or_default(),
             timestamp: crate::ids::iso_timestamp(at),
             properties,
         };
-        let mut line = Map::new();
-        line.insert("at".into(), json!(at));
-        line.insert("kind".into(), json!("event"));
-        line.insert("sent".into(), json!(sharing));
-        line.insert("event".into(), json!(event));
-        line.insert("uuid".into(), json!(record.uuid));
-        line.insert(
-            "distinct_id".into(),
-            if sharing {
-                json!(install_id)
-            } else {
-                Value::Null
-            },
-        );
-        line.insert(
-            "properties".into(),
-            Value::Object(record.properties.clone()),
-        );
-        self.deliver(Msg::Local {
-            day: utc_day(at),
-            line: Value::Object(line).to_string(),
-        });
+        if delivery.local
+            && let Some(line) = crate::local::event_line(&record, at, sharing)
+        {
+            self.deliver_local(utc_day(at), line);
+        }
         if !sharing {
             self.dropped_while_off.fetch_add(1, Ordering::Relaxed);
             return false;
@@ -932,10 +900,7 @@ impl Client {
         );
         line.insert("message".into(), json!(message));
         line.insert("attributes".into(), Value::Object(with_session.clone()));
-        self.deliver(Msg::Local {
-            day: utc_day(at),
-            line: Value::Object(line).to_string(),
-        });
+        self.deliver_local(utc_day(at), Value::Object(line).to_string());
         if !sharing {
             return;
         }
@@ -955,42 +920,23 @@ impl Client {
         self.tx.try_send(Msg::Flush(Some(ack))).is_ok() && done.recv_timeout(deadline).is_ok()
     }
 
-    pub fn every(
-        &self,
-        first: Duration,
-        every: Option<Duration>,
-        hook: impl Fn() + Send + Sync + 'static,
-    ) {
-        let _ = self.tx.send(Msg::Timer {
-            first,
-            every,
-            hook: TimerHook::Plain(Arc::new(hook)),
-        });
+    fn add_timer(&self, first: Duration, every: Option<Duration>, hook: TimerHook) {
+        if self.added.push_timer(first, every, hook) {
+            self.wake();
+        }
     }
 
-    pub fn rescheduling(
-        &self,
-        first: Duration,
-        hook: impl Fn() -> Option<Duration> + Send + Sync + 'static,
-    ) {
-        let _ = self.tx.send(Msg::Timer {
-            first,
-            every: None,
-            hook: TimerHook::Rescheduling(Arc::new(hook)),
-        });
+    fn schedule(&self, delay: Duration) {
+        if self.added.push_schedule(delay) {
+            self.wake();
+        }
     }
 
-    pub fn every_with_local_reading(
-        &self,
-        first: Duration,
-        every: Option<Duration>,
-        hook: impl Fn(LocalReading, u64, Option<Consent>) + Send + Sync + 'static,
-    ) {
-        let _ = self.tx.send(Msg::Timer {
-            first,
-            every,
-            hook: TimerHook::WithLocalReading(Arc::new(hook)),
-        });
+    fn wake(&self) -> bool {
+        !matches!(
+            self.tx.try_send(Msg::WorkAdded),
+            Err(TrySendError::Disconnected(_))
+        )
     }
 
     pub fn upcoming_install_id(&self) -> String {
@@ -1070,7 +1016,7 @@ impl Client {
         self.save(Map::from_iter([("askDoneAt".to_owned(), json!(now_ms()))]));
     }
 
-    pub fn replace_install_id(&self) -> String {
+    fn rotate_install_id(&self) -> String {
         let install_id = uuidv4();
         let (keeps_sharing, had_session) = {
             let saved = self.saved.lock();
@@ -1116,7 +1062,7 @@ impl Client {
                     ("sessionId".to_owned(), json!(self.session_id())),
                 ]));
             }
-            let _ = self.tx.send(Msg::Schedule(Duration::from_secs(2)));
+            self.schedule(Duration::from_secs(2));
             return ClientSession {
                 previous: PreviousSession::Clean,
                 updated_from: None,
@@ -1169,7 +1115,7 @@ impl Client {
         } else {
             10
         };
-        let _ = self.tx.send(Msg::Schedule(Duration::from_secs(delay)));
+        self.schedule(Duration::from_secs(delay));
         ClientSession {
             previous,
             updated_from,
@@ -1187,7 +1133,11 @@ impl Client {
             ("sessionId".to_owned(), Value::Null),
             ("lastQuitAt".to_owned(), json!(now_ms())),
         ]));
-        self.persist_now(QUIT_SAVE_DEADLINE)
+        let saved = self.persist_now(QUIT_SAVE_DEADLINE);
+        if !saved {
+            log::warn!("the end of the session wasn't recorded in time");
+        }
+        saved
     }
 
     pub fn end_session_by(&self, deadline: std::time::Instant) -> bool {
@@ -1215,12 +1165,19 @@ impl Client {
         self.gate.write(work)
     }
 
-    pub fn persist_by(&self, deadline: std::time::Instant) -> bool {
-        let (ack, landed) = mpsc::sync_channel(1);
-        self.enqueue_by(Msg::Persist { ack: Some(ack) }, deadline)
-            && landed
-                .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
-                .unwrap_or(false)
+    pub fn persist_by(&self, deadline: Instant) -> bool {
+        self.ask_by(|ack| Msg::Persist { ack: Some(ack) }, deadline)
+            .unwrap_or(false)
+    }
+
+    fn ask_by<T>(&self, ask: impl FnOnce(SyncSender<T>) -> Msg, deadline: Instant) -> Option<T> {
+        let (answer, answered) = mpsc::sync_channel(1);
+        if !self.enqueue_by(ask(answer), deadline) {
+            return None;
+        }
+        answered
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .ok()
     }
 
     fn enqueue_by(&self, message: Msg, deadline: Instant) -> bool {
@@ -1241,30 +1198,14 @@ impl Client {
         }
     }
 
-    pub fn persist_now(&self, deadline: Duration) -> bool {
-        let (ack, landed) = mpsc::sync_channel(1);
-        if self.tx.send(Msg::Persist { ack: Some(ack) }).is_err() {
-            return false;
-        }
-        landed.recv_timeout(deadline).unwrap_or(false)
-    }
-
-    pub fn clear_local(&self) {
-        let (ack, done) = mpsc::sync_channel(1);
-        if self.tx.send(Msg::ClearLocal(ack)).is_ok() {
-            let _ = done.recv_timeout(Duration::from_secs(2));
-        }
+    pub fn persist_now(&self, wait: Duration) -> bool {
+        self.persist_by(Instant::now() + wait)
     }
 
     pub fn dev_state(&self) -> DevState {
-        let (ask, answer) = mpsc::sync_channel(1);
-        let mut state = if self.tx.send(Msg::State(ask)).is_ok() {
-            answer
-                .recv_timeout(Duration::from_secs(2))
-                .unwrap_or_default()
-        } else {
-            DevState::default()
-        };
+        let mut state = self
+            .ask_by(Msg::State, Instant::now() + Duration::from_secs(2))
+            .unwrap_or_default();
         state.dropped_while_off = self.dropped_while_off.load(Ordering::Relaxed);
         state.dropped_full = self.dropped_full.load(Ordering::Relaxed);
         state.requests = self.requests.load(Ordering::Relaxed);
@@ -1273,11 +1214,8 @@ impl Client {
     }
 
     fn shutdown_by(&self, deadline: Instant) -> bool {
-        let (ack, done) = mpsc::sync_channel(1);
-        self.enqueue_by(Msg::Shutdown(ack), deadline)
-            && done
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .unwrap_or(false)
+        self.added.close();
+        self.ask_by(Msg::Shutdown, deadline).unwrap_or(false)
     }
 
     fn shutdown(&self) {
@@ -1285,13 +1223,7 @@ impl Client {
     }
 
     fn shutdown_within(&self, wait: Duration) -> bool {
-        match Instant::now().checked_add(wait) {
-            Some(deadline) => self.shutdown_by(deadline),
-            None => {
-                let (ack, done) = mpsc::sync_channel(1);
-                self.tx.send(Msg::Shutdown(ack)).is_ok() && done.recv_timeout(wait).unwrap_or(false)
-            }
-        }
+        self.shutdown_by(Instant::now() + wait.min(LONGEST_STOP))
     }
 }
 
@@ -1348,12 +1280,6 @@ enum DrainEnd {
     Failed,
 }
 
-struct Timer {
-    due: Instant,
-    every: Option<Duration>,
-    hook: TimerHook,
-}
-
 struct Worker {
     client: Arc<Client>,
     jobs: Sender<Job>,
@@ -1370,6 +1296,8 @@ struct Worker {
     persist_due: Option<Instant>,
     local: LocalStore,
     timers: Vec<Timer>,
+    #[cfg(test)]
+    before_wait: Option<SyncSender<()>>,
 }
 
 impl Worker {
@@ -1394,6 +1322,8 @@ impl Worker {
             persist_due: None,
             local,
             timers: Vec::new(),
+            #[cfg(test)]
+            before_wait: None,
         }
     }
 
@@ -1466,10 +1396,11 @@ impl Worker {
     }
 
     fn run(mut self, rx: Receiver<Msg>) {
-        ON_WORKER.with(|on| on.set(true));
+        let _ = ON_WORKER.try_with(|on| on.set(true));
         self.load_queue();
         self.local.prune(now_ms());
         loop {
+            self.take_added();
             let next = [
                 self.flush_due,
                 self.persist_due,
@@ -1479,6 +1410,11 @@ impl Worker {
             .into_iter()
             .flatten()
             .min();
+            #[cfg(test)]
+            if let Some(before_wait) = self.before_wait.take() {
+                assert!(next.is_none());
+                let _ = before_wait.send(());
+            }
             let message = match next {
                 Some(due) => {
                     let wait = due.saturating_duration_since(Instant::now());
@@ -1499,6 +1435,16 @@ impl Worker {
                 break;
             }
             self.run_due();
+        }
+    }
+
+    fn take_added(&mut self) {
+        self.carry_out_clears();
+        let (timers, schedules) = self.client.added.take();
+        self.sync_period();
+        self.timers.extend(timers);
+        for delay in schedules {
+            self.schedule_flush(delay);
         }
     }
 
@@ -1578,11 +1524,12 @@ impl Worker {
                     self.events.pop_front();
                 }
                 self.schedule_persist(persist);
-                self.schedule_flush(if urgent {
-                    URGENT_FLUSH_DELAY
+                if urgent {
+                    self.local.flush_by(Instant::now() + URGENT_LOCAL_DELAY);
+                    self.schedule_flush(URGENT_FLUSH_DELAY);
                 } else {
-                    FLUSH_DELAY
-                });
+                    self.schedule_flush(FLUSH_DELAY);
+                }
             }
             Msg::Log { record, epoch } => {
                 if self.queue_epoch.as_deref() != Some(epoch.as_str()) {
@@ -1596,7 +1543,11 @@ impl Worker {
                 self.schedule_persist(false);
                 self.schedule_flush(FLUSH_DELAY);
             }
-            Msg::Local { day, line } => self.local.record(day, line),
+            Msg::Local {
+                day,
+                line,
+                after_clears,
+            } => self.record_local(day, line, after_clears),
             Msg::SaveChoice => {
                 self.client.write_saved();
             }
@@ -1612,7 +1563,6 @@ impl Worker {
                     }
                 }
             }
-            Msg::Schedule(delay) => self.schedule_flush(delay),
             Msg::Posted { generation, status } => self.posted(generation, status),
             Msg::Persist { ack } => {
                 let landed = self.persist();
@@ -1621,11 +1571,7 @@ impl Worker {
                     let _ = ack.send(landed);
                 }
             }
-            Msg::Timer { first, every, hook } => self.timers.push(Timer {
-                due: Instant::now() + first,
-                every,
-                hook,
-            }),
+            Msg::WorkAdded => self.take_added(),
             Msg::State(answer) => {
                 let _ = answer.send(DevState {
                     queued_events: self.events.len(),
@@ -1637,11 +1583,8 @@ impl Worker {
                 let queue_bytes = self.queue_bytes();
                 let _ = answer.send((self.local.take_reading(now_ms()), queue_bytes));
             }
-            Msg::ClearLocal(ack) => {
-                self.local.clear();
-                let _ = ack.send(());
-            }
             Msg::Shutdown(ack) => {
+                self.carry_out_clears();
                 self.notify_flush_waiters();
                 let persisted = self.persist();
                 let saved = self.client.write_saved();
@@ -1861,7 +1804,7 @@ fn stored_queue(path: &Path, epoch: Option<&str>) -> (Vec<QueuedEvent>, Vec<LogR
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::atomic::AtomicUsize;
 
     use super::*;
@@ -1891,6 +1834,143 @@ mod tests {
         harness_doc(
             json!({"version": 2, "sharing": sharing, "installId": "11111111-2222-4333-8444-555555555555", "decidedAt": 1, "askDoneAt": 1, "epoch": "period-a"}),
         )
+    }
+
+    #[test]
+    fn a_busy_consent_period_keeps_the_switch_local_even_if_sharing_resumes() {
+        let _scope = crate::scope::isolated();
+        let h = harness(true);
+        set_current(Some(h.client.clone()));
+        let pending = crate::scope::here(|scope| {
+            let _publishing = scope.period.write();
+            deferred::DeferredCapture::try_current().expect("local capture")
+        });
+        pending.at_frame(now_ms())("profile_switched", &Map::new());
+        set_current(None);
+        let mut messages = h
+            ._messages
+            .try_iter()
+            .filter(|msg| !matches!(msg, Msg::SaveChoice));
+        let Some(Msg::Local { line, .. }) = messages.next() else {
+            panic!("missing local switch");
+        };
+        let record: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(record["sent"], false);
+        assert!(record["distinct_id"].is_null());
+        assert!(messages.next().is_none());
+    }
+
+    fn delayed_switch() -> impl FnOnce() {
+        let pending = deferred::DeferredCapture::try_current().unwrap();
+        let capture = pending.at_frame(now_ms());
+        move || capture("profile_switched", &Map::new())
+    }
+
+    #[test]
+    fn deferred_switch_uses_the_watch_at_the_frame_even_when_standing_sharing_continues() {
+        let _serial = consent::TEST_PERIOD.lock();
+        let _scope = crate::scope::isolated();
+        let h = harness(true);
+        set_current(Some(h.client.clone()));
+        let before = delayed_switch();
+        h.client.start_watch("FB-1", 1);
+        before();
+        let busy = {
+            let _writer = h.client.saved.lock();
+            delayed_switch()
+        };
+        busy();
+        let during = delayed_switch();
+        h.client.stop_watch();
+        during();
+        set_current(None);
+        let tags: Vec<_> = h
+            ._messages
+            .try_iter()
+            .filter_map(|msg| match msg {
+                Msg::Event { record, .. } if record.event == "profile_switched" => {
+                    Some(record.properties.get("watch_report").cloned())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tags, [None, None, Some(json!("FB-1"))]);
+    }
+
+    #[test]
+    fn deferred_switch_forgets_feedback_after_opt_out_even_if_sharing_resumes() {
+        let _serial = consent::TEST_PERIOD.lock();
+        for reenable in [false, true] {
+            let _scope = crate::scope::isolated();
+            let h = harness(true);
+            set_current(Some(h.client.clone()));
+            h.client.start_watch("FB-1", 1);
+            let pending = delayed_switch();
+            h.client.set_sharing(false, SharingSource::Settings, None);
+            if reenable {
+                h.client.set_sharing(true, SharingSource::Settings, None);
+            }
+            pending();
+            set_current(None);
+            let mut switches = 0;
+            for message in h._messages.try_iter() {
+                match message {
+                    Msg::Local { line, .. } => {
+                        let row: Value = serde_json::from_str(&line).unwrap();
+                        if row["event"] == "profile_switched" {
+                            switches += 1;
+                            assert_eq!(row["sent"], false);
+                            assert!(row["distinct_id"].is_null());
+                            assert!(row["properties"].get("watch_report").is_none());
+                        }
+                    }
+                    Msg::Event { record, .. } => assert_ne!(record.event, "profile_switched"),
+                    _ => {}
+                }
+            }
+            assert_eq!(switches, 1);
+        }
+    }
+
+    #[test]
+    fn deferred_switch_cannot_follow_a_direct_install_id_replacement() {
+        let _scope = crate::scope::isolated();
+        let h = harness(true);
+        set_current(Some(h.client.clone()));
+        let pending = delayed_switch();
+        h.client.replace_install_id();
+        pending();
+        set_current(None);
+        assert!(
+            !h._messages
+                .try_iter()
+                .any(|msg| matches!(msg, Msg::Local { .. } | Msg::Event { .. }))
+        );
+    }
+
+    #[test]
+    fn deferred_switch_can_queue_behind_an_unacknowledged_local_clear() {
+        let _scope = crate::scope::isolated();
+        let h = harness(true);
+        set_current(Some(h.client.clone()));
+        let done = h.client.enqueue_local_clear().unwrap();
+        let queued = delayed_switch();
+        queued();
+        set_current(None);
+        let mut messages = h
+            ._messages
+            .try_iter()
+            .filter(|msg| !matches!(msg, Msg::SaveChoice));
+        assert!(matches!(messages.next(), Some(Msg::WorkAdded)));
+        assert!(matches!(
+            messages.next(),
+            Some(Msg::Local {
+                after_clears: 1,
+                ..
+            })
+        ));
+        assert!(matches!(messages.next(), Some(Msg::Event { .. })));
+        assert!(done.try_recv().is_err(), "nothing cleared the log yet");
     }
 
     fn watch_harness(started: i64, until: i64) -> Harness {
@@ -1929,6 +2009,29 @@ mod tests {
         }
     }
 
+    pub(crate) fn with_a_stopped_worker(
+        test: impl FnOnce(&Client, &dyn Fn(usize), &dyn Fn() -> Vec<String>),
+    ) {
+        let _serial = consent::TEST_PERIOD.lock();
+        let _scope = crate::scope::isolated();
+        let h = harness(true);
+        h.client
+            .save_fields(Map::from_iter([("crashCursor".to_owned(), json!(1))]));
+        let fill_all_but = |free: usize| {
+            while h.client.tx.try_send(Msg::Flush(None)).is_ok() {}
+            h._messages.try_iter().take(free).for_each(drop);
+        };
+        let sent = || {
+            let messages = h._messages.try_iter();
+            let events = messages.filter_map(|message| match message {
+                Msg::Event { record, .. } => Some(record.uuid),
+                _ => None,
+            });
+            events.collect()
+        };
+        test(&h.client, &fill_all_but, &sent);
+    }
+
     fn event(name: &str) -> QueuedEvent {
         QueuedEvent {
             uuid: uuidv7(),
@@ -1947,6 +2050,34 @@ mod tests {
             urgent: false,
             dedupe: false,
         });
+    }
+
+    #[test]
+    fn urgent_events_expedite_only_a_pending_local_batch_without_deferring_it() {
+        let _serial = consent::TEST_PERIOD.lock();
+        let mut h = harness(true);
+        let now = Instant::now();
+        h.worker.local.flush_by(now);
+        assert!(h.worker.local.due().is_none());
+        h.worker.handle(Msg::Local {
+            day: utc_day(now_ms()),
+            line: "{}".to_owned(),
+            after_clears: 0,
+        });
+        let normal = h.worker.local.due().unwrap();
+        h.worker.handle(Msg::Event {
+            record: event("app_stuck"),
+            epoch: consent::consent_epoch(),
+            persist: false,
+            urgent: true,
+            dedupe: false,
+        });
+        let urgent = h.worker.local.due().unwrap();
+        assert!(urgent <= normal);
+        assert!(urgent <= Instant::now() + URGENT_LOCAL_DELAY);
+        h.worker.local.flush_by(now);
+        h.worker.local.flush_by(normal);
+        assert_eq!(h.worker.local.due(), Some(now));
     }
 
     #[test]
@@ -2223,25 +2354,199 @@ mod tests {
         queue_event(&mut h, "translate_used");
         let first = consent::consent_now();
         let client = h.client.clone();
-        h.worker.handle(Msg::Timer {
-            first: Duration::ZERO,
-            every: None,
-            hook: TimerHook::Plain(Arc::new(move || {
-                client.replace_install_id();
-            })),
+        h.client.every(Duration::ZERO, None, move || {
+            client.replace_install_id();
         });
         let seen = Arc::new(Mutex::new(None));
         let record = seen.clone();
-        h.worker.handle(Msg::Timer {
-            first: Duration::ZERO,
-            every: None,
-            hook: TimerHook::WithLocalReading(Arc::new(move |_, bytes, consent| {
+        h.client
+            .every_with_local_reading(Duration::ZERO, None, move |_, bytes, consent| {
                 *record.lock() = Some((bytes, consent));
-            })),
-        });
+            });
+        h.worker.take_added();
         h.worker.run_due();
         let (bytes, consent) = seen.lock().clone().expect("hook ran");
         assert!(bytes == 0 || consent == first);
+    }
+
+    fn with_a_full_queue(
+        call: impl FnOnce(&Client) + Send + 'static,
+        check: impl FnOnce(&mut Harness),
+    ) {
+        let _serial = consent::TEST_PERIOD.lock();
+        let mut h = harness(true);
+        while h.client.tx.try_send(Msg::Flush(None)).is_ok() {}
+        let client = h.client.clone();
+        let (done, finished) = mpsc::channel();
+        let caller = std::thread::spawn(move || {
+            call(&client);
+            let _ = done.send(());
+        });
+        let returned = finished.recv_timeout(Duration::from_secs(60)).is_ok();
+        while h._messages.try_recv().is_ok() {}
+        let _ = caller.join();
+        assert!(returned, "the caller waited for a full queue");
+        check(&mut h);
+    }
+
+    #[test]
+    fn a_full_queue_never_holds_a_caller_past_its_limit() {
+        with_a_full_queue(
+            |client| {
+                assert!(!client.persist_now(Duration::from_millis(20)));
+                assert!(client.local_reading().is_none());
+                assert_eq!(client.dev_state().queued_events, 0);
+            },
+            |_| {},
+        );
+    }
+
+    #[test]
+    fn a_session_end_that_misses_its_limit_says_so() {
+        with_a_full_queue(|client| assert!(!client.end_session()), |_| {});
+    }
+
+    #[test]
+    fn a_full_queue_loses_no_timer_and_no_first_upload_and_counts_no_lost_event() {
+        with_a_full_queue(
+            |client| {
+                client.every(Duration::ZERO, None, || {});
+                client.rescheduling(Duration::ZERO, || None);
+                client.every_with_local_reading(Duration::ZERO, None, |_, _, _| {});
+                client.schedule(Duration::from_secs(2));
+            },
+            |h| {
+                assert!(h.worker.flush_due.is_none());
+                h.worker.take_added();
+                assert_eq!(h.worker.timers.len(), 3);
+                assert!(h.worker.flush_due.is_some());
+                assert_eq!(h.client.dropped_full.load(Ordering::Relaxed), 0);
+            },
+        );
+    }
+
+    #[test]
+    fn the_first_upload_keeps_its_delay_when_sharing_just_turned_on() {
+        let _serial = consent::TEST_PERIOD.lock();
+        let mut h = harness(false);
+        h.client.set_sharing(true, SharingSource::Settings, None);
+        let delay = Duration::from_secs(2);
+        h.client.schedule(delay);
+        let earliest = Instant::now() + delay;
+        h.worker.take_added();
+        let due = h.worker.flush_due.expect("first upload scheduled");
+        assert!((earliest..=Instant::now() + delay).contains(&due));
+    }
+
+    #[test]
+    fn a_pending_stop_rejects_new_timers_and_upload_schedules() {
+        let _serial = consent::TEST_PERIOD.lock();
+        let mut h = harness(true);
+        assert!(!h.client.shutdown_by(Instant::now()));
+        h.worker.take_added();
+        h.client
+            .every(Duration::ZERO, None, || panic!("timer ran after stop"));
+        h.client.schedule(Duration::from_secs(2));
+        h.worker.take_added();
+        assert!(h.worker.handle(h._messages.try_recv().unwrap()));
+        h.worker.run_due();
+        assert!(h.worker.flush_due.is_none());
+        assert!(!h.worker.handle(h._messages.try_recv().unwrap()));
+        assert!(h._messages.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_timer_added_while_the_worker_sleeps_still_runs() {
+        let _serial = consent::TEST_PERIOD.lock();
+        let Harness {
+            _dir,
+            client,
+            mut worker,
+            _messages: messages,
+            ..
+        } = harness(false);
+        messages.try_iter().for_each(drop);
+        let (before_wait, ready) = mpsc::sync_channel(1);
+        worker.before_wait = Some(before_wait);
+        let running = std::thread::spawn(move || worker.run(messages));
+        ready.recv_timeout(Duration::from_secs(60)).unwrap();
+        let (ran, waiting) = mpsc::channel();
+        client.every(Duration::ZERO, None, move || {
+            let _ = ran.send(());
+        });
+        let fired = waiting.recv_timeout(Duration::from_secs(60)).is_ok();
+        client.shutdown_within(Duration::from_secs(60));
+        running.join().unwrap();
+        assert!(fired, "nothing woke the sleeping worker");
+    }
+
+    fn clear_behind_a_full_queue(h: &Harness) -> Receiver<()> {
+        while h.client.tx.try_send(Msg::Flush(None)).is_ok() {}
+        let client = h.client.clone();
+        let (done, finished) = mpsc::channel();
+        let caller = std::thread::spawn(move || {
+            let _ = done.send(client.enqueue_local_clear());
+        });
+        let returned = finished.recv_timeout(Duration::from_secs(60));
+        while h._messages.try_recv().is_ok() {}
+        let _ = caller.join();
+        returned
+            .expect("the caller waited for a full queue")
+            .expect("the worker is still there")
+    }
+
+    fn local_lines(h: &mut Harness) -> Vec<String> {
+        assert!(h.worker.local.flush());
+        let folder = h.client.dir.join("Telemetry").join("local");
+        let files = std::fs::read_dir(folder).into_iter().flatten().flatten();
+        files
+            .flat_map(|file| {
+                let text = std::fs::read_to_string(file.path()).unwrap();
+                text.lines().map(str::to_owned).collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    fn local_line(h: &Harness, line: &str) -> Msg {
+        Msg::Local {
+            day: utc_day(now_ms()),
+            line: line.into(),
+            after_clears: h.client.local_clears(),
+        }
+    }
+
+    #[test]
+    fn a_clear_behind_a_full_queue_drops_what_came_before_it_and_keeps_what_came_after() {
+        let _serial = consent::TEST_PERIOD.lock();
+        let mut h = harness(false);
+        h.worker.handle(local_line(&h, "saved before"));
+        assert_eq!(local_lines(&mut h), ["saved before"]);
+        let still_queued = local_line(&h, "queued before");
+        let cleared = clear_behind_a_full_queue(&h);
+        let after = local_line(&h, "after");
+        assert!(cleared.try_recv().is_err());
+        h.worker.handle(after);
+        assert!(cleared.try_recv().is_ok());
+        h.worker.handle(still_queued);
+        assert_eq!(local_lines(&mut h), ["after"]);
+    }
+
+    #[test]
+    fn a_stop_carries_out_a_clear_that_never_reached_the_queue_and_keeps_what_came_after() {
+        let _serial = consent::TEST_PERIOD.lock();
+        let newer_lines: [&[&str]; 2] = [&[], &["after"]];
+        for newer in newer_lines {
+            let mut h = harness(false);
+            h.worker.handle(local_line(&h, "before"));
+            assert_eq!(local_lines(&mut h), ["before"]);
+            let _cleared = clear_behind_a_full_queue(&h);
+            for line in newer {
+                h.worker.handle(local_line(&h, line));
+            }
+            let (ack, _stopped) = mpsc::sync_channel(1);
+            assert!(!h.worker.handle(Msg::Shutdown(ack)));
+            assert_eq!(local_lines(&mut h), newer);
+        }
     }
 
     #[test]

@@ -42,7 +42,7 @@ pub fn open_mode_for(platform: bool, shift: bool, alt: bool, middle: bool) -> Op
     }
 }
 
-fn private_window(state: &BrowserState, window: &WindowId) -> bool {
+pub(crate) fn private_window(state: &BrowserState, window: &WindowId) -> bool {
     state
         .window(window.as_str())
         .is_some_and(|w| w.kind == WindowKind::Incognito || w.profile_id.is_incognito())
@@ -100,7 +100,11 @@ pub fn open_url(
         OpenMode::Window => {
             open_window(host, window, url, false);
         }
-        OpenMode::Current => host.navigate(window.clone(), current.clone(), url.to_owned()),
+        OpenMode::Current => host.send(crate::HostCommand::Navigate(
+            window.clone(),
+            current.clone(),
+            url.to_owned(),
+        )),
         OpenMode::Split => {
             let opened = host.store().dispatch(Action::OpenSplitPane {
                 window: window.clone(),

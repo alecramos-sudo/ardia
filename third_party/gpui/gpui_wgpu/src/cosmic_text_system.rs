@@ -1,3 +1,4 @@
+use crate::fast::font_weights;
 use anyhow::{Context as _, Ok, Result};
 use collections::HashMap;
 use cosmic_text::{
@@ -50,26 +51,37 @@ pub(crate) struct CosmicTextSystemState {
     pub(crate) font_system: FontSystem,
     scratch: ShapeBuffer,
     swash_scale_context: ScaleContext,
-    pending_glyph_images: HashMap<RenderGlyphParams, swash::scale::image::Image>,
+    pending_glyph_image: Option<(RenderGlyphParams, swash::scale::image::Image)>,
     /// Contains all already loaded fonts, including all faces. Indexed by `FontId`.
     pub(crate) loaded_fonts: Vec<LoadedFont>,
     loaded_font_ids_by_key: HashMap<LoadedFontKey, FontId>,
+    variable_fonts: HashMap<(FontId, Weight), FontId>,
+    fallback_faces: HashMap<cosmic_text::FontMatchAttrs, Option<(FontId, Weight)>>,
     pub(crate) synthetic_italic: crate::fast::synthetic_italic::Twins,
     /// Caches the `FontId`s associated with a specific family to avoid iterating the font database
     /// for every font face in a family.
     font_ids_by_family_cache: HashMap<FontKey, SmallVec<[FontId; 4]>>,
     system_font_fallback: String,
     missing_glyph_sink: Option<Arc<dyn MissingGlyphSink>>,
+    color_emoji_font: Option<Option<FontId>>,
 }
 
 #[derive(Clone)] // crate::fast::synthetic_italic clones a face for its italic twin
 pub(crate) struct LoadedFont {
     pub(crate) font: Arc<CosmicTextFont>,
+    weight: Option<VariableWeight>,
+    coords: SmallVec<[i16; 2]>,
     features: CosmicFontFeatures,
     pub(crate) is_known_emoji_font: bool,
     /// resolved at load time so `layout_line` shares one chain across faces.
     /// `Arc` keeps clone cheap on the per-run hot path.
     user_fallback_chain: Arc<[(FontId, SharedString)]>,
+}
+
+#[derive(Clone, Copy)]
+struct VariableWeight {
+    requested: Weight,
+    resolved: Weight,
 }
 
 struct FontMatchProperties {
@@ -90,6 +102,52 @@ impl FontMatchProperties {
             .style(self.style)
             .weight(self.weight)
             .font_features(self.features.clone())
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+fn configured_family(name: &str) -> Option<String> {
+    use fontconfig::{FC_FAMILY, Fontconfig, Pattern};
+    let family = std::ffi::CString::new(name).ok()?;
+    let fc = Fontconfig::new()?;
+    let mut pattern = Pattern::new(&fc).ok()?;
+    pattern.add_string(FC_FAMILY, &family).ok()?;
+    let matched = pattern.font_match().ok()?;
+    matched.get_string(FC_FAMILY).ok().map(str::to_owned)
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+impl CosmicTextSystemState {
+    fn installed_family_name<'a>(&self, requested: &str, name: &'a str) -> Cow<'a, str> {
+        let installed = |family: &str| {
+            self.font_system
+                .db()
+                .faces()
+                .any(|face| face.families.iter().any(|(name, _)| name == family))
+        };
+        let generic = match name.to_ascii_lowercase().as_str() {
+            "ui-sans-serif" | "sans-serif" | "sans" => "sans-serif",
+            "ui-serif" | "serif" => "serif",
+            "ui-monospace" | "monospace" => "monospace",
+            "system-ui" => "system-ui",
+            "cursive" => "cursive",
+            "fantasy" => "fantasy",
+            _ if requested != ".SystemUIFont" || installed(name) => return Cow::Borrowed(name),
+            _ => {
+                if let Some(alias) = configured_family(name).filter(|family| installed(family)) {
+                    return Cow::Owned(alias);
+                }
+                "system-ui"
+            }
+        };
+        if let Some(family) = configured_family(generic).filter(|family| installed(family)) {
+            return Cow::Owned(family);
+        }
+        match generic {
+            "monospace" => Cow::Borrowed("Lilex"),
+            _ if requested == ".SystemUIFont" => Cow::Borrowed("IBM Plex Sans"),
+            _ => Cow::Borrowed(name),
+        }
     }
 }
 
@@ -114,7 +172,10 @@ impl CosmicTextSystem {
             cosmic_text::Style::Italic => gpui::FontStyle::Italic,
             cosmic_text::Style::Oblique => gpui::FontStyle::Oblique,
         };
-        Ok((gpui::FontWeight(face.weight.0 as f32), style))
+        Ok((
+            gpui::FontWeight(font.weight.map_or(face.weight, |weight| weight.resolved).0 as f32),
+            style,
+        ))
     }
 
     /// Builds reports for unresolved source indices after an outer text system
@@ -131,19 +192,24 @@ impl CosmicTextSystem {
     }
 
     pub fn new(system_font_fallback: &str) -> Self {
-        let font_system = FontSystem::new();
+        Self::with_font_system(FontSystem::new(), system_font_fallback)
+    }
 
+    pub fn with_font_system(font_system: FontSystem, system_font_fallback: &str) -> Self {
         Self(RwLock::new(CosmicTextSystemState {
             font_system,
             scratch: ShapeBuffer::default(),
             swash_scale_context: ScaleContext::new(),
-            pending_glyph_images: HashMap::default(),
+            pending_glyph_image: None,
             loaded_fonts: Vec::new(),
             loaded_font_ids_by_key: HashMap::default(),
+            variable_fonts: HashMap::default(),
+            fallback_faces: HashMap::default(),
             synthetic_italic: crate::fast::synthetic_italic::Twins::default(),
             font_ids_by_family_cache: HashMap::default(),
             system_font_fallback: system_font_fallback.to_string(),
             missing_glyph_sink: None,
+            color_emoji_font: None,
         }))
     }
 
@@ -152,19 +218,7 @@ impl CosmicTextSystem {
             "en-US".to_string(),
             cosmic_text::fontdb::Database::new(),
         );
-
-        Self(RwLock::new(CosmicTextSystemState {
-            font_system,
-            scratch: ShapeBuffer::default(),
-            swash_scale_context: ScaleContext::new(),
-            pending_glyph_images: HashMap::default(),
-            loaded_fonts: Vec::new(),
-            loaded_font_ids_by_key: HashMap::default(),
-            synthetic_italic: crate::fast::synthetic_italic::Twins::default(),
-            font_ids_by_family_cache: HashMap::default(),
-            system_font_fallback: system_font_fallback.to_string(),
-            missing_glyph_sink: None,
-        }))
+        Self::with_font_system(font_system, system_font_fallback)
     }
 }
 
@@ -208,7 +262,8 @@ impl PlatformTextSystem for CosmicTextSystem {
         };
 
         let ix = find_best_match(font, candidates, &state)?;
-        let font_id = candidates[ix];
+        let base = candidates[ix];
+        let font_id = state.variable_font(base, Weight(font.weight.0.round() as u16));
         Ok(crate::fast::synthetic_italic::for_request(
             &mut state, font_id, font.style,
         ))
@@ -219,13 +274,9 @@ impl PlatformTextSystem for CosmicTextSystem {
     }
 
     fn font_metrics(&self, font_id: FontId) -> FontMetrics {
-        let metrics = self
-            .0
-            .read()
-            .loaded_font(font_id)
-            .font
-            .as_swash()
-            .metrics(&[]);
+        let lock = self.0.read();
+        let loaded = lock.loaded_font(font_id);
+        let metrics = loaded.font.as_swash().metrics(&loaded.coords);
 
         FontMetrics {
             units_per_em: metrics.units_per_em as u32,
@@ -245,7 +296,8 @@ impl PlatformTextSystem for CosmicTextSystem {
 
     fn typographic_bounds(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Bounds<f32>> {
         let lock = self.0.read();
-        let glyph_metrics = lock.loaded_font(font_id).font.as_swash().glyph_metrics(&[]);
+        let loaded = lock.loaded_font(font_id);
+        let glyph_metrics = loaded.font.as_swash().glyph_metrics(&loaded.coords);
         let glyph_id = glyph_id.0 as u16;
         Ok(Bounds {
             origin: point(0.0, 0.0),
@@ -294,6 +346,45 @@ impl CosmicTextSystemState {
         &self.loaded_fonts[font_id.0]
     }
 
+    fn variable_font(&mut self, base: FontId, requested: Weight) -> FontId {
+        if !cfg!(any(target_os = "linux", target_os = "freebsd")) {
+            return base;
+        }
+        if let Some(&id) = self.variable_fonts.get(&(base, requested)) {
+            return id;
+        }
+        let id = self.load_variable_font(base, requested).unwrap_or(base);
+        self.variable_fonts.insert((base, requested), id);
+        id
+    }
+
+    fn load_variable_font(&mut self, base: FontId, requested: Weight) -> Option<FontId> {
+        let tag = swash::Tag::from_be_bytes(*b"wght");
+        let face = self.loaded_font(base);
+        let variations = face.font.as_swash().variations();
+        let axis = variations.find_by_tag(tag)?;
+        if axis.min_value() > axis.max_value() {
+            return None;
+        }
+        let value = (requested.0 as f32)
+            .clamp(axis.min_value(), axis.max_value())
+            .round();
+        let resolved = Weight(value as u16);
+        if requested != resolved && face.user_fallback_chain.is_empty() {
+            return Some(self.variable_font(base, resolved));
+        }
+        let mut instance = face.clone();
+        instance.weight = Some(VariableWeight {
+            requested,
+            resolved,
+        });
+        instance.coords = variations.normalized_coords([(tag, value)]).collect();
+        instance.font = self.font_system.get_font(instance.font.id(), resolved)?;
+        let id = FontId(self.loaded_fonts.len());
+        self.loaded_fonts.push(instance);
+        Some(id)
+    }
+
     fn font_match_properties(&self, font_id: FontId) -> Option<FontMatchProperties> {
         let loaded_font = self.loaded_font(font_id);
         let Some(face) = self.font_system.db().face(loaded_font.font.id()) else {
@@ -313,10 +404,138 @@ impl CosmicTextSystemState {
                 font_id,
                 face.style,
             ),
-            weight: face.weight,
+            weight: loaded_font
+                .weight
+                .map_or(face.weight, |weight| weight.resolved),
             features: loaded_font.features.clone(),
             fallback_chain: Arc::clone(&loaded_font.user_fallback_chain),
         })
+    }
+
+    fn fallback_face(&mut self, attrs: &Attrs<'_>) -> Option<(FontId, Weight)> {
+        let key = cosmic_text::FontMatchAttrs::from(attrs);
+        if let Some(&face) = self.fallback_faces.get(&key) {
+            return face;
+        }
+        let db = self.font_system.db();
+        let face = db
+            .query(&cosmic_text::fontdb::Query {
+                families: &[attrs.family],
+                weight: attrs.weight,
+                stretch: attrs.stretch,
+                style: attrs.style,
+            })
+            .and_then(|id| {
+                let weight = self.font_system.db().face(id)?.weight;
+                let base = self.font_id_for_cosmic_id(id).ok()?;
+                let font = self.variable_font(base, attrs.weight);
+                Some((
+                    font,
+                    self.loaded_font(font).weight.map_or(weight, |w| w.resolved),
+                ))
+            });
+        self.fallback_faces.insert(key, face);
+        face
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    fn apply_script_fallback(
+        &mut self,
+        text: &str,
+        offset: usize,
+        attrs: &Attrs<'_>,
+        list: &mut AttrsList,
+    ) {
+        use cosmic_text::{Fallback, PlatformFallback};
+        use icu_normalizer::{ComposingNormalizer, DecomposingNormalizer};
+        use unicode_script::Script;
+
+        let primary = FontId(attrs.metadata);
+        if self.loaded_font(primary).weight.is_none() {
+            return;
+        }
+        let locale = self.font_system.locale();
+        let locale = match locale.split(['-', '_']).next() {
+            Some("ja") => "ja",
+            Some("ko") => "ko",
+            _ => locale,
+        };
+        let platform = PlatformFallback;
+        let han = platform.script_fallback(Script::Han, locale);
+        let mono = self.fallback_font_class(Some(primary)) == FallbackFontClass::Monospace;
+        let nfc = ComposingNormalizer::new_nfc();
+        let nfd = DecomposingNormalizer::new_nfd();
+        let mut faces = HashMap::default();
+        for (range, script) in fallback_ranges(text) {
+            let run = &text[range.clone()];
+            let covered = |ch| !needs_glyph(ch) || charmap_covers(&self.loaded_fonts, primary, ch);
+            let primary_missing = run.chars().filter(|&ch| !covered(ch)).count();
+            if primary_missing == 0
+                || (!nfc.is_normalized(run) && nfc.normalize_iter(run.chars()).all(covered))
+                || (!nfd.is_normalized(run) && nfd.normalize_iter(run.chars()).all(covered))
+            {
+                continue;
+            }
+            let preferred = match script {
+                Script::Han | Script::Bopomofo => han,
+                _ => platform.script_fallback(script, self.font_system.locale()),
+            };
+            let regional = matches!(script, Script::Hiragana | Script::Katakana | Script::Hangul);
+            let mut selected = None;
+            let mut best_rank = (usize::MAX, true);
+            let script_fonts = preferred
+                .iter()
+                .chain(if regional { han } else { &[] })
+                .map(|&name| (name, false));
+            let common_fonts = platform.common_fallback().iter().map(|&name| (name, mono));
+            for (name, prefer_mono) in script_fonts.chain(common_fonts) {
+                let face = faces.entry(name).or_insert_with(|| {
+                    self.fallback_face(&attrs.clone().family(Family::Name(name)))
+                });
+                let Some((font, weight)) = *face else {
+                    continue;
+                };
+                let Some(missing) = fallback_missing(
+                    run,
+                    |ch| charmap_covers(&self.loaded_fonts, primary, ch),
+                    |ch| charmap_covers(&self.loaded_fonts, font, ch),
+                ) else {
+                    continue;
+                };
+                if missing >= primary_missing {
+                    continue;
+                }
+                let proportional = prefer_mono
+                    && self.fallback_font_class(Some(font)) != FallbackFontClass::Monospace;
+                let rank = (missing, proportional);
+                if rank < best_rank {
+                    best_rank = rank;
+                    selected = Some((name, weight));
+                }
+                if rank == (0, false) {
+                    break;
+                }
+            }
+            if let Some((name, weight)) = selected {
+                let fallback = attrs.clone().family(Family::Name(name)).weight(weight);
+                list.add_span(offset + range.start..offset + range.end, &fallback);
+            }
+        }
+    }
+
+    fn configured_fallback<'a>(&mut self, primary: FontId, attrs: Attrs<'a>) -> Attrs<'a> {
+        if !cfg!(any(target_os = "linux", target_os = "freebsd")) {
+            return attrs;
+        }
+        let requested = self
+            .loaded_font(primary)
+            .weight
+            .map_or(attrs.weight, |w| w.requested);
+        let attrs = attrs.weight(requested);
+        match self.fallback_face(&attrs) {
+            Some((id, weight)) => attrs.metadata(id.0).weight(weight),
+            None => attrs,
+        }
     }
 
     fn prewarm_fonts(&mut self, font_ids: &[FontId]) {
@@ -326,11 +545,14 @@ impl CosmicTextSystemState {
             };
             let primary_attributes =
                 properties.attributes(font_id, &properties.primary_family_name);
-            self.font_system.get_font_matches(&primary_attributes);
+            font_weights::match_faces(&mut self.font_system, &primary_attributes);
 
             for (fallback_id, fallback_name) in &*properties.fallback_chain {
-                let fallback_attributes = properties.attributes(*fallback_id, fallback_name);
-                self.font_system.get_font_matches(&fallback_attributes);
+                let fallback_attributes = self.configured_fallback(
+                    font_id,
+                    properties.attributes(*fallback_id, fallback_name),
+                );
+                font_weights::match_faces(&mut self.font_system, &fallback_attributes);
             }
         }
     }
@@ -338,11 +560,29 @@ impl CosmicTextSystemState {
     #[profiling::function]
     fn add_fonts(&mut self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
         self.font_ids_by_family_cache.clear();
+        self.fallback_faces.clear();
+        self.color_emoji_font = None;
         let db = self.font_system.db_mut();
         for bytes in fonts {
             db.load_font_source(cosmic_text::fontdb::Source::Binary(Arc::new(bytes)));
         }
         Ok(())
+    }
+
+    fn color_emoji_font(&mut self) -> Option<FontId> {
+        if let Some(font_id) = self.color_emoji_font {
+            return font_id;
+        }
+        let font_id = self
+            .load_family(
+                crate::fast::emoji_fonts::COLOR_EMOJI_FAMILY,
+                &FontFeatures::default(),
+                None,
+            )
+            .ok()
+            .and_then(|font_ids| font_ids.first().copied());
+        self.color_emoji_font = Some(font_id);
+        font_id
     }
 
     #[profiling::function]
@@ -392,7 +632,13 @@ impl CosmicTextSystemState {
             _ => Arc::from(Vec::new()),
         };
 
-        let name = gpui::font_name_with_fallbacks(name, &self.system_font_fallback);
+        let resolved = gpui::font_name_with_fallbacks(name, &self.system_font_fallback);
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        let family = self.installed_family_name(name, resolved);
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        let name = family.as_ref();
+        #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+        let name = resolved;
 
         let families = self
             .font_system
@@ -411,7 +657,11 @@ impl CosmicTextSystemState {
                 font: loaded_font_key.clone(),
             };
             if let Some(&font_id) = self.loaded_font_ids_by_key.get(&key) {
-                self.loaded_fonts[font_id.0].user_fallback_chain = Arc::clone(&user_fallback_chain);
+                let chain = &mut self.loaded_fonts[font_id.0].user_fallback_chain;
+                if *chain != user_fallback_chain {
+                    *chain = Arc::clone(&user_fallback_chain);
+                    self.variable_fonts.retain(|(base, _), _| *base != font_id);
+                }
                 loaded_font_ids.push(font_id);
                 continue;
             }
@@ -446,6 +696,8 @@ impl CosmicTextSystemState {
             loaded_font_ids.push(font_id);
             self.loaded_fonts.push(LoadedFont {
                 font,
+                weight: None,
+                coords: SmallVec::new(),
                 features: cosmic_features.clone(),
                 is_known_emoji_font: check_is_known_emoji_font(&postscript_name),
                 user_fallback_chain: Arc::clone(&user_fallback_chain),
@@ -457,7 +709,8 @@ impl CosmicTextSystemState {
     }
 
     fn advance(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Size<f32>> {
-        let glyph_metrics = self.loaded_font(font_id).font.as_swash().glyph_metrics(&[]);
+        let loaded = self.loaded_font(font_id);
+        let glyph_metrics = loaded.font.as_swash().glyph_metrics(&loaded.coords);
         Ok(Size {
             width: glyph_metrics.advance_width(glyph_id.0 as u16),
             height: glyph_metrics.advance_height(glyph_id.0 as u16),
@@ -479,9 +732,8 @@ impl CosmicTextSystemState {
             origin: point(image.placement.left.into(), (-image.placement.top).into()),
             size: size(image.placement.width.into(), image.placement.height.into()),
         };
-        if !bounds.is_zero() {
-            self.pending_glyph_images.insert(params.clone(), image);
-        }
+        self.pending_glyph_image = (!bounds.is_zero() && image.data.capacity() <= 1024 * 1024)
+            .then(|| (params.clone(), image));
         Ok(bounds)
     }
 
@@ -495,8 +747,8 @@ impl CosmicTextSystemState {
             anyhow::bail!("glyph bounds are empty");
         }
 
-        let mut image = match self.pending_glyph_images.remove(params) {
-            Some(image) => image,
+        let mut image = match self.pending_glyph_image.take_if(|(key, _)| key == params) {
+            Some((_, image)) => image,
             None => self.render_glyph_image(params)?,
         };
         let bitmap_size = glyph_bounds.size;
@@ -544,6 +796,7 @@ impl CosmicTextSystemState {
             .swash_scale_context
             .builder(font_ref)
             .size(pixel_size * params.scale_factor)
+            .normalized_coords(&loaded_font.coords)
             .hint(true)
             .build();
 
@@ -605,6 +858,8 @@ impl CosmicTextSystemState {
             let font_id = FontId(self.loaded_fonts.len());
             self.loaded_fonts.push(LoadedFont {
                 font,
+                weight: None,
+                coords: SmallVec::new(),
                 features: CosmicFontFeatures::new(),
                 is_known_emoji_font: check_is_known_emoji_font(&face.post_script_name),
                 user_fallback_chain: Arc::from(Vec::new()),
@@ -718,6 +973,15 @@ impl CosmicTextSystemState {
     ) -> LineLayout {
         let mut attrs_list = AttrsList::new(&Attrs::new());
         let mut offs = 0;
+        let color_emoji = if !text.is_ascii()
+            && text
+                .graphemes(true)
+                .any(crate::fast::emoji_fonts::wants_color)
+        {
+            self.color_emoji_font()
+        } else {
+            None
+        };
         for run in font_runs {
             let run_end = offs + run.len;
 
@@ -727,13 +991,33 @@ impl CosmicTextSystemState {
             };
 
             let primary_attrs = properties.attributes(run.font_id, &properties.primary_family_name);
-            let fallback_attrs: SmallVec<[Attrs<'_>; 4]> = properties
+            let color_emoji_family =
+                SharedString::new_static(crate::fast::emoji_fonts::COLOR_EMOJI_FAMILY);
+            let fallback_chain: SmallVec<[(FontId, SharedString); 4]> = properties
                 .fallback_chain
                 .iter()
-                .map(|(font_id, family_name)| properties.attributes(*font_id, family_name))
+                .cloned()
+                .chain(color_emoji.map(|font_id| (font_id, color_emoji_family)))
+                .collect();
+            let color_emoji_slot = color_emoji.map(|_| properties.fallback_chain.len());
+            let fallback_attrs: SmallVec<[Attrs<'_>; 4]> = fallback_chain
+                .iter()
+                .enumerate()
+                .map(|(slot, (font_id, family_name))| {
+                    if Some(slot) == color_emoji_slot {
+                        Attrs::new()
+                            .metadata(font_id.0)
+                            .family(Family::Name(family_name))
+                    } else {
+                        self.configured_fallback(
+                            run.font_id,
+                            properties.attributes(*font_id, family_name),
+                        )
+                    }
+                })
                 .collect();
 
-            let spans = if properties.fallback_chain.is_empty() {
+            let spans = if fallback_chain.is_empty() {
                 let mut spans = SmallVec::<[RunSpan; 4]>::new();
                 spans.push(RunSpan {
                     start: offs,
@@ -750,7 +1034,8 @@ impl CosmicTextSystemState {
                     offs,
                     run.len,
                     run.font_id,
-                    &properties.fallback_chain,
+                    &fallback_chain,
+                    color_emoji_slot,
                     &covers,
                 )
             };
@@ -761,10 +1046,20 @@ impl CosmicTextSystemState {
                     Some(ix) => &fallback_attrs[ix],
                 };
                 attrs_list.add_span(span.start..span.end, attrs);
+                #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+                if span.slot.is_none() && !text[span.start..span.end].is_ascii() {
+                    self.apply_script_fallback(
+                        &text[span.start..span.end],
+                        span.start,
+                        attrs,
+                        &mut attrs_list,
+                    );
+                }
             }
             offs = run_end;
         }
 
+        font_weights::match_faces_of_line(&mut self.font_system, &attrs_list);
         let line = ShapeLine::new(
             &mut self.font_system,
             text,
@@ -815,6 +1110,7 @@ impl CosmicTextSystemState {
             if loaded_font.font.id() != glyph.font_id {
                 match self.font_id_for_cosmic_id(glyph.font_id) {
                     std::result::Result::Ok(resolved_id) => {
+                        let resolved_id = self.variable_font(resolved_id, glyph.font_weight);
                         font_id =
                             crate::fast::synthetic_italic::for_fallback(self, font_id, resolved_id);
                         loaded_font = self.loaded_font(font_id);
@@ -1079,6 +1375,7 @@ fn compute_run_spans(
     run_len: usize,
     primary: FontId,
     fallback_chain: &[(FontId, SharedString)],
+    color_emoji_slot: Option<usize>,
     covers: &impl Fn(FontId, char) -> bool,
 ) -> SmallVec<[RunSpan; 4]> {
     let mut spans = SmallVec::new();
@@ -1096,13 +1393,29 @@ fn compute_run_spans(
         return spans;
     }
     let run_text = &text[run_offset..run_end];
+    let user_chain = &fallback_chain[..color_emoji_slot.unwrap_or(fallback_chain.len())];
     let mut span_start = run_offset;
     let mut span_slot: Option<usize> = None;
     let mut span_font_id = primary;
     for (grapheme_idx, grapheme) in run_text.grapheme_indices(true) {
         let abs = run_offset + grapheme_idx;
         let ch = grapheme.chars().next().unwrap_or('\0');
-        let next_slot = pick_covering_slot(ch, span_slot, primary, fallback_chain, covers);
+        let next_slot = match color_emoji_slot {
+            Some(slot)
+                if crate::fast::emoji_fonts::wants_color(grapheme)
+                    && covers(fallback_chain[slot].0, ch) =>
+            {
+                Some(slot)
+            }
+            _ if user_chain.is_empty() => None,
+            _ => pick_covering_slot(
+                ch,
+                span_slot.filter(|slot| Some(*slot) != color_emoji_slot),
+                primary,
+                user_chain,
+                covers,
+            ),
+        };
         if next_slot == span_slot {
             continue;
         }
@@ -1161,6 +1474,143 @@ fn pick_covering_slot(
     fallback_chain
         .iter()
         .position(|(fb_id, _)| covers(*fb_id, ch))
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+fn needs_glyph(ch: char) -> bool {
+    use icu_properties::{CodePointSetData, props::DefaultIgnorableCodePoint};
+
+    !CodePointSetData::new::<DefaultIgnorableCodePoint>().contains(ch)
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+fn fallback_missing(
+    run: &str,
+    primary_covers: impl Fn(char) -> bool,
+    fallback_covers: impl Fn(char) -> bool,
+) -> Option<usize> {
+    let mut missing = 0;
+    for ch in run.chars() {
+        if needs_glyph(ch) && !fallback_covers(ch) {
+            if primary_covers(ch) {
+                return None;
+            }
+            missing += 1;
+        }
+    }
+    Some(missing)
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+fn fallback_ranges(text: &str) -> impl Iterator<Item = (Range<usize>, unicode_script::Script)> {
+    use icu_properties::{CodePointMapData, props::JoiningType};
+
+    let joining = CodePointMapData::<JoiningType>::new();
+    let joins = move |ch| {
+        !matches!(
+            joining.get(ch),
+            JoiningType::NonJoining | JoiningType::Transparent
+        )
+    };
+    let mut clusters = fallback_scripts(text).peekable();
+    std::iter::from_fn(move || {
+        let (mut range, ch, script) = clusters.next()?;
+        if joins(ch) {
+            while let Some((next, _, _)) = clusters.next_if(|(next, letter, next_script)| {
+                next.start == range.end && *next_script == script && joins(*letter)
+            }) {
+                range.end = next.end;
+            }
+        }
+        Some((range, script))
+    })
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+fn fallback_scripts(
+    text: &str,
+) -> impl Iterator<Item = (Range<usize>, char, unicode_script::Script)> {
+    use unicode_script::{Script, UnicodeScript, script_extensions};
+
+    let strong_script = |ch: char| match ch.script() {
+        Script::Common | Script::Inherited | Script::Unknown => None,
+        Script::Latin if matches!(ch, 'Ａ'..='Ｚ' | 'ａ'..='ｚ') => None,
+        script => Some(script),
+    };
+    let is_cjk = |&s: &Script| script_extensions::BOPO_HANG_HANI_HIRA_KANA.contains_script(s);
+    let cjk_script = move |ch| strong_script(ch).filter(is_cjk);
+    #[derive(Default)]
+    struct ScriptContext {
+        previous: Option<Script>,
+        following: Option<Option<Script>>,
+        cjk: Option<Script>,
+    }
+
+    let mut line = ScriptContext::default();
+    let mut word = ScriptContext::default();
+    text.grapheme_indices(true).filter_map(move |(start, cluster)| {
+        let ch = cluster.chars().next()?;
+        let strong = strong_script(ch);
+        if let Some(script) = strong {
+            for context in [&mut line, &mut word] {
+                context.previous = strong;
+                context.following = None;
+                if is_cjk(&script) {
+                    context.cjk = strong;
+                }
+            }
+        } else if ch.is_whitespace() {
+            word = ScriptContext::default();
+        }
+        if ch.is_ascii() {
+            return None;
+        }
+        let end = start + cluster.len();
+        let rest = &text[end..];
+        let script = strong.unwrap_or_else(|| {
+            if matches!(
+                ch,
+                '\u{3000}'..='\u{303f}' | '\u{30fb}' | '\u{30fc}' | '\u{ff01}'..='\u{ff65}' | '\u{ff70}'
+            ) {
+                return *word.cjk.get_or_insert_with(|| {
+                    let mut ahead = rest.chars();
+                    let mut nearby = ahead.by_ref().take_while(|c| !c.is_whitespace());
+                    nearby.find_map(cjk_script).unwrap_or_else(|| {
+                        *line.cjk.get_or_insert_with(|| ahead.find_map(cjk_script).unwrap_or(Script::Han))
+                    })
+                });
+            }
+            if ch.is_whitespace() {
+                return Script::Common;
+            }
+            let scripts = ch.script_extension();
+            let compatible = |&script: &Script| {
+                script != Script::Latin && scripts.contains_script(script)
+            };
+            let nearby = word.previous.filter(compatible).or_else(|| {
+                word.following
+                    .get_or_insert_with(|| {
+                        rest.chars().take_while(|c| !c.is_whitespace()).find_map(strong_script)
+                    })
+                    .filter(compatible)
+            });
+            if let Some(script) = nearby {
+                return script;
+            }
+            if scripts.is_common() || scripts.is_inherited() {
+                return Script::Common;
+            }
+            line.previous
+                .filter(compatible)
+                .or_else(|| {
+                    line.following
+                        .get_or_insert_with(|| rest.chars().find_map(strong_script))
+                        .filter(compatible)
+                })
+                .unwrap_or(Script::Common)
+        });
+        Some((start..end, ch, script))
+    })
 }
 
 fn charmap_covers(loaded_fonts: &[LoadedFont], id: FontId, ch: char) -> bool {
@@ -1293,6 +1743,33 @@ mod tests {
         let text_system = CosmicTextSystem::new_without_system_fonts("IBM Plex Sans");
         text_system.add_fonts(vec![Cow::Borrowed(IBM_PLEX)])?;
         Ok(text_system)
+    }
+
+    #[test]
+    fn a_bounds_only_pass_keeps_one_image_and_rerenders_a_displaced_glyph() -> Result<()> {
+        let system = text_system()?;
+        let font_id = system.font_id(&gpui::font("IBM Plex Sans"))?;
+        let glyph_id = system.glyph_for_char(font_id, 'M').unwrap();
+        let params = |n| RenderGlyphParams {
+            font_id,
+            glyph_id,
+            font_size: gpui::px(n as f32),
+            subpixel_variant: point(0, 0),
+            scale_factor: 1.,
+            is_emoji: false,
+            subpixel_rendering: false,
+            dilation: 0,
+        };
+        let first = params(12);
+        let bounds = system.glyph_raster_bounds(&first)?;
+        let expected = system.rasterize_glyph(&first, bounds)?;
+        for n in 12..=128 {
+            system.glyph_raster_bounds(&params(n))?;
+        }
+        assert_eq!(system.rasterize_glyph(&first, bounds)?, expected);
+        let state = system.0.read();
+        assert_eq!(state.pending_glyph_image.as_ref().unwrap().0, params(128));
+        Ok(())
     }
 
     #[test]
@@ -1815,7 +2292,7 @@ mod tests {
         let fb: SmallVec<[(FontId, SharedString); 4]> = SmallVec::new();
         let covers = |_: FontId, _: char| false;
         let text = "hello";
-        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &covers);
+        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, None, &covers);
         assert_eq!(spans.as_slice(), &[span(0, text.len(), None, primary)]);
     }
 
@@ -1832,7 +2309,7 @@ mod tests {
             }
         };
         let text = "a字b";
-        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &covers);
+        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, None, &covers);
         // '字' is 3 bytes so split is at 1 then 4.
         assert_eq!(
             spans.as_slice(),
@@ -1859,7 +2336,7 @@ mod tests {
         let text = "xx字y";
         let run_offset = 2;
         let run_len = text.len() - run_offset;
-        let spans = compute_run_spans(text, run_offset, run_len, primary, &fb, &covers);
+        let spans = compute_run_spans(text, run_offset, run_len, primary, &fb, None, &covers);
         assert_eq!(
             spans.as_slice(),
             &[span(2, 5, Some(0), fid(1)), span(5, 6, None, primary)]
@@ -1882,7 +2359,7 @@ mod tests {
         };
         // \u{0905} devanagari short a + \u{0902} candrabindu mark.
         let text = "\u{0905}\u{0902}";
-        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &covers);
+        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, None, &covers);
         assert_eq!(spans.as_slice(), &[span(0, text.len(), Some(0), fid(1))]);
     }
 
@@ -1894,7 +2371,7 @@ mod tests {
         let covers = |id: FontId, ch: char| id == fid(1) && ch != '\u{200D}';
         // family zwj sequence woman zwj girl.
         let text = "\u{1F469}\u{200D}\u{1F467}";
-        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &covers);
+        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, None, &covers);
         assert_eq!(spans.as_slice(), &[span(0, text.len(), Some(0), fid(1))]);
     }
 
@@ -1910,8 +2387,61 @@ mod tests {
             }
         };
         let text = "字字字";
-        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &covers);
+        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, None, &covers);
         assert_eq!(spans.as_slice(), &[span(0, text.len(), Some(0), fid(1))]);
+    }
+
+    #[test]
+    fn emoji_graphemes_take_the_color_emoji_slot_and_text_symbols_skip_it() {
+        let primary = fid(0);
+        let color = fid(9);
+        let fb = chain(&[9]);
+        let covers = |id: FontId, ch: char| {
+            if id == primary {
+                ch.is_ascii()
+            } else {
+                id == color
+            }
+        };
+        let text = "a\u{1F600}\u{21A9}\u{2764}\u{FE0F}";
+        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, Some(0), &covers);
+        assert_eq!(
+            spans.as_slice(),
+            &[
+                span(0, 1, None, primary),
+                span(1, 5, Some(0), color),
+                span(5, 8, None, primary),
+                span(8, text.len(), Some(0), color),
+            ]
+        );
+    }
+
+    #[test]
+    fn text_without_a_user_chain_skips_coverage_checks_beside_the_emoji_slot() {
+        let primary = fid(0);
+        let fb = chain(&[9]);
+        let covers = |id: FontId, ch: char| -> bool { panic!("checked {ch:?} in {id:?}") };
+        let text = "caf\u{E9} \u{5B57}\u{2192}";
+        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, Some(0), &covers);
+        assert_eq!(spans.as_slice(), &[span(0, text.len(), None, primary)]);
+    }
+
+    #[test]
+    fn emoji_graphemes_beat_the_user_chain_but_text_symbols_keep_it() {
+        let primary = fid(0);
+        let user = fid(1);
+        let color = fid(9);
+        let fb = chain(&[1, 9]);
+        let covers = |id: FontId, ch: char| if id == primary { ch.is_ascii() } else { true };
+        let text = "\u{1F600}\u{21A9}";
+        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, Some(1), &covers);
+        assert_eq!(
+            spans.as_slice(),
+            &[
+                span(0, 4, Some(1), color),
+                span(4, text.len(), Some(0), user)
+            ]
+        );
     }
 
     #[test]
@@ -1919,7 +2449,7 @@ mod tests {
         let primary = fid(0);
         let fb = chain(&[1]);
         let covers = |_: FontId, _: char| true;
-        let spans = compute_run_spans("anything", 3, 0, primary, &fb, &covers);
+        let spans = compute_run_spans("anything", 3, 0, primary, &fb, None, &covers);
         assert!(spans.is_empty());
     }
 }

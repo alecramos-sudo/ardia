@@ -11,7 +11,7 @@ diff --git a/third_party/blink/public/mojom/drag/drag.mojom b/third_party/blink/
 diff --git a/third_party/blink/renderer/platform/widget/widget_base_client.h b/third_party/blink/renderer/platform/widget/widget_base_client.h
 --- a/third_party/blink/renderer/platform/widget/widget_base_client.h
 +++ b/third_party/blink/renderer/platform/widget/widget_base_client.h
-@@ -136,6 +136,7 @@
+@@ -139,6 +139,7 @@
    virtual void WillHandleGestureEvent(const WebGestureEvent& event,
                                        bool* suppress) = 0;
    virtual void WillHandleMouseEvent(const WebMouseEvent& event) = 0;
@@ -22,7 +22,7 @@ diff --git a/third_party/blink/renderer/platform/widget/widget_base_client.h b/t
 diff --git a/third_party/blink/renderer/platform/widget/frame_widget.h b/third_party/blink/renderer/platform/widget/frame_widget.h
 --- a/third_party/blink/renderer/platform/widget/frame_widget.h
 +++ b/third_party/blink/renderer/platform/widget/frame_widget.h
-@@ -67,6 +67,8 @@
+@@ -68,6 +68,8 @@
  class PLATFORM_EXPORT FrameWidget {
   public:
    virtual ~FrameWidget();
@@ -62,7 +62,7 @@ diff --git a/third_party/blink/renderer/platform/widget/input/widget_base_input_
 diff --git a/third_party/blink/renderer/core/frame/web_frame_widget_impl.h b/third_party/blink/renderer/core/frame/web_frame_widget_impl.h
 --- a/third_party/blink/renderer/core/frame/web_frame_widget_impl.h
 +++ b/third_party/blink/renderer/core/frame/web_frame_widget_impl.h
-@@ -922,6 +922,8 @@
+@@ -926,6 +926,8 @@
    void WillHandleGestureEvent(const WebGestureEvent& event,
                                bool* suppress) override;
    void WillHandleMouseEvent(const WebMouseEvent& event) override;
@@ -71,7 +71,7 @@ diff --git a/third_party/blink/renderer/core/frame/web_frame_widget_impl.h b/thi
    void ObserveGestureEventAndResult(
        const WebGestureEvent& gesture_event,
        const gfx::Vector2dF& unused_delta,
-@@ -1220,6 +1222,7 @@
+@@ -1222,6 +1224,7 @@
    // being handled. If the current event results in starting a drag/drop
    // session, this info is sent to the browser along with other drag/drop info.
    mojom::blink::DragEventSourceInfo possible_drag_event_info_;
@@ -82,7 +82,7 @@ diff --git a/third_party/blink/renderer/core/frame/web_frame_widget_impl.h b/thi
 diff --git a/third_party/blink/renderer/core/frame/web_frame_widget_impl.cc b/third_party/blink/renderer/core/frame/web_frame_widget_impl.cc
 --- a/third_party/blink/renderer/core/frame/web_frame_widget_impl.cc
 +++ b/third_party/blink/renderer/core/frame/web_frame_widget_impl.cc
-@@ -143,7 +143,9 @@
+@@ -146,7 +146,9 @@
  #include "third_party/blink/renderer/core/loader/interactive_detector.h"
  #include "third_party/blink/renderer/core/page/context_menu_controller.h"
  #include "third_party/blink/renderer/core/page/drag_actions.h"
@@ -92,7 +92,7 @@ diff --git a/third_party/blink/renderer/core/frame/web_frame_widget_impl.cc b/th
  #include "third_party/blink/renderer/core/page/focus_controller.h"
  #include "third_party/blink/renderer/core/page/link_highlight.h"
  #include "third_party/blink/renderer/core/page/page.h"
-@@ -1482,9 +1484,18 @@
+@@ -1534,9 +1536,18 @@
    gfx::Rect drag_obj_rect_in_dips =
        gfx::Rect(widget_base_->BlinkSpaceToFlooredDIPs(drag_obj_rect.origin()),
                  widget_base_->BlinkSpaceToFlooredDIPs(drag_obj_rect.size()));
@@ -112,7 +112,7 @@ diff --git a/third_party/blink/renderer/core/frame/web_frame_widget_impl.cc b/th
  }
  
  void WebFrameWidgetImpl::DragTargetDragEnterOrOver(
-@@ -3368,6 +3379,14 @@
+@@ -3457,6 +3468,14 @@
      }
      *suppress = true;
    }
@@ -219,7 +219,7 @@ diff --git a/third_party/blink/renderer/core/input/mouse_event_manager.cc b/thir
 diff --git a/content/browser/web_contents/web_contents_view_aura_unittest.cc b/content/browser/web_contents/web_contents_view_aura_unittest.cc
 --- a/content/browser/web_contents/web_contents_view_aura_unittest.cc
 +++ b/content/browser/web_contents/web_contents_view_aura_unittest.cc
-@@ -1422,7 +1422,7 @@
+@@ -1468,7 +1468,7 @@
        blink::mojom::DragEventSourceInfo(
            {view_bounds_on_screen.x() + view_bounds_on_screen.width() + 1,
             view_bounds_on_screen.y() + 1},
@@ -228,7 +228,7 @@ diff --git a/content/browser/web_contents/web_contents_view_aura_unittest.cc b/c
  
    ui::OSExchangeData* exchange_data = drag_drop_client.GetDragDropData();
    EXPECT_TRUE(exchange_data);
-@@ -1459,7 +1459,8 @@
+@@ -1505,7 +1505,8 @@
                        blink::DragOperationsMask::kDragOperationNone,
                        gfx::ImageSkia(), gfx::Vector2d(), gfx::Rect(),
                        blink::mojom::DragEventSourceInfo(
@@ -238,7 +238,7 @@ diff --git a/content/browser/web_contents/web_contents_view_aura_unittest.cc b/c
  
    EXPECT_TRUE(drag_drop_client.GetDragDropData());
    EXPECT_EQ(ui::mojom::DragEventSource::kTouch, drag_drop_client.last_source());
-@@ -2009,7 +2010,8 @@
+@@ -2138,7 +2139,8 @@
                        blink::DragOperationsMask::kDragOperationCopy,
                        gfx::ImageSkia(), gfx::Vector2d(), gfx::Rect(),
                        blink::mojom::DragEventSourceInfo(

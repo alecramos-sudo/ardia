@@ -19,7 +19,7 @@ diff --git a/chrome/browser/resource_coordinator/utils.cc b/chrome/browser/resou
 diff --git a/chrome/browser/resource_coordinator/tab_manager_browsertest.cc b/chrome/browser/resource_coordinator/tab_manager_browsertest.cc
 --- a/chrome/browser/resource_coordinator/tab_manager_browsertest.cc
 +++ b/chrome/browser/resource_coordinator/tab_manager_browsertest.cc
-@@ -687,17 +687,41 @@
+@@ -690,17 +690,41 @@
  
    if (IsRetainedWebContents()) {
      observer->Wait();

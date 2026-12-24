@@ -24,7 +24,7 @@ const dataPath = "apps/site/src/data/bench.json";
 const dataPage = `${REPO}/blob/main/${dataPath}`;
 const dataFile = `${REPO.replace("https://github.com/", "https://raw.githubusercontent.com/")}/main/${dataPath}`;
 const description = `Ardia against ${rivals} on one Mac: launch, tabs, memory, idle CPU, Speedometer 3, power, and Claude Code / Codex agent tokens.${
-  card ? ` ${card.total} browser tests plus ${computerUse.runs} agent runs, medians only.` : ""
+  card ? ` ${card.total} browser tests, 25 live web tasks and ${computerUse.runs} local agent runs.` : ""
 }`;
 const organization = { "@type": "Organization", name: "Ardia", url: home };
 const agentSummary = agentBenchSummary()
@@ -55,7 +55,7 @@ const jsonLd = [
     : []),
   computerUseDatasetJsonLd({
     home,
-    url: `${url}#cli`,
+    url: `${new URL("benchmarks/agents/", home).href}#local-apps`,
     date: "2026-11-07",
     runs: computerUse.runs,
     taskCount: computerUse.taskCount,
@@ -87,11 +87,10 @@ const jsonLd = [
     <Bench page />
     {
       bench && (
-        <section class="method paint edge edge-b" aria-labelledby="method-title">
-          <div class="wrap method-grid">
-            <header class="method-head">
-              <p class="label kicker">The method</p>
-              <h2 class="poster" id="method-title">No warm starts.</h2>
+        <section class="method paint edge edge-b" data-paint="sundown" aria-labelledby="method-title">
+          <div class="wrap page-grid split-section">
+            <header class="split-heading">
+              <h2 class="poster" id="method-title">How we test</h2>
               <p class="sub">Same Mac, same script, same pages for every browser. The rows Ardia loses stay on the board.</p>
             </header>
             <dl class="facts">
@@ -109,8 +108,8 @@ const jsonLd = [
               <div class="fact">
                 <dt>The runs</dt>
                 <dd>
-                  One harness drives every browser from outside, on the same local test pages, one at a time, interleaved and rotated
-                  each round so nobody always goes first. Every figure is a median, so one lucky run doesn’t count.
+                  We run each browser separately on the same local pages. We rotate the order
+                  each round and report the median to limit the effect of unusually fast or slow runs.
                 </dd>
               </div>
               <div class="fact">
@@ -148,16 +147,16 @@ const jsonLd = [
 
 <style>
   .bench-bar {
-    background: #f3e9d6;
-    padding: clamp(24px, 2.8vw, 38px) 0 0;
+    background: var(--noon-start);
+    padding-top: var(--section-head);
   }
   .bar-row {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 16px 28px;
-    padding-bottom: clamp(20px, 2.4vw, 28px);
+    gap: var(--ardia-space-page) 28px;
+    padding-bottom: var(--section-head);
     border-bottom: 1px solid var(--rule);
   }
   .bar-links {
@@ -166,69 +165,16 @@ const jsonLd = [
     gap: 10px 22px;
   }
   .bar-links .link {
-    min-height: 36px;
+    min-height: var(--control-height-small);
     display: inline-flex;
     align-items: center;
     color: var(--ink);
     font-weight: 600;
   }
-  .method {
-    --bg: var(--dusk);
-    --bg-top: #e3a585;
-    --wash: linear-gradient(180deg, #e3a585 0%, var(--dusk) 50%, var(--dusk-late) 100%);
-    --ink-2: #3f3437;
-    --ink-3: #5a4a4e;
-    --dab: var(--sun);
-    --rule: rgb(22 25 26 / 0.2);
-    padding: var(--section) 0;
-  }
-  .method-grid {
-    display: grid;
-    grid-template-columns: repeat(12, minmax(0, 1fr));
-    column-gap: var(--gutter);
-    row-gap: 40px;
-  }
-  .method-head {
-    grid-column: 1 / span 5;
-    align-self: start;
-    position: sticky;
-    top: 100px;
-  }
-  .method-head h2 {
-    font-size: clamp(2.6rem, 1.2rem + 4vw, 5.6rem);
-  }
-  .sub {
-    margin-top: 20px;
-    max-width: 22em;
-    font-size: var(--t-lede);
-    color: var(--ink-2);
-  }
-  .facts {
-    grid-column: 7 / -1;
-    margin: 0;
-    border-top: 2px solid var(--ink);
-  }
-  .fact {
-    padding: 22px 0 24px;
-    border-bottom: 1px solid var(--rule);
-  }
-  dt {
-    font-family: var(--mono);
-    font-size: var(--t-label);
-    font-stretch: 87.5%;
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
-    color: var(--ink-3);
-  }
-  dd {
-    margin: 8px 0 0;
-    color: var(--ink);
-  }
   .more {
-    grid-column: 7 / -1;
     display: flex;
     flex-wrap: wrap;
-    gap: 12px 28px;
+    gap: var(--ardia-space-small) 28px;
   }
   .more .link {
     color: var(--ink);
@@ -236,14 +182,6 @@ const jsonLd = [
   }
   .more .link::after {
     content: " →";
-  }
-  @media (max-width: 960px) {
-    .method-head,
-    .facts,
-    .more {
-      grid-column: 1 / -1;
-      position: static;
-    }
   }
 </style>
 

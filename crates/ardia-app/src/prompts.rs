@@ -109,9 +109,9 @@ pub fn autofill_kind(kind: &str) -> AutofillKind {
 pub struct PromptBook {
     by_tab: HashMap<TabId, Vec<PromptEntry>>,
     requests: HashMap<String, (TabId, RequestKind)>,
-    popups: HashMap<TabId, Vec<BlockedPopup>>,
+    popups: HashMap<TabId, ardia_engine::recent::Recent<String, BlockedPopup, 20>>,
     others: Vec<(PromptKey, Counted<EngineEvent>)>,
-    answered_downloads: Vec<u64>,
+    answered_downloads: ardia_engine::recent::Ring<u64, ANSWERED_DOWNLOADS_KEPT>,
     quitting_downloads: HashSet<u64>,
 }
 
@@ -123,6 +123,12 @@ pub struct DroppedTabPrompts {
     pub external_apps: Vec<String>,
     pub cast: bool,
     pub page: bool,
+}
+
+#[derive(Default)]
+pub struct ClearedRequests {
+    pub closed: Vec<(TabId, String, RequestKind)>,
+    pub dropped_installs: bool,
 }
 
 impl PromptBook {
@@ -139,9 +145,6 @@ impl PromptBook {
     }
 
     pub fn note_downloads_answered(&mut self, request: u64) {
-        if self.answered_downloads.len() >= ANSWERED_DOWNLOADS_KEPT {
-            self.answered_downloads.remove(0);
-        }
         self.answered_downloads.push(request);
     }
 
@@ -223,7 +226,7 @@ impl PromptBook {
     }
 
     pub fn password(&mut self, tab: &TabId, prompt: &PasswordPrompt) -> bool {
-        if !matches!(prompt.state.as_str(), "save" | "update") {
+        if !prompt.asks_to_save() {
             return self.clear_password(tab);
         }
         self.put(
@@ -302,21 +305,32 @@ impl PromptBook {
 
     pub fn block_popup(&mut self, tab: &TabId, popup: BlockedPopup) {
         let popups = self.popups.entry(tab.clone()).or_default();
-        popups.retain(|known| known.id != popup.id);
-        popups.push(popup);
-        if popups.len() > 20 {
-            popups.remove(0);
-        }
+        popups.insert(popup.id.clone(), popup);
     }
 
-    pub fn blocked_popups(&self, tab: &TabId) -> &[BlockedPopup] {
-        self.popups.get(tab).map_or(&[], Vec::as_slice)
+    pub(crate) fn keep_popup_tabs(&mut self, open: impl Fn(&TabId) -> bool) {
+        self.popups.retain(|tab, _| open(tab));
+    }
+
+    pub fn has_blocked_popups(&self, tab: &TabId) -> bool {
+        self.popups.contains_key(tab)
+    }
+
+    pub fn blocked_popups(&self, tab: &TabId) -> Vec<BlockedPopup> {
+        self.popups
+            .get(tab)
+            .into_iter()
+            .flat_map(|entries| entries.iter().map(|(_, popup)| popup.clone()))
+            .collect()
     }
 
     pub fn take_popup(&mut self, tab: &TabId, popup_id: &str) -> Option<BlockedPopup> {
         let popups = self.popups.get_mut(tab)?;
-        let at = popups.iter().position(|popup| popup.id == popup_id)?;
-        Some(popups.remove(at))
+        let popup = popups.remove(popup_id)?;
+        if popups.is_empty() {
+            self.popups.remove(tab);
+        }
+        Some(popup)
     }
 
     pub fn hold(&mut self, event: EngineEvent) {
@@ -343,11 +357,8 @@ impl PromptBook {
         Some(self.others.remove(at).1.into_inner())
     }
 
-    pub fn held(&self) -> Vec<EngineEvent> {
-        self.others
-            .iter()
-            .map(|(_, event)| event.get().clone())
-            .collect()
+    pub fn held(&self) -> impl DoubleEndedIterator<Item = &EngineEvent> + ExactSizeIterator {
+        self.others.iter().map(|(_, event)| event.get())
     }
 
     pub fn forget_requests_of(
@@ -436,11 +447,17 @@ impl PromptBook {
             .collect()
     }
 
+    pub fn has_extension_installs(&self) -> bool {
+        self.others
+            .iter()
+            .any(|(key, _)| matches!(key, PromptKey::ExtensionInstall(_)))
+    }
+
     pub fn clear_requests(
         &mut self,
         open_asks: &HashSet<String>,
         still_open: impl Fn(&str) -> bool,
-    ) -> Vec<(TabId, String, RequestKind)> {
+    ) -> ClearedRequests {
         let closed: Vec<(TabId, String, RequestKind)> = self
             .requests
             .iter()
@@ -451,12 +468,20 @@ impl PromptBook {
             self.requests.remove(id);
             self.remove_where(tab, |entry| entry.request_id() == Some(id.as_str()));
         }
+        let mut dropped_installs = false;
         self.others.retain(|(key, _)| match key {
             PromptKey::Permission(id) | PromptKey::ExternalApp(id) => open_asks.contains(id),
             PromptKey::CloseWithDownloads(_) => true,
+            PromptKey::ExtensionInstall(_) => {
+                dropped_installs = true;
+                false
+            }
             _ => false,
         });
-        closed
+        ClearedRequests {
+            closed,
+            dropped_installs,
+        }
     }
 }
 
@@ -581,5 +606,34 @@ mod tests {
             permission_kind("multipleDownloads"),
             PermissionKind::Downloads
         );
+    }
+
+    #[test]
+    fn clear_requests_reports_dropped_extension_install_prompts() {
+        let mut book = PromptBook::default();
+        let empty = HashSet::new();
+        book.hold(EngineEvent::ConfirmCloseWithDownloads {
+            window: ardia_engine::EngineWindowId::from_raw(1).unwrap(),
+            count: 1,
+            request: 3,
+        });
+        let cleared = book.clear_requests(&empty, |_| false);
+        assert!(!cleared.dropped_installs);
+        assert!(book.holds(&PromptKey::CloseWithDownloads(3)));
+
+        book.hold(EngineEvent::ExtensionInstallPrompt {
+            profile: None,
+            tab: None,
+            prompt: ardia_engine::ExtensionInstallPrompt {
+                request_id: "install-tabless".into(),
+                ..Default::default()
+            },
+        });
+        let cleared = book.clear_requests(&empty, |_| false);
+        assert!(cleared.dropped_installs);
+        assert!(!book.holds(&PromptKey::ExtensionInstall("install-tabless".into())));
+
+        let cleared_again = book.clear_requests(&empty, |_| false);
+        assert!(!cleared_again.dropped_installs);
     }
 }

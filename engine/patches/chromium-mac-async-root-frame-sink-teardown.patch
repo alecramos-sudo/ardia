@@ -23,14 +23,14 @@ brings the synchronous wait back, for a before/after on one build.
  
  // The client id for the browser process. It must not conflict with any
  // child process client id.
-@@ -501,6 +505,10 @@
-           kSkipWaitForRootCompositorFrameSinkDestruction);
+@@ -492,6 +496,10 @@
+   // CompositorFrameSink.
    GetHostFrameSinkManager()->CreateRootCompositorFrameSink(
-       std::move(root_params), wait_on_destruction);
+       std::move(root_params), !using_direct_composition);
 +#elif BUILDFLAG(IS_MAC)
 +  GetHostFrameSinkManager()->CreateRootCompositorFrameSink(
 +      std::move(root_params),
 +      !base::FeatureList::IsEnabled(kAsyncRootFrameSinkTeardown));
- #else
-   GetHostFrameSinkManager()->CreateRootCompositorFrameSink(
-       std::move(root_params));
+ #elif BUILDFLAG(IS_OZONE)
+   const bool wait_on_destruction =
+       ui::OzonePlatform::GetInstance()

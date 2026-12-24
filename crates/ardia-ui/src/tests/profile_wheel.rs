@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use gpui::{Modifiers, TestAppContext, VisualTestContext, point};
+use gpui::{Modifiers, TestAppContext, point};
 
 use super::support::Browser;
 
@@ -39,8 +39,8 @@ fn each_notch_of_a_horizontal_mouse_wheel_turns_one_profile_page(cx: &mut TestAp
         );
     }
     browser.redraw(cx);
-    let over = browser.bounds(cx, "sidebar").expect("the sidebar").center();
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+    let over = browser.drawn(cx, "sidebar").center();
+    let mut visual = browser.visual(cx);
     visual.simulate_mouse_move(over, None, Modifiers::none());
     let mut turn = |dx: f32, dy: f32, wait: Duration| {
         crate::sidebar::motion_clock::advance(wait);
@@ -84,4 +84,46 @@ fn each_notch_of_a_horizontal_mouse_wheel_turns_one_profile_page(cx: &mut TestAp
     crate::sidebar::motion_clock::run_freely();
     let taken = super::page_chrome_counts::taken(&sharing);
     assert_eq!(taken("profile_wheel_line_pages"), 5);
+}
+
+#[gpui::test]
+fn a_touch_flick_turns_one_profile_page_and_its_fling_turns_no_more(cx: &mut TestAppContext) {
+    let _clock = super::support::SteppedClock::start();
+    let browser = Browser::open(cx);
+    for name in ["Work", "Home"] {
+        browser.create_profile(cx, name, Some(ardia_theme::ProfileColor::Green));
+    }
+    browser.redraw(cx);
+    let over = browser.drawn(cx, "sidebar").center();
+    let tick = |cx: &mut TestAppContext| {
+        crate::sidebar::motion_clock::advance(Duration::from_millis(8));
+        cx.executor().advance_clock(Duration::from_millis(8));
+    };
+    for (phase, dx) in [
+        (gpui::TouchPhase::Started, 0.0),
+        (gpui::TouchPhase::Moved, -20.0),
+        (gpui::TouchPhase::Moved, -40.0),
+        (gpui::TouchPhase::Moved, -60.0),
+        (gpui::TouchPhase::Moved, -80.0),
+        (gpui::TouchPhase::Ended, -80.0),
+    ] {
+        tick(cx);
+        browser.visual(cx).simulate_event(gpui::TouchEvent {
+            id: gpui::TouchId(1),
+            phase,
+            position: over + point(gpui::px(dx), gpui::px(0.0)),
+            ..gpui::TouchEvent::default()
+        });
+    }
+    assert_eq!(shown_profile(&browser), 1, "the flick turns one page");
+
+    for _ in 0..60 {
+        tick(cx);
+        browser.visual(cx).update(|window, cx| {
+            window.refresh();
+            window.simulate_next_frame(cx);
+        });
+        cx.run_until_parked();
+    }
+    assert_eq!(shown_profile(&browser), 1, "the fling turns no more pages");
 }

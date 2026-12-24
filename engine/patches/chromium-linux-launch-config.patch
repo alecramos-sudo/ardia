@@ -30,18 +30,17 @@ opens a profile a running Ardia holds. Zero from either goes on as stock.
  #endif
  #include "chrome/common/buildflags.h"
  #include "chrome/common/channel_info.h"
-@@ -860,7 +862,10 @@
- ChromeMainDelegate::ChromeMainDelegate(const StartupTimestamps& timestamps) {
-   // Record startup metrics in the browser process. For component builds, there
-   // is no way to know the type of process (process command line is not yet
+@@ -872,6 +874,9 @@ ChromeMainDelegate::ChromeMainDelegate(const StartupTimestamps& timestamps) {
    // initialized), so the function below will also be called in renderers.
    // This doesn't matter as it simply sets global variables.
    RecordMainStartupMetrics(timestamps);
 +#if BUILDFLAG(IS_LINUX)
 +  ardiacore::CaptureLinuxLaunchArgs();
 +#endif
- }
-@@ -897,6 +902,12 @@
+ #if BUILDFLAG(IS_WIN)
+   if (IsCanaryDev()) {
+     // Enroll this client into an arm of the
+@@ -913,6 +918,12 @@ std::optional<int> ChromeMainDelegate::PostEarlyInitialization(
    base::FilePath user_data_dir =
        base::PathService::CheckedGet(chrome::DIR_USER_DATA);
  
@@ -54,7 +53,7 @@ opens a profile a running Ardia holds. Zero from either goes on as stock.
    // On platforms that support the process rendezvous, acquire the process
    // singleton. In case of failure, it means there is already a running browser
    // instance that handled the command-line.
-@@ -922,6 +933,12 @@
+@@ -938,6 +949,12 @@ std::optional<int> ChromeMainDelegate::PostEarlyInitialization(
  
      return process_singleton_result;
    }
@@ -67,11 +66,14 @@ opens a profile a running Ardia holds. Zero from either goes on as stock.
  #endif
  
  #if BUILDFLAG(IS_WIN)
-@@ -1211,6 +1228,7 @@
+@@ -1227,6 +1244,10 @@ bool IsArdiaLinuxContentBlocker(const extensions::ExtensionId& extension_id) {
  std::optional<int> ChromeMainDelegate::BasicStartupComplete() {
  #if BUILDFLAG(IS_LINUX)
    g_ardia_restricted_component_extension = &IsArdiaLinuxContentBlocker;
 +  ardiacore::InitializeLinuxLaunchConfig();
    auto* ardia_command = base::CommandLine::ForCurrentProcess();
++  if (ardia_command->HasSwitch("ardia-hand-off-only")) {
++    return ardiacore::HandOffWebLinksOnly();
++  }
    std::string ardia_features =
        ardia_command->GetSwitchValueASCII(switches::kEnableFeatures);

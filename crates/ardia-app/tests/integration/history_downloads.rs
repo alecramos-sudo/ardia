@@ -1,94 +1,24 @@
 use std::sync::Arc;
 
-use ardia_app::{AppCoordinator, CoordinatorConfig};
+use ardia_app::CoordinatorConfig;
 use ardia_engine::mock::MockCall;
-use ardia_engine::{
-    BrowserEngine, DownloadEvent, DownloadItem, EngineEvent, MockBrowserEngine, TabCommand,
-};
+use ardia_engine::{BrowserEngine, DownloadEvent, DownloadItem, EngineEvent, MockBrowserEngine};
 use ardia_state::actions::{Action, NewTab};
-use ardia_state::ids::IdGen;
-use ardia_state::persistence::session::{LoadOptions, SessionData};
-use ardia_state::windows::WindowKind;
-use ardia_state::{BrowserState, BrowserStore, ProfileId, WindowId};
 use ardia_ui::{ClearBrowsingData, UiHost};
 
-struct Harness {
-    engine: Arc<MockBrowserEngine>,
-    app: Arc<AppCoordinator>,
+use crate::common::{Harness, fresh_store};
+
+fn on(engine: MockBrowserEngine) -> Harness {
+    Harness::started(fresh_store("library"), engine, CoordinatorConfig::default())
 }
 
 impl Harness {
-    fn new() -> Self {
-        Self::on(MockBrowserEngine::started())
-    }
-
-    fn on(engine: MockBrowserEngine) -> Self {
-        let store = Arc::new(BrowserStore::in_memory(
-            BrowserState::from_session(
-                SessionData::fresh(LoadOptions::default()),
-                1_795_000_000_000,
-            ),
-            IdGen::with_launch("library"),
-        ));
-        let engine = Arc::new(engine);
-        let shared: Arc<dyn BrowserEngine> = engine.clone();
-        let app = AppCoordinator::new(store, shared, CoordinatorConfig::default());
-        app.set_waker(|| {});
-        app.start();
-        let harness = Harness { engine, app };
-        harness.pump();
-        harness
-    }
-
-    fn pump(&self) {
-        for _ in 0..12 {
-            self.app.poll_parked();
-            if self.app.pump().rounds == 0 && self.app.poll_parked() == 0 {
-                break;
-            }
-        }
-    }
-
-    fn window(&self) -> WindowId {
-        let state = self.app.store().snapshot();
-        state
-            .window_order
-            .iter()
-            .find(|id| {
-                state
-                    .window(id.as_str())
-                    .is_some_and(|w| w.kind == WindowKind::Main)
-            })
-            .cloned()
-            .expect("a window")
-    }
-
-    fn profile(&self) -> ProfileId {
-        let state = self.app.store().snapshot();
-        state
-            .window(self.window().as_str())
-            .unwrap()
-            .profile_id
-            .clone()
-    }
-
     fn active_url(&self) -> String {
         let state = self.app.store().snapshot();
         state
             .active_tab(self.window().as_str())
             .map(|tab| tab.url.clone())
             .unwrap_or_default()
-    }
-
-    fn loads(&self) -> Vec<String> {
-        self.engine
-            .calls()
-            .into_iter()
-            .filter_map(|call| match call {
-                MockCall::Tab(_, TabCommand::LoadUrl { url, .. }) => Some(url),
-                _ => None,
-            })
-            .collect()
     }
 
     fn history(&self) -> Vec<String> {
@@ -103,7 +33,7 @@ impl Harness {
 
 #[test]
 fn the_downloads_page_stays_inside_the_app() {
-    let h = Harness::new();
+    let h = Harness::new("library");
     let window = h.window();
     h.app
         .dispatch_action(Action::NewTab {
@@ -124,7 +54,7 @@ fn the_downloads_page_stays_inside_the_app() {
 
 #[test]
 fn clear_browsing_data_opens_history_and_clears_through_the_engine() {
-    let h = Harness::new();
+    let h = Harness::new("library");
     let profile = h.profile();
     for url in ["https://old.example/", "https://new.example/"] {
         h.app
@@ -182,7 +112,7 @@ fn clear_browsing_data_opens_history_and_clears_through_the_engine() {
 
 #[test]
 fn removing_many_pages_is_one_change() {
-    let h = Harness::new();
+    let h = Harness::new("library");
     let profile = h.profile();
     for n in 0..5 {
         h.app
@@ -207,7 +137,7 @@ fn removing_many_pages_is_one_change() {
 
 #[test]
 fn removed_pages_leave_the_engine_history_too() {
-    let h = Harness::new();
+    let h = Harness::new("library");
     let profile = h.profile();
     h.app
         .dispatch_action(Action::RemoveHistoryPages {
@@ -223,8 +153,9 @@ fn removed_pages_leave_the_engine_history_too() {
 
 #[test]
 fn open_when_done_is_used_up_when_the_download_ends() {
-    let h = Harness::new();
-    h.app.toggle_open_when_done("dl-1".into());
+    let h = Harness::new("library");
+    h.app
+        .send(ardia_ui::HostCommand::ToggleOpenWhenDone("dl-1".into()));
     assert!(h.app.opens_when_done("dl-1"));
     let item = |state: &str| DownloadItem {
         id: "dl-1".into(),
@@ -267,7 +198,7 @@ fn a_finished_download_lost_in_an_overflow_is_shown_finished_after_the_engine_li
             serde_json::json!({ "downloads": [] })
         })
     });
-    let h = Harness::on(engine);
+    let h = on(engine);
     let item = |state: &str| DownloadItem {
         id: "dl-9".into(),
         filename: "b.zip".into(),
@@ -336,7 +267,7 @@ fn a_download_the_user_cleared_stays_cleared_when_the_engine_lists_again_after_a
             serde_json::json!({ "downloads": [] })
         })
     });
-    let h = Harness::on(engine);
+    let h = on(engine);
     h.engine.emit(EngineEvent::Download(DownloadEvent::Changed {
         profile: None,
         item: Box::new(DownloadItem {
@@ -392,7 +323,7 @@ fn a_download_whose_every_event_was_lost_appears_when_the_engine_lists_it_after_
             serde_json::json!({ "downloads": [] })
         })
     });
-    let h = Harness::on(engine);
+    let h = on(engine);
     h.pump();
     listing.store(true, std::sync::atomic::Ordering::SeqCst);
     overflow(&h, 9_997);
@@ -411,7 +342,7 @@ fn a_listing_read_before_a_download_finished_never_turns_it_back_to_downloading(
     engine.set_service_handler("ac_downloads_list", |_, _| {
         Ok(serde_json::json!({ "downloads": [{ "id": "dl-5", "filename": "e.zip", "state": "downloading" }] }))
     });
-    let h = Harness::on(engine);
+    let h = on(engine);
     let item = |state: &str| DownloadItem {
         id: "dl-5".into(),
         filename: "e.zip".into(),

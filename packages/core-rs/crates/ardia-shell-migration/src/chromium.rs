@@ -7,7 +7,10 @@ use std::time::{Instant, SystemTime};
 use serde_json::{json, Map, Value};
 
 use crate::fsafe::{self, Dir, Entry, Fetched, Opened, Root};
-use crate::migrate::{check_layout, overlapping, read_report, source_root, valid_run, Faults, Layout, Outcome, Sealer};
+use crate::migrate::{
+    check_layout, overlapping, read_report, source_root, valid_run, Faults, Layout, Locking, MigrationLock, Outcome,
+    Sealer,
+};
 use crate::names;
 
 pub const REPORT_VERSION: u64 = 1;
@@ -1359,26 +1362,19 @@ pub fn migrate_chromium(layout: &Layout, sealer: &dyn Sealer, faults: &Faults) -
         return refuse(report, ChromiumStage::Layout);
     }
 
-    let lock = match webui.dir().open_lock(names::LOCK_NAME) {
-        Ok(lock) => lock,
-        Err(error) if fsafe::is_unsafe(&error) => return refuse(report, ChromiumStage::Lock),
-        Err(_) => {
-            report.failed_stage = Some(ChromiumStage::Lock);
-            return finish(report);
-        }
-    };
-    match lock.try_lock() {
-        Ok(()) => {}
-        Err(std::fs::TryLockError::WouldBlock) => {
+    let lock = match MigrationLock::take(&webui) {
+        Locking::Held(lock) => lock,
+        Locking::Unsafe => return refuse(report, ChromiumStage::Lock),
+        Locking::Busy => {
             report.outcome = Outcome::Busy;
             report.failed_stage = Some(ChromiumStage::Lock);
             return finish(report);
         }
-        Err(std::fs::TryLockError::Error(_)) => {
+        Locking::Failed => {
             report.failed_stage = Some(ChromiumStage::Lock);
             return finish(report);
         }
-    }
+    };
 
     if !matches!(
         webui.dir().entry(names::CHROMIUM_MARKER_NAME),

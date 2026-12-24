@@ -9,6 +9,7 @@ use crate::settings::SettingsWindowView;
 use crate::settings::panes::Block;
 
 use super::parts::{RowSpec, block, command, group, section_header};
+use crate::primitives::tokens::space;
 
 pub const ACCOUNTS: [LiveSourceId; 5] = [
     LiveSourceId::Github,
@@ -49,7 +50,7 @@ pub fn folder_line(view: &SettingsWindowView, folder: &LiveFolder) -> String {
     let profile = view
         .state
         .profile(&folder.profile_id)
-        .map_or_else(|| "Profile".to_owned(), |p| p.name.clone());
+        .map_or_else(|| crate::i18n::t("Profile").to_owned(), |p| p.name.clone());
     let sources: Vec<&str> = folder.sources.iter().map(|s| s.name()).collect();
     format!(
         "{profile} \u{b7} {} \u{b7} {}",
@@ -193,7 +194,7 @@ fn folder_group(view: &SettingsWindowView, folder: &LiveFolder) -> AnyElement {
     let id = folder.id.clone();
     let mut rows = vec![
         RowSpec::new(SharedString::from(format!("live-folder:{id}")))
-            .title(folder.name.clone())
+            .title_verbatim(folder.name.clone())
             .description(Some(folder_line(view, folder)))
             .control(
                 div()
@@ -239,8 +240,8 @@ fn folder_group(view: &SettingsWindowView, folder: &LiveFolder) -> AnyElement {
             let folder_id = id.clone();
             rows.push(
                 RowSpec::new(SharedString::from(format!("live-option:{id}:{key}")))
-                    .title(title)
-                    .description(Some(description))
+                    .title(crate::i18n::t(title))
+                    .description(Some(crate::i18n::t(description)))
                     .control(
                         div()
                             .debug_selector({
@@ -254,7 +255,6 @@ fn folder_group(view: &SettingsWindowView, folder: &LiveFolder) -> AnyElement {
                                     &p,
                                 )
                                 .label(title)
-                                .native(true)
                                 .on_toggle(
                                     move |on, window, cx| {
                                         emit.send(
@@ -305,7 +305,7 @@ fn github_controls(
     div()
         .flex()
         .items_center()
-        .gap(px(8.))
+        .gap(px(space::M))
         .child(github_token_button(view))
         .child(primary)
         .into_any_element()
@@ -327,7 +327,6 @@ fn github_session_row(view: &SettingsWindowView) -> AnyElement {
                 .child(
                     Toggle::new(SharedString::from("account:github"), !session_off, &p)
                         .label(LiveSourceId::Github.name())
-                        .native(true)
                         .on_toggle(move |on, window, cx| {
                             emit.send(
                                 command("githubSession", if on { "true" } else { "false" }),
@@ -341,7 +340,10 @@ fn github_session_row(view: &SettingsWindowView) -> AnyElement {
                 .anchor("automations.github")
                 .icon(source_icon(view, LiveSourceId::Github, 18.))
                 .title(LiveSourceId::Github.name())
-                .description(Some(format!("Signed in on github.com as {login}")))
+                .description(Some(crate::i18n::tf(
+                    "Signed in on github.com as {login}",
+                    &[("login", &login)],
+                )))
                 .control(github_controls(view, session_off, toggle))
                 .render(view)
         }
@@ -357,13 +359,15 @@ fn github_session_row(view: &SettingsWindowView) -> AnyElement {
                 .anchor("automations.github")
                 .icon(source_icon(view, LiveSourceId::Github, 18.))
                 .title(LiveSourceId::Github.name())
-                .description(Some("Sign in on github.com to see your pull requests."))
+                .description(Some(crate::i18n::t(
+                    "Sign in on github.com to see your pull requests.",
+                )))
                 .control(github_controls(view, session_off, sign_in))
                 .render(view)
         }
         Some(ardia_state::live::GithubSessionStatus::CheckFailed { message }) => {
             let description = if message.is_empty() {
-                "Couldn't check github.com sign-in.".to_owned()
+                crate::i18n::t("Couldn't check github.com sign-in.").to_owned()
             } else {
                 message
             };
@@ -387,7 +391,7 @@ fn github_session_row(view: &SettingsWindowView) -> AnyElement {
                 .anchor("automations.github")
                 .icon(source_icon(view, LiveSourceId::Github, 18.))
                 .title(LiveSourceId::Github.name())
-                .description(Some("Checking github.com\u{2026}"));
+                .description(Some(crate::i18n::t("Checking github.com\u{2026}")));
             if session_off {
                 row.control(github_token_button(view)).render(view)
             } else {
@@ -432,7 +436,12 @@ fn account_row(
         .anchor(anchor)
         .icon(source_icon(view, source, 18.))
         .title(source.name())
-        .description(account.map(|a| format!("Connected as {}", connected_as(source, a))))
+        .description(account.map(|a| {
+            crate::i18n::tf(
+                "Connected as {account}",
+                &[("account", &connected_as(source, a))],
+            )
+        }))
         .control(
             div()
                 .debug_selector(move || format!("account:{key}"))
@@ -459,6 +468,7 @@ pub fn blocks(view: &SettingsWindowView) -> Vec<Block> {
             vec![
                 RowSpec::new("live-folders-none")
                     .title("No live folders yet")
+                    .description(Some("Right-click the sidebar and choose New Live Folder."))
                     .render(view),
             ],
         )
@@ -466,7 +476,7 @@ pub fn blocks(view: &SettingsWindowView) -> Vec<Block> {
         div()
             .flex()
             .flex_col()
-            .gap(px(20.))
+            .gap(px(space::XXL))
             .children(folders.iter().map(|folder| folder_group(view, folder)))
             .into_any_element()
     };
@@ -483,22 +493,12 @@ pub fn blocks(view: &SettingsWindowView) -> Vec<Block> {
     vec![
         block(
             vec!["automations.liveFolders"],
-            section_header(
-                view,
-                Some("automations.liveFolders"),
-                "Live folders",
-                Some("Right-click the sidebar and choose New Live Folder."),
-            ),
+            section_header(view, Some("automations.liveFolders"), "Live folders", None),
         ),
         block(vec![], folders_element),
         block(
             vec![],
-            section_header(
-                view,
-                None,
-                "Connected accounts",
-                Some("Live folders read from these accounts."),
-            ),
+            section_header(view, None, "Connected accounts", None),
         ),
         block(
             vec![

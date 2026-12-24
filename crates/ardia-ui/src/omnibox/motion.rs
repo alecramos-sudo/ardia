@@ -28,6 +28,10 @@ impl Drive {
         Drive { ms, spring: None }
     }
 
+    pub const fn over(span: Duration) -> Drive {
+        Drive::timed(span.as_millis() as u64)
+    }
+
     pub const fn spring(response: f32) -> Drive {
         Drive {
             ms: 0,
@@ -66,9 +70,11 @@ pub const CURRENT: Spec = Spec {
 };
 
 pub const MORPH: Spec = Spec {
-    open: Drive::timed(140),
-    close: Drive::timed(100),
+    open: Drive::timed(ardia_theme::motion::COMMAND_BAR_OPEN_MS),
+    close: Drive::timed(ardia_theme::motion::FAST_MS),
     from_field: true,
+    resize: Drive::timed(ardia_theme::motion::FAST_MS),
+    rows_out_ms: ardia_theme::motion::FAST_MS,
     ..CURRENT
 };
 
@@ -102,21 +108,17 @@ pub fn spec_of(variant: Variant) -> Spec {
     }
 }
 
-thread_local! {
-    static PANELS: RefCell<HashMap<String, PanelMotion>> = RefCell::new(HashMap::new());
-    static LOOK: RefCell<Option<Look>> = const { RefCell::new(None) };
+crate::window::forget::window_state! {
+    static PANELS: HashMap<ardia_state::WindowId, PanelMotion>;
 }
 
 pub(crate) fn forget_window(window: &str) {
-    PANELS.with(|panels| crate::window::forget::drop_window_keys(&mut panels.borrow_mut(), window));
+    PANELS.with_borrow_mut(|panels| {
+        panels.remove(window);
+    });
 }
-
-#[cfg(test)]
-pub(crate) fn kept_for(window: &str) -> Vec<(&'static str, usize)> {
-    vec![(
-        "omnibox::motion::PANELS",
-        PANELS.with(|panels| crate::window::forget::count_window_keys(&panels.borrow(), window)),
-    )]
+thread_local! {
+    static LOOK: RefCell<Option<Look>> = const { RefCell::new(None) };
 }
 
 pub fn spec_for(surface: Surface) -> Spec {
@@ -217,6 +219,7 @@ impl Follow {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Pose {
     pub opacity: f32,
+    pub radius: f32,
     pub scale: f32,
     pub dx: f32,
     pub dy: f32,
@@ -247,83 +250,64 @@ pub fn live() -> bool {
     LOOK.with(|l| l.borrow().as_ref().is_none_or(|look| look.live))
 }
 
-#[derive(Clone)]
-struct Snapshot {
-    input: gpui::Entity<crate::primitives::text_input::TextInput>,
-    result: ardia_state::omnibox::suggest::SuggestionResult,
-    selected: Option<usize>,
-    new_tab: Option<ardia_state::windows::NewTabTarget>,
-    placement: ardia_state::windows::CommandBarPlacementState,
-    variant: Variant,
-    scope: Option<ardia_state::omnibox::site_search::SearchScope>,
-    offered: Option<ardia_state::omnibox::site_search::SearchScope>,
-    incognito: bool,
-    typed: String,
-}
-
-enum Ghost {
-    Pending(Box<Snapshot>),
-    Built(Box<CommandPanel>),
-}
-
 struct PanelMotion {
     presence: Follow,
+    field_fade_end: f32,
     list: Follow,
     rows: usize,
-    items: Vec<Suggestion>,
     rows_in: Option<(usize, Instant)>,
     rows_out: Option<(Vec<Suggestion>, Instant)>,
     was_open: bool,
     variant: Variant,
-    ghost: Option<Ghost>,
+    ghost: Option<Box<CommandPanel>>,
 }
 
-fn snapshot_of(panel: &CommandPanel) -> Snapshot {
-    Snapshot {
-        input: panel.input.clone(),
-        result: panel.result.clone(),
-        selected: panel.selected,
-        new_tab: panel.new_tab.clone(),
-        placement: panel.placement.clone(),
-        variant: panel.variant,
-        scope: panel.scope.clone(),
-        offered: panel.offered.clone(),
-        incognito: panel.incognito,
-        typed: panel.typed.clone(),
+fn remember_panel(slot: &mut Option<Box<CommandPanel>>, panel: &CommandPanel) {
+    let ghost = slot.get_or_insert_with(|| Box::new(CommandPanel::with_input(panel.input.clone())));
+    if ghost.input != panel.input {
+        ghost.input.clone_from(&panel.input);
     }
-}
-
-fn ghost_of(snapshot: Snapshot, cx: &mut App) -> CommandPanel {
-    let mut ghost = CommandPanel::new(cx);
-    ghost.input = snapshot.input;
-    ghost.result = snapshot.result;
-    ghost.selected = snapshot.selected;
-    ghost.new_tab = snapshot.new_tab;
-    ghost.placement = snapshot.placement;
-    ghost.variant = snapshot.variant;
-    ghost.scope = snapshot.scope;
-    ghost.offered = snapshot.offered;
-    ghost.incognito = snapshot.incognito;
-    ghost.typed = snapshot.typed;
+    if ghost.result != panel.result {
+        ghost.result.clone_from(&panel.result);
+    }
+    ghost.selected = panel.selected;
+    ghost.scroll.clone_from(&panel.scroll);
+    ghost.new_tab.clone_from(&panel.new_tab);
+    ghost.placement.clone_from(&panel.placement);
+    ghost.variant = panel.variant;
+    if ghost.scope != panel.scope {
+        ghost.scope.clone_from(&panel.scope);
+    }
+    if ghost.offered != panel.offered {
+        ghost.offered.clone_from(&panel.offered);
+    }
+    ghost.incognito = panel.incognito;
+    ghost.typed.clone_from(&panel.typed);
     ghost.open = true;
-    ghost
 }
 
-fn field_source(c: &Chrome, variant: Variant, frame: Frame) -> Rect {
-    match (variant, view::dropdown_anchor(c)) {
-        (Variant::Dropdown, Some(anchor)) => Rect::new(
-            anchor.left,
-            anchor.top,
-            anchor.width,
-            view::dropdown_field_row(c),
-        ),
-        _ => Rect::new(
-            frame.left,
-            frame.top,
-            frame.width,
-            view::field_row_height(variant, c.state.settings.compact_toolbar)
-                + 2.0 * view::HAIRLINE,
-        ),
+fn field_source(c: &Chrome, variant: Variant, frame: Frame) -> (Rect, f32) {
+    let resting = view::panel_radius(variant);
+    let strip = Rect::new(
+        frame.left,
+        frame.top,
+        frame.width,
+        view::field_height(c, variant),
+    );
+    match variant {
+        Variant::Dropdown => view::dropdown_anchor(c).map_or((strip, resting), |anchor| {
+            (
+                Rect::new(
+                    anchor.left,
+                    anchor.top,
+                    anchor.width,
+                    view::dropdown_field_row(c),
+                ),
+                resting,
+            )
+        }),
+        Variant::Panel => view::url_field_shape(c).unwrap_or((strip, resting)),
+        Variant::Floating | Variant::Hero => (strip, resting),
     }
 }
 
@@ -335,10 +319,10 @@ pub fn pose(
     c: &Chrome,
     spec: Spec,
     variant: Variant,
-    (shown, opening): (f32, bool),
+    (shown, field_fade_end): (f32, f32),
     list_height: f32,
 ) -> Pose {
-    let frame = view::panel_frame(c, variant);
+    let frame = view::panel_frame(c, variant, list_height > 0.0);
     let height = view::panel_height(c, variant, list_height);
     let full = Rect::new(frame.left, frame.top, frame.width, height);
     let scale = spec.shrunk + (1.0 - spec.shrunk) * shown;
@@ -348,14 +332,16 @@ pub fn pose(
         _ if trailing => frame.width,
         _ => 0.0,
     };
+    let resting = view::panel_radius(variant);
     let source = if spec.from_field {
         Some(field_source(c, variant, frame))
     } else if spec.from_edge {
-        Some(Rect::new(frame.left, frame.top, frame.width, 0.0))
+        Some((Rect::new(frame.left, frame.top, frame.width, 0.0), resting))
     } else {
         None
     };
-    let clip = source.filter(|_| shown < 1.0).map(|from| {
+    let morph = source.filter(|_| shown < 1.0);
+    let clip = morph.map(|(from, _)| {
         Rect::new(
             lerp(from.x, full.x, shown),
             lerp(from.y, full.y, shown),
@@ -363,10 +349,15 @@ pub fn pose(
             lerp(from.h, full.h, shown),
         )
     });
+    let radius = morph.map_or(resting, |(_, from)| lerp(from, resting, shown));
     let opacity = if spec.fades {
         shown
-    } else if spec.from_field && !opening {
-        (shown / 0.4).min(1.0)
+    } else if spec.from_field {
+        if field_fade_end > 0.0 {
+            (shown / field_fade_end).min(1.0)
+        } else {
+            1.0
+        }
     } else if shown > 0.0 {
         1.0
     } else {
@@ -374,6 +365,7 @@ pub fn pose(
     };
     Pose {
         opacity,
+        radius,
         scale,
         dx: (1.0 - scale) * (origin_x - frame.width / 2.0),
         dy: -(1.0 - scale) * height / 2.0,
@@ -400,33 +392,50 @@ pub fn panel_layer(
     window: &mut Window,
     cx: &mut App,
 ) -> Option<AnyElement> {
+    panel_layer_with_owner(c, panel, None, window, cx)
+}
+
+pub(crate) fn panel_layer_with_owner(
+    c: &Chrome,
+    panel: &CommandPanel,
+    owner: Option<gpui::WeakEntity<()>>,
+    window: &mut Window,
+    _cx: &mut App,
+) -> Option<AnyElement> {
     let open = panel.is_open();
-    let key = c.window.id.as_str().to_owned();
+    let key = c.window.id.as_str();
     let variant = if open {
         panel.variant
     } else {
-        PANELS.with(|p| p.borrow().get(&key).map(|m| m.variant))?
+        PANELS.with(|p| p.borrow().get(key).map(|m| m.variant))?
     };
-    let spec = spec_of(variant);
+    let spec = if motion_clock::still() {
+        CURRENT
+    } else {
+        spec_of(variant)
+    };
     if spec == CURRENT {
-        PANELS.with(|panels| panels.borrow_mut().remove(&key));
+        PANELS.with(|panels| panels.borrow_mut().remove(key));
         return open.then(|| view::command_panel(c, panel));
     }
     let now = motion_clock::now();
-    let target_list = view::list_height(variant, panel.result.items.len());
-    let (shown, list_height, look_list, moving, ghost) = PANELS.with(|panels| {
+    let room = view::list_room(c, variant, panel.compact_at_start(&c.state.settings));
+    let target_list = view::list_height(c, variant, panel.result.items.len()).min(room);
+    let (shown, field_fade_end, look_list, moving, ghost) = PANELS.with(|panels| {
         let mut panels = panels.borrow_mut();
-        let m = panels.entry(key.clone()).or_insert_with(|| PanelMotion {
-            presence: Follow::at(0.0, now),
-            list: Follow::at(target_list, now),
-            rows: panel.result.items.len(),
-            items: panel.result.items.clone(),
-            rows_in: None,
-            rows_out: None,
-            was_open: false,
-            variant,
-            ghost: None,
-        });
+        let m = panels
+            .entry(c.window.id.clone())
+            .or_insert_with(|| PanelMotion {
+                presence: Follow::at(0.0, now),
+                field_fade_end: 0.0,
+                list: Follow::at(target_list, now),
+                rows: panel.result.items.len(),
+                rows_in: None,
+                rows_out: None,
+                was_open: false,
+                variant,
+                ghost: None,
+            });
         let mut ghost = None;
         if open {
             let n = panel.result.items.len();
@@ -435,12 +444,15 @@ pub fn panel_layer(
                 let current = m.presence.value(now);
                 m.presence
                     .go(1.0, spec.open, span_of(spec.open, 1.0 - current), now);
-                m.list = Follow::at(target_list, now);
+                if current <= 0.0 || m.variant != variant {
+                    m.field_fade_end = 0.0;
+                    m.list = Follow::at(target_list, now);
+                }
                 m.rows_in = None;
                 m.rows_out = None;
                 m.ghost = None;
-                m.variant = variant;
-            } else if (m.list.target() - target_list).abs() > f32::EPSILON {
+            }
+            if (m.list.target() - target_list).abs() > f32::EPSILON {
                 m.list.go(
                     target_list,
                     spec.resize,
@@ -450,8 +462,12 @@ pub fn panel_layer(
                 if n > m.rows && spec.rows_in_ms > 0 && !spec.resize.instant() {
                     m.rows_in = Some((m.rows, now));
                 }
-                if n < m.rows && !spec.resize.instant() {
-                    m.rows_out = Some((m.items[n..m.rows.min(m.items.len())].to_vec(), now));
+                if n < m.rows && spec.rows_out_ms > 0 && !spec.resize.instant() {
+                    m.rows_out = m
+                        .ghost
+                        .as_ref()
+                        .and_then(|old| old.result.items.get(n..))
+                        .map(|rows| (rows.to_vec(), now));
                     if m.rows_in.is_some_and(|(from, _)| from >= n) {
                         m.rows_in = None;
                     }
@@ -460,25 +476,24 @@ pub fn panel_layer(
                 }
             }
             m.rows = n;
-            m.items = panel.result.items.clone();
+            m.variant = variant;
             m.was_open = true;
-            if !spec.close.instant() {
-                m.ghost = Some(Ghost::Pending(Box::new(snapshot_of(panel))));
+            if !spec.close.instant() || (spec.rows_out_ms > 0 && !spec.resize.instant()) {
+                remember_panel(&mut m.ghost, panel);
             }
         } else {
             if m.was_open {
                 let current = m.presence.value(now);
+                if current >= m.field_fade_end {
+                    m.field_fade_end = current.min(0.4);
+                }
                 m.presence
                     .go(0.0, spec.close, span_of(spec.close, current), now);
                 m.was_open = false;
             }
-            ghost = m.ghost.take().map(|g| match g {
-                Ghost::Pending(snapshot) => Box::new(ghost_of(*snapshot, cx)),
-                Ghost::Built(built) => built,
-            });
+            ghost = m.ghost.take();
         }
         let shown = m.presence.value(now);
-        let list_height = m.list.value(now);
         let rows_in = m
             .rows_in
             .map(|(from, since)| (from, fade_in(since, spec.rows_in_ms, now)))
@@ -501,6 +516,23 @@ pub fn panel_layer(
                 (Vec::new(), 1.0)
             }
         };
+        let mut list_height = m.list.value(now).min(room);
+        if open {
+            let painted =
+                view::list_height(c, variant, panel.result.items.len() + rows_out.len()).min(room);
+            if let Some(fitted) = ardia_theme::fit::overhang(list_height, painted) {
+                list_height = fitted;
+                let target = m.list.target();
+                m.list = Follow::at(fitted, now);
+                m.list.go(
+                    target,
+                    spec.resize,
+                    Duration::from_millis(spec.resize.ms),
+                    now,
+                );
+            }
+        }
+        let list_moving = m.list.moving(now);
         let moving = m.presence.moving(now) || list_moving || rows_in.is_some();
         let look_list = ListLook {
             height: list_height,
@@ -508,20 +540,27 @@ pub fn panel_layer(
             rows_out,
             out_alpha,
         };
+        let field_fade_end = m.field_fade_end;
         if !open && !m.presence.moving(now) {
-            panels.remove(&key);
+            panels.remove(key);
             ghost = None;
         }
-        (shown, list_height, look_list, moving, ghost)
+        (shown, field_fade_end, look_list, moving, ghost)
     });
     if moving {
-        window.request_animation_frame();
+        if let Some(owner) = owner.filter(|_| open && variant == Variant::Panel) {
+            window.on_next_frame(move |_, cx| {
+                let _ = owner.update(cx, |_, cx| cx.notify());
+            });
+        } else {
+            window.request_animation_frame();
+        }
     }
     let shown_panel = if open { panel } else { ghost.as_deref()? };
     if !open && shown <= 0.0 {
         return None;
     }
-    let pose = pose(c, spec, variant, (shown, open), list_height);
+    let pose = pose(c, spec, variant, (shown, field_fade_end), look_list.height);
     LOOK.with(|l| {
         *l.borrow_mut() = Some(Look {
             pose,
@@ -533,8 +572,8 @@ pub fn panel_layer(
     LOOK.with(|l| *l.borrow_mut() = None);
     if !open && let Some(ghost) = ghost {
         PANELS.with(|p| {
-            if let Some(m) = p.borrow_mut().get_mut(&key) {
-                m.ghost = Some(Ghost::Built(ghost));
+            if let Some(m) = p.borrow_mut().get_mut(key) {
+                m.ghost = Some(ghost);
             }
         });
     }
@@ -544,6 +583,25 @@ pub fn panel_layer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn closing_panel_reuses_unchanged_results_and_tracks_selection(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let mut panel = CommandPanel::new(cx);
+            panel.result.completion = "example.org".into();
+            let mut ghost = None;
+            remember_panel(&mut ghost, &panel);
+            let allocation = ghost.as_ref().unwrap().result.completion.as_ptr();
+            panel.selected = Some(0);
+            remember_panel(&mut ghost, &panel);
+            let current = ghost.as_ref().unwrap();
+            assert_eq!(current.result.completion.as_ptr(), allocation);
+            assert_eq!(current.selected, panel.selected);
+            panel.result.completion = "updated.example.org".into();
+            remember_panel(&mut ghost, &panel);
+            assert_eq!(ghost.unwrap().result, panel.result);
+        });
+    }
 
     #[test]
     fn a_timed_follow_reverses_from_where_it_is() {
@@ -574,6 +632,22 @@ mod tests {
             last = v;
         }
         assert_eq!(f.value(mid + Duration::from_millis(400)), 120.0);
+    }
+
+    #[test]
+    fn every_animated_resize_keeps_the_rows_it_drops_painted_until_the_box_closes_over_them() {
+        for variant in [
+            Variant::Floating,
+            Variant::Panel,
+            Variant::Hero,
+            Variant::Dropdown,
+        ] {
+            let spec = spec_of(variant);
+            if !spec.resize.instant() {
+                assert!(spec.rows_out_ms > 0, "{variant:?} {spec:?}");
+                assert!(spec.rows_out_ms <= spec.resize.ms, "{variant:?} {spec:?}");
+            }
+        }
     }
 
     #[test]

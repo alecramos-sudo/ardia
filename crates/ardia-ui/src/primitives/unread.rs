@@ -1,16 +1,17 @@
+use crate::primitives::theme_bridge::hsla;
 use ardia_state::unread::Unread;
-use ardia_theme::motion::Spring;
+use ardia_theme::tokens::system;
 use gpui::{
-    AnyElement, FontWeight, Hsla, IntoElement, ParentElement, SharedString, Styled, div, rgba,
+    AnyElement, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, SharedString,
+    Styled, div,
 };
 
 use crate::scale::px;
 
 pub const UNREAD_DOT: f32 = 6.0;
-pub const UNREAD_INLINE_GAP: f32 = 6.0;
-pub const TILE_INSET: f32 = 2.0;
+pub const UNREAD_INLINE_GAP: f32 = ardia_theme::tokens::space::S;
+pub const TILE_INSET: f32 = ardia_theme::tokens::space::XXS;
 pub const TILE_DOT_INSET: f32 = 5.5;
-pub const SHOW_SPRING: Spring = Spring::new(0.3, 0.6);
 pub const HIDDEN_SCALE: f32 = 0.5;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -32,6 +33,11 @@ pub const TILE_PILL: PillSize = PillSize {
     text: 9.0,
 };
 
+fn row_pill_trailing() -> f32 {
+    let row = ardia_theme::layout::sidebar::row_height();
+    (row.min(ardia_theme::tokens::icon_button::S.box_size) - ROW_PILL.height) / 2.0
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct UnreadInk {
     pub row_fill: Hsla,
@@ -43,17 +49,17 @@ pub struct UnreadInk {
 pub fn unread_ink(dark: bool) -> UnreadInk {
     if dark {
         UnreadInk {
-            row_fill: rgba(0xFFFFFF29).into(),
-            row_ink: rgba(0xFFFFFFE6).into(),
-            row_dot: rgba(0xFFFFFFCC).into(),
-            tile_fill: rgba(0x55555AFF).into(),
+            row_fill: hsla(system::UNREAD_ROW_FILL_DARK),
+            row_ink: hsla(system::UNREAD_ROW_INK_DARK),
+            row_dot: hsla(system::UNREAD_ROW_DOT_DARK),
+            tile_fill: hsla(system::UNREAD_TILE_FILL_DARK),
         }
     } else {
         UnreadInk {
-            row_fill: rgba(0x0000001C).into(),
-            row_ink: rgba(0x000000CC).into(),
-            row_dot: rgba(0x000000A6).into(),
-            tile_fill: rgba(0xD4D4D8FF).into(),
+            row_fill: hsla(system::UNREAD_ROW_FILL_LIGHT),
+            row_ink: hsla(system::UNREAD_ROW_INK_LIGHT),
+            row_dot: hsla(system::UNREAD_ROW_DOT_LIGHT),
+            tile_fill: hsla(system::UNREAD_TILE_FILL_LIGHT),
         }
     }
 }
@@ -67,7 +73,7 @@ pub fn row_unread_width(unread: &Unread) -> f32 {
         Unread::Dot => UNREAD_DOT,
         Unread::Count(label) => {
             let glyphs = label.chars().count().max(1) as f32;
-            (glyphs * 7.2 + ROW_PILL.pad_x * 2.0).max(ROW_PILL.height)
+            (glyphs * 7.2 + ROW_PILL.pad_x * 2.0).max(ROW_PILL.height) + row_pill_trailing()
         }
     }
 }
@@ -91,31 +97,41 @@ fn pill(label: &str, size: PillSize, fill: Hsla, ink: Hsla) -> gpui::Div {
         .child(SharedString::from(label.to_owned()))
 }
 
-fn dot(color: Hsla) -> gpui::Div {
-    div()
-        .flex_none()
-        .size(px(UNREAD_DOT))
-        .rounded_full()
-        .bg(color)
+pub fn unread_dot(row_ink: Option<Hsla>, dark: bool) -> gpui::Div {
+    let ink = unread_ink(ink_is_dark(row_ink, dark));
+    crate::primitives::shapes::dot(UNREAD_DOT, ink.row_dot)
 }
 
 pub fn unread_count(unread: &Unread, row_ink: Option<Hsla>, dark: bool) -> AnyElement {
-    let ink = unread_ink(ink_is_dark(row_ink, dark));
-    let badge = match unread {
-        Unread::Dot => dot(ink.row_dot),
-        Unread::Count(label) => pill(label, ROW_PILL, ink.row_fill, ink.row_ink),
+    let trailing = match unread {
+        Unread::Dot => 0.0,
+        Unread::Count(_) => row_pill_trailing(),
     };
-    div().flex_none().child(badge).into_any_element()
+    let badge = match unread {
+        Unread::Dot => unread_dot(row_ink, dark),
+        Unread::Count(label) => {
+            let ink = unread_ink(ink_is_dark(row_ink, dark));
+            pill(label, ROW_PILL, ink.row_fill, ink.row_ink)
+        }
+    };
+    div()
+        .flex_none()
+        .mr(px(trailing))
+        .debug_selector(|| "row-unread".into())
+        .child(badge)
+        .into_any_element()
 }
 
 pub fn tile_unread(unread: &Unread, dark: bool) -> gpui::Div {
-    let ink = unread_ink(dark);
     let (inset, badge) = match unread {
-        Unread::Dot => (TILE_DOT_INSET, dot(ink.row_dot)),
-        Unread::Count(label) => (
-            TILE_INSET,
-            pill(label, TILE_PILL, ink.tile_fill, ink.row_ink),
-        ),
+        Unread::Dot => (TILE_DOT_INSET, unread_dot(None, dark)),
+        Unread::Count(label) => {
+            let ink = unread_ink(dark);
+            (
+                TILE_INSET,
+                pill(label, TILE_PILL, ink.tile_fill, ink.row_ink),
+            )
+        }
     };
     div()
         .absolute()
@@ -137,11 +153,5 @@ mod tests {
         assert!((dark.row_fill.a - 0.16).abs() < 0.01);
         let light = unread_ink(false);
         assert!((light.row_fill.a - 0.11).abs() < 0.01);
-    }
-
-    #[test]
-    fn the_show_spring_settles_inside_a_second() {
-        let settle = SHOW_SPRING.settling_time(0.01);
-        assert!(settle > 0.2 && settle < 1.0);
     }
 }

@@ -1,0 +1,111 @@
+--- a/chrome/browser/chrome_content_browser_client.cc
++++ b/chrome/browser/chrome_content_browser_client.cc
+@@ -863,6 +863,9 @@
+ using extensions::Manifest;
+ using extensions::mojom::APIPermissionID;
+ #endif
++
++extern bool (*g_ardia_adaptive_dark_web_content)(content::WebContents* contents);
++bool (*g_ardia_adaptive_dark_web_content)(content::WebContents* contents) = nullptr;
+ 
+ #if BUILDFLAG(ENABLE_PLUGINS)
+ using plugins::ChromeContentBrowserClientPluginsPart;
+@@ -4238,6 +4241,10 @@
+               : blink::mojom::PreferredColorScheme::kLight;
+     }
+   }
++  if (g_ardia_adaptive_dark_web_content &&
++      g_ardia_adaptive_dark_web_content(web_contents)) {
++    preferred_color_scheme = blink::mojom::PreferredColorScheme::kDark;
++  }
+   return {preferred_color_scheme, preferred_root_scrollbar_color_scheme};
+ }
+ 
+@@ -5162,6 +5169,11 @@
+ 
+   web_prefs->is_xslt_deprecation_banner_suppressed =
+       prefs->GetBoolean(prefs::kXSLTDeprecationBannerSuppressed);
++
++  if (g_ardia_adaptive_dark_web_content) {
++    web_prefs->force_dark_mode_enabled =
++        g_ardia_adaptive_dark_web_content(web_contents);
++  }
+ }
+ 
+ bool ChromeContentBrowserClientParts::OverrideWebPreferencesAfterNavigation(
+@@ -5250,6 +5262,12 @@
+       web_prefs->preferred_color_scheme != old_preferred_color_scheme ||
+       web_prefs->preferred_root_scrollbar_color_scheme !=
+           old_preferred_root_scrollbar_color_scheme;
++
++  if (g_ardia_adaptive_dark_web_content) {
++    const bool adaptive_dark = g_ardia_adaptive_dark_web_content(web_contents);
++    prefs_changed |= web_prefs->force_dark_mode_enabled != adaptive_dark;
++    web_prefs->force_dark_mode_enabled = adaptive_dark;
++  }
+ 
+ #if BUILDFLAG(IS_ANDROID)
+   if (auto* theme_client =
+--- a/third_party/blink/renderer/core/paint/box_painter_base.cc
++++ b/third_party/blink/renderer/core/paint/box_painter_base.cc
+@@ -1022,6 +1022,28 @@
+   return true;
+ }
+
++AutoDarkMode BackgroundColorDarkMode(const ComputedStyle& style,
++                                     const Color& color,
++                                     const PhysicalRect& rect) {
++  if (!style.ForceDark())
++    return AutoDarkMode::Disabled();
++
++  const float zoom = style.EffectiveZoom();
++  const float width = rect.Width().ToFloat();
++  const float height = rect.Height().ToFloat();
++  const bool dot = width <= 16 * zoom && height <= 16 * zoom;
++  const bool pill = std::min(width, height) <= 8 * zoom &&
++                    std::max(width, height) <= 48 * zoom;
++  if (dot || pill) {
++    const SkColor rgb = color.Rgb();
++    if (SkColorGetR(rgb) >= 224 && SkColorGetG(rgb) >= 224 &&
++        SkColorGetB(rgb) >= 224) {
++      return AutoDarkMode::Disabled();
++    }
++  }
++  return PaintAutoDarkMode(style, DarkModeFilter::ElementRole::kBackground);
++}
++
+ inline bool PaintFastBottomLayer(const Document& document,
+                                  Node* node,
+                                  const LayoutObject* paint_timing_layout_object,
+@@ -1099,7 +1121,7 @@
+                                       context)) {
+       context.FillRoundedRect(
+           color_border, info.color,
+-          PaintAutoDarkMode(style, DarkModeFilter::ElementRole::kBackground));
++          BackgroundColorDarkMode(style, info.color, rect));
+     }
+   }
+
+@@ -1254,7 +1276,7 @@
+                                       context)) {
+       context.FillRect(
+           background_rect, info.color,
+-          PaintAutoDarkMode(style, DarkModeFilter::ElementRole::kBackground));
++          BackgroundColorDarkMode(style, info.color, scrolled_paint_rect));
+     }
+   }
+
+--- a/third_party/blink/renderer/core/paint/paint_auto_dark_mode.cc
++++ b/third_party/blink/renderer/core/paint/paint_auto_dark_mode.cc
+@@ -65,7 +65,8 @@
+     return ImageAutoDarkMode::Disabled();
+
+   const float layout_zoom = local_frame.LayoutZoomFactor();
+-  return ImageAutoDarkMode(
+-      role, style.ForceDark(),
+-      GetImageTypeWithZoom(layout_zoom, dest_rect, src_rect));
++  const auto type = GetImageTypeWithZoom(layout_zoom, dest_rect, src_rect);
++  if (type == DarkModeFilter::ImageType::kIcon)
++    return ImageAutoDarkMode::Disabled(role);
++  return ImageAutoDarkMode(role, true, type);
+ }

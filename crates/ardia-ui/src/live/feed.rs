@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use ardia_state::live::{
     CheckState as StateCheck, CompletionState, FolderState, LiveCommand as StateCommand,
@@ -17,7 +17,7 @@ use crate::sidebar::live_folders::rows::{
     CheckState, Completion, ErrorKind, FetchState, Folder, FolderData, FolderKind, Item,
     LiveSource, Mergeable, PullRequest, Review, Section, Stack, Status,
 };
-use crate::sidebar::live_folders::{LiveCommand, LiveFeed, LiveSink, publish};
+use crate::sidebar::live_folders::{LiveCommand, LiveFeed, LiveSink};
 
 pub fn source(id: LiveSourceId) -> LiveSource {
     match id {
@@ -185,11 +185,12 @@ pub fn folder_data(live: &LiveState, f: &LiveFolder, paused_minutes: Option<i64>
             Section::Documents,
         ]
         .into_iter()
-        .filter(|s| {
+        .flat_map(|s| {
             live.show_all
                 .get(&ardia_state::live::show_all_key(&f.id, s.key()))
-                .copied()
-                .unwrap_or(false)
+                .into_iter()
+                .flatten()
+                .map(move |window| (window.clone(), s))
         })
         .collect(),
         collapsed_stacks: live
@@ -236,8 +237,8 @@ pub fn command(
             manual: true,
         }),
         LiveCommand::ShowAll { folder, section } => Msg::Live(StateCommand::ShowAllIn {
-            folder,
-            section: section.key().to_owned(),
+            key: ardia_state::live::show_all_key(&folder, section.key()),
+            window: window.clone(),
         }),
         LiveCommand::ToggleStack { stack } => Msg::Live(StateCommand::ToggleStack { stack }),
         LiveCommand::HideStack { folder, stack } => {
@@ -273,38 +274,47 @@ pub fn command(
     })
 }
 
-thread_local! {
-    static PUBLISHED: std::cell::RefCell<Option<Arc<LiveState>>> =
-        const { std::cell::RefCell::new(None) };
-}
+#[derive(Default)]
+struct Feeds(Vec<Weak<LiveFeed>>);
 
-pub fn publish_for(host: &Arc<dyn UiHost>) {
-    let Some(live) = host.live() else {
-        return;
-    };
-    let unchanged = PUBLISHED.with(|cell| {
-        cell.borrow()
-            .as_ref()
-            .is_some_and(|seen| Arc::ptr_eq(seen, &live))
-    });
-    if unchanged {
-        return;
+impl gpui::Global for Feeds {}
+
+pub fn for_host(host: &dyn UiHost, cx: &mut gpui::App) -> Option<Arc<LiveFeed>> {
+    let live = host.live();
+    #[cfg(test)]
+    if live.is_none() {
+        return host.staged_live_feed();
     }
-    PUBLISHED.with(|cell| *cell.borrow_mut() = Some(Arc::clone(&live)));
+    let live = live?;
+    let source = Arc::downgrade(&live);
+    if let Some(feeds) = cx.try_global::<Feeds>()
+        && let Some(feed) = feeds
+            .0
+            .iter()
+            .filter_map(Weak::upgrade)
+            .find(|feed| feed.source.ptr_eq(&source))
+    {
+        return Some(feed);
+    }
     let folders = live
         .folder_order
         .iter()
         .filter_map(|id| live.folders.get(id))
         .map(|f| (folder(f), folder_data(&live, f, None)))
         .collect();
-    publish(LiveFeed { folders });
+    let feed = Arc::new(LiveFeed { source, folders });
+    let feeds = cx.default_global::<Feeds>();
+    feeds.0.retain(|entry| entry.strong_count() != 0);
+    feeds.0.push(Arc::downgrade(&feed));
+    Some(feed)
 }
 
-pub fn sink_for(window: &WindowId, emit: &crate::msg::Emit) -> LiveSink {
+pub fn sink_for(window: &WindowId, emit: &crate::msg::Emit, host: &Arc<dyn UiHost>) -> LiveSink {
     let window = window.clone();
     let emit = emit.clone();
+    let host = Arc::clone(host);
     Rc::new(move |cmd, w, cx| {
-        let live = PUBLISHED.with(|cell| cell.borrow().clone());
+        let live = host.live();
         if let Some(msg) = command(&window, live.as_deref(), cmd) {
             emit.send(msg, w, cx);
         }

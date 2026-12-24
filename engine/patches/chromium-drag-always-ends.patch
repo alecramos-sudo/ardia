@@ -39,7 +39,7 @@ diff --git a/ui/base/cocoa/drag_permission.mm b/ui/base/cocoa/drag_permission.mm
 diff --git a/content/app_shim_remote_cocoa/web_contents_view_cocoa.mm b/content/app_shim_remote_cocoa/web_contents_view_cocoa.mm
 --- a/content/app_shim_remote_cocoa/web_contents_view_cocoa.mm
 +++ b/content/app_shim_remote_cocoa/web_contents_view_cocoa.mm
-@@ -242,7 +242,11 @@
+@@ -250,7 +250,11 @@
                          image:(NSImage*)image
                         offset:(NSPoint)offset
                   isPrivileged:(BOOL)isPrivileged {
@@ -113,7 +113,7 @@ diff --git a/content/browser/web_contents/web_contents_view_mac.mm b/content/bro
 diff --git a/content/browser/renderer_host/render_widget_host_impl.cc b/content/browser/renderer_host/render_widget_host_impl.cc
 --- a/content/browser/renderer_host/render_widget_host_impl.cc
 +++ b/content/browser/renderer_host/render_widget_host_impl.cc
-@@ -142,6 +142,7 @@
+@@ -144,6 +144,7 @@
  #include "third_party/blink/public/mojom/input/touch_event.mojom.h"
  #include "third_party/perfetto/include/perfetto/tracing/track_event_args.h"
  #include "ui/accessibility/platform/browser_accessibility_manager.h"
@@ -121,7 +121,7 @@ diff --git a/content/browser/renderer_host/render_widget_host_impl.cc b/content/
  #include "ui/base/clipboard/clipboard_constants.h"
  #include "ui/base/cursor/cursor.h"
  #include "ui/base/dragdrop/mojom/drag_drop_types.mojom.h"
-@@ -2213,7 +2214,7 @@
+@@ -2222,7 +2223,7 @@
        ConvertWindowPointToViewport(client_point), screen_point, operation,
        std::move(callback));
    if (frame_tree_) {
@@ -130,7 +130,7 @@ diff --git a/content/browser/renderer_host/render_widget_host_impl.cc b/content/
    }
  }
  
-@@ -2224,7 +2225,7 @@
+@@ -2233,7 +2234,7 @@
    }
    blink_frame_widget_->DragSourceSystemDragEnded();
    if (frame_tree_) {
@@ -139,7 +139,7 @@ diff --git a/content/browser/renderer_host/render_widget_host_impl.cc b/content/
    }
  }
  
-@@ -3262,6 +3263,13 @@
+@@ -3291,6 +3292,13 @@
      if (intercepted) {
        return;
      }
@@ -361,7 +361,7 @@ diff --git a/content/browser/devtools/protocol/input_handler.cc b/content/browse
  
  gfx::PointF CssPixelsToPointF(double x, double y, float scale_factor) {
    return gfx::PointF(x * scale_factor, y * scale_factor);
-@@ -942,6 +966,9 @@
+@@ -946,6 +970,9 @@
    // Acts as a counting semaphore for concurrent updates.
    size_t updating;
    base::OnceClosure updated_callback;
@@ -371,7 +371,7 @@ diff --git a/content/browser/devtools/protocol/input_handler.cc b/content/browse
  };
  
  struct InputHandler::DragController::InitialState {
-@@ -1033,9 +1060,8 @@
+@@ -1037,9 +1064,8 @@
      return;
    }
    // If we entered a widget previously, we need to leave it.
@@ -383,7 +383,7 @@ diff --git a/content/browser/devtools/protocol/input_handler.cc b/content/browse
    drag_state_->data.view_id = host.GetRoutingID();
    host.DragTargetDragEnter(drag_state_->data, drag_state_->pos,
                             drag_state_->pos, drag_state_->mask,
-@@ -1043,17 +1069,65 @@
+@@ -1047,17 +1073,65 @@
    drag_state_->host = host.GetWeakPtr();
  }
 
@@ -452,7 +452,7 @@ diff --git a/content/browser/devtools/protocol/input_handler.cc b/content/browse
    UpdateDragging(*initial_state_->host,
                   // Note we don't move it here. See
                   // InputHandler::DragController::HandleMouseEvent.
-@@ -1062,18 +1136,31 @@
+@@ -1066,18 +1140,31 @@
  }
  
  void InputHandler::DragController::CancelDragging(base::OnceClosure callback) {
@@ -493,7 +493,7 @@ diff --git a/content/browser/devtools/protocol/input_handler.cc b/content/browse
  }
  
  void InputHandler::DragController::UpdateDragging(
-@@ -1086,22 +1173,34 @@
+@@ -1090,22 +1177,34 @@
  
    EnsureDraggingEntered(host, *event);
    const int modifiers = event->GetModifiers();
@@ -533,7 +533,7 @@ diff --git a/content/browser/devtools/protocol/input_handler.cc b/content/browse
      return;
    }
    drag_state_->data.operation = operation;
-@@ -1126,9 +1225,22 @@
+@@ -1130,9 +1229,22 @@
      return;
    }
    if (drag_state_->updating > 0) {
@@ -559,7 +559,7 @@ diff --git a/content/browser/devtools/protocol/input_handler.cc b/content/browse
      // Chaining callbacks to ensure none get replaced.
      drag_state_->updated_callback =
          drag_state_->updated_callback ? std::move(drag_state_->updated_callback)
-@@ -1137,44 +1249,75 @@
+@@ -1141,44 +1253,75 @@
      return;
    }
    if (host_hint) {
@@ -649,7 +649,7 @@ diff --git a/content/browser/devtools/protocol/input_handler.cc b/content/browse
        base::BindOnce(&FailSafe<DispatchMouseEventCallback>::sendSuccess,
                       std::move(callback)));
  }
-@@ -1186,7 +1329,87 @@
+@@ -1190,7 +1333,87 @@
        allow_file_access_(allow_file_access),
        allow_sending_input_to_browser_(allow_sending_input_to_browser) {}
  
@@ -738,7 +738,7 @@ diff --git a/content/browser/devtools/protocol/input_handler.cc b/content/browse
 
  // static
  std::vector<InputHandler*> InputHandler::ForAgentHost(
-@@ -1501,22 +1724,38 @@
+@@ -1505,22 +1728,38 @@
    widget_host->delegate()
        ->GetRenderWidgetHostAtPointAsynchronously(
            widget_host->GetView(), CssPixelsToPointF(x, y, ScaleFactor()),
@@ -782,7 +782,7 @@ diff --git a/content/browser/devtools/protocol/input_handler.cc b/content/browse
      callback->sendFailure(Response::InternalError());
      return;
    }
-@@ -1532,61 +1771,62 @@
+@@ -1536,61 +1775,62 @@
        GetEventModifiers(modifiers.value_or(blink::WebInputEvent::kNoModifiers),
                          false, false, 0, 0);
    if (event_type == Input::DispatchDragEvent::TypeEnum::DragEnter) {
@@ -883,7 +883,7 @@ diff --git a/content/browser/devtools/protocol/input_handler.cc b/content/browse
    } else {
      callback->sendFailure(Response::InvalidParams(
          base::StringPrintf("Unexpected event type '%s'", event_type.c_str())));
-@@ -1626,12 +1866,27 @@
+@@ -1630,12 +1870,27 @@
      const blink::mojom::DragEventSourceInfo* event_info,
      bool* intercepted) {
    // Only allow when Input.setInterceptDrags is disabled.
@@ -913,7 +913,7 @@ diff --git a/content/browser/devtools/protocol/input_handler.cc b/content/browse
      }
      return;
    }
-@@ -1640,6 +1895,9 @@
+@@ -1644,6 +1899,9 @@
      return;
    }
    *intercepted = true;
@@ -923,7 +923,7 @@ diff --git a/content/browser/devtools/protocol/input_handler.cc b/content/browse
  
    auto items =
        std::make_unique<protocol::Array<protocol::Input::DragDataItem>>();
-@@ -1664,12 +1922,17 @@
+@@ -1668,12 +1926,17 @@
                                   .Build());
  }
  
@@ -944,7 +944,7 @@ diff --git a/content/browser/devtools/protocol/input_handler.cc b/content/browse
    intercept_drags_ = enabled;
    return Response::Success();
  }
-@@ -1718,7 +1981,8 @@
+@@ -1722,7 +1985,8 @@
  
  void InputHandler::CancelDragging(
      std::unique_ptr<CancelDraggingCallback> callback) {
@@ -954,7 +954,7 @@ diff --git a/content/browser/devtools/protocol/input_handler.cc b/content/browse
      callback->sendSuccess();
      return;
    }
-@@ -2351,6 +2615,7 @@
+@@ -2360,6 +2624,7 @@
  
  void InputHandler::ClearInputState() {
    ardia_press_.reset();

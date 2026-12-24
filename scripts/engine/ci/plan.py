@@ -2,13 +2,16 @@
 """Which engine trees an Engine CI run builds.
 
   plan.py --event pull_request --base <sha>    tree= and build= (Linux-runner platforms whose key differs from the
-                                               base's), mac=, generation-<platform>= for each platform, and reseed=
+                                               base's and isn't published yet), mac=, generation-<platform>= for
+                                               each platform, and reseed=
                                                (platforms left out because the pull request changes what their tree is
                                                seeded from); only the PR_PLATFORMS build for a pull request
   plan.py --event push|schedule|workflow_dispatch [--only <platform>]
-                                               every Linux-runner tree to mount, the ones whose key isn't published
-                                               yet to build, macrunner= the Mac-runner platforms (mac-arm64, mac-x64,
-                                               win-arm64) to build; with --only, needed=true|false for one platform
+                                               tree= the Linux-runner trees whose key isn't published yet (on a
+                                               schedule every one, so each sticky disk is mounted well inside
+                                               Blacksmith's 7-day eviction), build= the ones to build, macrunner= the
+                                               Mac-runner platforms (mac-arm64, mac-x64, win-arm64) to build; with
+                                               --only, needed=true|false for one platform
   plan.py --generation-only --only <platform>  value=<chromium version>-<digest of the pins and the seed-only inputs>
 
 A tree's generation covers everything its seed reads that a build doesn't sync again: the Helium pins, step 1 and
@@ -22,6 +25,7 @@ It fails when a key can't be computed where it should be, so no platform is sile
 import argparse
 import hashlib
 import json
+import os
 import pathlib
 import re
 import subprocess
@@ -102,13 +106,32 @@ def generation(name, commit=None):
     return f"{match.group(1).decode()}-{digest.hexdigest()[:12]}"
 
 
-def published(name, k):
+def published(name, k, commit=None):
+    read = reader(commit)
     if name not in TABLES:
-        return json.loads((ROOT / "scripts/windows/engine/prebuilt.json").read_text()).get("key") == k
-    return any(line.split("\t", 1)[0] == k for line in (ROOT / TABLES[name]).read_text().splitlines() if not line.startswith("#"))
+        return json.loads(read("scripts/windows/engine/prebuilt.json")).get("key") == k
+    return any(line.split("\t", 1)[0] == k for line in read(TABLES[name]).decode().splitlines() if not line.startswith("#"))
 
 
-def wanted_platforms(pr, base, head, gens, only=""):
+def release_available(name, head_key, locked):
+    if locked:
+        git("fetch", "-q", "origin", "main")
+        if published(name, head_key, "origin/main"):
+            return True
+    result = subprocess.run([str(ROOT / "scripts/engine/ci/publish.sh"), "--check-only", "--platform", name],
+                            stdout=subprocess.PIPE, text=True)
+    if result.returncode and locked:
+        sys.exit(f"plan: cannot verify the release for {name} after acquiring the build lock")
+    if result.returncode or not result.stdout:
+        return False
+    row = result.stdout.rstrip("\n")
+    if not re.fullmatch(rf"row-{name}={head_key}\t[A-Za-z0-9._-]+\t[0-9a-f]{{64}}", row):
+        sys.exit(f"plan: invalid published row for {name}")
+    print(row)
+    return True
+
+
+def wanted_platforms(pr, base, head, gens, only="", check_releases=False):
     wanted, reseed = {}, []
     for name, platform in PLATFORMS:
         if only and name != only:
@@ -121,7 +144,7 @@ def wanted_platforms(pr, base, head, gens, only=""):
             base_key = key(platform, base)
             if head_key is None and base_key is not None:
                 sys.exit(f"plan: the {platform} engine key of {head} can't be computed (engine/engine-key.sh)")
-            wanted[name] = head_key is not None and base_key != head_key
+            wanted[name] = head_key is not None and base_key != head_key and not published(name, head_key)
             if wanted[name] and gens[name] != generation(name, base):
                 wanted[name] = False
                 reseed.append(name)
@@ -129,13 +152,15 @@ def wanted_platforms(pr, base, head, gens, only=""):
             if head_key is None:
                 sys.exit(f"plan: the {platform} engine key of main can't be computed (engine/engine-key.sh)")
             wanted[name] = not published(name, head_key)
+            if wanted[name] and check_releases:
+                wanted[name] = not release_available(name, head_key, bool(only))
     return wanted, reseed
 
 
-def outputs(pr, wanted):
+def outputs(pr, wanted, keepalive=False):
     build = [n for n in TREE_PLATFORMS if wanted.get(n)]
     return {
-        "tree": build if pr else list(TREE_PLATFORMS),
+        "tree": list(TREE_PLATFORMS) if keepalive and not pr else build,
         "build": build,
         "mac": wanted.get("mac-arm64", False),
         "macrunner": [n for n in MAC_RUNNER_PLATFORMS if wanted.get(n) and not pr],
@@ -159,11 +184,12 @@ def main():
         sys.exit("plan: a pull request needs --base")
     head = git("rev-parse", "HEAD")
     gens = {name: generation(name) for name, _ in PLATFORMS}
-    wanted, reseed = wanted_platforms(pr, a.base, head, gens, a.only)
+    main_ref = os.environ.get("GITHUB_REF") == "refs/heads/main"
+    wanted, reseed = wanted_platforms(pr, a.base, head, gens, a.only, main_ref)
     if a.only:
         print(f"needed={'true' if wanted.get(a.only) else 'false'}")
         return
-    plan = outputs(pr, wanted)
+    plan = outputs(pr, wanted, keepalive=a.event == "schedule")
     print(f"tree={json.dumps(plan['tree'])}")
     print(f"build={json.dumps(plan['build'])}")
     print(f"mac={'true' if plan['mac'] else 'false'}")

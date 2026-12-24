@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use ardia_state::TabId;
 use gpui::{
-    AnyElement, App, Bounds, Element, ElementId, GlobalElementId, Hsla, InspectorElementId,
+    AnyElement, App, Bounds, Element, Focusable as _, GlobalElementId, Hsla, InspectorElementId,
     IntoElement, LayoutId, NativeView, ParentElement, Pixels, SharedString, Styled, Window, div,
     prelude::*,
 };
@@ -185,6 +185,19 @@ fn shown(window: gpui::WindowId, tab: &TabId) -> Option<Bounds<Pixels>> {
     measure(window, tab).map(|measure| measure.shown)
 }
 
+pub(crate) fn shown_rect(
+    window: gpui::WindowId,
+    tab: &TabId,
+) -> Option<crate::window::layout::Rect> {
+    let bounds = shown(window, tab)?;
+    Some(crate::window::layout::Rect::new(
+        crate::scale::points(bounds.origin.x),
+        crate::scale::points(bounds.origin.y),
+        crate::scale::points(bounds.size.width),
+        crate::scale::points(bounds.size.height),
+    ))
+}
+
 fn record_bounds(
     window: gpui::WindowId,
     tab: &TabId,
@@ -220,14 +233,17 @@ fn redeclare(window: gpui::WindowId, tab: &TabId, radius: f32) {
     });
 }
 
-pub(crate) fn lost_since_begin(window: gpui::WindowId) -> bool {
+fn undeclared(window: gpui::WindowId) -> Vec<(TabId, f32, Option<NativeView>)> {
     MOUNTS.with_borrow(|all| {
-        all.get(&window).is_some_and(|mounts| {
-            mounts
-                .previous
-                .iter()
-                .any(|(tab, _)| !mounts.declared.iter().any(|(kept, _)| kept == tab))
-        })
+        let Some(mounts) = all.get(&window) else {
+            return Vec::new();
+        };
+        mounts
+            .previous
+            .iter()
+            .filter(|(tab, _)| !mounts.declared.iter().any(|(kept, _)| kept == tab))
+            .map(|(tab, radius)| (tab.clone(), *radius, mounts.views.get(tab).cloned()))
+            .collect()
     })
 }
 
@@ -235,9 +251,22 @@ pub(crate) fn sweep() -> impl IntoElement {
     gpui::canvas(
         |_, window, cx| {
             let id = window.window_handle().window_id();
-            if lost_since_begin(id) {
-                ardia_telemetry::counts::count("tab_viewports_swept_after_layout");
-                window.defer(cx, |window, _| window.refresh());
+            let missing = undeclared(id);
+            if !missing.is_empty() {
+                window.defer(cx, move |window, cx| {
+                    let mut detached = false;
+                    for (tab, radius, view) in missing {
+                        if view.is_some_and(|view| view.focus_handle(cx).is_rendered(window)) {
+                            redeclare(id, &tab, radius);
+                        } else {
+                            detached = true;
+                        }
+                    }
+                    if detached {
+                        ardia_telemetry::counts::count("tab_viewports_swept_after_layout");
+                        window.refresh();
+                    }
+                });
             }
         },
         |_, (), _, _| {},
@@ -384,6 +413,7 @@ impl TabViewport {
             } => {
                 if fresh {
                     window.request_animation_frame();
+                    crate::window::root_wake::wake_next_frame(window);
                 }
                 let shell = shell.when_some(background, |shell, fill| shell.bg(fill));
                 let docked = crate::window::viewport_devtools::docked_split(
@@ -426,14 +456,6 @@ impl TabViewport {
 impl Element for TabViewport {
     type RequestLayoutState = ();
     type PrepaintState = ();
-
-    fn id(&self) -> Option<ElementId> {
-        None
-    }
-
-    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
-        None
-    }
 
     fn request_layout(
         &mut self,

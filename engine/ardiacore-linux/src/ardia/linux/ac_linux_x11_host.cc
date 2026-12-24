@@ -103,19 +103,28 @@ bool IsRunningOnX11() {
   return platform && std::string_view(platform) == "x11";
 }
 
+uint32_t X11WindowOfNative(gfx::NativeWindow native) {
+  if (!native || !native->GetHost()) {
+    return 0;
+  }
+  return static_cast<uint32_t>(native->GetHost()->GetAcceleratedWidget());
+}
+
 uint32_t X11WindowOf(BrowserWindowInterface* browser) {
   if (!browser) {
     return 0;
   }
   ui::BaseWindow* window = browser->GetWindow();
-  if (!window) {
-    return 0;
+  return window ? X11WindowOfNative(window->GetNativeWindow()) : 0;
+}
+
+double DeviceScaleForNative(gfx::NativeWindow native) {
+  display::Screen* screen = display::Screen::Get();
+  if (!native || !screen) {
+    return 1.0;
   }
-  gfx::NativeWindow native = window->GetNativeWindow();
-  if (!native || !native->GetHost()) {
-    return 0;
-  }
-  return static_cast<uint32_t>(native->GetHost()->GetAcceleratedWidget());
+  const float scale = screen->GetDisplayNearestWindow(native).device_scale_factor();
+  return scale > 0.0f ? static_cast<double>(scale) : 1.0;
 }
 
 double DeviceScaleForBrowser(BrowserWindowInterface* browser) {
@@ -123,13 +132,7 @@ double DeviceScaleForBrowser(BrowserWindowInterface* browser) {
     return 1.0;
   }
   ui::BaseWindow* window = browser->GetWindow();
-  gfx::NativeWindow native = window ? window->GetNativeWindow() : nullptr;
-  display::Screen* screen = display::Screen::Get();
-  if (!native || !screen) {
-    return 1.0;
-  }
-  const float scale = screen->GetDisplayNearestWindow(native).device_scale_factor();
-  return scale > 0.0f ? static_cast<double>(scale) : 1.0;
+  return DeviceScaleForNative(window ? window->GetNativeWindow() : nullptr);
 }
 
 bool X11WindowExists(uint64_t xid) {
@@ -148,6 +151,19 @@ bool X11WindowExists(uint64_t xid) {
   return static_cast<bool>(reply);
 #else
   return false;
+#endif
+}
+
+void SetX11DialogParent(gfx::NativeWindow dialog, uint64_t parent) {
+#if BUILDFLAG(SUPPORTS_OZONE_X11)
+  const uint32_t window = IsRunningOnX11() ? X11WindowOfNative(dialog) : 0;
+  if (window == 0 || !X11WindowExists(parent)) {
+    return;
+  }
+  ActiveX11Connection()->SetProperty(
+      static_cast<x11::Window>(window), x11::Atom::WM_TRANSIENT_FOR,
+      x11::Atom::WINDOW,
+      static_cast<x11::Window>(static_cast<uint32_t>(parent)));
 #endif
 }
 

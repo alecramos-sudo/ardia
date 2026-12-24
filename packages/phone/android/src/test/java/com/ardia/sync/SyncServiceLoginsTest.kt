@@ -2,6 +2,12 @@ package com.ardia.sync
 
 import com.ardia.logins.Rig
 import com.ardia.logins.owner
+import com.ardia.phone.BrowserDatabaseFiles
+import com.ardia.phone.JdbcRows
+import com.ardia.phone.PhoneBrowsingSource
+import com.ardia.phone.PhoneInbox
+import com.ardia.phone.PhoneTestDatabase
+import com.ardia.phone.tab
 import com.ardia.sync.core.Base32
 import com.ardia.sync.core.FileKeyStore
 import com.ardia.sync.core.RecoveryPhrase
@@ -173,6 +179,31 @@ class SyncServiceLoginsTest {
         service.stopSyncing()
         assertTrue(engines.opened.single().stopped)
         assertEquals(SyncPhase.Off, service.phase)
+    }
+
+    @Test
+    fun aQuarantinedDatabaseSkipsTheCycleUntilTheReplacementIsReady() {
+        val (rig, _) = activated()
+        val engines = FakeEngines()
+        val service = running(engines, rig.store)
+        val engine = engines.opened.single()
+        val folder = File(sync, "SQLite")
+        val database = File(folder, "browser.db")
+        PhoneTestDatabase.create(database) { it.tab("first", "https://first.example/", 1) }
+        service.source = PhoneBrowsingSource(JdbcRows(database), PhoneInbox(File(sync, "inbox.json")))
+        service.syncNow()
+        assertEquals(1, engine.cycledOn.size)
+
+        assertTrue(BrowserDatabaseFiles.setAside(folder, database.name, "test"))
+        service.localDidChange()
+        service.syncNow()
+        assertEquals(1, engine.cycledOn.size)
+        assertTrue(service.hasUnsentChanges)
+
+        PhoneTestDatabase.create(database) { it.tab("next", "https://next.example/", 2) }
+        service.syncNow()
+        assertEquals(2, engine.cycledOn.size)
+        assertFalse(service.hasUnsentChanges)
     }
 
     @Test

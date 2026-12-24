@@ -1,5 +1,5 @@
 use scheduler::Instant;
-use std::{num::NonZeroUsize, rc::Rc, time::Duration};
+use std::{cell::Cell, num::NonZeroUsize, rc::Rc, time::Duration};
 
 use crate::{
     AnyElement, App, Element, ElementId, GlobalElementId, InspectorElementId, IntoElement,
@@ -9,6 +9,11 @@ use crate::{
 
 pub use easing::*;
 use smallvec::SmallVec;
+
+thread_local! {
+    #[doc(hidden)]
+    pub static STEPPED_ANIMATION_CLOCK: Cell<Option<(Instant, Duration)>> = const { Cell::new(None) };
+}
 
 /// An animation that can be applied to an element.
 #[derive(Clone)]
@@ -231,6 +236,7 @@ impl<E> AnimationElement<E> {
 
 struct AnimationState {
     start: Instant,
+    stepped_epoch: Option<Instant>,
     animation_ix: usize,
     /// The re-render scheduled for the next step (see [`Animation::with_steps`])
     /// or capped frame (see [`Animation::with_max_fps`]), and when it is due.
@@ -241,6 +247,9 @@ struct AnimationState {
 impl AnimationState {
     /// Re-renders the current view at `instant`, unless a re-render is already due by then.
     fn render_at(&mut self, instant: Instant, window: &Window, cx: &App) {
+        if self.stepped_epoch.is_some() {
+            return;
+        }
         let now = cx.background_executor().now();
         if let Some((due, _)) = &self.wake
             && now < *due
@@ -293,10 +302,10 @@ impl<E: IntoElement + 'static> Element for SpringAnimationElement<E> {
         window: &mut Window,
         cx: &mut App,
     ) -> (crate::LayoutId, Self::RequestLayoutState) {
-        window.with_element_state(global_id.unwrap(), |state, window| {
+        window.with_element_state_mut(global_id.unwrap(), |state, window| {
             let now = cx.background_executor().now();
             let initial = self.initial.unwrap_or(self.target);
-            let mut state = state.unwrap_or_else(|| SpringElementState {
+            let state = state.get_or_insert_with(|| SpringElementState {
                 spring: SpringState {
                     position: initial,
                     velocity: 0.0,
@@ -375,7 +384,7 @@ impl<E: IntoElement + 'static> Element for SpringAnimationElement<E> {
                 window.request_animation_frame();
             }
 
-            ((element.request_layout(window, cx), element), state)
+            (element.request_layout(window, cx), element)
         })
     }
 
@@ -424,10 +433,20 @@ impl<E: IntoElement + 'static> Element for AnimationElement<E> {
         window: &mut Window,
         cx: &mut App,
     ) -> (crate::LayoutId, Self::RequestLayoutState) {
-        window.with_element_state(global_id.unwrap(), |state, window| {
-            let now = cx.background_executor().now();
-            let mut state = state.unwrap_or_else(|| AnimationState {
+        window.with_element_state_mut(global_id.unwrap(), |slot, window| {
+            let (now, stepped_epoch) = match STEPPED_ANIMATION_CLOCK.get() {
+                Some((epoch, ahead)) => (epoch + ahead, Some(epoch)),
+                None => (cx.background_executor().now(), None),
+            };
+            if slot
+                .as_ref()
+                .is_some_and(|state: &AnimationState| state.stepped_epoch != stepped_epoch)
+            {
+                *slot = None;
+            }
+            let state = slot.get_or_insert_with(|| AnimationState {
                 start: now,
+                stepped_epoch,
                 animation_ix: 0,
                 wake: None,
                 settled_oneshot: false,
@@ -451,7 +470,7 @@ impl<E: IntoElement + 'static> Element for AnimationElement<E> {
                 let duration = self.animations[animation_ix].duration;
 
                 let elapsed = if self.animations[animation_ix].synced && !duration.is_zero() {
-                    let elapsed = now - cx.synced_animation_epoch;
+                    let elapsed = now - stepped_epoch.unwrap_or(cx.synced_animation_epoch);
                     // Reduce modulo the duration before f32 conversion, which loses sub-second precision at scale.
                     Duration::from_nanos((elapsed.as_nanos() % duration.as_nanos()) as u64)
                 } else {
@@ -518,7 +537,7 @@ impl<E: IntoElement + 'static> Element for AnimationElement<E> {
                 }
             }
 
-            ((element.request_layout(window, cx), element), state)
+            (element.request_layout(window, cx), element)
         })
     }
 

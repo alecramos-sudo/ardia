@@ -1,7 +1,6 @@
 use gpui::{
-    App, Bounds, ContentMask, Corners, Element, ElementId, GlobalElementId, Hsla,
-    InspectorElementId, LayoutId, Pixels, Style, Window, fill, linear_color_stop, linear_gradient,
-    point, size,
+    App, Bounds, ContentMask, Corners, Element, GlobalElementId, Hsla, InspectorElementId,
+    LayoutId, Pixels, Style, Window, fill, linear_color_stop, linear_gradient, point, size,
 };
 use smallvec::SmallVec;
 
@@ -280,14 +279,6 @@ impl GradientFill {
 impl Element for GradientFill {
     type RequestLayoutState = ();
     type PrepaintState = ();
-
-    fn id(&self) -> Option<ElementId> {
-        None
-    }
-
-    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
-        None
-    }
 
     fn request_layout(
         &mut self,

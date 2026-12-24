@@ -89,6 +89,11 @@ export default function CloudBackground({ className }: { className?: string }) {
     if (!canvas || !parent) return;
 
     const dark = window.matchMedia("(prefers-color-scheme: dark)");
+    const root = document.documentElement;
+    const isDark = () => {
+      const chosen = root.getAttribute("data-theme");
+      return chosen === "dark" || chosen === "light" ? chosen === "dark" : dark.matches;
+    };
     const still = window.matchMedia("(prefers-reduced-motion: reduce)");
     let renderer: Renderer;
     let program: Program;
@@ -100,7 +105,7 @@ export default function CloudBackground({ className }: { className?: string }) {
       program = new Program(context, {
         vertex,
         fragment,
-        uniforms: { uTime: { value: 8 }, uResolution: { value: new Vec2(1, 1) }, uTheme: { value: dark.matches ? 1 : 0 } },
+        uniforms: { uTime: { value: 8 }, uResolution: { value: new Vec2(1, 1) }, uTheme: { value: isDark() ? 1 : 0 } },
       });
       if (!context.getProgramParameter(program.program, context.LINK_STATUS)) return;
       mesh = new Mesh(context, { geometry: new Triangle(context), program });
@@ -122,7 +127,7 @@ export default function CloudBackground({ className }: { className?: string }) {
       draw();
     };
     const onTheme = () => {
-      program.uniforms.uTheme.value = dark.matches ? 1 : 0;
+      program.uniforms.uTheme.value = isDark() ? 1 : 0;
       draw();
     };
     const onLost = () => {
@@ -133,6 +138,8 @@ export default function CloudBackground({ className }: { className?: string }) {
     const observer = new ResizeObserver(resize);
     observer.observe(parent);
     dark.addEventListener("change", onTheme);
+    const themeObserver = new MutationObserver(onTheme);
+    themeObserver.observe(root, { attributes: true, attributeFilter: ["data-theme"] });
     resize();
 
     const start = performance.now();
@@ -148,6 +155,7 @@ export default function CloudBackground({ className }: { className?: string }) {
       canvas.removeEventListener("webglcontextlost", onLost);
       observer.disconnect();
       dark.removeEventListener("change", onTheme);
+      themeObserver.disconnect();
     };
   }, []);
 

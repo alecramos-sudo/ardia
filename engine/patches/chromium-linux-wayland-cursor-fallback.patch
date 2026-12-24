@@ -1,11 +1,11 @@
 --- a/ui/ozone/platform/wayland/host/wayland_screen.cc
 +++ b/ui/ozone/platform/wayland/host/wayland_screen.cc
-@@ -385,10 +385,13 @@
+@@ -392,10 +392,13 @@
    }
  
    // Otherwise, make sure the returned point does not overlap any known window.
 -  auto* window = connection_->window_manager()->GetWindowWithLargestBounds();
--  DCHECK(window);
+-  CHECK(window, base::NotFatalUntil::M163);
 -  const gfx::Rect bounds = window->GetBoundsInDIP();
 -  return gfx::Point(bounds.width() + 10, bounds.height() + 10);
 +  const auto windows = connection_->window_manager()->GetAllWindows();

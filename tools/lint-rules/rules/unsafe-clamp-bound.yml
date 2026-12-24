@@ -1,0 +1,56 @@
+id: unsafe-clamp-bound
+language: rust
+severity: error
+message: "clamp panics when its upper bound lands below its lower bound, and a computed `a + w - b` bound can round an ulp under a computed minimum"
+note: "Floor the upper bound with the minimum first: .clamp(min, (a + w - b).max(min))."
+files:
+  - crates/**/*.rs
+ignores:
+  - crates/**/tests/**
+  - crates/**/tests.rs
+  - crates/**/*_tests.rs
+  - crates/**/test_support.rs
+  - third_party/**
+rule:
+  all:
+    - pattern: $X.clamp($MIN, $MAX)
+    - not:
+        any:
+          - pattern: $X.clamp($MIN, $A.max($MIN))
+          - pattern: $X.clamp($MIN, $A.max($MIN) as $T)
+          - pattern: $X.clamp($MIN, $MIN.max($A))
+    - not:
+        matches: in-test-code
+constraints:
+  MIN:
+    any:
+      - kind: identifier
+        regex: "[a-z]"
+      - kind: field_expression
+      - has:
+          stopBy: end
+          any:
+            - kind: identifier
+              regex: "[a-z]"
+            - kind: field_identifier
+            - kind: self
+  MAX:
+    all:
+      - any:
+          - kind: binary_expression
+            has:
+              field: operator
+              regex: ^-$
+          - has:
+              stopBy: end
+              kind: binary_expression
+              has:
+                field: operator
+                regex: ^-$
+      - has:
+          stopBy: end
+          any:
+            - kind: identifier
+              regex: "[a-z]"
+            - kind: field_identifier
+            - kind: self

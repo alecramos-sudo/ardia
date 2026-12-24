@@ -1,29 +1,31 @@
 use ardia_state::TabId;
 use ardia_theme::tokens::space;
 use gpui::{
-    AnimationExt, AnyElement, App, FontWeight, IntoElement, ParentElement, RenderOnce,
-    SharedString, Styled, TextRun, Window, div, font, prelude::*,
+    AnimationExt, AnyElement, App, IntoElement, ParentElement, RenderOnce, SharedString, Styled,
+    TextRun, Window, div, font, prelude::*,
 };
 
 use crate::look::ui_font;
 use crate::msg::Msg;
-use crate::primitives::controls::glass_panel;
+use crate::primitives::controls::{PUSH_GLYPH_BOX, PushButton};
+use crate::primitives::icons::Icon;
 use crate::primitives::tokens::type_size;
 use crate::scale::px;
 use crate::site::SiteMsg;
-use crate::site::model::{self, PageSelection, SiteAnswer, selection_place};
-use crate::site::parts::{self, Chip, chip_button};
+use crate::site::model::{self, PageSelection, SiteAnswer, selection_place_clear_of};
 use crate::window::chrome::Chrome;
 use crate::window::layout::Rect;
 
 pub fn search_label_width(window: &mut Window) -> f32 {
-    let text = SharedString::new_static("Search");
-    let mut style = font(ui_font());
-    style.weight = FontWeight::MEDIUM;
+    label_width(window, crate::i18n::text("Search"))
+}
+
+fn label_width(window: &mut Window, text: SharedString) -> f32 {
+    let style = font(ui_font());
     let run = TextRun {
         len: text.len(),
         font: style,
-        color: gpui::black(),
+        color: crate::primitives::theme_bridge::hsla(ardia_theme::RgbaColor::BLACK),
         background_color: None,
         underline: None,
         strikethrough: None,
@@ -42,7 +44,7 @@ pub fn search_label_width(window: &mut Window) -> f32 {
 }
 
 pub fn bar_width(label: f32) -> f32 {
-    space::XS * 2.0 + space::M * 2.0 + 16.0 + space::XS + label
+    space::XS * 2.0 + space::ML * 2.0 + PUSH_GLYPH_BOX + space::XS + label
 }
 
 #[derive(IntoElement)]
@@ -51,17 +53,27 @@ pub struct SelectionBar {
     selection: PageSelection,
     zoom: f32,
     page: Rect,
+    corner_plate: Option<Rect>,
     key: SharedString,
 }
 
 impl RenderOnce for SelectionBar {
     fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
         let width = bar_width(search_label_width(window));
-        let Some(place) = selection_place(
+        let plate = self.corner_plate.map(|plate| {
+            Rect::new(
+                plate.x - self.page.x,
+                plate.y - self.page.y,
+                plate.w,
+                plate.h,
+            )
+        });
+        let Some(place) = selection_place_clear_of(
             self.selection.rect,
             self.zoom,
             (self.page.w, self.page.h),
             width,
+            plate,
         ) else {
             return div().into_any_element();
         };
@@ -73,7 +85,7 @@ impl RenderOnce for SelectionBar {
             .child(
                 div().child(self.body).with_animation(
                     gpui::ElementId::Name(self.key),
-                    gpui::Animation::new(crate::primitives::tokens::duration::BASE)
+                    gpui::Animation::new(crate::primitives::tokens::duration::base())
                         .with_easing(|t| crate::primitives::tokens::Curve::Enter.ease(t)),
                     move |el, t| el.opacity(t).mt(px(lift * (1.0 - t))),
                 ),
@@ -112,7 +124,7 @@ pub fn selection_popover(
             )
         }
     };
-    let click: parts::Click = std::rc::Rc::new(move |event, window, cx| {
+    let click = move |event: &gpui::ClickEvent, window: &mut Window, cx: &mut App| {
         let modifiers = event.modifiers();
         emit.send(
             Msg::Site(SiteMsg::Answer(
@@ -127,41 +139,31 @@ pub fn selection_popover(
             window,
             cx,
         )
-    });
-    let chip = chip_button(
-        c,
-        Chip {
-            id: "selection-search",
-            icon: "magnifyingglass",
-            title: "Search".into(),
-            color: None,
-            open: false,
-            quiet: true,
-            tooltip: Some(format!("Search {engine} for “{quoted}”").into()),
-        },
-        Some(click),
+    };
+    let search = div().debug_selector(|| "selection-search".into()).child(
+        PushButton::new("selection-search", "Search", c.p)
+            .icon(Icon::Search)
+            .tooltip(format!("Search {engine} for “{quoted}”"))
+            .on_click(click),
     );
-    let body = glass_panel(
-        "selection-bar",
-        c.look.glass,
-        ardia_theme::layout::panel::RADIUS,
-        c.p,
-    )
-    .debug_selector(|| "selection-bar".into())
-    .on_scroll(dismiss)
-    .h(px(model::SELECTION_BAR_HEIGHT))
-    .p(px(space::XS))
-    .flex()
-    .flex_row()
-    .items_center()
-    .child(chip)
-    .into_any_element();
+    let body =
+        c.p.command_panel("selection-bar", ardia_theme::tokens::radius::card())
+            .debug_selector(|| "selection-bar".into())
+            .on_scroll(dismiss)
+            .h(px(model::SELECTION_BAR_HEIGHT))
+            .p(px(space::XS))
+            .flex()
+            .flex_row()
+            .items_center()
+            .child(search)
+            .into_any_element();
     Some(
         SelectionBar {
             body,
             selection: selection.clone(),
             zoom: zoom as f32,
             page,
+            corner_plate: crate::window::caption_buttons::page_corner_plate(c.layout),
             key: format!("selection-bar:{}:{}", selection.rect.x, selection.rect.y).into(),
         }
         .into_any_element(),
@@ -173,7 +175,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bar_is_padded_around_the_chip() {
-        assert_eq!(bar_width(40.0), 4.0 * 2.0 + 8.0 * 2.0 + 16.0 + 4.0 + 40.0);
+    fn bar_is_padded_around_the_search_button() {
+        assert_eq!(bar_width(40.0), 4.0 * 2.0 + 10.0 * 2.0 + 13.0 + 4.0 + 40.0);
+    }
+
+    #[gpui::test]
+    fn the_search_label_is_measured_in_the_language_it_shows(cx: &mut gpui::TestAppContext) {
+        let cx = cx.add_empty_window();
+        let locale = crate::i18n::Locale::SimplifiedChinese;
+        let shown = crate::i18n::lookup(locale, "Search").expect("Search is translated");
+        let (measured, translated, english) = cx.update(|window, _| {
+            crate::i18n::with_locale(locale, || {
+                (
+                    search_label_width(window),
+                    label_width(window, SharedString::new_static(shown)),
+                    label_width(window, SharedString::new_static("Search")),
+                )
+            })
+        });
+        assert_ne!(translated, english);
+        assert_eq!(measured, translated);
     }
 }

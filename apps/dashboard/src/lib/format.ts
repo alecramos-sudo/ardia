@@ -15,7 +15,9 @@ export function formatDelta(value: number | null, previous: number | null, kind:
   if (value == null || previous == null) return null;
   if (kind === "percent") {
     const pts = (value - previous) * 100;
-    return { text: `${pts >= 0 ? "+" : "−"}${Math.abs(pts).toFixed(1)} pts`, direction: Math.sign(pts) };
+    const shown = Math.abs(pts).toFixed(1);
+    if (Number(shown) === 0) return { text: "±0.0 pts", direction: 0 };
+    return { text: `${pts >= 0 ? "+" : "−"}${shown} pts`, direction: Math.sign(pts) };
   }
   if (previous === 0) return value === 0 ? { text: "±0", direction: 0 } : { text: "new", direction: 1 };
   const change = (value - previous) / previous;

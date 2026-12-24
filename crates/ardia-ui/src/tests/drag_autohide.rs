@@ -1,12 +1,8 @@
 use ardia_state::TabId;
 use gpui::{Modifiers, MouseButton, TestAppContext, VisualTestContext, point, px};
 
-use super::support::Browser;
+use super::support::{Browser, row_selector};
 use crate::msg::Msg;
-
-fn row_selector(tab: &TabId) -> &'static str {
-    Box::leak(format!("tab-row:{}", tab.as_str()).into_boxed_str())
-}
 
 fn peeking_sidebar(cx: &mut TestAppContext) -> (Browser, Vec<TabId>) {
     let browser = Browser::open(cx);
@@ -20,20 +16,14 @@ fn peeking_sidebar(cx: &mut TestAppContext) -> (Browser, Vec<TabId>) {
 fn reveal_floating_sidebar(browser: &Browser, cx: &mut TestAppContext) {
     browser.settle_rows(cx);
     browser.keys(cx, "cmd-s");
-    browser
-        .handle
-        .update(cx, |view, _, _| view.dock.snap(0.0))
-        .expect("open");
+    browser.update(cx, |view, _, _| view.snap_dock(0.0));
     browser.redraw(cx);
-    browser
-        .handle
-        .update(cx, |view, window, cx| {
-            view.handle(Msg::EdgeHover(true), window, cx);
-            view.handle(Msg::EdgeHover(false), window, cx);
-            view.handle(Msg::EdgeHover(true), window, cx);
-            view.peek.snap(1.0);
-        })
-        .expect("open");
+    browser.update(cx, |view, window, cx| {
+        view.handle(Msg::EdgeHover(true), window, cx);
+        view.handle(Msg::EdgeHover(false), window, cx);
+        view.handle(Msg::EdgeHover(true), window, cx);
+        view.peek.snap(1.0);
+    });
     browser.redraw(cx);
     browser.settle_rows(cx);
     assert!(
@@ -57,14 +47,10 @@ fn still_a_sidebar_drag(visual: &mut VisualTestContext, window: &str, step: &str
 #[gpui::test]
 fn a_row_dragged_inside_the_auto_hidden_sidebar_stays_a_sidebar_drag(cx: &mut TestAppContext) {
     let (browser, tabs) = peeking_sidebar(cx);
-    let from = browser
-        .bounds(cx, row_selector(&tabs[0]))
-        .expect("the first row shows in the floating sidebar");
-    let onto = browser
-        .bounds(cx, row_selector(&tabs[2]))
-        .expect("the third row shows in the floating sidebar");
+    let from = browser.drawn(cx, row_selector(&tabs[0]));
+    let onto = browser.drawn(cx, row_selector(&tabs[2]));
     let window = browser.window.as_str().to_owned();
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+    let mut visual = browser.visual(cx);
     visual.simulate_mouse_down(from.center(), MouseButton::Left, Modifiers::none());
     visual.simulate_mouse_move(
         from.center() + point(px(0.), px(12.)),
@@ -98,12 +84,10 @@ fn a_row_dragged_inside_the_auto_hidden_sidebar_stays_a_sidebar_drag(cx: &mut Te
 fn once_the_floating_sidebar_closes_mid_drag_its_old_band_is_page_again(cx: &mut TestAppContext) {
     cx.update(|cx| cx.set_reduce_motion(true));
     let (browser, tabs) = peeking_sidebar(cx);
-    let from = browser
-        .bounds(cx, row_selector(&tabs[0]))
-        .expect("the first row shows in the floating sidebar");
-    let page = browser.bounds(cx, "page").expect("the page");
+    let from = browser.drawn(cx, row_selector(&tabs[0]));
+    let page = browser.drawn(cx, "page");
     let window = browser.window.as_str().to_owned();
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+    let mut visual = browser.visual(cx);
     visual.simulate_mouse_down(from.center(), MouseButton::Left, Modifiers::none());
     visual.simulate_mouse_move(
         from.center() + point(px(0.), px(12.)),
@@ -116,15 +100,12 @@ fn once_the_floating_sidebar_closes_mid_drag_its_old_band_is_page_again(cx: &mut
         visual.simulate_mouse_move(out, MouseButton::Left, Modifiers::none());
         visual.run_until_parked();
     }
-    browser
-        .handle
-        .update(cx, |view, window, cx| {
-            view.handle(Msg::EdgeHover(false), window, cx);
-            view.peek.snap(0.0);
-        })
-        .expect("open");
+    browser.update(cx, |view, window, cx| {
+        view.handle(Msg::EdgeHover(false), window, cx);
+        view.peek.snap(0.0);
+    });
     browser.redraw(cx);
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+    let mut visual = browser.visual(cx);
     assert!(
         visual.debug_bounds("peek-sidebar").is_none(),
         "the floating sidebar closed in one update, as with Reduce Motion"
@@ -144,6 +125,23 @@ fn once_the_floating_sidebar_closes_mid_drag_its_old_band_is_page_again(cx: &mut
         crate::sidebar::drag::PageHover::Target,
         "with the sidebar gone, its old band is page again and offers a split ({page_hover:?})"
     );
+    let outside = point(px(-80.), band.y);
+    visual.simulate_mouse_move(outside, MouseButton::Left, Modifiers::none());
+    visual.run_until_parked();
+    visual.simulate_mouse_up(outside, MouseButton::Left, Modifiers::none());
+    visual.run_until_parked();
+    let state = browser.state();
+    assert_eq!(state.windows.len(), 2);
+    let other = state
+        .window_order
+        .iter()
+        .find(|id| **id != browser.window)
+        .unwrap();
+    assert_eq!(
+        state.window(other.as_str()).unwrap().tab_ids,
+        [tabs[0].clone()]
+    );
+    assert!(!crate::sidebar::strip_drag::has_cross_for(&browser.window));
 }
 
 #[gpui::test]
@@ -162,10 +160,8 @@ fn a_pane_dragged_over_the_floating_sidebar_aims_no_pane_under_it(cx: &mut TestA
     );
     browser.act(cx, ardia_state::Action::ActivateTab { tab: right.clone() });
     reveal_floating_sidebar(&browser, cx);
-    let page = browser.bounds(cx, "split-view").expect("the split");
-    let sidebar = browser
-        .bounds(cx, "peek-sidebar")
-        .expect("the floating sidebar");
+    let page = browser.drawn(cx, "split-view");
+    let sidebar = browser.drawn(cx, "peek-sidebar");
     let over_sidebar = point(sidebar.center().x, page.center().y);
     assert!(
         page.contains(&over_sidebar),
@@ -185,35 +181,32 @@ fn a_pane_dragged_over_the_floating_sidebar_aims_no_pane_under_it(cx: &mut TestA
         left_pane_uncovered.x > sidebar.right(),
         "the left pane shows beside the floating sidebar"
     );
-    browser
-        .handle
-        .update(cx, |_, window, cx| {
-            let down = gpui::MouseDownEvent {
-                button: MouseButton::Left,
-                position: start,
-                modifiers: Modifiers::none(),
-                click_count: 1,
-                first_mouse: false,
-            };
-            crate::content::pane_drag::press(right.clone(), look, &down, window, cx);
-        })
-        .expect("open");
+    browser.update(cx, |_, window, cx| {
+        let down = gpui::MouseDownEvent {
+            button: MouseButton::Left,
+            position: start,
+            modifiers: Modifiers::none(),
+            click_count: 1,
+            first_mouse: false,
+        };
+        crate::content::pane_drag::press(right.clone(), look, &down, window, cx);
+    });
     let mut preview_after_move = |to| {
-        let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+        let mut visual = browser.visual(cx);
         visual.simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
         visual.run_until_parked();
         motion_clock::advance(crate::content::split_view::DROP_PREVIEW_FADE * 2);
         browser.redraw(cx);
-        let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+        let mut visual = browser.visual(cx);
         visual.debug_bounds("pane-drop-preview").is_some()
     };
     assert!(
-        preview_after_move(left_pane_uncovered),
-        "a pane dragged onto the uncovered part of its neighbour aims it"
-    );
-    assert!(
         !preview_after_move(over_sidebar),
         "a pane dragged over the floating sidebar aims nothing under it"
+    );
+    assert!(
+        preview_after_move(left_pane_uncovered),
+        "a pane dragged onto the uncovered part of its neighbour aims it"
     );
     motion_clock::run_freely();
 }

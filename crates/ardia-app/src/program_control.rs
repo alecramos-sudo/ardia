@@ -9,46 +9,9 @@ use parking_lot::Mutex;
 use serde_json::{Value, json};
 
 use crate::coordinator::AppCoordinator;
+pub use crate::program_control_caller::{TitleUpdate, clean_control_title, parse_control_caller};
 
-const MAX_NAME: usize = 40;
 pub(crate) const CONTROL_KEY: &str = "cliControl";
-
-const MAX_APP_PATH: usize = 1024;
-
-fn clean_name(raw: &str) -> Option<String> {
-    let visible: String = raw
-        .chars()
-        .map(|c| if c.is_whitespace() { ' ' } else { c })
-        .filter(|c| !c.is_control() && !is_format(*c))
-        .collect();
-    let flat = visible.split_whitespace().collect::<Vec<_>>().join(" ");
-    let name: String = flat.chars().take(MAX_NAME).collect();
-    let name = name.trim().to_owned();
-    (!name.is_empty()).then_some(name)
-}
-
-fn is_format(c: char) -> bool {
-    matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2064}' | '\u{FEFF}')
-}
-
-fn clean_app(raw: &str) -> Option<String> {
-    if raw.len() > MAX_APP_PATH || !raw.starts_with('/') || !raw.ends_with(".app") || raw.len() < 6
-    {
-        return None;
-    }
-    let parts: Vec<&str> = raw.split('/').collect();
-    if parts.iter().any(|part| *part == ".." || *part == ".") {
-        return None;
-    }
-    let (_, parents) = parts.split_last()?;
-    (!parents.iter().any(|part| part.ends_with(".app"))).then(|| raw.to_owned())
-}
-
-pub fn parse_control_caller(raw: &Value) -> Option<ControlCaller> {
-    let name = clean_name(raw.get("name")?.as_str()?)?;
-    let app = raw.get("app").and_then(Value::as_str).and_then(clean_app);
-    Some(ControlCaller { name, app })
-}
 
 #[derive(Debug, Default)]
 pub struct ProgramControlBook {
@@ -137,6 +100,8 @@ pub struct ControlWrites {
     applied_on: Option<bool>,
     queue: VecDeque<Queued>,
     latest_request: u64,
+    slow_start_retries: u8,
+    restore: restore::Restore,
 }
 
 impl ControlWrites {
@@ -145,6 +110,8 @@ impl ControlWrites {
             return false;
         }
         let first = self.applied_on.replace(on).is_none();
+        self.restore.committed(on, first);
+        self.slow_start_retries = 0;
         self.latest_request += 1;
         self.queue.push_back(Queued {
             request: self.latest_request,
@@ -276,12 +243,11 @@ impl ControlFailure {
 pub const NO_ANSWER_STATE: &str = "noAnswer";
 
 impl ProgramControlBook {
-    pub fn view(&self, compact: bool, show_pill: bool) -> ProgramControlView {
+    pub fn view(&self, show_pill: bool) -> ProgramControlView {
         ProgramControlView {
             connected: self.runs + if self.cdp_on { self.cdp_connections } else { 0 } > 0,
             runs: self.finished_runs,
             caller: self.caller.clone(),
-            compact,
             hidden: self.dismissed || !show_pill,
         }
     }
@@ -315,6 +281,29 @@ impl ProgramControlBook {
             }
             None => false,
         }
+    }
+
+    pub fn update_caller(
+        &mut self,
+        connection: u64,
+        caller: Option<ControlCaller>,
+        title: TitleUpdate,
+    ) -> bool {
+        if let Some(mut next) = caller {
+            title.apply(&mut next);
+            self.callers.insert(connection, next.clone());
+            self.caller = Some(next);
+            return true;
+        }
+        if matches!(title, TitleUpdate::Keep) {
+            return self.note_caller(connection);
+        }
+        let Some(existing) = self.callers.get_mut(&connection) else {
+            return false;
+        };
+        title.apply(existing);
+        self.caller = Some(existing.clone());
+        true
     }
 
     pub fn begin_run(&mut self, connection: u64) {
@@ -491,6 +480,9 @@ impl ProgramControlBook {
         if state != "off" {
             self.stop_reason = None;
         }
+        if on {
+            self.writes.lock().slow_start_retries = 0;
+        }
         let keeps_stop_reason = reason.is_none() && self.stop_reason.is_some();
         let kept_stop_reason = keeps_stop_reason && !self.stop_reason_kept;
         self.stop_reason_kept |= keeps_stop_reason;
@@ -544,17 +536,14 @@ fn pill_shown(view: &ProgramControlView) -> bool {
 fn note_pill_shown(before: &ProgramControlView, after: &ProgramControlView) {
     if !pill_shown(before) && pill_shown(after) {
         ardia_telemetry::counts::count("cli_pill_shows");
-        if after.compact {
-            ardia_telemetry::counts::count("cli_pill_compact_shows");
-        }
     }
 }
 
 impl AppCoordinator {
     pub(crate) fn program_control_view(&self) -> ProgramControlView {
         let settings = &self.store().snapshot().settings;
-        let (compact, show_pill) = (settings.compact_cli_pill, settings.show_cli_pill);
-        self.bridge.lock().program_control.view(compact, show_pill)
+        let show_pill = settings.show_cli_pill;
+        self.bridge.lock().program_control.view(show_pill)
     }
 
     pub(crate) fn dismiss_control_pill_now(&self) {
@@ -565,6 +554,35 @@ impl AppCoordinator {
 
     pub(crate) fn program_control_on(&self) -> bool {
         self.store().snapshot().settings.cli_control
+    }
+
+    pub(crate) fn is_control_plugin(&self, name: &str) -> bool {
+        name == crate::plugins::v3::CONTROL_PLUGIN
+            && self
+                .plugins_v3()
+                .is_some_and(|manager| manager.owns_official(name))
+    }
+
+    pub(crate) fn control_install_request(&self) -> Option<u64> {
+        let request = self.bridge.lock().program_control.latest_request();
+        (!self.program_control_on()).then_some(request)
+    }
+
+    pub(crate) fn enable_control_after_install(&self, request: u64) {
+        let plugin_on = self
+            .plugins_v3()
+            .filter(|manager| manager.safe_mode().is_none())
+            .and_then(|manager| manager.official_detail(crate::plugins::v3::CONTROL_PLUGIN))
+            .is_some_and(|detail| detail.enabled);
+        if !plugin_on {
+            log::warn!(
+                "Command Line is installed but inactive. Check Settings › Plugins for approval or Safe Mode."
+            );
+            return;
+        }
+        if let Err(problem) = self.restore_control(Some(request)) {
+            log::warn!("Command Line: couldn't enable control: {problem}");
+        }
     }
 
     pub(crate) fn watch_control_writes(&self) {
@@ -618,6 +636,10 @@ impl AppCoordinator {
     }
 
     pub(crate) fn program_control_note(&self) -> Option<String> {
+        #[cfg(any(unix, windows))]
+        if let Some(problem) = self.control_socket_problem() {
+            return Some(problem);
+        }
         let on = self.program_control_on();
         self.bridge.lock().program_control.note(on)
     }
@@ -688,32 +710,8 @@ impl AppCoordinator {
                 let consent = ardia_telemetry::counts::consent_in_scope();
                 self.bridge.lock().program_control.defer_stop(stop, consent);
             } else {
-                self.stop_itself(&stop);
+                self.stop_or_retry(&stop);
             }
-        }
-    }
-
-    fn stop_itself(&self, stop: &ControlStop) {
-        if !self.commit_app_off(stop.authorised_by) {
-            return;
-        }
-        log::warn!(
-            "control: turned off because the engine's control server failed: {}",
-            stop.reason
-        );
-        ardia_telemetry::counts::count("cli_control_failures");
-        ardia_telemetry::counts::count(stop.failure.counter());
-        ardia_telemetry::counts::count(ControlStopKind::of(&stop.reason).counter());
-        self.bridge.lock().program_control.stopping_for_failure();
-        self.sync_control_server();
-    }
-
-    pub(crate) fn control_quit_cancelled(&self) {
-        let deferred = self.bridge.lock().program_control.take_deferred_stop();
-        if let Some(stop) = deferred
-            && self.program_control_on()
-        {
-            ardia_telemetry::counts::counting_under(stop.consent, || self.stop_itself(&stop.stop));
         }
     }
 
@@ -738,6 +736,7 @@ impl AppCoordinator {
             };
             self.send_control(&engine, send);
         }
+        self.ask_before_restoring(&engine);
     }
 
     pub(crate) fn send_control(
@@ -796,6 +795,12 @@ impl AppCoordinator {
     }
 }
 
+#[path = "program_control_restore.rs"]
+mod restore;
+#[path = "program_control_stops.rs"]
+mod stops;
+pub(crate) use restore::remote_debugging_on;
+
 #[cfg(test)]
 #[path = "program_control_recovery.rs"]
 mod recovery;
@@ -803,6 +808,7 @@ mod recovery;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::program_control_caller::{MAX_NAME, MAX_TITLE};
 
     #[test]
     fn drags_the_engine_ended_count_once_from_its_running_totals_like_the_old_app() {
@@ -862,29 +868,77 @@ mod tests {
                 .len(),
             MAX_NAME
         );
+        let by_agent = parse_control_caller(
+            &json!({ "agent": "claude-code", "title": "  Settings\u{200B}  QA\n" }),
+        )
+        .expect("agent caller");
+        assert_eq!(by_agent.name, "Claude Code");
+        assert_eq!(by_agent.title.as_deref(), Some("Settings QA"));
+        let long_title = "t".repeat(120);
+        assert_eq!(
+            parse_control_caller(&json!({ "agent": "t3-code", "title": long_title }))
+                .expect("long title")
+                .title
+                .as_deref()
+                .map(str::len),
+            Some(MAX_TITLE)
+        );
+    }
+
+    #[test]
+    fn caller_updates_task_title_without_reconnecting() {
+        let mut book = ProgramControlBook::default();
+        book.hello(
+            7,
+            parse_control_caller(&json!({ "agent": "codex", "title": "First pass" })),
+        );
+        assert!(book.note_caller(7));
+        assert_eq!(
+            book.view(true)
+                .caller
+                .as_ref()
+                .and_then(|c| c.title.as_deref()),
+            Some("First pass")
+        );
+        assert!(book.update_caller(7, None, TitleUpdate::Set("Checkout QA".into())));
+        assert_eq!(
+            book.view(true)
+                .caller
+                .as_ref()
+                .and_then(|c| c.title.as_deref()),
+            Some("Checkout QA")
+        );
+        assert!(book.update_caller(7, None, TitleUpdate::Clear));
+        assert_eq!(
+            book.view(true)
+                .caller
+                .as_ref()
+                .and_then(|c| c.title.as_deref()),
+            None
+        );
     }
 
     #[test]
     fn the_pill_counts_runs_and_live_devtools_connections() {
         let mut book = ProgramControlBook::default();
-        assert!(!book.view(false, true).connected);
+        assert!(!book.view(true).connected);
         book.hello(1, parse_control_caller(&json!({ "name": "Agent" })));
         book.begin_run(1);
-        let view = book.view(true, true);
-        assert!(view.connected && view.compact);
+        let view = book.view(true);
+        assert!(view.connected);
         assert_eq!(view.caller.expect("caller").name, "Agent");
         book.end_run();
-        assert!(!book.view(false, true).connected);
+        assert!(!book.view(true).connected);
         assert!(
             book.server_changed(&json!({ "state": "on", "connections": 2 }))
                 .changed
         );
-        assert!(book.view(false, true).connected);
+        assert!(book.view(true).connected);
         assert!(
             book.server_changed(&json!({ "state": "off", "connections": 2 }))
                 .changed
         );
-        assert!(!book.view(false, true).connected);
+        assert!(!book.view(true).connected);
         let send = |book: &mut ProgramControlBook, on: bool| {
             book.want(on, None)
                 .then(|| book.next_send().expect("a queued send").args)
@@ -902,21 +956,21 @@ mod tests {
     fn dismissing_hides_the_pill_until_control_or_the_setting_turns_it_back() {
         let mut book = ProgramControlBook::default();
         book.settings_seen(true, true);
-        assert!(!book.view(false, true).hidden);
+        assert!(!book.view(true).hidden);
         assert!(book.dismiss());
         assert!(!book.dismiss());
-        assert!(book.view(false, true).hidden);
+        assert!(book.view(true).hidden);
         book.settings_seen(true, true);
-        assert!(book.view(false, true).hidden);
+        assert!(book.view(true).hidden);
         book.settings_seen(false, true);
-        assert!(!book.view(false, true).hidden);
+        assert!(!book.view(true).hidden);
         book.settings_seen(true, true);
         book.dismiss();
         book.settings_seen(true, false);
-        assert!(book.view(false, false).hidden);
+        assert!(book.view(false).hidden);
         book.settings_seen(true, true);
-        assert!(!book.view(false, true).hidden);
-        assert!(book.view(false, false).hidden);
+        assert!(!book.view(true).hidden);
+        assert!(book.view(false).hidden);
     }
 
     #[test]
@@ -947,7 +1001,7 @@ mod tests {
         let older =
             book.server_changed(&json!({ "state": "on", "connections": 1, "generation": 0 }));
         assert_eq!(older, Applied::default());
-        assert!(!book.view(false, true).connected);
+        assert!(!book.view(true).connected);
     }
 
     #[test]
@@ -983,13 +1037,10 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&data);
         std::fs::create_dir_all(&data).expect("data dir");
+        let mut session = ardia_state::persistence::session::SessionData::fresh(Default::default());
+        session.settings.cli_control = false;
         let store = std::sync::Arc::new(ardia_state::BrowserStore::in_memory(
-            ardia_state::BrowserState::from_session(
-                ardia_state::persistence::session::SessionData::fresh(
-                    ardia_state::persistence::session::LoadOptions::default(),
-                ),
-                1_795_000_000_000,
-            ),
+            ardia_state::BrowserState::from_session(session, 1_795_000_000_000),
             ardia_state::ids::IdGen::with_launch("fset3"),
         ));
         let engine = std::sync::Arc::new(ardia_engine::MockBrowserEngine::started());
@@ -1014,6 +1065,177 @@ mod tests {
                 break;
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_command_line_plugin_switch_is_the_control_switch() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixStream;
+
+        use futures::task::LocalSpawnExt;
+
+        use crate::plugins::v3::{
+            CONTROL_PLUGIN, command_line_archive, command_line_entry, create,
+            safe_mode::SafeModeReason,
+        };
+
+        let _scope = crate::control_scope::ControlScope::isolated();
+        let (app, engine, data) = coordinator_with_control_engine("plugin-switch");
+        let ipc = tempfile::tempdir().unwrap();
+        let folder = ipc.path().canonicalize().unwrap();
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = folder.join("control.sock");
+        app.configure_control_socket(folder, Some(socket.clone()));
+        engine.set_service_handler("ac_cli_control", |_, args| {
+            let on = args.get("on").and_then(Value::as_bool) == Some(true);
+            Ok(json!({ "state": if on { "on" } else { "off" }, "connections": 0, "generation": 1 }))
+        });
+        pump(&app);
+        assert!(!app.program_control_on());
+        let host: &dyn ardia_ui::UiHost = app.as_ref();
+        host.turn_plugin_on(CONTROL_PLUGIN.into(), String::new());
+        assert!(!app.program_control_on());
+
+        let manager = create(&app, &data, true);
+        app.plugins_v3.lock().replace(Arc::clone(&manager));
+        let archive = command_line_archive("1.0.0", "");
+        manager.set_official_catalog(vec![command_line_entry(&archive, None)]);
+        let archive_path = data.join("cli.tar.gz");
+        std::fs::write(&archive_path, archive).unwrap();
+        manager
+            .install_official_archive(CONTROL_PLUGIN, &archive_path)
+            .unwrap();
+        assert!(app.is_control_plugin(CONTROL_PLUGIN));
+        assert!(!app.is_control_plugin("another"));
+        app.set_control_by_user(true);
+        pump(&app);
+        let detail = host.plugin_detail(CONTROL_PLUGIN).unwrap();
+        assert!(detail.enabled, "control must remain revocable");
+        assert!(!detail.active);
+        assert!(
+            detail.problems.iter().any(|p| p.contains("review")),
+            "{detail:?}"
+        );
+        app.set_control_by_user(false);
+        pump(&app);
+        let reviewed = detail.access_hash;
+        host.turn_plugin_on(CONTROL_PLUGIN.into(), "stale".into());
+        assert!(
+            !app.program_control_on(),
+            "a switch flipped on an older What it gets turns nothing on"
+        );
+
+        manager.enter_safe_mode(SafeModeReason::Inspector);
+        assert!(
+            host.plugin_detail(CONTROL_PLUGIN)
+                .unwrap()
+                .problems
+                .iter()
+                .any(|p| p.contains("Safe Mode"))
+        );
+        host.turn_plugin_on(CONTROL_PLUGIN.into(), reviewed.clone());
+        assert!(!app.program_control_on());
+        manager.exit_safe_mode().unwrap();
+
+        let pending_install = app.control_install_request().unwrap();
+        host.turn_plugin_on("another".into(), reviewed.clone());
+        pump(&app);
+        assert!(
+            !app.program_control_on(),
+            "another plugin never turns control on"
+        );
+        host.turn_plugin_on(CONTROL_PLUGIN.into(), reviewed);
+        pump(&app);
+        assert!(
+            app.program_control_on(),
+            "turning Command Line on lets the ardia command in without a second switch"
+        );
+        assert!(
+            app.store()
+                .snapshot()
+                .settings_meta
+                .chosen_here(CONTROL_KEY),
+            "the plugin switch is the person's choice"
+        );
+        app.stop_program_control_now();
+        app.enable_control_after_install(pending_install);
+        assert!(
+            !app.program_control_on(),
+            "a later Stop supersedes the install"
+        );
+
+        let identity = host.plugin_removal_identity(CONTROL_PLUGIN).unwrap();
+        assert!(
+            host.remove_confirmed_plugin(CONTROL_PLUGIN, &identity)
+                .removed
+        );
+        assert!(!app.is_control_plugin(CONTROL_PLUGIN));
+        let request = app.control_install_request().unwrap();
+        manager
+            .install_official_archive(CONTROL_PLUGIN, &archive_path)
+            .unwrap();
+        assert!(manager.turn_on_installed_official(CONTROL_PLUGIN, None));
+        std::fs::remove_file(&socket).unwrap();
+        app.enable_control_after_install(request);
+        pump(&app);
+        assert!(!app.program_control_on(), "reinstall respects Stop");
+        app.set_control_by_app(false);
+        app.enable_control_after_install(app.control_install_request().unwrap());
+        pump(&app);
+        assert!(app.program_control_on());
+        assert!(UnixStream::connect(&socket).is_ok());
+
+        app.stop_program_control_now();
+        pump(&app);
+        let detail = host.plugin_detail(CONTROL_PLUGIN).unwrap();
+        assert!(!detail.enabled);
+        std::fs::remove_file(&socket).unwrap();
+        host.turn_plugin_on(CONTROL_PLUGIN.into(), detail.access_hash);
+        pump(&app);
+        assert!(UnixStream::connect(&socket).is_ok());
+        assert!(
+            app.program_control_on(),
+            "Stop followed by On restores control"
+        );
+        host.turn_plugin_off(CONTROL_PLUGIN.into());
+        pump(&app);
+        assert!(
+            !app.program_control_on(),
+            "turning Command Line off shuts control"
+        );
+        manager.reconcile(CONTROL_PLUGIN).unwrap();
+        app.set_control_by_user(true);
+        pump(&app);
+        let detail = host.plugin_detail(CONTROL_PLUGIN).unwrap();
+        assert!(detail.enabled && !detail.active);
+        assert!(
+            detail.problems.iter().any(|p| p.contains("off and on")),
+            "{detail:?}"
+        );
+        std::fs::remove_file(&socket).unwrap();
+        host.turn_plugin_on(CONTROL_PLUGIN.into(), detail.access_hash);
+        assert!(UnixStream::connect(&socket).is_ok());
+
+        manager.reconcile(CONTROL_PLUGIN).unwrap();
+        assert!(manager.is_running(CONTROL_PLUGIN));
+        let mut pool = futures::executor::LocalPool::new();
+        let spawner = pool.spawner();
+        app.attach_spawner(move |task| spawner.spawn_local(task).unwrap());
+        std::fs::remove_file(&socket).unwrap();
+        let redelivered = host.install_official_plugin(CONTROL_PLUGIN.into()).unwrap();
+        pool.run_until(redelivered).unwrap().unwrap();
+        assert!(
+            UnixStream::connect(&socket).is_ok(),
+            "repair retries the listener"
+        );
+        app.stop_program_control_now();
+        let redelivered = host.install_official_plugin(CONTROL_PLUGIN.into()).unwrap();
+        pool.run_until(redelivered).unwrap().unwrap();
+        assert!(!app.program_control_on(), "repair respects Stop");
+        app.stop_control_socket();
+        app.retire_plugins_v3();
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     #[test]

@@ -12,21 +12,36 @@ pub struct Route<'a> {
 
 impl Route<'_> {
     fn owner(&self, name: &str) -> Option<&Arc<Manager>> {
-        self.v3.filter(|manager| manager.owns_official(name))
+        self.v3.filter(|manager| manager.shows_official(name))
     }
 
     pub fn detail(&self, name: &str) -> Option<PluginDetail> {
-        self.owner(name)?.official_detail(name)
+        self.v3?.shown_detail(name)
+    }
+
+    pub fn user_plugins(&self) -> Vec<String> {
+        self.v3
+            .map(|manager| manager.user_plugin_ids())
+            .unwrap_or_default()
     }
 
     pub fn removal_identity(&self, name: &str) -> Option<RemovalIdentity> {
-        self.owner(name)?.removal_identity(name)
+        let manager = self.v3?;
+        if manager.owns_official(name) {
+            manager.removal_identity(name)
+        } else {
+            manager.user_removal_identity(name)
+        }
     }
 
     pub fn remove(&self, name: &str, confirmed: &RemovalIdentity) -> PluginRemoval {
-        self.owner(name)
-            .map(|manager| manager.remove_confirmed_official(name, confirmed))
-            .unwrap_or_default()
+        match self.v3 {
+            Some(manager) if manager.owns_official(name) => {
+                manager.remove_confirmed_official(name, confirmed)
+            }
+            Some(manager) => manager.remove_confirmed_user(name, confirmed),
+            None => PluginRemoval::default(),
+        }
     }
 
     pub fn linked_programs(&self, name: &str) -> Vec<LinkedProgram> {
@@ -36,14 +51,14 @@ impl Route<'_> {
     }
 
     pub fn turn_off(&self, name: &str) {
-        if let Some(manager) = self.owner(name) {
+        if let Some(manager) = self.v3 {
             manager.set_toggle(name, AccessToggle::Enabled, false, "");
         }
     }
 
-    pub fn turn_on(&self, name: &str) {
-        if let Some(manager) = self.owner(name) {
-            manager.turn_on_approved(name);
+    pub fn turn_on(&self, name: &str, reviewed: &str) {
+        if let Some(manager) = self.v3 {
+            manager.turn_on_with_access(name, Some(reviewed));
         }
     }
 

@@ -27,10 +27,6 @@ pub fn serialize_f64<S: Serializer>(v: &f64, serializer: S) -> Result<S::Ok, S::
     }
 }
 
-pub fn serialize_f32<S: Serializer>(v: &f32, serializer: S) -> Result<S::Ok, S::Error> {
-    serialize_f64(&f64::from(*v), serializer)
-}
-
 pub fn serialize_option_f64<S: Serializer>(
     v: &Option<f64>,
     serializer: S,

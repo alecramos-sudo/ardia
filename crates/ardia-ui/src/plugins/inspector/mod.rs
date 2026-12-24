@@ -5,9 +5,9 @@ pub mod view;
 mod tests;
 
 pub use model::{
-    AppReport, ExtensionRow, InspectorAction, InspectorSnapshot, InspectorSource, PluginReport,
-    PluginSection, ProcessRow, SlotRow, Stream, TailLine, ViewTimingRow, assemble, install_source,
-    snapshot,
+    AccessAuditRow, AccessCountRow, AppReport, ExtensionRow, InspectorAction, InspectorSnapshot,
+    InspectorSource, PluginReport, PluginSection, ProcessRow, SlotRow, Stream, TailLine,
+    ViewTimingRow, assemble, install_source, snapshot,
 };
 pub use view::PluginInspectorView;
 

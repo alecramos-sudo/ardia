@@ -155,6 +155,22 @@ class GlassReadabilityTest {
     }
 
     @Test
+    fun classicFillWithLookTintReadsAcrossLightAndDark() {
+        val chrome = 0xFFFFFFFF.toInt() to 0xFF1E1B1D.toInt()
+        for (dark in listOf(true, false)) {
+            val untinted = GlassRules.classicFill(tinted = false, dark = dark, lookSurface = 0xFF123456.toInt(), chromeFill = chrome, tint = null)
+            assertReads(untinted, dark, "classic untinted dark $dark")
+            for (look in lookTints) {
+                val fill = GlassRules.classicFill(tinted = false, dark = dark, lookSurface = 0xFF123456.toInt(), chromeFill = chrome, tint = look)
+                assertReads(fill, dark, "classic tint $look dark $dark")
+                if (look != null && (look ushr 24) > 0 && (look and 0x00FFFFFF) != (untinted and 0x00FFFFFF)) {
+                    assertTrue("classic tint #${Integer.toHexString(look)} changes fill in dark=$dark", fill != untinted)
+                }
+            }
+        }
+    }
+
+    @Test
     fun everyFrameOfAToneChangeKeepsTheNewInkReadable() {
         for (dark in listOf(true, false)) for (backdrop in backdrops) {
             val tint = tintOf(FrostedStyle.glass, dark, null)
@@ -211,7 +227,10 @@ class GlassReadabilityTest {
     @Test
     fun theRimOnlyLightsARingThinnerThanTheSmallestTextInset() {
         assertTrue(LiquidGlassRules.RIM_SHADER.contains("float inner = 1.0 - smoothstep(band, band + ${LiquidGlassRules.EDGE_FEATHER_PX}, inward);"))
-        val padding = Regex("verticalPadding: (\\d+)").find(tokens.substring(tokens.indexOf("export const toastLayout")))!!.groupValues[1].toFloat()
+        val layout = tokens.substringAfter("export const toastLayout").substringBefore("} as const;")
+        val paddingToken = requireNotNull(Regex("\\bverticalPadding: (\\w+)").find(layout)).groupValues[1]
+        val padding = paddingToken.toFloatOrNull()
+            ?: requireNotNull(Regex("\\bconst ${Regex.escape(paddingToken)} = (\\d+(?:\\.\\d+)?);").find(tokens)).groupValues[1].toFloat()
         for (density in listOf(1f, 1.5f, 2f, 2.75f, 3f, 3.5f, 4f)) {
             val rim = LiquidGlassRules.rim(400, 120, 60f, density, dark = true)
             val reachDp = (rim.band + LiquidGlassRules.EDGE_FEATHER_PX) / density

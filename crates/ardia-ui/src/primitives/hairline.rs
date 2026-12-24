@@ -1,9 +1,8 @@
 use gpui::{
-    AnyElement, BorderStyle, Bounds, Corners, Edges, Hsla, IntoElement, PathBuilder, Pixels, Rgba,
-    Styled, canvas, linear_color_stop, linear_gradient, point, px, quad, size, transparent_black,
+    AnyElement, BorderStyle, Bounds, Corners, Edges, Hsla, IntoElement, PathBuilder, Pixels,
+    Styled, canvas, linear_color_stop, linear_gradient, point, quad, size, transparent_black,
 };
 
-pub const MAX_HAIRLINE_BANDS: usize = 256;
 const ARC_KAPPA: f32 = 0.552_284_8;
 
 pub fn gradient_hairline(top: Hsla, bottom: Hsla, width: Pixels, radius: Pixels) -> AnyElement {
@@ -63,49 +62,65 @@ fn paint_gradient_hairline(
         .min(bounds.size.height / 2.);
     let corner = (outer_radius - inset).max(Pixels::ZERO);
     let mut path = PathBuilder::stroke(width);
-    rounded_rect(&mut path, inner, corner);
+    rounded_rect(&mut path, inner, corner, None);
     if let Ok(path) = path.build() {
         window.paint_path(path, fill);
     }
 }
 
-fn rounded_rect(path: &mut PathBuilder, bounds: Bounds<Pixels>, radius: Pixels) {
+pub(super) fn rounded_rect(
+    path: &mut PathBuilder,
+    bounds: Bounds<Pixels>,
+    radius: Pixels,
+    pointer: Option<[gpui::Point<Pixels>; 3]>,
+) {
     let r = radius
         .max(Pixels::ZERO)
         .min(bounds.size.width / 2.)
         .min(bounds.size.height / 2.);
     let (left, top) = (bounds.origin.x, bounds.origin.y);
     let (right, bottom) = (left + bounds.size.width, top + bounds.size.height);
-    if r <= Pixels::ZERO {
-        path.move_to(point(left, top));
-        path.line_to(point(right, top));
-        path.line_to(point(right, bottom));
-        path.line_to(point(left, bottom));
-        path.close();
-        return;
-    }
+    let corner = |path: &mut PathBuilder, to, first, second| {
+        if r > Pixels::ZERO {
+            path.cubic_bezier_to(to, first, second);
+        }
+    };
     let k = r * ARC_KAPPA;
     path.move_to(point(left + r, top));
+    if let Some([a, tip, b]) = pointer.filter(|[a, tip, _]| tip.y < a.y) {
+        path.line_to(a);
+        path.line_to(tip);
+        path.line_to(b);
+    }
     path.line_to(point(right - r, top));
-    path.cubic_bezier_to(
+    corner(
+        path,
         point(right, top + r),
         point(right - r + k, top),
         point(right, top + r - k),
     );
     path.line_to(point(right, bottom - r));
-    path.cubic_bezier_to(
+    corner(
+        path,
         point(right - r, bottom),
         point(right, bottom - r + k),
         point(right - r + k, bottom),
     );
+    if let Some([a, tip, b]) = pointer.filter(|[a, tip, _]| tip.y > a.y) {
+        path.line_to(b);
+        path.line_to(tip);
+        path.line_to(a);
+    }
     path.line_to(point(left + r, bottom));
-    path.cubic_bezier_to(
+    corner(
+        path,
         point(left, bottom - r),
         point(left + r - k, bottom),
         point(left, bottom - r + k),
     );
     path.line_to(point(left, top + r));
-    path.cubic_bezier_to(
+    corner(
+        path,
         point(left + r, top),
         point(left, top + r - k),
         point(left + r - k, top),
@@ -113,93 +128,60 @@ fn rounded_rect(path: &mut PathBuilder, bounds: Bounds<Pixels>, radius: Pixels) 
     path.close();
 }
 
-pub fn hairline_bands(height: f32, scale_factor: f32) -> usize {
-    if !(height.is_finite() && scale_factor.is_finite() && height > 0.0 && scale_factor > 0.0) {
-        return 0;
-    }
-    ((height * scale_factor).ceil() as usize).clamp(1, MAX_HAIRLINE_BANDS)
-}
-
-pub fn mix(top: Hsla, bottom: Hsla, t: f32) -> Hsla {
-    let t = if t.is_finite() {
-        t.clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let a = Rgba::from(top);
-    let b = Rgba::from(bottom);
-    let lerp = |x: f32, y: f32| x + (y - x) * t;
-    Hsla::from(Rgba {
-        r: lerp(a.r, b.r),
-        g: lerp(a.g, b.g),
-        b: lerp(a.b, b.b),
-        a: lerp(a.a, b.a),
-    })
-}
-
-pub fn hairline_strips(
-    bounds: Bounds<Pixels>,
-    top: Hsla,
-    bottom: Hsla,
-    bands: usize,
-) -> Vec<(Bounds<Pixels>, Hsla)> {
-    let left = f32::from(bounds.origin.x) - 1.0;
-    let width = f32::from(bounds.size.width) + 2.0;
-    let y = f32::from(bounds.origin.y);
-    let height = f32::from(bounds.size.height);
-    if bands == 0 || height.is_nan() || height <= 0.0 {
-        return Vec::new();
-    }
-    let step = height / bands as f32;
-    (0..bands)
-        .map(|i| {
-            let y0 = y + i as f32 * step;
-            let t = (i as f32 + 0.5) / bands as f32;
-            (
-                Bounds::new(point(px(left), px(y0)), size(px(width), px(step))),
-                mix(top, bottom, t),
-            )
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::px;
 
-    #[test]
-    fn the_hairline_runs_from_its_top_colour_to_its_bottom_colour_down_the_row() {
-        let white = Hsla::from(Rgba {
-            r: 1.0,
-            g: 1.0,
-            b: 1.0,
-            a: 0.98,
-        });
-        let black = Hsla::from(Rgba {
-            r: 0.0,
-            g: 0.0,
-            b: 0.0,
-            a: 0.06,
-        });
-        let bounds = Bounds::new(point(px(9.0), px(100.0)), size(px(200.0), px(34.0)));
-        let strips = hairline_strips(bounds, white, black, hairline_bands(34.0, 2.0));
-        assert_eq!(strips.len(), 68);
-        let first = Rgba::from(strips[0].1);
-        let last = Rgba::from(strips[67].1);
-        assert!(first.r > 0.99 && (first.a - 0.973).abs() < 0.01);
-        assert!(last.r < 0.01 && (last.a - 0.067).abs() < 0.01);
-        let covered: f32 = strips.iter().map(|(b, _)| f32::from(b.size.height)).sum();
-        assert!((covered - 34.0).abs() < 0.001);
-        assert!(f32::from(strips[0].0.origin.x) < 9.0);
-    }
-
-    #[test]
-    fn a_broken_size_draws_nothing() {
-        assert_eq!(hairline_bands(f32::NAN, 2.0), 0);
-        assert_eq!(hairline_bands(34.0, 0.0), 0);
-        assert_eq!(hairline_bands(5000.0, 2.0), MAX_HAIRLINE_BANDS);
-        let empty = Bounds::new(point(px(0.0), px(0.0)), size(px(10.0), px(0.0)));
-        assert!(hairline_strips(empty, Hsla::white(), Hsla::black(), 4).is_empty());
+    #[gpui::test]
+    fn square_panels_keep_the_pointer_in_the_outline(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext;
+        struct Panel(Option<bool>);
+        impl gpui::Render for Panel {
+            fn render(
+                &mut self,
+                _: &mut gpui::Window,
+                _: &mut gpui::Context<Self>,
+            ) -> impl IntoElement {
+                let up = self.0;
+                canvas(
+                    |_, _, _| (),
+                    move |_, _, window, _| {
+                        let bounds = Bounds::new(point(px(20.), px(20.)), size(px(80.), px(40.)));
+                        let pointer = up.map(|up| {
+                            let (base, tip) = if up { (20., 10.) } else { (60., 70.) };
+                            [
+                                point(px(50.), px(base)),
+                                point(px(60.), px(tip)),
+                                point(px(70.), px(base)),
+                            ]
+                        });
+                        let mut path = PathBuilder::stroke(px(1.));
+                        rounded_rect(&mut path, bounds, Pixels::ZERO, pointer);
+                        window.paint_path(path.build().unwrap(), Hsla::white());
+                    },
+                )
+                .size_full()
+            }
+        }
+        for up in [None, Some(true), Some(false)] {
+            let handle = cx.add_window(|_, _| Panel(up));
+            cx.update_window(handle.into(), |_, window, cx| {
+                window.draw(cx).clear(cx);
+                let paths = &window.rendered_scene().paths;
+                assert_eq!(paths.len(), 1);
+                let bounds = paths[0].painted_bounds();
+                assert_eq!(
+                    bounds.top().0 < 15. * window.scale_factor(),
+                    up == Some(true)
+                );
+                assert_eq!(
+                    bounds.bottom().0 > 65. * window.scale_factor(),
+                    up == Some(false)
+                );
+            })
+            .unwrap();
+        }
     }
 
     struct HairlineBox {

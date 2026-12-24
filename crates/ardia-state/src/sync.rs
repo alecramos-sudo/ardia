@@ -191,14 +191,6 @@ impl SyncSession {
             .map(|plain| plain.to_vec())
             .map_err(|e| SyncError::Crypto(e.code()))
     }
-
-    pub fn list_records<'a>(
-        &self,
-        names: impl IntoIterator<Item = &'a str>,
-        known: &[&str],
-    ) -> vault::Listing {
-        vault::list(names, known)
-    }
 }
 
 pub fn phrase_words() -> usize {

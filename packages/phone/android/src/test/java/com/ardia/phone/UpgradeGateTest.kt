@@ -169,18 +169,16 @@ class UpgradeGateTest {
         processDies()
 
         UpgradeGate.install(app)
-        val heard = ArrayList<String?>()
-        val sources = ArrayList<String?>()
+        val heard = ArrayList<Map<String, Any?>>()
         PhoneSystemLinks.activityStarted(Intent(Intent.ACTION_MAIN), restored = false)
-        PhoneSystemLinks.listen {
-            heard += it["url"] as String?
-            sources += it["source"] as String?
-        }
+        PhoneSystemLinks.listen { heard += it }
         assertTrue("still held while the import waits", heard.isEmpty())
         UpgradeGate.writeMarker(app, receipt)
         UpgradeGate.open(app)
-        assertEquals(listOf("https://example.com/held"), heard)
-        assertEquals("released as held, not as a fresh link from another app", listOf("held"), sources)
+        assertEquals(
+            listOf(mapOf("kind" to "open", "url" to "https://example.com/held", "source" to "web", "replayed" to true)),
+            heard,
+        )
         assertFalse(UpgradeGate.heldLinksFile(app).exists())
         processDies()
 
@@ -191,15 +189,18 @@ class UpgradeGateTest {
     }
 
     @Test
-    fun aLinkAnEarlierVersionHeldIsReleasedAsHeldNotAsAFreshLink() {
+    fun aLinkAnEarlierVersionHeldKeepsItsSourceAndIsMarkedReplayed() {
         composeDatabase()
         HeldLinks.write(UpgradeGate.heldLinksFile(app), listOf(mapOf("kind" to "open", "url" to "https://example.com/older", "source" to "web")))
         UpgradeGate.install(app)
-        val sources = ArrayList<String?>()
-        PhoneSystemLinks.listen { sources += it["source"] as String? }
+        val heard = ArrayList<Map<String, Any?>>()
+        PhoneSystemLinks.listen { heard += it }
         UpgradeGate.writeMarker(app, receipt)
         UpgradeGate.open(app)
-        assertEquals(listOf("held"), sources)
+        assertEquals(
+            listOf(mapOf("kind" to "open", "url" to "https://example.com/older", "source" to "web", "replayed" to true)),
+            heard,
+        )
     }
 
     @Test

@@ -11,7 +11,6 @@ pub const HEADER_HEIGHT: f32 = 40.0;
 pub const DROP_LINE: f32 = 2.0;
 pub const FOLDER_ICON: f32 = 14.0;
 pub const FOLDER_ICON_BOX: f32 = 16.0;
-pub const DRAG_OPACITY: f32 = 0.85;
 pub const TREE_INDENT: f32 = 16.0;
 pub const TREE_CHEVRON_BOX: f32 = 16.0;
 pub const TREE_CHEVRON: f32 = 9.0;
@@ -19,7 +18,7 @@ pub const TREE_FOLDER_ICON: f32 = 13.0;
 pub const TREE_FOLDER_BOX: f32 = 18.0;
 pub const PICKER_HEIGHT: f32 = 180.0;
 pub const PICKER_ROW: f32 = 24.0;
-pub const UNDO_VISIBLE_MS: u64 = 8000;
+pub const UNDO_TIMEOUT_MS: u64 = 8000;
 pub const MANY_LINKS: usize = 15;
 pub const FOLDER_MANY: &str = "This folder has a lot of bookmarks.";
 pub const LINKS_MANY: &str = "That's a lot of pages.";
@@ -87,14 +86,6 @@ impl Selection {
     }
 }
 
-pub fn query_words(query: &str) -> Vec<String> {
-    query
-        .to_lowercase()
-        .split_whitespace()
-        .map(str::to_owned)
-        .collect()
-}
-
 fn search_text(node: &BookmarkNode) -> String {
     let url = match node {
         BookmarkNode::Url { url, .. } => url.as_str(),
@@ -148,7 +139,7 @@ impl SearchIndex {
     }
 
     pub fn matching(&self, query: &str) -> Vec<BookmarkId> {
-        let words = query_words(query);
+        let words = crate::pages::history_model::query_words(query);
         self.entries
             .iter()
             .filter(|(_, text)| words.iter().all(|word| text.contains(word.as_str())))
@@ -158,7 +149,7 @@ impl SearchIndex {
 }
 
 pub fn matching(tree: &BookmarkTree, query: &str) -> Vec<BookmarkId> {
-    let words = query_words(query);
+    let words = crate::pages::history_model::query_words(query);
     let mut out = Vec::new();
     for root in [tree.bar(), tree.other()] {
         let mut stack: Vec<(BookmarkId, usize)> = tree

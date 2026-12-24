@@ -3,33 +3,19 @@ use std::sync::Arc;
 use ardia_app::{AppCoordinator, CoordinatorConfig};
 use ardia_engine::{BrowserEngine, MockBrowserEngine};
 use ardia_state::actions::{Action, NewTab, PageUpdate};
-use ardia_state::ids::IdGen;
-use ardia_state::persistence::session::{LoadOptions, SessionData};
 use ardia_state::windows::WindowKind;
-use ardia_state::{BrowserState, BrowserStore, TabId, WindowId};
+use ardia_state::{TabId, WindowId};
+
+use crate::common::{fresh_store, pump};
 
 fn coordinator() -> Arc<AppCoordinator> {
-    let store = Arc::new(BrowserStore::in_memory(
-        BrowserState::from_session(
-            SessionData::fresh(LoadOptions::default()),
-            1_795_000_000_000,
-        ),
-        IdGen::with_launch("closed"),
-    ));
+    let store = Arc::new(fresh_store("closed"));
     let engine: Arc<dyn BrowserEngine> = Arc::new(MockBrowserEngine::started());
     let app = AppCoordinator::new(store, engine, CoordinatorConfig::default());
     app.set_waker(|| {});
     app.start();
     pump(&app);
     app
-}
-
-fn pump(app: &AppCoordinator) {
-    for _ in 0..12 {
-        if app.pump().rounds == 0 {
-            break;
-        }
-    }
 }
 
 fn windows(app: &AppCoordinator, kind: WindowKind) -> Vec<WindowId> {

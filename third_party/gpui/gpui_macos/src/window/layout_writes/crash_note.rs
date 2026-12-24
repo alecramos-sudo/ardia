@@ -1,6 +1,6 @@
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
-const NOTE_CAPACITY: usize = 128;
+pub(super) const NOTE_CAPACITY: usize = 256;
 
 #[repr(C)]
 struct CrashReporterAnnotations {

@@ -1,6 +1,7 @@
 import type { RangeKey } from "../../lib/range";
 import { githubPage } from "../github";
 import { attention } from "./attention";
+import { executiveInsights } from "./insights";
 import { errorsExceptions, errorsLogs } from "./errors";
 import { funnelsInstalls, funnelsRetention, funnelsSite } from "./funnels";
 import { healthVersions } from "./health";
@@ -14,6 +15,7 @@ import { usersActive, usersOptedIn, usersUsage, usersVersions } from "./users";
 
 export const sections = {
   attention,
+  insights: executiveInsights,
   "users.active": usersActive,
   "users.versions": usersVersions,
   "users.optedIn": usersOptedIn,

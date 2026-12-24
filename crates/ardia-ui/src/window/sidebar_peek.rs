@@ -4,7 +4,6 @@ use std::time::{Duration, Instant};
 use ardia_state::model::EffectiveLayout;
 use ardia_state::windows::Popover;
 use ardia_state::{Action, BrowserState};
-use ardia_theme::motion::{ARC_PEEK_OUT_MS, PEEK_IN_MS};
 use futures::StreamExt as _;
 use futures::channel::mpsc;
 use gpui::{AnyElement, Context, Subscription, Task, Window};
@@ -15,13 +14,12 @@ use crate::sidebar::edge_peek::{
 };
 use crate::window::browser_window::BrowserWindowView;
 use crate::window::layout::ChromeLayout;
-use crate::window::motion::Curve;
 
 pub(crate) struct SidebarEdge {
     pub(crate) peek: EdgePeek,
     sent: Option<SidebarEdgeWatch>,
     sink: SidebarEdgeSink,
-    timer: Option<Task<()>>,
+    pub(super) timer: Option<Task<()>>,
     full_screen_peek_at: Option<Instant>,
     pub(crate) empty: EmptyWindowPeek,
     _events: Task<()>,
@@ -35,13 +33,11 @@ impl SidebarEdge {
             let _ = sender.unbounded_send(event);
         });
         let events = cx.spawn_in(window, async move |view, cx| {
+            let mut missed_one = false;
             while let Some(event) = receiver.next().await {
-                if view
-                    .update_in(cx, |view, window, cx| {
-                        view.native_sidebar_edge(event, window, cx)
-                    })
-                    .is_err()
-                {
+                if !crate::store_link::deliver(&view, cx, &mut missed_one, |view, window, cx| {
+                    view.native_sidebar_edge(event, window, cx)
+                }) {
                     break;
                 }
             }
@@ -49,6 +45,8 @@ impl SidebarEdge {
         let activation = cx.observe_window_activation(window, |view, window, cx| {
             if window.is_window_active() {
                 view.sidebar_edge_focus_gained(window, cx);
+            } else {
+                view.sidebar_edge_focus_lost(window, cx);
             }
         });
         SidebarEdge {
@@ -65,7 +63,7 @@ impl SidebarEdge {
 }
 
 fn watches_edge(layout: &ChromeLayout) -> bool {
-    layout.sidebar.is_none() && layout.strip.is_none()
+    layout.sidebar.is_none() && layout.strip.is_none() && layout.float_morph <= 0.0
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -73,6 +71,7 @@ pub(crate) struct EmptyWindowPeek {
     seen: Option<bool>,
     pub(crate) shown: bool,
     asked: bool,
+    pub(super) pressed_away: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -191,7 +190,11 @@ impl BrowserWindowView {
         self.sidebar_edge.peek.pointer_at_edge()
             || self.ui.peek_hover
             || self.sidebar_edge.empty.shown
-            || (self.panel.is_open() && self.panel.variant == crate::omnibox::Variant::Dropdown)
+            || self.sidebar_peek_in_use(window)
+    }
+
+    pub(super) fn sidebar_peek_in_use(&self, window: &Window) -> bool {
+        (self.panel.is_open() && self.panel.variant == crate::omnibox::Variant::Dropdown)
             || crate::sidebar::hover_card::pointer_on_card(
                 self.window_id.as_str(),
                 window.mouse_position(),
@@ -250,6 +253,19 @@ impl BrowserWindowView {
         self.apply_sidebar_edge(outcome, window, cx);
     }
 
+    pub(crate) fn sidebar_edge_left_outer_edge(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ui.edge = false;
+        let outcome = self
+            .sidebar_edge
+            .peek
+            .left_past_outer_edge(crate::sidebar::motion_clock::now());
+        self.apply_sidebar_edge(outcome, window, cx);
+    }
+
     pub(crate) fn sidebar_peek_hover(
         &mut self,
         hovered: bool,
@@ -258,11 +274,11 @@ impl BrowserWindowView {
     ) {
         self.ui.peek_hover = hovered;
         let held = self.sidebar_peek_held(window);
-        let at = self
-            .sidebar_edge
-            .peek
-            .gate
-            .recheck(crate::sidebar::motion_clock::now(), held);
+        let at =
+            self.sidebar_edge
+                .peek
+                .gate
+                .recheck(crate::sidebar::motion_clock::now(), held, true);
         self.schedule_sidebar_close(at, window, cx);
     }
 
@@ -313,6 +329,7 @@ impl BrowserWindowView {
         if outcome.crossed {
             self.ui.edge = false;
             self.ui.url_hover = false;
+            self.ui.url_buttons_hover = false;
         }
         self.apply_sidebar_edge(outcome, window, cx);
     }
@@ -327,6 +344,14 @@ impl BrowserWindowView {
         if self.sidebar_edge.peek.gate.focus_gained(enabled) {
             self.update_peek(window, cx);
         }
+    }
+
+    fn sidebar_edge_focus_lost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let at = self
+            .sidebar_edge
+            .peek
+            .focus_lost(crate::sidebar::motion_clock::now());
+        self.schedule_sidebar_close(at, window, cx);
     }
 
     fn apply_sidebar_edge(
@@ -356,24 +381,45 @@ impl BrowserWindowView {
         let wait = at.saturating_duration_since(crate::sidebar::motion_clock::now());
         if wait.is_zero() {
             self.sidebar_edge.timer = None;
-            self.sidebar_close_due(at, window, cx);
+            self.sidebar_close_due(window, cx);
             return;
         }
         self.sidebar_edge.timer = Some(cx.spawn_in(window, async move |view, cx| {
-            cx.background_executor().timer(wait).await;
-            let _ = view.update_in(cx, |view, window, cx| {
-                view.sidebar_close_due(at, window, cx)
-            });
+            crate::sidebar::motion_clock::sleep_until(cx.background_executor().clone(), at).await;
+            let _ = view.update_in(cx, |view, window, cx| view.sidebar_close_due(window, cx));
         }));
     }
 
-    fn sidebar_close_due(&mut self, at: Instant, window: &mut Window, cx: &mut Context<Self>) {
+    fn sidebar_close_due(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let held = self.sidebar_peek_held(window);
         self.sidebar_edge.timer = None;
-        if self.sidebar_edge.peek.due(at, held) {
+        if self
+            .sidebar_edge
+            .peek
+            .due(crate::sidebar::motion_clock::now(), held)
+        {
             self.ui.url_hover = false;
+            self.ui.url_buttons_hover = false;
             self.update_peek(window, cx);
         }
+    }
+
+    pub(crate) fn dismiss_full_screen_peek(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let page_full_screen = self.state.fullscreen_tab(self.window_id.as_str()).is_some();
+        if !page_full_screen || !self.sidebar_edge.peek.gate.is_out() {
+            return false;
+        }
+        self.sidebar_edge.timer = None;
+        self.sidebar_edge.peek.disable();
+        self.ui.url_hover = false;
+        self.ui.url_buttons_hover = false;
+        ardia_telemetry::counts::count("sidebar_full_screen_peek_dismissals");
+        self.update_peek(window, cx);
+        true
     }
 
     pub(crate) fn sidebar_dock_changed(&mut self, shown: bool) {
@@ -424,6 +470,8 @@ impl BrowserWindowView {
                 Some((native, Arc::clone(&self.sidebar_edge.sink))),
             );
         }
+        let on_screen = self.peek.value(crate::sidebar::motion_clock::now()) > 0.0;
+        self.sidebar_edge.peek.note_drawn(on_screen);
         let pointer = PointerWatch {
             holding,
             band: reveal_band(dragging),
@@ -440,19 +488,30 @@ impl BrowserWindowView {
             edge.arm = edge.arm.seen(EdgeSource::Strip, over);
         }
         let held = self.sidebar_peek_held(window);
-        if let Some(at) = self
-            .sidebar_edge
-            .peek
-            .gate
-            .recheck(crate::sidebar::motion_clock::now(), held)
+        if let Some(at) =
+            self.sidebar_edge
+                .peek
+                .gate
+                .recheck(crate::sidebar::motion_clock::now(), held, false)
         {
             self.schedule_sidebar_close(Some(at), window, cx);
         }
+        let over_page = if layout.frame.inset < pointer.band && self.sidebar_edge_enabled() {
+            ardia_state::platform::PlatformProfile::for_os(
+                crate::window::caption_buttons::platform(),
+            )
+            .input
+            .edge_strip_over_pages
+        } else {
+            ardia_state::platform::EdgeStripOverPages::LeftToPage
+        };
         Some(edge_watch(
             &self.emit,
             pointer,
             self.sidebar_edge.peek.strip_over,
-            !self.sidebar_edge.peek.arm.armed,
+            !self.sidebar_edge.peek.arm.armed || self.sidebar_edge.peek.dwelling(),
+            over_page,
+            self.sidebar_edge.empty.shown && holding,
         ))
     }
 
@@ -462,18 +521,15 @@ impl BrowserWindowView {
             && self.has_sidebar();
         let now = crate::sidebar::motion_clock::now();
         if wanted != (self.peek.target() > 0.5) {
+            if !wanted {
+                crate::sidebar::hover_card::interrupt(self.window_id.as_str(), window, cx);
+                crate::sidebar::strip_hover::interrupt(self.window_id.as_str(), window);
+                crate::sidebar::row_look::clear_hovered(self.window_id.as_str());
+            }
             let reduce = self.reduce_motion(cx);
-            let arc =
-                self.state.effective_layout(self.window_id.as_str()) == EffectiveLayout::ArcSidebar;
-            let (duration, curve) = if wanted {
-                (Duration::from_millis(PEEK_IN_MS), Curve::EaseOut)
-            } else if arc {
-                (Duration::from_millis(ARC_PEEK_OUT_MS), Curve::EaseInOut)
-            } else {
-                (Duration::from_millis(PEEK_IN_MS), Curve::EaseOut)
-            };
+            let (duration, curve) = crate::window::motion::PEEK_MOVE;
             if !reduce {
-                window.hold_interactive_motion();
+                crate::window::motion::begin_chrome_motion(window);
             }
             if wanted {
                 if !reduce && cx.power_mode() == gpui::PowerMode::LowPower {

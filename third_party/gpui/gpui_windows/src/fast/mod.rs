@@ -8,6 +8,7 @@
 //! topic.
 
 pub(crate) mod app_borrow;
+pub(crate) mod atlas_pool;
 pub(crate) mod backdrop;
 pub(crate) mod class_names;
 pub(crate) mod composition;
@@ -33,3 +34,5 @@ pub(crate) mod popup_host;
 pub(crate) mod rounded_clip;
 pub(crate) mod synthetic_italic;
 pub(crate) mod teardown;
+pub(crate) mod text_format_cache;
+pub(crate) mod winrt_factory;

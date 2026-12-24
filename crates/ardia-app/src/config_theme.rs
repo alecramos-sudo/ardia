@@ -9,6 +9,10 @@ use serde_json::Value;
 
 use crate::coordinator::AppCoordinator;
 
+mod watching;
+
+use watching::{UsedWatcher, Watch};
+
 pub const MAX_FILE: usize = 1 << 20;
 pub const CONFIG_FILE: &str = "config.json";
 
@@ -94,43 +98,47 @@ pub fn read_regular(path: &Path) -> Read {
 
 #[derive(Default)]
 struct Shown {
-    name: Option<ThemeName>,
-    last_good: HashMap<String, ThemeRoles>,
+    choice: Option<(ThemeName, PathBuf)>,
+    last_good: HashMap<PathBuf, ThemeRoles>,
     problems: Vec<String>,
 }
 
 pub struct ConfigTheme {
     config_dir: PathBuf,
+    cli_dir: Option<PathBuf>,
     on_change: Box<dyn Fn() + Send + Sync>,
     shown: Mutex<Shown>,
     reconciling: Mutex<()>,
-    stopped: std::sync::atomic::AtomicBool,
-    watcher: Mutex<Option<crate::folder_watch::FolderWatcher>>,
+    watch: Mutex<Watch>,
     watched: Mutex<Vec<String>>,
+    #[cfg(test)]
+    meanwhile: Mutex<Option<watching::Meanwhile>>,
     problems_hook: Mutex<Option<ProblemsHook>>,
     width_hook: Mutex<Option<WidthHook>>,
     settings_hook: Mutex<Option<SettingsHook>>,
     folder_hook: Mutex<Option<FolderHook>>,
 }
 
-type FolderHook = Box<dyn Fn() + Send + Sync>;
+type FolderHook = Arc<dyn Fn() + Send + Sync>;
 
-type SettingsHook = Box<dyn Fn(&serde_json::Map<String, Value>) -> Vec<String> + Send + Sync>;
+type SettingsHook = Arc<dyn Fn(&serde_json::Map<String, Value>) -> Vec<String> + Send + Sync>;
 
-type WidthHook = Box<dyn Fn(f32) + Send + Sync>;
+type WidthHook = Arc<dyn Fn(f32) + Send + Sync>;
 
-type ProblemsHook = Box<dyn Fn(Vec<String>) + Send + Sync>;
+type ProblemsHook = Arc<dyn Fn(Vec<String>) + Send + Sync>;
 
 impl ConfigTheme {
     pub fn new(config_dir: PathBuf, on_change: impl Fn() + Send + Sync + 'static) -> Self {
         ConfigTheme {
             config_dir,
+            cli_dir: None,
             on_change: Box::new(on_change),
             shown: Mutex::new(Shown::default()),
             reconciling: Mutex::new(()),
-            stopped: std::sync::atomic::AtomicBool::new(false),
-            watcher: Mutex::new(None),
+            watch: Mutex::new(Watch::default()),
             watched: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            meanwhile: Mutex::new(None),
             problems_hook: Mutex::new(None),
             width_hook: Mutex::new(None),
             settings_hook: Mutex::new(None),
@@ -138,47 +146,52 @@ impl ConfigTheme {
         }
     }
 
+    fn with_command_line_dir(mut self, dir: Option<PathBuf>) -> Self {
+        self.cli_dir = dir;
+        self
+    }
+
     pub fn on_folder_changed(&self, hook: impl Fn() + Send + Sync + 'static) {
-        *self.folder_hook.lock() = Some(Box::new(hook));
+        *self.folder_hook.lock() = Some(Arc::new(hook));
     }
 
     fn tell_folder_changed(&self) {
-        if let Some(hook) = self.folder_hook.lock().as_ref() {
+        let hook = self.folder_hook.lock().clone();
+        if let Some(hook) = hook {
             hook();
         }
     }
 
     pub fn on_problems(&self, hook: impl Fn(Vec<String>) + Send + Sync + 'static) {
-        *self.problems_hook.lock() = Some(Box::new(hook));
+        *self.problems_hook.lock() = Some(Arc::new(hook));
     }
 
     pub fn on_settings(
         &self,
         hook: impl Fn(&serde_json::Map<String, Value>) -> Vec<String> + Send + Sync + 'static,
     ) {
-        *self.settings_hook.lock() = Some(Box::new(hook));
+        *self.settings_hook.lock() = Some(Arc::new(hook));
     }
 
     fn read_settings(&self, doc: &serde_json::Map<String, Value>) -> Vec<String> {
-        self.settings_hook
-            .lock()
-            .as_ref()
-            .map(|hook| hook(doc))
-            .unwrap_or_default()
+        let hook = self.settings_hook.lock().clone();
+        hook.map(|hook| hook(doc)).unwrap_or_default()
     }
 
     pub fn on_sidebar_width(&self, hook: impl Fn(f32) + Send + Sync + 'static) {
-        *self.width_hook.lock() = Some(Box::new(hook));
+        *self.width_hook.lock() = Some(Arc::new(hook));
     }
 
     fn tell_sidebar_width(&self, width: f32) {
-        if let Some(hook) = self.width_hook.lock().as_ref() {
+        let hook = self.width_hook.lock().clone();
+        if let Some(hook) = hook {
             hook(width);
         }
     }
 
     fn tell_problems(&self, problems: &[String]) {
-        if let Some(hook) = self.problems_hook.lock().as_ref() {
+        let hook = self.problems_hook.lock().clone();
+        if let Some(hook) = hook {
             hook(problems.to_vec());
         }
     }
@@ -188,15 +201,36 @@ impl ConfigTheme {
     }
 
     pub fn shown_name(&self) -> Option<ThemeName> {
-        self.shown.lock().name.clone()
+        self.shown
+            .lock()
+            .choice
+            .as_ref()
+            .map(|(name, _)| name.clone())
     }
 
     fn named(
         &self,
         problems: &mut Vec<String>,
         settings: &mut Option<serde_json::Map<String, Value>>,
+    ) -> Option<(ThemeName, PathBuf)> {
+        let name = Self::named_in(&self.config_dir, problems, settings)?;
+        if let Some(cli) = &self.cli_dir
+            && !settings
+                .as_ref()
+                .is_some_and(|doc| doc.contains_key("theme"))
+        {
+            let name = Self::named_in(cli, problems, &mut None)?;
+            return Some((name, cli.clone()));
+        }
+        Some((name, self.config_dir.clone()))
+    }
+
+    fn named_in(
+        dir: &Path,
+        problems: &mut Vec<String>,
+        settings: &mut Option<serde_json::Map<String, Value>>,
     ) -> Option<ThemeName> {
-        let path = self.config_dir.join(CONFIG_FILE);
+        let path = dir.join(CONFIG_FILE);
         let text = match read_regular(&path) {
             Read::Missing => return Some(ThemeName::Own),
             Read::Problem(why) => {
@@ -228,28 +262,26 @@ impl ConfigTheme {
     }
 
     fn roles_of(
-        &self,
+        dir: &Path,
         name: &ThemeName,
-        last_good: &mut HashMap<String, ThemeRoles>,
+        last_good: &mut HashMap<PathBuf, ThemeRoles>,
         problems: &mut Vec<String>,
     ) -> Option<ThemeRoles> {
-        let key = name.key();
-        let (file, text) = match name {
-            ThemeName::Own => return None,
-            ThemeName::File(theme) => {
-                let file = format!("themes/{theme}.json");
-                match read_regular(&self.config_dir.join(&file)) {
-                    Read::Missing => {
-                        problems.push(format!("{CONFIG_FILE}: theme {theme} has no file {file}"));
-                        return None;
-                    }
-                    Read::Problem(why) => {
-                        problems.push(format!("{file}: {why}"));
-                        return last_good.get(&key).cloned();
-                    }
-                    Read::Text(text) => (file, text),
-                }
+        let ThemeName::File(theme) = name else {
+            return None;
+        };
+        let file = format!("themes/{theme}.json");
+        let key = dir.join(&file);
+        let text = match read_regular(&key) {
+            Read::Missing => {
+                problems.push(format!("{CONFIG_FILE}: theme {theme} has no file {file}"));
+                return None;
             }
+            Read::Problem(why) => {
+                problems.push(format!("{file}: {why}"));
+                return last_good.get(&key).cloned();
+            }
+            Read::Text(text) => text,
         };
         let parsed = theme_file::parse_theme_file(&file, &text);
         problems.extend(parsed.problems);
@@ -263,23 +295,31 @@ impl ConfigTheme {
     }
 
     pub fn reconcile(&self) -> bool {
-        let _one_at_a_time = self.reconciling.lock();
-        self.reconcile_held()
+        let mut used = UsedWatcher::default();
+        let changed = {
+            let _one_at_a_time = self.reconciling.lock();
+            self.reconcile_held(&mut used)
+        };
+        drop(used);
+        changed
     }
 
-    fn reconcile_held(&self) -> bool {
-        if self.stopped.load(std::sync::atomic::Ordering::SeqCst) {
+    fn reconcile_held(&self, used: &mut UsedWatcher) -> bool {
+        if self.stopped() {
             return false;
         }
         let mut problems = Vec::new();
         let mut settings = None;
         let named = self.named(&mut problems, &mut settings);
+        if self.stopped() {
+            return false;
+        }
         if let Some(doc) = &settings {
             problems.extend(self.read_settings(doc));
         }
-        let (name, mut last_good) = {
+        let ((name, dir), mut last_good) = {
             let mut shown = self.shown.lock();
-            let Some(name) = named.or_else(|| shown.name.clone()) else {
+            let Some(choice) = named.or_else(|| shown.choice.clone()) else {
                 if shown.problems != problems {
                     for problem in &problems {
                         log::warn!("[config] {problem}");
@@ -290,11 +330,11 @@ impl ConfigTheme {
                 self.tell_problems(&problems);
                 return false;
             };
-            shown.name = Some(name.clone());
-            (name, std::mem::take(&mut shown.last_good))
+            shown.choice = Some(choice.clone());
+            (choice, std::mem::take(&mut shown.last_good))
         };
-        let roles = self.roles_of(&name, &mut last_good, &mut problems);
-        self.follow_links(&name);
+        let roles = Self::roles_of(&dir, &name, &mut last_good, &mut problems);
+        self.follow_links(&name, used);
         let key = name.key();
         let mut shown = self.shown.lock();
         shown.last_good = last_good;
@@ -305,7 +345,7 @@ impl ConfigTheme {
             shown.problems = problems.clone();
         }
         drop(shown);
-        if self.stopped.load(std::sync::atomic::Ordering::SeqCst) {
+        if self.stopped() {
             return false;
         }
         self.tell_problems(&problems);
@@ -313,17 +353,12 @@ impl ConfigTheme {
         let (changed, next_sidebar_width) = {
             #[cfg(test)]
             let _base_theme_lock = lock_base_theme();
-            let width_before = ardia_theme::theme_look::active_look().and_then(|l| l.sidebar_width);
+            let width_before = ardia_theme::theme_look::configured_width();
             let restyled = theme_file::set_base_theme(roles);
             let relooked = ardia_theme::theme_look::set_active_look(look.clone());
             let mut next_sidebar_width = None;
             if relooked {
-                gpui::set_font_weight_map(font_weights(look.as_ref()));
-                ardia_ui::primitives::symbol_glyphs::set_symbol_names(
-                    look.as_ref()
-                        .map(|l| l.icons.clone().into_iter().collect())
-                        .unwrap_or_default(),
-                );
+                publish_font_and_symbols();
                 if let Some(width) = look.as_ref().and_then(|l| l.sidebar_width)
                     && Some(width) != width_before
                 {
@@ -351,16 +386,14 @@ impl ConfigTheme {
     }
 
     pub(crate) fn watch_paths(&self, name: &ThemeName) -> Vec<String> {
-        let mut paths = vec![self.config_dir.clone(), self.config_dir.join("themes")];
-        let mut linked = vec![
-            self.config_dir.join(CONFIG_FILE),
-            self.config_dir.join("themes"),
-        ];
-        match name {
-            ThemeName::File(theme) => {
-                linked.push(self.config_dir.join(format!("themes/{theme}.json")));
+        let mut paths = Vec::new();
+        let mut linked = Vec::new();
+        for dir in std::iter::once(&self.config_dir).chain(&self.cli_dir) {
+            paths.extend([dir.clone(), dir.join("themes")]);
+            linked.extend([dir.join(CONFIG_FILE), dir.join("themes")]);
+            if let ThemeName::File(theme) = name {
+                linked.push(dir.join(format!("themes/{theme}.json")));
             }
-            ThemeName::Own => {}
         }
         for path in linked {
             if let Ok(real) = std::fs::canonicalize(&path) {
@@ -388,48 +421,17 @@ impl ConfigTheme {
         paths.dedup();
         paths
     }
+}
 
-    fn follow_links(&self, name: &ThemeName) {
-        let paths = self.watch_paths(name);
-        let mut watched = self.watched.lock();
-        if *watched == paths {
-            return;
-        }
-        if let Some(watcher) = self.watcher.lock().as_ref() {
-            watcher.watch(paths.clone());
-            *watched = paths;
-        }
-    }
-
-    pub fn watch(self: &Arc<Self>) {
-        let _one_at_a_time = self.reconciling.lock();
-        if self.stopped.load(std::sync::atomic::Ordering::SeqCst) {
-            return;
-        }
-        let me = Arc::downgrade(self);
-        let watcher = crate::folder_watch::FolderWatcher::new(Box::new(move |_| {
-            if let Some(me) = me.upgrade() {
-                me.reconcile();
-                me.tell_folder_changed();
-            }
-        }));
-        let paths = self.watch_paths(&self.shown_name().unwrap_or(ThemeName::Own));
-        watcher.watch(paths.clone());
-        *self.watched.lock() = paths;
-        *self.watcher.lock() = Some(watcher);
-    }
-
-    pub fn stop(&self) {
-        {
-            let _one_at_a_time = self.reconciling.lock();
-            self.stopped
-                .store(true, std::sync::atomic::Ordering::SeqCst);
-        }
-        let watcher = self.watcher.lock().take();
-        if let Some(watcher) = watcher {
-            watcher.stop();
-        }
-    }
+pub(crate) fn publish_font_and_symbols() {
+    static PUBLISH: Mutex<()> = Mutex::new(());
+    let _guard = PUBLISH.lock();
+    let look = ardia_theme::theme_look::active_look();
+    gpui::set_font_weight_map(font_weights(look.as_ref()));
+    ardia_ui::primitives::symbol_glyphs::set_symbol_names(
+        look.map(|l| l.icons.into_iter().collect())
+            .unwrap_or_default(),
+    );
 }
 
 pub fn font_weights(
@@ -452,7 +454,7 @@ static CURRENT: Mutex<Option<Arc<ConfigTheme>>> = Mutex::new(None);
 pub fn start(coordinator: &Arc<AppCoordinator>, config_dir: PathBuf) {
     let theme = wired(coordinator, config_dir);
     let old = CURRENT.lock().replace(Arc::clone(&theme));
-    if let Some(old) = old {
+    if let Some(old) = &old {
         old.stop();
     }
     let carried = crate::counted::carried();
@@ -461,6 +463,10 @@ pub fn start(coordinator: &Arc<AppCoordinator>, config_dir: PathBuf) {
         .name("config-theme".into())
         .spawn(move || {
             let _counting = carried.enter();
+            ardia_platform::scheduling::ThreadRole::Utility.apply();
+            if let Some(old) = old {
+                drop(old.reconciling.lock());
+            }
             read_at_launch(&theme, &reader);
             theme.watch();
             theme.reconcile();
@@ -480,12 +486,19 @@ pub(crate) fn read_at_launch(theme: &ConfigTheme, coordinator: &Weak<AppCoordina
 
 pub fn wired(coordinator: &Arc<AppCoordinator>, config_dir: PathBuf) -> Arc<ConfigTheme> {
     let signal: Weak<AppCoordinator> = Arc::downgrade(coordinator);
-    let theme = Arc::new(ConfigTheme::new(config_dir, move || {
+    let command_line_dir = crate::plugins::folders::command_line_config_dir(
+        &config_dir,
+        coordinator.config.data_dir.as_deref(),
+    )
+    .filter(|_| !coordinator.config.scratch);
+    let theme = ConfigTheme::new(config_dir, move || {
         if let Some(c) = signal.upgrade() {
             c.theme_stale();
             c.signal.emit(HostTopics::PLUGINS);
         }
-    }));
+    })
+    .with_command_line_dir(command_line_dir);
+    let theme = Arc::new(theme);
     let sizer: Weak<AppCoordinator> = Arc::downgrade(coordinator);
     theme.on_sidebar_width(move |width| {
         if let Some(c) = sizer.upgrade() {
@@ -593,6 +606,54 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn linux_cli_theme_follows_the_config_that_selected_it() {
+        let _isolated = isolated_base_theme();
+        let root = tempfile::tempdir().unwrap();
+        let cli = root.path().join("config");
+        let theme = ConfigTheme::new(root.path().to_owned(), || {})
+            .with_command_line_dir(Some(cli.clone()));
+        let primary = root.path().join(CONFIG_FILE);
+        std::fs::write(&primary, r#"{"settings":{}}"#).unwrap();
+        assert!(!theme.reconcile());
+        std::fs::create_dir_all(cli.join("themes")).unwrap();
+        std::fs::write(cli.join(CONFIG_FILE), r#"{"theme":"custom"}"#).unwrap();
+        let file = cli.join("themes/custom.json");
+        let border = json!(["#00000000", "#00000000"]);
+        let colors = json!({"tabSelectedBorder": border});
+        let doc = json!({"dark": colors, "light": colors});
+        std::fs::write(&file, doc.to_string()).unwrap();
+        assert!(theme.reconcile());
+        for dark in [true, false] {
+            let roles = theme_file::base_roles(dark);
+            assert!(roles.tab_selected_border.iter().all(|color| color.a == 0.0));
+            assert_eq!(
+                roles.tab_selected,
+                ardia_theme::tokens::roles(dark).tab_selected
+            );
+        }
+        let paths = theme.watch_paths(&theme.shown_name().unwrap());
+        for path in [&cli, &cli.join("themes")] {
+            assert!(paths.contains(&path.to_string_lossy().into_owned()));
+        }
+        std::fs::write(&file, "{}").unwrap();
+        assert!(theme.reconcile());
+        std::fs::write(&file, doc.to_string()).unwrap();
+        assert!(theme.reconcile());
+        std::fs::write(&primary, r#"{"theme":null}"#).unwrap();
+        assert!(theme.reconcile());
+        assert_eq!(theme.shown_name(), Some(ThemeName::Own));
+        std::fs::write(&primary, r#"{"theme":"custom"}"#).unwrap();
+        std::fs::create_dir(root.path().join("themes")).unwrap();
+        let local = root.path().join("themes/custom.json");
+        std::fs::write(&local, "{").unwrap();
+        assert!(!theme.reconcile());
+        assert!(!theme.problems().is_empty());
+        std::fs::write(&local, "{}").unwrap();
+        assert!(!theme.reconcile());
+        assert!(theme.problems().is_empty());
+    }
+
+    #[test]
     fn theme_weights_map_only_the_names_a_theme_changes() {
         assert_eq!(font_weights(None), [None; 4]);
         let mut look = ardia_theme::theme_look::ThemeLook::default();
@@ -601,6 +662,76 @@ mod tests {
             font_weights(Some(&look)),
             [None, Some(gpui::FontWeight(600.0)), None, None]
         );
+    }
+
+    #[test]
+    fn stopping_returns_while_a_folder_change_is_still_being_read() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = std::fs::canonicalize(dir.path()).unwrap();
+        let theme = Arc::new(ConfigTheme::new(config.clone(), || {}));
+        let reading = Arc::new(AtomicBool::new(false));
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let held = Mutex::new(held);
+        let inside = Arc::clone(&reading);
+        let told = Arc::new(AtomicBool::new(false));
+        let forget = Arc::clone(&told);
+        theme.on_settings(move |_| {
+            forget.store(false, Ordering::SeqCst);
+            inside.store(true, Ordering::SeqCst);
+            let _ = held.lock().recv_timeout(Duration::from_secs(60));
+            inside.store(false, Ordering::SeqCst);
+            Vec::new()
+        });
+        let tell = Arc::clone(&told);
+        theme.on_folder_changed(move || tell.store(true, Ordering::SeqCst));
+        theme.watch();
+        crate::folder_watch::write_until_seen(
+            |touch| std::fs::write(config.join("other.txt"), touch.to_string()).unwrap(),
+            || told.load(Ordering::SeqCst),
+            "a report from before the stop",
+        );
+        crate::folder_watch::write_until_seen(
+            |touch| {
+                std::fs::write(
+                    config.join(CONFIG_FILE),
+                    json!({ "touch": touch }).to_string(),
+                )
+                .unwrap();
+            },
+            || reading.load(Ordering::SeqCst),
+            "the config folder's change being read",
+        );
+        theme.stop();
+        assert!(
+            reading.load(Ordering::SeqCst),
+            "stopping waited for the folder's reader"
+        );
+        let _ = release.send(());
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while Arc::strong_count(&theme) > 1 {
+            assert!(std::time::Instant::now() < deadline, "the reader ends");
+            std::thread::yield_now();
+        }
+        assert!(
+            !told.load(Ordering::SeqCst),
+            "a stopped theme reports no folder change"
+        );
+        theme.watch();
+        assert!(!theme.watches(), "a stopped theme watches nothing");
+    }
+
+    #[test]
+    fn a_stop_while_the_watch_is_installed_leaves_nothing_watching() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = std::fs::canonicalize(dir.path()).unwrap();
+        let theme = Arc::new(ConfigTheme::new(config, || {}));
+        let stopping = Arc::clone(&theme);
+        theme.once_a_watcher_is_used(move |_| stopping.stop());
+        theme.watch();
+        assert!(!theme.watches());
     }
 
     #[test]

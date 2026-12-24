@@ -14,7 +14,7 @@ pointerdown and the finger lift that activates, gesture taps and long presses, a
 
 --- a/content/browser/renderer_host/navigation_controller_impl.cc
 +++ b/content/browser/renderer_host/navigation_controller_impl.cc
-@@ -4851,7 +4851,8 @@
+@@ -4914,7 +4914,8 @@
            params.internal_scroll_to_text_fragment,
            /*is_secure_context_root=*/false,
            blink::mojom::ScriptInjectionPolicy::kNone,
@@ -38,13 +38,12 @@ pointerdown and the finger lift that activates, gesture taps and long presses, a
    // main frames, because loadData* navigations can only happen on the main
 --- a/content/browser/renderer_host/navigation_request.cc
 +++ b/content/browser/renderer_host/navigation_request.cc
-@@ -257,7 +257,12 @@
- #include "ui/android/window_android.h"
+@@ -258,6 +258,11 @@
  #include "ui/android/window_android_compositor.h"
  #endif
-+
-+#include "ardia/core/ac_content_hooks.h"  // nogncheck
  
++#include "ardia/core/ac_content_hooks.h"  // nogncheck
++
 +bool (*g_ardia_autoplay_blocked)(content::WebContents* contents,
 +                                 const url::Origin& top_level) = nullptr;
 +
@@ -71,7 +70,7 @@ pointerdown and the finger lift that activates, gesture taps and long presses, a
    blink::mojom::BeginNavigationParamsPtr begin_params =
        blink::mojom::BeginNavigationParams::New();
    std::unique_ptr<NavigationRequest> navigation_request(new NavigationRequest(
-@@ -7846,6 +7853,16 @@
+@@ -7906,6 +7913,16 @@
    // cross-site-ness, therefore just sanitize unilaterally.
    SanitizeRedirectsForCommit(common_params, commit_params);
  
@@ -90,31 +89,31 @@ pointerdown and the finger lift that activates, gesture taps and long presses, a
        std::move(response_head), std::move(response_body_),
 --- a/content/browser/renderer_host/render_frame_host_impl.cc
 +++ b/content/browser/renderer_host/render_frame_host_impl.cc
-@@ -414,6 +414,8 @@
- BASE_FEATURE(kEnforceUserActivationForBeforeUnload,
+@@ -421,6 +421,8 @@
               base::FEATURE_ENABLED_BY_DEFAULT);
  }  // namespace features
-+
-+void (*g_ardia_autoplay_refused)(content::RenderFrameHost* frame) = nullptr;
  
++void (*g_ardia_autoplay_refused)(content::RenderFrameHost* frame) = nullptr;
++
  namespace content {
  
-@@ -10212,6 +10214,12 @@
-           ChildProcessSecurityPolicy::IsolatedOriginSource::WEB_TRIGGERED,
-           SiteIsolationPolicy::ShouldPersistIsolatedCOOPSites());
-     }
-+  }
-+}
-+
-+void RenderFrameHostImpl::ArdiaAutoplayRefused() {
-+  if (g_ardia_autoplay_refused) {
-+    g_ardia_autoplay_refused(this);
+ class RenderFrameHostOrProxy {
+@@ -10280,6 +10282,12 @@
    }
  }
  
++void RenderFrameHostImpl::ArdiaAutoplayRefused() {
++  if (g_ardia_autoplay_refused) {
++    g_ardia_autoplay_refused(this);
++  }
++}
++
+ void RenderFrameHostImpl::UpdateUserActivationState(
+     blink::mojom::UserActivationUpdateType update_type,
+     blink::mojom::UserActivationNotificationType notification_type) {
 --- a/content/browser/renderer_host/render_frame_host_impl.h
 +++ b/content/browser/renderer_host/render_frame_host_impl.h
-@@ -2407,6 +2407,7 @@
+@@ -2419,6 +2419,7 @@
        blink::mojom::UserActivationUpdateType update_type,
        blink::mojom::UserActivationNotificationType notification_type) override;
    void DidConsumeHistoryUserActivation() override;
@@ -136,15 +135,15 @@ pointerdown and the finger lift that activates, gesture taps and long presses, a
  
 --- a/third_party/blink/public/mojom/frame/frame.mojom
 +++ b/third_party/blink/public/mojom/frame/frame.mojom
-@@ -468,6 +468,8 @@
-   // |update_state == kNotifyActivation|.
+@@ -469,6 +469,8 @@
    UpdateUserActivationState(UserActivationUpdateType update_type,
                              UserActivationNotificationType notification_type);
-+
-+  ArdiaAutoplayRefused();
  
++  ArdiaAutoplayRefused();
++
    // Called when a history navigation action that could potentially be used to
    // back-trap a user is invoked. Keeps HistoryUserActivationState in sync
+   // between renderer and browser.
 --- a/third_party/blink/public/mojom/navigation/navigation_params.mojom
 +++ b/third_party/blink/public/mojom/navigation/navigation_params.mojom
 @@ -783,6 +783,8 @@
@@ -158,28 +157,28 @@ pointerdown and the finger lift that activates, gesture taps and long presses, a
  // Parameters used to dispatch the `pageswap` event on the old Document for
 --- a/third_party/blink/public/web/web_local_frame.h
 +++ b/third_party/blink/public/web/web_local_frame.h
-@@ -953,6 +953,10 @@
- 
+@@ -954,6 +954,10 @@
    // See |blink::Frame::HasTransientUserActivation()|.
    virtual bool HasTransientUserActivation() = 0;
-+
+ 
 +  virtual void SetArdiaAutoplayBlocked(bool blocked) = 0;
 +
 +  virtual void NoteArdiaMediaCommand() = 0;
- 
++
    // See |blink::LocalFrame::ConsumeTransientUserActivation()|.
    virtual bool ConsumeTransientUserActivation(
+       UserActivationUpdateScope update_scope =
 --- a/third_party/blink/public/web/web_navigation_params.h
 +++ b/third_party/blink/public/web/web_navigation_params.h
-@@ -538,6 +538,8 @@
-   // Whether the new document should start with sticky user activation, because
+@@ -539,6 +539,8 @@
    // the previously committed document did, and the navigation was same-site.
    bool should_have_sticky_user_activation = false;
-+
-+  std::optional<bool> ardia_autoplay_blocked;
  
++  std::optional<bool> ardia_autoplay_blocked;
++
    // Blink's copy of the policy container containing security policies to be
    // enforced on the document created by this navigation.
+   std::unique_ptr<WebPolicyContainer> policy_container;
 --- a/third_party/blink/renderer/core/frame/web_local_frame_impl.cc
 +++ b/third_party/blink/renderer/core/frame/web_local_frame_impl.cc
 @@ -215,6 +215,7 @@
@@ -190,16 +189,14 @@ pointerdown and the finger lift that activates, gesture taps and long presses, a
  #include "third_party/blink/renderer/core/html/forms/html_form_control_element.h"
  #include "third_party/blink/renderer/core/html/forms/html_form_element.h"
  #include "third_party/blink/renderer/core/html/forms/html_input_element.h"
-@@ -745,8 +746,16 @@
- void WebLocalFrameImpl::NotifyUserActivation(
-     mojom::blink::UserActivationNotificationType notification_type) {
+@@ -747,6 +748,14 @@
    LocalFrame::NotifyUserActivation(GetFrame(), notification_type);
-+}
-+
-+void WebLocalFrameImpl::SetArdiaAutoplayBlocked(bool blocked) {
-+  AutoplayPolicy::ArdiaSetFrameBlocked(*GetFrame(), blocked, true);
  }
  
++void WebLocalFrameImpl::SetArdiaAutoplayBlocked(bool blocked) {
++  AutoplayPolicy::ArdiaSetFrameBlocked(*GetFrame(), blocked, true);
++}
++
 +void WebLocalFrameImpl::NoteArdiaMediaCommand() {
 +  AutoplayPolicy::ArdiaNoteMediaCommand(*GetFrame());
 +}
@@ -207,17 +204,17 @@ pointerdown and the finger lift that activates, gesture taps and long presses, a
  bool WebLocalFrameImpl::HasStickyUserActivation() {
    return GetFrame()->HasStickyUserActivation();
  }
-@@ -2518,6 +2527,10 @@
-   }
+@@ -2519,6 +2528,10 @@
  
    Frame* opener_frame = opener ? ToCoreFrame(*opener) : nullptr;
-+
+ 
 +  AutoplayPolicy::ArdiaInheritFrameBlocked(
 +      *frame_, parent_frame ? DynamicTo<LocalFrame>(parent_frame)
 +                            : DynamicTo<LocalFrame>(opener_frame));
- 
++
    // We must call init() after frame_ is assigned because it is referenced
    // during init().
+   frame_->Init(opener_frame, document_token, initiator_state_token,
 --- a/third_party/blink/renderer/core/frame/web_local_frame_impl.h
 +++ b/third_party/blink/renderer/core/frame/web_local_frame_impl.h
 @@ -371,6 +371,8 @@
@@ -248,11 +245,10 @@ pointerdown and the finger lift that activates, gesture taps and long presses, a
  #include "third_party/blink/renderer/platform/heap/garbage_collected.h"
  #include "third_party/blink/renderer/platform/network/network_state_notifier.h"
  #include "third_party/blink/renderer/platform/runtime_enabled_features.h"
-@@ -41,6 +44,102 @@
-     "https://goo.gl.qjz9zk/xX8pDD";
+@@ -42,6 +45,102 @@
  const char kErrorAutoplayFuncMobile[] =
      "play() can only be initiated by a user gesture.";
-+
+ 
 +class ArdiaFrameAutoplay final : public GarbageCollected<ArdiaFrameAutoplay>,
 +                                 public Supplement<LocalFrame> {
 + public:
@@ -348,9 +344,10 @@ pointerdown and the finger lift that activates, gesture taps and long presses, a
 +  return frame && !frame->IsMainFrame() &&
 +         LocalFrame::HasTransientUserActivation(frame);
 +}
- 
++
  // Return true if and only if the document settings specifies media playback
  // requires user gesture on the element.
+ bool ComputeLockPendingUserGestureRequired(const Document& document) {
 @@ -162,6 +261,86 @@
        autoplay_uma_helper_(MakeGarbageCollected<AutoplayUmaHelper>(element)) {
    locked_pending_user_gesture_ =
@@ -531,7 +528,7 @@ pointerdown and the finger lift that activates, gesture taps and long presses, a
    void StopAutoplayMutedWhenVisible();
 --- a/third_party/blink/renderer/core/html/media/html_media_element.cc
 +++ b/third_party/blink/renderer/core/html/media/html_media_element.cc
-@@ -3215,6 +3215,10 @@
+@@ -3289,6 +3289,10 @@
  void HTMLMediaElement::PlayInternal() {
    DVLOG(3) << "playInternal(" << *this << ")";
  
@@ -542,7 +539,7 @@ pointerdown and the finger lift that activates, gesture taps and long presses, a
    if (web_media_player_) {
      web_media_player_->SetWasPlayedWithUserActivationAndHighMediaEngagement(
          LocalFrame::HasTransientUserActivation(GetDocument().GetFrame()) &&
-@@ -5375,6 +5379,7 @@
+@@ -5468,6 +5472,7 @@
      if (frame) {
        LocalFrame::NotifyUserActivation(
            frame, mojom::blink::UserActivationNotificationType::kInteraction);
@@ -626,19 +623,19 @@ pointerdown and the finger lift that activates, gesture taps and long presses, a
  #include "third_party/blink/renderer/core/frame/local_frame_view.h"
  #include "third_party/blink/renderer/core/html/canvas/html_canvas_element.h"
  #include "third_party/blink/renderer/core/html/html_dialog_element.h"
-@@ -205,6 +206,12 @@
-          event_type == event_type_names::kPointerout)) {
-       target_element->HandlePointerEventsForInterestFor(event_type);
+@@ -207,6 +208,12 @@
      }
-+  }
-+
+   }
+ 
 +  if (event_type == event_type_names::kPointerdown &&
 +      pointer_event->isTrusted() && pointer_event->pointerType() != "mouse" &&
 +      target_node) {
 +    AutoplayPolicy::ArdiaNoteUsedHere(target_node->GetDocument().GetFrame());
-   }
- 
++  }
++
    if (should_filter &&
+       !HasPointerEventListener(frame_->GetEventHandlerRegistry()))
+     return WebInputEventResult::kNotHandled;
 @@ -850,6 +857,7 @@
          pointer_event_target.target_frame,
          mojom::blink::UserActivationNotificationType::kInteraction,
@@ -679,15 +676,15 @@ pointerdown and the finger lift that activates, gesture taps and long presses, a
    // the new value.
 --- a/third_party/blink/renderer/core/loader/document_loader.h
 +++ b/third_party/blink/renderer/core/loader/document_loader.h
-@@ -879,6 +879,8 @@
-   // Whether the new document should start with sticky user activation, because
+@@ -884,6 +884,8 @@
    // the previously committed document did, and the navigation was same-site.
    bool should_have_sticky_user_activation_ = false;
-+
-+  std::optional<bool> ardia_autoplay_blocked_;
  
++  std::optional<bool> ardia_autoplay_blocked_;
++
    HeapVector<Member<HistoryItem>> navigation_api_back_entries_;
    HeapVector<Member<HistoryItem>> navigation_api_forward_entries_;
+   Member<HistoryItem> navigation_api_previous_entry_;
 --- a/third_party/blink/renderer/core/testing/fake_local_frame_host.h
 +++ b/third_party/blink/renderer/core/testing/fake_local_frame_host.h
 @@ -91,6 +91,7 @@
@@ -736,12 +733,10 @@ pointerdown and the finger lift that activates, gesture taps and long presses, a
    auto v8_action = MojomActionToActionEnum(action);
 --- a/third_party/blink/renderer/modules/webaudio/audio_context.cc
 +++ b/third_party/blink/renderer/modules/webaudio/audio_context.cc
-@@ -183,6 +183,16 @@
-                     const String& message) {
-   resolver.Reject(MakeGarbageCollected<DOMException>(
+@@ -185,6 +185,16 @@
        DOMExceptionCode::kInvalidStateError, message));
-+}
-+
+ }
+ 
 +bool ArdiaBlocksWindow(const LocalDOMWindow* window) {
 +  return window && window->document() &&
 +         AutoplayPolicy::ArdiaBlocks(*window->document());
@@ -750,9 +745,11 @@ pointerdown and the finger lift that activates, gesture taps and long presses, a
 +bool ArdiaRefusesWindow(const LocalDOMWindow* window) {
 +  return window && window->document() &&
 +         AutoplayPolicy::ArdiaRefusesStart(*window->document());
- }
- 
++}
++
  }  // namespace
+ 
+ // Helper class that decides if the AudioPlaybackStats should be updated.
 @@ -680,6 +690,10 @@
      UpdateAutoplayRequirement();
    }
@@ -764,20 +761,20 @@ pointerdown and the finger lift that activates, gesture taps and long presses, a
    Initialize();
  
    // Compute the base latency now and cache the value since it doesn't change
-@@ -998,6 +1012,12 @@
-   if (ContextState() != V8AudioContextState::Enum::kRunning) {
-     if (!IsPullingAudioGraph()) {
+@@ -1003,6 +1017,12 @@
        StartRenderingIfAllowed();
-+    }
-+
+     }
+ 
 +    if (!IsPullingAudioGraph() && ArdiaBlocksWindow(GetWindow())) {
 +      RemovePendingPromiseResolver(resume_resolver);
 +      AddPendingResumeResolver(resume_resolver);
 +      return;
-     }
- 
++    }
++
      SetContextState(V8AudioContextState::Enum::kRunning);
-@@ -1541,7 +1561,7 @@
+   }
+ 
+@@ -1539,7 +1559,7 @@
    }
  
    source_node_started_ = true;
@@ -786,19 +783,16 @@ pointerdown and the finger lift that activates, gesture taps and long presses, a
      return;
    }
  
-@@ -1553,7 +1573,22 @@
-     SetContextState(V8AudioContextState::Enum::kRunning);
+@@ -1554,6 +1574,21 @@
+   }
+ }
  
-     ResolvePendingResumeResolvers();
-+  }
-+}
-+
 +void AudioContext::ArdiaSuspendForAutoplayBlock() {
 +  DCHECK_CALLED_ON_VALID_SEQUENCE(main_thread_sequence_checker_);
 +  if (ContextState() == V8AudioContextState::Enum::kClosed ||
 +      !destinationNode()) {
 +    return;
-   }
++  }
 +  if (ContextState() == V8AudioContextState::Enum::kRunning &&
 +      GetWindow() && GetWindow()->document()) {
 +    AutoplayPolicy::ArdiaReportRefused(*GetWindow()->document());
@@ -806,22 +800,24 @@ pointerdown and the finger lift that activates, gesture taps and long presses, a
 +  pending_initial_transition_to_running_ = false;
 +  sink_transition_flag_was_running_ = false;
 +  SuspendRendering();
- }
- 
- AutoplayPolicy::Type AudioContext::GetAutoplayPolicy() const {
-@@ -1620,6 +1655,11 @@
-   if (blocked_by_prerendering_) {
-     // In prerendering, the AudioContext will not start rendering. See:
-     // https://wicg.github.io/nav-speculation/prerendering.html#web-audio-patch
-+    return false;
-+  }
++}
 +
-+  if (ArdiaRefusesWindow(GetWindow())) {
-+    AutoplayPolicy::ArdiaReportRefused(*GetWindow()->document());
+ AutoplayPolicy::Type AudioContext::GetAutoplayPolicy() const {
+   LocalDOMWindow* window = GetWindow();
+   DCHECK(window);
+@@ -1621,6 +1656,11 @@
      return false;
    }
  
-@@ -2366,6 +2406,12 @@
++  if (ArdiaRefusesWindow(GetWindow())) {
++    AutoplayPolicy::ArdiaReportRefused(*GetWindow()->document());
++    return false;
++  }
++
+   if (!user_gesture_required_) {
+     return true;
+   }
+@@ -2364,6 +2404,12 @@
    }
  
    if (should_transition_to_running_after_interruption_) {
@@ -834,7 +830,7 @@ pointerdown and the finger lift that activates, gesture taps and long presses, a
      destinationNode()->GetAudioDestinationHandler().StartRendering();
      should_transition_to_running_after_interruption_ = false;
      SetContextState(V8AudioContextState::Enum::kRunning);
-@@ -2518,7 +2564,7 @@
+@@ -2516,7 +2562,7 @@
      if (ContextState() == V8AudioContextState::Enum::kClosed) {
        RejectPendingResumeResolversWithException(
            GetResumeErrorMessage(ResumeError::kClosed));

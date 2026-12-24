@@ -39,6 +39,14 @@ pub fn cap_fitted_font_size(font_size: f32, side: f32, pixels_per_point: f32) ->
     }
 }
 
+pub fn cap_snapped_font_size(font_size: f32, side: f32, pixels_per_point: f32) -> f32 {
+    if whole_pixels(side * pixels_per_point) {
+        cap_fitted_font_size(font_size, side, pixels_per_point)
+    } else {
+        font_size
+    }
+}
+
 pub fn initial_glyph(tile: f32, pixels_per_point: f32) -> InitialGlyph {
     let font_size = (tile * INITIAL_SCALE).round();
     if !whole_pixels(tile * pixels_per_point) {

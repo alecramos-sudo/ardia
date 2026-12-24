@@ -1,3 +1,4 @@
+diff --git a/chrome/browser/media/webrtc/media_capture_devices_dispatcher.cc b/chrome/browser/media/webrtc/media_capture_devices_dispatcher.cc
 --- a/chrome/browser/media/webrtc/media_capture_devices_dispatcher.cc
 +++ b/chrome/browser/media/webrtc/media_capture_devices_dispatcher.cc
 @@ -22,6 +22,7 @@
@@ -8,19 +9,18 @@
  #include "chrome/browser/profiles/profile.h"
  #include "chrome/common/chrome_switches.h"
  #include "chrome/common/pref_names.h"
-@@ -121,6 +122,11 @@
-   registry->RegisterStringPref(prefs::kDefaultVideoCaptureDeviceDeprecated,
+@@ -122,12 +123,21 @@ void MediaCaptureDevicesDispatcher::RegisterProfilePrefs(
                                 std::string());
  }
-+
+ 
 +bool (*g_ardia_media_access_request)(
 +    content::WebContents* web_contents,
 +    const content::MediaStreamRequest& request,
 +    content::MediaResponseCallback* callback) = nullptr;
- 
++
  void MediaCaptureDevicesDispatcher::ProcessMediaAccessRequest(
      content::WebContents* web_contents,
-@@ -128,6 +134,10 @@
+     const content::MediaStreamRequest& request,
      content::MediaResponseCallback callback,
      const extensions::Extension* extension) {
    CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M161);

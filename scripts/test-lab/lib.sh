@@ -3,6 +3,7 @@ export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH" COPYFILE_DISABLE=1
 
 test_lab_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 repo_root="$(cd "$test_lab_dir/../.." && pwd -P)"
+. "$repo_root/scripts/lib/launchservices.sh"
 lab_root="${ARDIA_LAB_ROOT:-$HOME/test-lab}"
 lab_remote_root="${ARDIA_LAB_REMOTE_ROOT:-test-lab}"
 linux_vm="${ARDIA_LAB_LINUX_VM:-ardia-linux-test}"
@@ -13,6 +14,17 @@ export test_lab_dir repo_root lab_root lab_remote_root linux_vm linux_vm_key lin
 
 die() { echo "error: $*" >&2; exit 1; }
 note() { echo "==> $*" >&2; }
+
+lab_key_only() {
+  local real
+  real="$(real_path "$1")" && [ -n "$real" ] || die "can't tell which file the lab key $1 is"
+  [[ "${1##*/}" != id_* && "${real##*/}" != id_* ]] || die "$1 looks like a personal key; a VM only ever gets a lab key"
+}
+
+ask_build_gate() {
+  local gate="$HOME/.config/ardia/build-gate"
+  [ ! -x "$gate" ] || "$gate" vm "$$" "$1" || exit 75
+}
 
 lab_host() {
   local host="${1:-${ARDIA_LAB_HOST:-}}"
@@ -69,15 +81,25 @@ with_file_lock() {
   local lock="$1"
   shift
   python3 -I -c '
-import fcntl, os, sys
-fd = os.open(sys.argv[1], os.O_CREAT | os.O_RDWR, 0o600)
+import fcntl, os, signal, sys
+lock, command = sys.argv[1], sys.argv[2:]
+name = os.path.basename(lock)
+limit = os.environ.get("ARDIA_LAB_LOCK_TIMEOUT_SECONDS", "600")
+timeout = int(limit) if limit.isascii() and limit.isdigit() else 0
+if not 0 < timeout <= 100_000_000:
+    sys.exit(f"error: ARDIA_LAB_LOCK_TIMEOUT_SECONDS must be whole seconds from 1 to 100000000, got {limit!r}")
+fd = os.open(lock, os.O_CREAT | os.O_RDWR, 0o600)
 try:
     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
 except BlockingIOError:
-    print(f"==> waiting for another run to finish with {os.path.basename(sys.argv[1])}", file=sys.stderr)
+    signal.signal(signal.SIGALRM, lambda *_: sys.exit(f"error: timed out after {timeout}s waiting for {name}"))
+    signal.alarm(timeout)
+    print(f"==> waiting up to {timeout}s for another run to finish with {name}", file=sys.stderr)
     fcntl.flock(fd, fcntl.LOCK_EX)
+    signal.alarm(0)
 os.set_inheritable(fd, True)
-os.execvp(sys.argv[2], sys.argv[2:])
+signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+os.execvp(command[0], command)
 ' "$lock" "$@"
 }
 

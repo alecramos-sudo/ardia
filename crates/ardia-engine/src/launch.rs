@@ -1,5 +1,10 @@
+mod allow_origins;
+mod js_flags;
+
 use std::collections::HashSet;
 use std::path::PathBuf;
+
+use crate::platform::launch as platform;
 
 pub const BACKGROUND_ENV: &str = "ARDIA_BACKGROUND";
 pub const DATA_DIR_ENV: &str = "ARDIA_DATA_DIR";
@@ -8,11 +13,20 @@ pub const INSTANCE_ENV: &str = "ARDIA_INSTANCE";
 pub const TAB_FREEZING_ENV: &str = "ARDIA_TAB_FREEZING";
 pub const TAB_FREEZING: &str = "InfiniteTabsFreezing";
 
-const DISABLED_FEATURES: &str = "MacAppCodeSignClone,DevToolsAcceptDebuggingConnections,AutofillAiWalletPrivatePasses,SettingsGlowupJourneys,AsyncLiveResize";
-const ENABLED_FEATURES: &str = "WebContentsDiscard,BrowserInitiatedAutomaticPictureInPicture,MacOcclusionForceShutoff,\
-ImprovedStartupBestEffortDelay:StartupDelayStopOnLoadingTimedOut/true,CPUMeasurementInFreezingPolicy:freezing_visible_protection_time/0s";
+pub const FROZEN_TAB_MEMORY_POLL: &str = "MemoryMeasurementInFreezingPolicy";
+const DISABLED_FEATURES: &str = "EnableHangWatcher,EnableHangWatcherOnGpuProcess,MacAppCodeSignClone,DevToolsAcceptDebuggingConnections,AutofillAiWalletPrivatePasses,SettingsGlowupJourneys,AsyncLiveResize,MemoryMeasurementInFreezingPolicy,\
+OptimizationGuideModelDownloading,OptimizationGuideOnDeviceModel,OptimizationHints,OptimizationTargetPrediction,HistoryEmbeddings,SegmentationPlatform,\
+LensOverlay,Compose,TabOrganization,ShoppingList,BrowsingTopics,InterestGroupStorage,AttributionReportingCrossAppWeb,ScalableFrameEviction,TabHoverCardImages,\
+PartitionAllocLargeEmptySlotSpanRing,PartitionAllocLargeThreadCacheSize,PartitionAllocAdjustSizeWhenInForeground";
+const ENABLED_FEATURES: &str = "WebContentsDiscard,BrowserInitiatedAutomaticPictureInPicture,MacOcclusionForceShutoff,HoldCompositorWhileOccluded:hold_for/120s,V8ConcurrentSparkplug,V8ConcurrentSparkplugHighPriorityThreads,V8ConcurrentMaglevHighPriorityThreads,V8ConcurrentMarkingHighPriorityThreads,\
+ImprovedStartupBestEffortDelay:StartupDelayStopOnLoadingTimedOut/true,CPUMeasurementInFreezingPolicy:freezing_visible_protection_time/0s,\
+LazyKeyedServiceInstantiation,DeferSpellcheckInitialization";
 pub const UNFOCUSED_FULL_SCREEN_REFUSAL: &str = "SuppressFullscreenFromUnfocusedView";
+pub const NATIVE_SHARE_PICKER: &str = "UseSCContentSharingPicker";
+pub const MIDDLE_CLICK_AUTOSCROLL: &str = "HeliumMiddleClickAutoscroll";
+pub const PWA_NAVIGATION_CAPTURING: &str = "PwaNavigationCapturing";
 pub const ENERGY_SAVER_KEEPS_FULL_FRAME_RATE: &str = "--energy-saver-fps-limit=9001";
+pub const PROFILE_DISK_CACHE_BYTES: u32 = 512 * 1024 * 1024;
 const AUTO_ACCEPT_PREFIXES: &[&str] = &[
     "auto-accept-",
     "auto-grant-",
@@ -34,6 +48,8 @@ pub struct LaunchOptions {
     pub page_full_screen_without_key_window: bool,
     pub test_hooks: bool,
     pub tab_freezing: bool,
+    pub native_share_picker: bool,
+    pub middle_click_autoscroll: bool,
     pub extra_switches: Vec<String>,
     pub passthrough: Vec<String>,
 }
@@ -53,8 +69,18 @@ pub fn instance_flag(instance: Option<&str>, key: &str) -> bool {
         .is_some_and(|value| !matches!(value, "" | "0" | "off" | "false"))
 }
 
+pub fn disk_cache_size_switch() -> String {
+    format!("--disk-cache-size={PROFILE_DISK_CACHE_BYTES}")
+}
+
 pub fn is_background() -> bool {
     std::env::var(BACKGROUND_ENV).is_ok_and(|value| value == "1")
+}
+
+pub fn native_share_picker_on(macos_version: Option<&str>) -> bool {
+    macos_version
+        .and_then(|version| version.split('.').next()?.trim().parse::<u32>().ok())
+        .is_some_and(|major| major >= 15)
 }
 
 pub fn tab_freezing_from(value: Option<&str>) -> bool {
@@ -75,6 +101,8 @@ impl LaunchOptions {
             page_full_screen_without_key_window: false,
             test_hooks: false,
             tab_freezing: true,
+            native_share_picker: false,
+            middle_click_autoscroll: false,
             extra_switches: Vec::new(),
             passthrough: Vec::new(),
         }
@@ -91,7 +119,15 @@ impl LaunchOptions {
             self.unfocused_full_screen_switch(),
             "--profile-directory=Default".into(),
             ENERGY_SAVER_KEEPS_FULL_FRAME_RATE.into(),
+            disk_cache_size_switch(),
         ];
+        platform::append_features(&mut args);
+        if self.native_share_picker {
+            args.push(format!("--enable-features={NATIVE_SHARE_PICKER}"));
+        }
+        if self.middle_click_autoscroll {
+            args.push(format!("--enable-features={MIDDLE_CLICK_AUTOSCROLL}"));
+        }
         if self.mock_keychain {
             args.push("--use-mock-keychain".into());
         }
@@ -117,12 +153,7 @@ impl LaunchOptions {
                 .map(|arg| as_chromium_reads(arg))
                 .filter(|switch| !self.refuses(switch)),
         );
-        if self.mock_keychain
-            && let Some(port) = self.remote_debugging_port
-        {
-            args.push(format!("--remote-debugging-port={port}"));
-            args.push("--remote-allow-origins=*".into());
-        }
+        args.extend(allow_origins::debugging_switches(self));
         if self.mock_keychain {
             if let Some(tail) = forwarded_tail {
                 terminated = true;
@@ -144,6 +175,7 @@ impl LaunchOptions {
             args = keep_feature_enabled(args, UNFOCUSED_FULL_SCREEN_REFUSAL);
         }
         args = drop_malformed_enables(args);
+        js_flags::merge(&mut args);
         let mut full = vec![self.program.clone()];
         full.extend(merge_feature_lists(&args));
         if terminated {
@@ -406,8 +438,46 @@ pub fn merge_feature_lists(args: &[String]) -> Vec<String> {
 mod tests {
     use super::*;
 
+    const MACOS: bool = matches!(
+        crate::loader::Platform::current(),
+        crate::loader::Platform::Mac
+    );
+
     fn strings(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn disk_cache_sizes(args: &[String]) -> Vec<&str> {
+        args.iter()
+            .filter_map(|arg| arg.strip_prefix("--disk-cache-size="))
+            .collect()
+    }
+
+    #[test]
+    fn every_launch_caps_each_profiles_http_cache_at_512_mb() {
+        assert_eq!(PROFILE_DISK_CACHE_BYTES, 536_870_912);
+        for (background, mock_keychain) in [(false, false), (true, false), (true, true)] {
+            let mut options = LaunchOptions::new("/tmp/scratch/Chromium");
+            options.background = background;
+            options.mock_keychain = mock_keychain;
+            options.scratch_data_dir = mock_keychain;
+            assert_eq!(
+                disk_cache_sizes(&options.to_args()),
+                ["536870912"],
+                "background={background} mock_keychain={mock_keychain}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_disk_cache_size_the_user_passes_lands_after_ours_and_wins() {
+        let mut options = LaunchOptions::new("/tmp/scratch/Chromium");
+        options.extra_switches = strings(&["--disk-cache-size=1048576"]);
+        assert_eq!(
+            disk_cache_sizes(&options.to_args()),
+            ["536870912", "1048576"],
+            "Chromium reads the last copy of a switch, so the user's own size wins"
+        );
     }
 
     #[test]
@@ -486,6 +556,52 @@ mod tests {
             .flat_map(|list| list.split(','))
             .map(str::to_owned)
             .collect()
+    }
+
+    #[test]
+    fn chromes_unused_background_services_stay_off_without_touching_web_platform_features() {
+        let disabled = disabled_features(&LaunchOptions::new("/tmp/x").to_args());
+        for service in [
+            "OptimizationGuideModelDownloading",
+            "OptimizationHints",
+            "SegmentationPlatform",
+            "BrowsingTopics",
+            "InterestGroupStorage",
+            "Compose",
+            "LensOverlay",
+            "ScalableFrameEviction",
+            "TabHoverCardImages",
+        ] {
+            assert!(
+                disabled.contains(&service.to_owned()),
+                "{service} stays off"
+            );
+        }
+        let enabled = enabled_features(&LaunchOptions::new("/tmp/x").to_args());
+        for lazy in [
+            "LazyKeyedServiceInstantiation",
+            "DeferSpellcheckInitialization",
+        ] {
+            assert!(enabled.contains(&lazy.to_owned()), "{lazy} is on");
+            assert!(
+                !disabled.contains(&lazy.to_owned()),
+                "{lazy} is not also off"
+            );
+        }
+        for kept in [
+            "MediaRouter",
+            "ReadAnything",
+            "WebAuthentication",
+            "WebGPUService",
+            "ExtensionsManifestV3Only",
+            "SafeBrowsing",
+            "PasswordManager",
+        ] {
+            assert!(
+                !disabled.iter().any(|name| name == kept),
+                "{kept} is untouched"
+            );
+        }
     }
 
     fn hidden_test_launch() -> LaunchOptions {
@@ -616,6 +732,16 @@ mod tests {
         for built_in in ENABLED_FEATURES.split(',') {
             assert!(well_formed_enable_entry(built_in), "{built_in}");
         }
+    }
+
+    #[test]
+    fn macos_and_windows_defer_canvas_flush_unless_disabled() {
+        let (mut options, f) = (hidden_test_launch(), "Canvas2dDeferredFlush".to_owned());
+        let defer = MACOS || cfg!(windows);
+        assert_eq!(enabled_features(&options.to_args()).contains(&f), defer);
+        options.passthrough = strings(&["--disable-features=Canvas2dDeferredFlush"]);
+        let args = options.to_args();
+        assert!(!enabled_features(&args).contains(&f) && disabled_features(&args).contains(&f));
     }
 
     #[test]
@@ -915,94 +1041,6 @@ mod tests {
     }
 
     #[test]
-    fn background_tabs_freeze_unless_tab_freezing_is_off() {
-        let installed = LaunchOptions::new("/Users/x/Library/Application Support/Ardia/Chromium");
-        assert!(installed.tab_freezing);
-        let args = installed.to_args();
-        assert!(
-            enabled_features(&args).contains(&TAB_FREEZING.to_owned()),
-            "{args:?}"
-        );
-        assert!(
-            !disabled_features(&args).contains(&TAB_FREEZING.to_owned()),
-            "{args:?}"
-        );
-        let mut off = installed;
-        off.tab_freezing = false;
-        let args = off.to_args();
-        assert!(
-            disabled_features(&args).contains(&TAB_FREEZING.to_owned()),
-            "{args:?}"
-        );
-        assert!(
-            !enabled_features(&args).contains(&TAB_FREEZING.to_owned()),
-            "{args:?}"
-        );
-        assert!(
-            enabled_features(&args)
-                .iter()
-                .any(|entry| feature_name(entry) == "CPUMeasurementInFreezingPolicy"),
-            "{args:?}"
-        );
-    }
-
-    #[test]
-    fn only_off_turns_tab_freezing_off() {
-        for kept in [
-            None,
-            Some(""),
-            Some("on"),
-            Some("1"),
-            Some("0"),
-            Some("offline"),
-        ] {
-            assert!(tab_freezing_from(kept), "{kept:?}");
-        }
-        for off in ["off", "OFF", " off\n"] {
-            assert!(!tab_freezing_from(Some(off)), "{off:?}");
-        }
-    }
-
-    #[test]
-    fn a_test_switch_disabling_tab_freezing_still_wins() {
-        let mut options = hidden_test_launch();
-        options.passthrough = strings(&["--disable-features=InfiniteTabsFreezing"]);
-        let args = options.to_args();
-        assert!(
-            disabled_features(&args).contains(&TAB_FREEZING.to_owned()),
-            "{args:?}"
-        );
-        assert!(
-            !enabled_features(&args).contains(&TAB_FREEZING.to_owned()),
-            "{args:?}"
-        );
-    }
-
-    #[test]
-    fn web_pages_keep_v8s_memory_reducer_unless_a_switch_asks() {
-        let js_flags = |args: &[String]| -> Vec<String> {
-            args.iter()
-                .filter(|arg| arg.starts_with("--js-flags"))
-                .cloned()
-                .collect()
-        };
-        assert_eq!(
-            js_flags(&LaunchOptions::new("/tmp/x").to_args()),
-            Vec::<String>::new()
-        );
-        assert_eq!(
-            js_flags(&hidden_test_launch().to_args()),
-            Vec::<String>::new()
-        );
-        let mut asked = LaunchOptions::new("/tmp/x");
-        asked.extra_switches = strings(&["--js-flags=--no-memory-reducer"]);
-        assert_eq!(
-            js_flags(&asked.to_args()),
-            strings(&["--js-flags=--no-memory-reducer"])
-        );
-    }
-
-    #[test]
     fn installed_launch_ignores_debugging_and_passthrough() {
         let mut options = LaunchOptions::new("/Users/x/Library/Application Support/Ardia/Chromium");
         options.remote_debugging_port = Some(9222);
@@ -1016,5 +1054,37 @@ mod tests {
         assert!(!args.contains(&"--use-mock-keychain".to_string()));
         assert!(!args.contains(&"--mute-audio".to_string()));
         assert!(!args.contains(&"--ardia-background".to_string()));
+        assert_eq!(
+            disabled_features(&args).contains(&PWA_NAVIGATION_CAPTURING.to_owned()),
+            MACOS,
+            "{args:?}"
+        );
     }
+
+    #[test]
+    fn screen_sharing_uses_the_macos_picker_from_sequoia() {
+        assert!(!native_share_picker_on(Some("14.7.1")));
+        assert!(native_share_picker_on(Some("15.0")));
+        assert!(native_share_picker_on(Some("26.4")));
+        assert!(!native_share_picker_on(None));
+        assert!(!native_share_picker_on(Some("")));
+        let mut options = LaunchOptions::new("/tmp/x");
+        assert!(!enabled_features(&options.to_args()).contains(&NATIVE_SHARE_PICKER.to_owned()));
+        options.native_share_picker = true;
+        let args = options.to_args();
+        assert!(
+            enabled_features(&args).contains(&NATIVE_SHARE_PICKER.to_owned()),
+            "{args:?}"
+        );
+        assert!(
+            enabled_features(&args)
+                .iter()
+                .any(|entry| feature_name(entry) == "WebContentsDiscard"),
+            "{args:?}"
+        );
+    }
+
+    mod freezing;
+    mod middle_click_autoscroll;
+    mod renderer;
 }

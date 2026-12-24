@@ -2,10 +2,18 @@
 
 #import <AppKit/AppKit.h>
 
+#include <algorithm>
+#include <memory>
+#include <utility>
+#include <vector>
+
 #include "base/functional/bind.h"
 #include "base/no_destructor.h"
 #include "base/task/single_thread_task_runner.h"
+#include "chrome/browser/browser_process.h"
 #include "chrome/browser/lifetime/browser_shutdown.h"
+#include "chrome/browser/profiles/keep_alive/profile_keep_alive_types.h"
+#include "chrome/browser/profiles/keep_alive/scoped_profile_keep_alive.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/profiles/profile_manager.h"
 #include "chrome/browser/ui/browser.h"
@@ -367,6 +375,7 @@ void WindowHost::SetActiveProfile(Profile* profile) {
   Browser* old_browser =
       active_profile_ ? ExistingBrowserFor(active_profile()) : nullptr;
   active_profile_ = profile ? profile->GetWeakPtr() : base::WeakPtr<Profile>();
+  HoldActiveProfile();
   VideoUpscalingInputsChanged();
   if (old_browser) {
     BrowserActiveStateManager::From(old_browser)->DidBecomeInactive();
@@ -377,6 +386,86 @@ void WindowHost::SetActiveProfile(Profile* profile) {
   if (browser) {
     NoteHostActivated(browser);
   }
+}
+
+void WindowHost::set_internal(bool internal) {
+  internal_ = internal;
+  HoldActiveProfile();
+}
+
+namespace {
+
+std::vector<std::unique_ptr<ScopedProfileKeepAlive>>& StartingKeepAlives() {
+  static base::NoDestructor<std::vector<std::unique_ptr<ScopedProfileKeepAlive>>>
+      keep_alives;
+  return *keep_alives;
+}
+
+void ReleaseStartingKeepAlive(const Profile* profile) {
+  auto& keep_alives = StartingKeepAlives();
+  const auto held = std::ranges::find_if(keep_alives, [&](const auto& keep_alive) {
+    return keep_alive->profile() == profile;
+  });
+  if (held == keep_alives.end()) {
+    return;
+  }
+  const auto released = std::move(*held);
+  keep_alives.erase(held);
+}
+
+bool CanHoldProfile(const Profile* profile) {
+  return profile && !profile->IsOffTheRecord() && !IsProfileDying(profile) &&
+         !IsProfileDeleting(profile) && g_browser_process &&
+         !g_browser_process->IsShuttingDown();
+}
+
+}
+
+void WindowHost::HoldStartingProfile(Profile* profile) {
+  if (!CanHoldProfile(profile)) {
+    return;
+  }
+  if (auto keep_alive = ScopedProfileKeepAlive::TryAcquire(
+          profile, ProfileKeepAliveOrigin::kBrowserWindow)) {
+    StartingKeepAlives().push_back(std::move(keep_alive));
+  }
+}
+
+void WindowHost::HoldActiveProfile() {
+  Profile* profile = active_profile();
+  if (internal_ || widget_close_allowed_ || !CanHoldProfile(profile)) {
+    active_profile_keep_alive_.reset();
+    return;
+  }
+  if (!HoldsProfileKeepAlive(profile)) {
+    active_profile_keep_alive_ = ScopedProfileKeepAlive::TryAcquire(
+        profile, ProfileKeepAliveOrigin::kBrowserWindow);
+  }
+  if (HoldsProfileKeepAlive(profile) &&
+      profile->GetBaseName() != ProfileManager::GetInitialProfileDir()) {
+    ReleaseStartingKeepAlive(profile);
+  }
+}
+
+bool WindowHost::HoldsProfileKeepAlive(const Profile* profile) const {
+  return profile && active_profile_keep_alive_ &&
+         active_profile_keep_alive_->profile() == profile;
+}
+
+void WindowHost::ReleaseProfileKeepAlives(const Profile* profile) {
+  for (WindowHost* host : All()) {
+    if (host->HoldsProfileKeepAlive(profile)) {
+      host->active_profile_keep_alive_.reset();
+    }
+  }
+  ReleaseStartingKeepAlive(profile);
+}
+
+void WindowHost::ReleaseAllProfileKeepAlives() {
+  for (WindowHost* host : All()) {
+    host->active_profile_keep_alive_.reset();
+  }
+  const auto released = std::exchange(StartingKeepAlives(), {});
 }
 
 bool WindowHost::IsActiveBrowser(const Browser* browser) const {

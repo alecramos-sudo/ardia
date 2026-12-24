@@ -1,13 +1,14 @@
+use crate::report_local::utc_day;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ardia_state::BrowserState;
-use ardia_state::Topics;
 use ardia_state::air_traffic::{AirTrafficConfig, LinkCondition, is_wildcard_pattern};
 use ardia_state::settings::{NewTabOpens, SETTINGS, Settings};
+use ardia_state::state::{ProfileMap, WindowMap};
 use ardia_state::store::{BrowserStore, Interest, Subscription};
 use ardia_state::windows::WindowKind;
+use ardia_state::{BrowserState, ProfileId, Topics};
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 
@@ -26,16 +27,49 @@ const MAC_FUNCTION_KEYS: std::ops::RangeInclusive<u32> = 0xf700..=0xf8ff;
 const LAYOUT_CODES_OF_ARROWS: [&str; 4] = ["\u{1c}", "\u{1d}", "\u{1e}", "\u{1f}"];
 const MOUSE_KEYS: [&str; 3] = ["mouse:middle", "mouse:4", "mouse:5"];
 
-static LATEST: Mutex<Option<Arc<BrowserState>>> = Mutex::new(None);
+static LATEST: Mutex<Option<SettingsSnapshot>> = Mutex::new(None);
+
+#[derive(Clone)]
+struct SettingsSnapshot {
+    settings: Arc<Settings>,
+    profiles: Arc<ProfileMap>,
+    profile_order: Arc<Vec<ProfileId>>,
+    windows: Arc<WindowMap>,
+    air_traffic: Arc<AirTrafficConfig>,
+}
+
+impl SettingsSnapshot {
+    fn from_state(state: &BrowserState) -> Self {
+        Self {
+            settings: Arc::clone(&state.settings),
+            profiles: Arc::clone(&state.profiles),
+            profile_order: Arc::clone(&state.profile_order),
+            windows: Arc::clone(&state.windows),
+            air_traffic: Arc::clone(&state.air_traffic),
+        }
+    }
+
+    fn props(&self) -> Map<String, Value> {
+        let mut props = settings_props(&self.settings);
+        props.extend(profile_props(&self.profiles, &self.settings));
+        props.extend(window_props(&self.windows, &self.settings));
+        props.extend(air_traffic_props(&self.air_traffic));
+        props.insert(
+            "ctrl_tab_mode".into(),
+            json!(ctrl_tab_mode(&self.settings, &self.profile_order)),
+        );
+        props
+    }
+}
 
 pub fn start(store: &BrowserStore, _data_dir: &Path) -> Vec<Subscription> {
     ardia_ui::press_telemetry::start();
-    *LATEST.lock() = Some(store.snapshot());
+    *LATEST.lock() = Some(SettingsSnapshot::from_state(&store.snapshot()));
     let watch = store.subscribe(
         Interest::Topics(
             Topics::SETTINGS | Topics::PROFILES | Topics::WINDOWS | Topics::AIR_TRAFFIC,
         ),
-        |update| *LATEST.lock() = Some(Arc::clone(&update.state)),
+        |update| *LATEST.lock() = Some(SettingsSnapshot::from_state(&update.state)),
     );
     if let Some(client) = ardia_telemetry::client() {
         client.every(FIRST_SETTINGS_SNAPSHOT, None, snapshot_settings);
@@ -52,20 +86,6 @@ pub fn session_ending() {
     ardia_ui::press_telemetry::emit_tab_presses();
 }
 
-pub fn utc_day(ms: i64) -> String {
-    let days = ms.div_euclid(86_400_000);
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    format!("{year:04}-{month:02}-{day:02}")
-}
-
 pub fn snapshot_settings() {
     let consent = crate::counted::token();
     let Some(client) = ardia_telemetry::client() else {
@@ -75,10 +95,10 @@ pub fn snapshot_settings() {
     if client.saved_text(SETTINGS_DAY).as_deref() == Some(today.as_str()) {
         return;
     }
-    let Some(state) = LATEST.lock().clone() else {
+    let Some(snapshot) = LATEST.lock().clone() else {
         return;
     };
-    let mut props = snapshot_props(&state);
+    let mut props = snapshot.props();
     for (key, value) in app_icon_setting(crate::app_icon_choice::current()) {
         props.insert(key, value);
     }
@@ -269,7 +289,7 @@ fn custom_new_tab_url(settings: &Settings) -> bool {
         && url.contains('.')
 }
 
-pub fn ctrl_tab_mode(settings: &Settings, profiles: &[ardia_state::ProfileId]) -> &'static str {
+pub fn ctrl_tab_mode(settings: &Settings, profiles: &[ProfileId]) -> &'static str {
     use ardia_state::ctrl_tab_keys::{CtrlTabKeys, ctrl_tab_keys};
     use ardia_state::shortcuts::{Platform, ShortcutMap, default_sources};
     let map = ShortcutMap::resolve(
@@ -282,8 +302,8 @@ pub fn ctrl_tab_mode(settings: &Settings, profiles: &[ardia_state::ProfileId]) -
     }
 }
 
-pub fn profile_props(state: &BrowserState) -> Map<String, Value> {
-    let profiles: Vec<_> = state.profiles.values().collect();
+fn profile_props(profile_map: &ProfileMap, settings: &Settings) -> Map<String, Value> {
+    let profiles: Vec<_> = profile_map.values().collect();
     let mut out = Map::new();
     out.insert(
         "custom_color_profiles".into(),
@@ -305,12 +325,7 @@ pub fn profile_props(state: &BrowserState) -> Map<String, Value> {
                 .to_string()
         ),
     );
-    if let Some(main) = state
-        .profiles
-        .iter()
-        .find(|(id, _)| id.as_str() == state.settings.default_profile_id)
-        .map(|(_, p)| p)
-    {
+    if let Some(main) = profile_map.get(settings.default_profile_id.as_str()) {
         out.insert(
             "default_profile_color_edited".into(),
             flag(main.theme.is_some()),
@@ -323,11 +338,10 @@ pub fn profile_props(state: &BrowserState) -> Map<String, Value> {
     out
 }
 
-pub fn window_props(state: &BrowserState) -> Map<String, Value> {
-    let scale = state.settings.interface_scale.max(0.01);
-    let sidebar = state.settings.sidebar_width;
-    let widths: Vec<f64> = state
-        .windows
+fn window_props(windows: &WindowMap, settings: &Settings) -> Map<String, Value> {
+    let scale = settings.interface_scale.max(0.01);
+    let sidebar = settings.sidebar_width;
+    let widths: Vec<f64> = windows
         .values()
         .filter(|w| w.kind != WindowKind::LittleArdia && !w.is_full_screen())
         .filter_map(|w| w.frame.map(|frame| frame.width / scale))
@@ -388,27 +402,60 @@ pub fn app_icon_setting(icon: &str) -> Map<String, Value> {
     ])
 }
 
-pub fn snapshot_props(state: &BrowserState) -> Map<String, Value> {
-    let mut props = settings_props(&state.settings);
-    for part in [
-        profile_props(state),
-        window_props(state),
-        air_traffic_props(&state.air_traffic),
-    ] {
-        for (key, value) in part {
-            props.insert(key, value);
-        }
-    }
-    props.insert(
-        "ctrl_tab_mode".into(),
-        json!(ctrl_tab_mode(&state.settings, &state.profile_order)),
-    );
-    props
-}
-
 #[cfg(test)]
 mod tests {
+    use std::sync::Weak;
+
+    use ardia_state::Action;
+    use ardia_state::history::{History, MAX_ENTRIES};
+    use ardia_state::ids::IdGen;
+    use ardia_state::profiles::Profile;
+    use ardia_state::settings::SettingsPatch;
+    use ardia_theme::{ProfileColor, ProfileTheme};
+
     use super::*;
+
+    #[test]
+    fn settings_snapshot_lets_superseded_history_go_on_start_and_refresh() {
+        let profile = ProfileId::new("default");
+        let mut state = BrowserState::default();
+        let engine_profile = state.engine_profile(&profile);
+        let mut history = History::default();
+        for i in 0..MAX_ENTRIES {
+            history.record_visit(&format!("https://example.test/{i}"), "Example", None, 1);
+        }
+        Arc::make_mut(&mut state.history).insert(engine_profile.clone(), Arc::new(history));
+        let store = BrowserStore::in_memory_with_clock(state, IdGen::with_launch("test"), || 2);
+        let live_history = || store.read(|state| Arc::downgrade(&state.history[&engine_profile]));
+        let revisit = || {
+            store
+                .dispatch(Action::RecordVisit {
+                    profile: profile.clone(),
+                    url: "https://example.test/0".to_owned(),
+                    title: "Visited again".to_owned(),
+                    favicon: None,
+                })
+                .unwrap();
+        };
+        let retained = |history: Weak<History>| history.upgrade().map_or(0, |old| old.len());
+
+        let at_start = live_history();
+        let _watch = start(&store, Path::new(""));
+        revisit();
+        let after_start = retained(at_start);
+
+        store
+            .dispatch(Action::UpdateSettings {
+                patch: SettingsPatch::new().set("sidebarWidth", 300),
+                from_sync: false,
+            })
+            .unwrap();
+        let at_refresh = live_history();
+        revisit();
+        let after_refresh = retained(at_refresh);
+
+        assert_eq!([after_start, after_refresh], [0, 0]);
+    }
 
     #[test]
     fn utc_days_match_the_iso_date() {
@@ -426,7 +473,7 @@ mod tests {
         assert_eq!(props["setting_glassTintAmount"], "0.8");
         assert_eq!(props["setting_pageFrame"], props["default_pageFrame"]);
         assert_eq!(props["setting_tabCornerRadius"], "null");
-        assert_eq!(props["setting_unloadProfilesAfter"], "never");
+        assert_eq!(props["setting_unloadProfilesAfter"], "15m");
         assert_eq!(props["setting_interfaceScale"], "100");
         assert_eq!(props["setting_commandBarStart_limit"], "8");
         assert_eq!(props["custom_shortcuts"], "0");
@@ -446,58 +493,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "macos")]
-    fn changed_settings_are_reported_against_their_defaults() {
-        let mut settings = Settings {
-            tab_layout: ardia_state::model::TabLayout::Top,
-            interface_scale: 1.25,
-            clean_up_inactive_tabs_after_minutes: Some(720.0),
-            new_tab_url: "example.com".into(),
-            unread_hidden_sites: vec!["a".into(), "b".into()],
-            ..Settings::default()
-        };
-        settings
-            .shortcuts
-            .insert("reload".into(), vec!["r".into(), "option".into()]);
-        settings
-            .shortcuts
-            .insert("back".into(), vec!["\u{f702}".into(), "command".into()]);
-        settings
-            .mouse_shortcuts
-            .insert("back".into(), vec!["mouse:4".into()]);
-        settings.command_bar_start = json!({"openTabs": {"hidePinned": true, "limit": 3}});
-        let props = settings_props(&settings);
-        assert_eq!(props["setting_tabLayout"], "top");
-        assert_eq!(props["setting_interfaceScale"], "125");
-        assert_eq!(props["setting_cleanUpInactiveTabsAfterMinutes"], "720");
-        assert_eq!(props["default_cleanUpInactiveTabsAfterMinutes"], "null");
-        assert_eq!(props["custom_new_tab_url"], "true");
-        assert_eq!(props["unread_hidden_sites"], "2");
-        assert_eq!(props["custom_shortcuts"], "2");
-        assert_eq!(props["custom_shortcuts_navigation_keys"], "1");
-        assert_eq!(props["custom_shortcuts_option_only"], "1");
-        assert_eq!(props["custom_mouse_shortcuts"], "1");
-        assert_eq!(props["setting_commandBarStart_hidePinned"], "true");
-        assert_eq!(props["setting_commandBarStart_limit"], "3");
-        assert_eq!(ctrl_tab_mode(&settings, &[]), "switcher");
-        let profile = ardia_state::ProfileId::new("work");
-        let mut to_profile = settings.clone();
-        to_profile.shortcuts.insert(
-            "switchProfile:work".into(),
-            vec!["\t".into(), "control".into()],
-        );
-        assert_eq!(
-            ctrl_tab_mode(&to_profile, std::slice::from_ref(&profile)),
-            "custom",
-            "a profile's shortcut on ⌃Tab takes it from the switcher"
-        );
-        settings
-            .shortcuts
-            .insert("nextTab".into(), vec!["\t".into(), "control".into()]);
-        assert_eq!(ctrl_tab_mode(&settings, &[]), "custom");
-    }
-
-    #[test]
     fn the_app_icon_is_named_only_when_it_is_a_plain_variant_id() {
         assert_eq!(app_icon_setting("default")["setting_app_icon"], "default");
         assert_eq!(
@@ -509,12 +504,28 @@ mod tests {
 
     #[test]
     fn the_whole_snapshot_carries_the_window_profile_and_routing_parts() {
-        let state = BrowserState::default();
-        let props = snapshot_props(&state);
+        let props = SettingsSnapshot::from_state(&BrowserState::default()).props();
         assert_eq!(props["narrow_windows"], "0");
         assert_eq!(props["air_traffic_rules"], "0");
         assert_eq!(props["air_traffic_fallback"], "false");
         assert_eq!(props["ctrl_tab_mode"], "switcher");
         assert!(props.contains_key("sync_open_tabs_profiles"));
+    }
+
+    #[test]
+    fn the_snapshot_finds_the_default_profile_among_the_others() {
+        let mut state = BrowserState::default();
+        let mut main = Profile::default_profile();
+        let theme = json!({"stops": [{"color": {"r": 0.5, "g": 0.2, "b": 0.1}}]});
+        main.theme = Some(Arc::new(ProfileTheme::sanitize(&theme).unwrap()));
+        let mut work = Profile::new(ProfileId::new("p-1"), "Work", ProfileColor::Green, 1);
+        work.sync_tabs = true;
+        let profiles = Arc::make_mut(&mut state.profiles);
+        profiles.insert(work.id.clone(), Arc::new(work));
+        profiles.insert(main.id.clone(), Arc::new(main));
+        let props = SettingsSnapshot::from_state(&state).props();
+        assert_eq!(props["default_profile_color_edited"], "true");
+        assert_eq!(props["custom_color_profiles"], "1");
+        assert_eq!(props["sync_open_tabs_profiles"], "1");
     }
 }

@@ -2,106 +2,44 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::primitives::a11y::Accessible;
+use crate::primitives::tokens::duration;
+use crate::sidebar::motion_clock;
+
 use crate::scale::px;
+use ardia_state::WindowId;
 use ardia_state::actions::{Action, NewTab};
 use ardia_state::tabs::Tab;
-use ardia_state::{BrowserState, WindowId};
 use ardia_theme::layout::toolbar;
 use gpui::{
     App, ClickEvent, ElementId, Hsla, IntoElement, MouseButton, ParentElement, RenderOnce,
-    SharedString, Styled, Transformation, Window, canvas, div, prelude::*, radians, size, svg,
+    SharedString, Styled, Transformation, Window, canvas, degrees, div, prelude::*, size, svg,
 };
 
-use crate::content::load_fill::ease_enter;
-use crate::content::toolbar::ToolbarInk;
+use crate::content::toolbar::{ToolbarInk, reload_enabled};
 use crate::host::UiHost;
 use crate::look::Palette;
 use crate::msg::{Emit, Msg};
 use crate::pages::links::{OpenMode, open_mode_for, open_url};
-use crate::primitives::controls::tooltip;
+use crate::primitives::controls::{IconButton, tooltip};
 use crate::primitives::icons::Icon;
+use crate::primitives::tokens::ease;
 use crate::window::layout::Rect;
 use crate::window::page_overlays::{HistoryDirection, PaneOverlayMsg, history_items};
 
-pub const STATE_IN: Duration = Duration::from_millis(150);
-pub const STATE_OUT: Duration = Duration::from_millis(250);
-pub const BREATHE_CYCLE: Duration = Duration::from_millis(1420);
+pub const STATE_IN: Duration = duration::BASE;
+pub const STATE_OUT: Duration = duration::SLOW;
+pub const BREATHE_PERIOD: Duration = Duration::from_millis(1420);
 pub const HIDDEN_SCALE: f32 = 0.72;
 pub const BREATHE_SCALE: (f32, f32) = (0.96, 1.06);
 pub const BREATHE_OPACITY: (f32, f32) = (0.86, 1.0);
 pub const RETURN_ROTATION: f32 = 28.0;
-pub const HANDOFF: Duration = Duration::from_millis(300);
+pub const HANDOFF: Duration = duration::SLOWER;
 pub const HANDOFF_INCOMING_DELAY: f32 = 35.0;
 pub const HANDOFF_TRAVEL: f32 = 4.0;
-pub const LONG_PRESS: Duration = Duration::from_millis(450);
+pub const LONG_PRESS_TIMEOUT: Duration = Duration::from_millis(450);
 
-pub fn back_closes_tab(state: &BrowserState, tab: &Tab) -> bool {
-    let Some(opener) = tab.opener_id.as_ref() else {
-        return false;
-    };
-    if !tab.live.peek && tab.link_opener_id.as_ref() != Some(opener) {
-        return false;
-    }
-    let Some(source) = state.tab(opener.as_str()) else {
-        return false;
-    };
-    if source.window_id != tab.window_id || source.profile_id != tab.profile_id {
-        return false;
-    }
-    !state.in_pinned_container(tab.id.as_str())
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct History {
-    pub back: bool,
-    pub forward: bool,
-    pub back_closes: bool,
-}
-
-pub fn history_of(state: &BrowserState, tab: &Tab, host: &dyn UiHost) -> History {
-    history_with(
-        state,
-        tab,
-        host.back_to_new_tab(&tab.id),
-        host.new_tab_shown(&tab.id),
-    )
-}
-
-pub fn history_with(
-    state: &BrowserState,
-    tab: &Tab,
-    back_to_new_tab: bool,
-    new_tab_shown: bool,
-) -> History {
-    let closes = back_closes_tab(state, tab);
-    let behind = back_to_new_tab && !tab.url.is_empty();
-    History {
-        back: !new_tab_shown && (tab.live.can_go_back || behind || closes),
-        forward: new_tab_shown || tab.live.can_go_forward,
-        back_closes: !new_tab_shown && !tab.live.can_go_back && !behind && closes,
-    }
-}
-
-pub fn back_msgs(state: &BrowserState, tab: &Tab, back_to_new_tab: bool) -> Vec<Msg> {
-    if tab.live.can_go_back || back_to_new_tab || !back_closes_tab(state, tab) {
-        return vec![Msg::Back(tab.id.clone())];
-    }
-    if tab.live.peek {
-        return vec![Msg::Store(Action::ClosePeek {
-            window: tab.window_id.clone(),
-        })];
-    }
-    let shown = state.active_tab(tab.window_id.as_str()).map(|t| &t.id) == Some(&tab.id);
-    let mut msgs = vec![
-        Msg::Count("back_closes_to_opener"),
-        Msg::CloseTab(tab.id.clone()),
-    ];
-    if let (true, Some(opener)) = (shown, tab.opener_id.clone()) {
-        msgs.push(Msg::Store(Action::ActivateTab { tab: opener }));
-    }
-    msgs
-}
+mod history;
+pub use history::{History, back_closes_tab, back_msgs, history_of, history_with};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Pose {
@@ -122,11 +60,12 @@ impl Pose {
 
 pub fn reload_poses(loading: bool, since: Option<Duration>) -> (Pose, Pose) {
     let (state, back) = match (loading, since) {
-        (true, Some(t)) if t < STATE_IN => {
-            (ease_enter(t.as_secs_f32() / STATE_IN.as_secs_f32()), 0.0)
-        }
+        (true, Some(t)) if t < STATE_IN => (
+            ease::out_cubic(t.as_secs_f32() / STATE_IN.as_secs_f32()),
+            0.0,
+        ),
         (false, Some(t)) if t < STATE_OUT => {
-            let left = 1.0 - ease_enter(t.as_secs_f32() / STATE_OUT.as_secs_f32());
+            let left = 1.0 - ease::out_cubic(t.as_secs_f32() / STATE_OUT.as_secs_f32());
             (left, left)
         }
         (true, _) => (1.0, 0.0),
@@ -147,14 +86,9 @@ pub fn reload_poses(loading: bool, since: Option<Duration>) -> (Pose, Pose) {
     (reload, stop)
 }
 
-pub fn breathe_level(elapsed: Duration) -> f32 {
-    let t = elapsed.as_secs_f32() / BREATHE_CYCLE.as_secs_f32();
-    (1.0 - (std::f32::consts::TAU * t.fract()).cos()) / 2.0
-}
-
 pub fn handoff_poses(direction: i32, elapsed: Duration) -> (Pose, Pose) {
     let total = HANDOFF.as_secs_f32() * 1000.0;
-    let v = total * ease_enter(elapsed.as_secs_f32() * 1000.0 / total);
+    let v = total * ease::out_cubic(elapsed.as_secs_f32() * 1000.0 / total);
     let d = direction as f32;
     let outgoing = Pose {
         opacity: 1.0 - v / total,
@@ -169,15 +103,6 @@ pub fn handoff_poses(direction: i32, elapsed: Duration) -> (Pose, Pose) {
     (outgoing, incoming)
 }
 
-pub fn navigation_weight(icon: Icon) -> crate::icon_picker::symbols::SymbolWeight {
-    use crate::icon_picker::symbols::SymbolWeight;
-    if icon == Icon::XMark {
-        SymbolWeight::Medium
-    } else {
-        SymbolWeight::Semibold
-    }
-}
-
 fn glyph(icon: Icon, side: f32, color: Hsla, pose: Pose) -> gpui::Div {
     div()
         .absolute()
@@ -189,47 +114,41 @@ fn glyph(icon: Icon, side: f32, color: Hsla, pose: Pose) -> gpui::Div {
         .items_center()
         .justify_center()
         .scale(pose.scale)
-        .rotate(radians(pose.rotation.to_radians()))
+        .rotate(degrees(pose.rotation))
         .opacity(pose.opacity)
-        .child(crate::primitives::icons::icon(icon, side, color).weight(navigation_weight(icon)))
+        .child(
+            crate::primitives::icons::icon(icon, side, color)
+                .weight(crate::icon_picker::symbols::SymbolWeight::Semibold),
+        )
 }
 
-fn breathing_stop(side: f32, color: Hsla, morph: Pose) -> impl IntoElement {
-    let (low_scale, high_scale) = BREATHE_SCALE;
-    let (low_alpha, high_alpha) = BREATHE_OPACITY;
-    let ink = color.opacity(morph.opacity);
-    div()
+fn stop_glyph(color: Hsla, morph: Pose, reduce_motion: bool) -> impl IntoElement {
+    let mark = svg()
         .debug_selector(|| "nav-stop-glyph".into())
+        .data(Icon::XMark.svg().as_bytes())
+        .size(px(toolbar::STOP_GLYPH))
+        .flex_none()
+        .text_color(color.opacity(morph.opacity))
+        .when(!reduce_motion, |mark| {
+            let pose = |scale: f32, alpha| {
+                let side = morph.scale * scale;
+                Transformation::scale(size(side, side)).with_alpha(alpha)
+            };
+            mark.with_timed_transformation(
+                gpui::TimedTransformation::new(BREATHE_PERIOD)
+                    .from(pose(BREATHE_SCALE.0, BREATHE_OPACITY.0))
+                    .to(pose(BREATHE_SCALE.1, BREATHE_OPACITY.1))
+                    .with_easing(gpui::Easing::EaseInOut)
+                    .alternate(),
+            )
+        });
+    div()
         .absolute()
         .inset_0()
         .flex()
         .items_center()
         .justify_center()
-        .child(
-            svg()
-                .data(Icon::XMark.svg().as_bytes())
-                .size(px(side))
-                .flex_none()
-                .text_color(ink)
-                .with_timed_transformation(
-                    gpui::TimedTransformation::new(BREATHE_CYCLE)
-                        .from(
-                            Transformation::scale(size(
-                                morph.scale * low_scale,
-                                morph.scale * low_scale,
-                            ))
-                            .with_alpha(low_alpha),
-                        )
-                        .to(Transformation::scale(size(
-                            morph.scale * high_scale,
-                            morph.scale * high_scale,
-                        ))
-                        .with_alpha(high_alpha))
-                        .with_easing(gpui::Easing::EaseInOut)
-                        .alternate()
-                        .with_max_fps(30.0),
-                ),
-        )
+        .child(mark)
 }
 
 #[derive(Clone)]
@@ -256,24 +175,24 @@ impl NavPlace {
 fn frame(
     id: impl Into<ElementId>,
     place: &NavPlace,
-    ink: &ToolbarInk,
-    enabled: bool,
+    ink: Option<&ToolbarInk>,
     label: SharedString,
+    p: &Palette,
+    window: &mut Window,
+    cx: &mut App,
 ) -> gpui::Stateful<gpui::Div> {
-    let (hover, pressed) = (ink.hover, ink.pressed);
-    div()
-        .id(id)
-        .a11y_button(label)
-        .aria_disabled(!enabled)
-        .absolute()
-        .left(px(place.left))
-        .top(px(place.top))
-        .size(px(place.button))
-        .rounded(px(place.radius))
-        .when(enabled, |this| {
-            this.hover(move |style| style.bg(hover))
-                .active(move |style| style.bg(pressed))
-        })
+    IconButton::navigation_surface(
+        id,
+        label,
+        (place.button, place.radius),
+        ink.map(|ink| (ink.hover, ink.pressed)),
+        p.form_accent,
+        window,
+        cx,
+    )
+    .absolute()
+    .left(px(place.left))
+    .top(px(place.top))
 }
 
 fn inert_press(this: gpui::Stateful<gpui::Div>, target: &'static str) -> gpui::Stateful<gpui::Div> {
@@ -372,7 +291,7 @@ fn open_history(
 
 impl RenderOnce for HistoryButton {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let now = cx.background_executor().now();
+        let now = motion_clock::now_in(cx);
         let enabled = self.enabled();
         let tip = self.tip();
         let state = window.use_keyed_state(
@@ -419,7 +338,16 @@ impl RenderOnce for HistoryButton {
             back: self.back.clone(),
             focus: self.focus.clone(),
         };
-        frame(self.id, &self.place, &self.ink, enabled, tip.clone())
+        let button = frame(
+            self.id,
+            &self.place,
+            enabled.then_some(&self.ink),
+            tip.clone(),
+            &self.p,
+            window,
+            cx,
+        );
+        button
             .debug_selector(move || self.id.into())
             .when(enabled, |this| gesture.attach(this, state.clone(), reduce))
             .when(!enabled, |this| inert_press(this, self.id))
@@ -479,7 +407,7 @@ impl HistoryGesture {
                     emit.send(focus, window, cx);
                 }
                 if !reduce {
-                    let now = cx.background_executor().now();
+                    let now = motion_clock::now_in(cx);
                     state.update(cx, |state, cx| {
                         state.handoff = Some(now);
                         cx.notify();
@@ -521,7 +449,7 @@ impl HistoryGesture {
             let fire = Rc::clone(&long_menu);
             window
                 .spawn(cx, async move |cx| {
-                    cx.background_executor().timer(LONG_PRESS).await;
+                    cx.background_executor().timer(LONG_PRESS_TIMEOUT).await;
                     let _ = cx.update(|window, cx| {
                         let still = watch.read(cx).pressed == token;
                         if still {
@@ -619,7 +547,7 @@ pub fn reload_click(tab: &Tab, loading: bool, platform: bool, shift: bool) -> Ms
 }
 
 pub fn reload_middle_click(tab: &Tab, platform: bool, shift: bool, alt: bool) -> Vec<Msg> {
-    if tab.url.is_empty() {
+    if !reload_enabled(tab) {
         return Vec::new();
     }
     let background = open_mode_for(platform, shift, alt, true) == OpenMode::Background;
@@ -642,7 +570,7 @@ pub fn reload_tip(loading: bool, hint: Option<String>) -> SharedString {
 
 impl RenderOnce for ReloadButton {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let now = cx.background_executor().now();
+        let now = motion_clock::now_in(cx);
         let reduce = cx.reduce_motion();
         let loading = self.loading;
         let state = window.use_keyed_state(
@@ -676,14 +604,23 @@ impl RenderOnce for ReloadButton {
             window.request_animation_frame();
         }
         let (reload, stop) = reload_poses(loading, since);
-        let enabled = self.tab.as_ref().is_some_and(|tab| !tab.url.is_empty());
+        let enabled = self.tab.as_deref().is_some_and(reload_enabled);
         let color = if enabled {
             self.ink.icon
         } else {
             self.ink.icon_disabled
         };
         let tip = reload_tip(loading, self.hint.clone());
-        frame(self.id, &self.place, &self.ink, enabled, tip.clone())
+        let button = frame(
+            self.id,
+            &self.place,
+            enabled.then_some(&self.ink),
+            tip.clone(),
+            &self.p,
+            window,
+            cx,
+        );
+        button
             .debug_selector(move || self.id.into())
             .when(enabled, |this| {
                 this.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -751,14 +688,7 @@ impl RenderOnce for ReloadButton {
                 )
             })
             .when(stop.opacity > 0.0, |this| {
-                if reduce {
-                    this.child(
-                        glyph(Icon::XMark, self.place.glyph, color, stop)
-                            .debug_selector(|| "nav-stop-glyph".into()),
-                    )
-                } else {
-                    this.child(breathing_stop(self.place.glyph, color, stop))
-                }
+                this.child(stop_glyph(color, stop, reduce))
             })
     }
 }
@@ -779,12 +709,22 @@ mod tests {
     }
 
     #[test]
-    fn mac_navigation_is_semibold_and_stop_stays_medium() {
-        use crate::icon_picker::symbols::SymbolWeight;
-        for glyph in [Icon::ChevronLeft, Icon::ChevronRight, Icon::Reload] {
-            assert_eq!(navigation_weight(glyph), SymbolWeight::Semibold);
-        }
-        assert_eq!(navigation_weight(Icon::XMark), SymbolWeight::Medium);
+    fn stop_mark_fills_twelve_points_at_rest() {
+        let tree = usvg::Tree::from_str(Icon::XMark.svg(), &usvg::Options::default()).unwrap();
+        let side = (toolbar::STOP_GLYPH * 2.) as u32;
+        let mut image = resvg::tiny_skia::Pixmap::new(side, side).unwrap();
+        let scale = side as f32 / tree.size().width();
+        resvg::render(
+            &tree,
+            resvg::tiny_skia::Transform::from_scale(scale, scale),
+            &mut image.as_mut(),
+        );
+        let rows = image
+            .pixels()
+            .chunks_exact(side as usize)
+            .filter(|row| row.iter().any(|pixel| pixel.alpha() >= 128))
+            .count();
+        assert_eq!(rows, 24);
     }
 
     #[test]
@@ -802,8 +742,6 @@ mod tests {
             (reload.opacity, reload.rotation, stop.opacity),
             (1.0, 0.0, 0.0)
         );
-        assert!(breathe_level(Duration::ZERO).abs() < 1e-6);
-        assert!((breathe_level(BREATHE_CYCLE / 2) - 1.0).abs() < 1e-4);
     }
 
     #[test]
@@ -818,7 +756,7 @@ mod tests {
 
     #[test]
     fn leaving_the_new_tab_page_lets_back_return_to_it() {
-        let state = BrowserState::default();
+        let state = ardia_state::BrowserState::default();
         let tab = tab("a");
         let plain = history_with(&state, &tab, false, false);
         assert!(!plain.back && !plain.forward);

@@ -46,10 +46,13 @@ pub fn close_with_downloads(c: &Chrome, page: Rect, count: usize) -> AnyElement 
             ],
         },
     );
+    let left = crate::window::overlay_stage::centred_left(c.layout, page, WIDTH);
+    let edge =
+        crate::window::caption_buttons::page_top_clear_of_corner(c.layout, left, WIDTH, page.y);
     div()
         .absolute()
-        .left(px(page.x + (page.w - WIDTH) / 2.0))
-        .top(px(page.y + panel::POPOVER_MARGIN))
+        .left(px(left))
+        .top(px(edge + panel::POPOVER_MARGIN))
         .child(prompt_popover(
             c,
             "close-downloads",

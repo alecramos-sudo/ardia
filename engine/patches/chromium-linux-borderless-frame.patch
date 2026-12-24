@@ -28,7 +28,7 @@ came from the default size, not from saved or copied bounds that happen to match
  namespace {
  
  // This is the same thickness as the resize border on ChromeOS.
-@@ -39,6 +43,9 @@
+@@ -39,6 +43,9 @@ gfx::Insets BrowserFrameViewLayoutLinux::RestoredMirroredFrameBorderInsets()
  }
  
  gfx::Insets BrowserFrameViewLayoutLinux::GetInputInsets() const {
@@ -38,7 +38,7 @@ came from the default size, not from saved or copied bounds that happen to match
    bool showing_shadow = delegate_->ShouldDrawRestoredFrameShadow() &&
                          !delegate_->IsFrameCondensed();
    return gfx::Insets(showing_shadow ? kResizeBorder : 0);
-@@ -50,6 +57,10 @@
+@@ -50,6 +57,10 @@ int BrowserFrameViewLayoutLinux::CaptionButtonY(views::FrameButton button_id,
  }
  
  gfx::Insets BrowserFrameViewLayoutLinux::RestoredFrameBorderInsets() const {
@@ -49,7 +49,7 @@ came from the default size, not from saved or copied bounds that happen to match
    // Unframed mode only has a minimal frame so it is resizable from the borders.
    if (delegate_->GetUnframedModeEnabled()) {
      return gfx::Insets(
-@@ -81,3 +92,7 @@
+@@ -81,3 +92,7 @@ int BrowserFrameViewLayoutLinux::NonClientExtraTopThickness() const {
    }
    return delegate_->IsTabStripVisible() ? 0 : kExtraTopBorder;
  }
@@ -59,7 +59,7 @@ came from the default size, not from saved or copied bounds that happen to match
 +}
 --- a/chrome/browser/ui/views/frame/browser_frame_view_layout_linux.h
 +++ b/chrome/browser/ui/views/frame/browser_frame_view_layout_linux.h
-@@ -36,6 +36,8 @@
+@@ -36,6 +36,8 @@ class BrowserFrameViewLayoutLinux : public OpaqueBrowserFrameViewLayout {
    gfx::Insets RestoredFrameEdgeInsets() const override;
    int NonClientExtraTopThickness() const override;
  
@@ -70,7 +70,7 @@ came from the default size, not from saved or copied bounds that happen to match
  };
 --- a/chrome/browser/ui/views/frame/browser_frame_view_layout_linux_native.cc
 +++ b/chrome/browser/ui/views/frame/browser_frame_view_layout_linux_native.cc
-@@ -39,6 +39,10 @@
+@@ -39,6 +39,10 @@ int BrowserFrameViewLayoutLinuxNative::CaptionButtonY(
  
  gfx::Insets BrowserFrameViewLayoutLinuxNative::RestoredFrameBorderInsets()
      const {
@@ -92,7 +92,7 @@ came from the default size, not from saved or copied bounds that happen to match
  namespace {
  
  // The resize border at the top of the caption area. Only used when frame
-@@ -70,6 +72,9 @@
+@@ -70,6 +72,9 @@ gfx::ShadowValues BrowserFrameViewLinux::GetShadowValues(bool active) {
  
  void BrowserFrameViewLinux::PaintRestoredFrameBorder(
      gfx::Canvas* canvas) const {
@@ -102,7 +102,7 @@ came from the default size, not from saved or copied bounds that happen to match
  #if BUILDFLAG(IS_LINUX)
    const bool tiled = browser_widget()->tiled();
  #else
-@@ -90,6 +95,9 @@
+@@ -90,6 +95,9 @@ void BrowserFrameViewLinux::GetWindowMask(const gfx::Size& size,
  }
  
  bool BrowserFrameViewLinux::ShouldDrawRestoredFrameShadow() const {
@@ -112,7 +112,7 @@ came from the default size, not from saved or copied bounds that happen to match
    return static_cast<BrowserNativeWidgetAuraLinux*>(
               browser_widget()->browser_native_widget())
        ->ShouldDrawRestoredFrameShadow();
-@@ -114,6 +122,19 @@
+@@ -114,6 +122,19 @@ void BrowserFrameViewLinux::OnWindowButtonOrderingChange() {
  }
  
  int BrowserFrameViewLinux::NonClientHitTest(const gfx::Point& point) {
@@ -132,7 +132,7 @@ came from the default size, not from saved or copied bounds that happen to match
    int frame_component = OpaqueBrowserFrameView::NonClientHitTest(point);
    // Allow resizing at the top of the caption area. This is only done when
    // shadows are not drawn, since the resize area is on the shadows otherwise.
-@@ -126,6 +146,9 @@
+@@ -125,6 +146,9 @@ int BrowserFrameViewLinux::NonClientHitTest(const gfx::Point& point) {
  }
  
  float BrowserFrameViewLinux::GetRestoredCornerRadiusDip() const {
@@ -144,7 +144,7 @@ came from the default size, not from saved or copied bounds that happen to match
  #else
 --- a/chrome/browser/ui/views/frame/browser_frame_view_linux_native.cc
 +++ b/chrome/browser/ui/views/frame/browser_frame_view_linux_native.cc
-@@ -11,6 +11,8 @@
+@@ -12,6 +12,8 @@
  #include "ui/views/window/frame_background.h"
  #include "ui/views/window/frame_view_utils_linux.h"
  
@@ -153,7 +153,7 @@ came from the default size, not from saved or copied bounds that happen to match
  BrowserFrameViewLinuxNative::BrowserFrameViewLinuxNative(
      BrowserWidget* widget,
      BrowserView* browser_view,
-@@ -52,11 +54,17 @@
+@@ -62,11 +64,17 @@ void BrowserFrameViewLinuxNative::OnThemeChanged() {
  }
  
  float BrowserFrameViewLinuxNative::GetRestoredCornerRadiusDip() const {
@@ -173,7 +173,7 @@ came from the default size, not from saved or copied bounds that happen to match
        GetInputInsets());
 --- a/chrome/browser/ui/views/frame/browser_view.cc
 +++ b/chrome/browser/ui/views/frame/browser_view.cc
-@@ -465,6 +465,18 @@
+@@ -463,6 +463,18 @@ bool ArdiaLinuxFramelessApp(const BrowserWindowInterface* browser) {
    return init && g_ardia_linux_frameless_app(init->create_params().app_name);
  }
  
@@ -194,7 +194,7 @@ came from the default size, not from saved or copied bounds that happen to match
  bool ArdiaLinuxBackgroundInstance() {
 --- a/chrome/browser/ui/views/frame/browser_desktop_window_tree_host_linux.cc
 +++ b/chrome/browser/ui/views/frame/browser_desktop_window_tree_host_linux.cc
-@@ -122,6 +122,9 @@
+@@ -122,6 +122,9 @@ bool BrowserDesktopWindowTreeHostLinux::UsesNativeSystemMenu() const {
  void BrowserDesktopWindowTreeHostLinux::FrameTypeChanged() {
    DesktopWindowTreeHostPlatform::FrameTypeChanged();
    UpdateFrameHints();
@@ -206,20 +206,20 @@ came from the default size, not from saved or copied bounds that happen to match
  void BrowserDesktopWindowTreeHostLinux::TabDraggingKindChanged(
 --- a/ui/ozone/platform/x11/x11_window.cc
 +++ b/ui/ozone/platform/x11/x11_window.cc
-@@ -1357,6 +1357,10 @@
- 
- bool X11Window::IsWmSyncActiveForTest() {
+@@ -1372,6 +1372,10 @@ bool X11Window::IsWmSyncActiveForTest() {
    return bounds_wm_sync_.get();
-+}
-+
-+void X11Window::RefreshDecorationInsets() {
-+  UpdateDecorationInsets();
  }
  
++void X11Window::RefreshDecorationInsets() {
++  UpdateDecorationInsets();
++}
++
  bool X11Window::HandleAsAtkEvent(const x11::Event& event) {
+ #if !BUILDFLAG(USE_ATK)
+   // TODO(crbug.com/40653448): Support ATK in Ozone/X11.
 --- a/ui/ozone/platform/x11/x11_window.h
 +++ b/ui/ozone/platform/x11/x11_window.h
-@@ -159,6 +159,7 @@
+@@ -171,6 +171,7 @@ class X11Window : public PlatformWindow,
    bool CanResetOverrideRedirect() const override;
    void SetX11ExtensionDelegate(X11ExtensionDelegate* delegate) override;
    bool IsWmSyncActiveForTest() override;
@@ -229,7 +229,7 @@ came from the default size, not from saved or copied bounds that happen to match
    void OnEvent(const x11::Event& event) override;
 --- a/ui/platform_window/extensions/x11_extension.h
 +++ b/ui/platform_window/extensions/x11_extension.h
-@@ -49,6 +49,8 @@
+@@ -49,6 +49,8 @@ class COMPONENT_EXPORT(PLATFORM_WINDOW) X11Extension {
    // Indicates whether a WmSync is pending. Should only be used for testing.
    virtual bool IsWmSyncActiveForTest() = 0;
  
@@ -240,7 +240,7 @@ came from the default size, not from saved or copied bounds that happen to match
  
 --- a/ui/ozone/platform/wayland/host/wayland_toplevel_window.cc
 +++ b/ui/ozone/platform/wayland/host/wayland_toplevel_window.cc
-@@ -925,6 +925,12 @@
+@@ -992,6 +992,12 @@ void WaylandToplevelWindow::UnsetAppmenu() {
    appmenu_object_path_.clear();
  }
  
@@ -255,7 +255,7 @@ came from the default size, not from saved or copied bounds that happen to match
    if (xdg_toplevel_) {
 --- a/ui/ozone/platform/wayland/host/wayland_toplevel_window.h
 +++ b/ui/ozone/platform/wayland/host/wayland_toplevel_window.h
-@@ -136,6 +136,7 @@
+@@ -140,6 +140,7 @@ class WaylandToplevelWindow : public WaylandWindow,
    void SetAppmenu(const std::string& service_name,
                    const std::string& object_path) override;
    void UnsetAppmenu() override;
@@ -274,9 +274,9 @@ came from the default size, not from saved or copied bounds that happen to match
  namespace ui {
  
  namespace {
-@@ -296,6 +298,10 @@
+@@ -298,6 +300,10 @@ void XdgToplevel::OnDecorationConfigure(void* data,
    auto* self = static_cast<XdgToplevel*>(data);
-   DCHECK(self);
+   CHECK(self, base::NotFatalUntil::M163);
    self->decoration_mode_ = ToDecorationMode(mode);
 +  self->compositor_decoration_mode_ = mode;
 +  if (g_ardia_linux_compositor_decoration_changed && self->window()) {
@@ -287,7 +287,7 @@ came from the default size, not from saved or copied bounds that happen to match
  void XdgToplevel::SetTopLevelDecorationMode(DecorationMode requested_mode) {
 --- a/ui/ozone/platform/wayland/host/xdg_toplevel.h
 +++ b/ui/ozone/platform/wayland/host/xdg_toplevel.h
-@@ -55,6 +55,9 @@
+@@ -55,6 +55,9 @@ class XdgToplevel {
    void SetAppId(const std::string& app_id);
    void ShowWindowMenu(WaylandConnection* connection, const gfx::Point& point);
    void SetDecoration(DecorationMode decoration);
@@ -297,7 +297,7 @@ came from the default size, not from saved or copied bounds that happen to match
    void SetSystemModal(bool modal);
    void SetIcon(const gfx::ImageSkia& icon);
  
-@@ -105,6 +108,7 @@
+@@ -105,6 +108,7 @@ class XdgToplevel {
    // On client side, it keeps track of the decoration mode currently in
    // use if xdg-decoration protocol extension is available.
    DecorationMode decoration_mode_ = DecorationMode::kNone;
@@ -307,7 +307,7 @@ came from the default size, not from saved or copied bounds that happen to match
  }  // namespace ui
 --- a/ui/platform_window/extensions/wayland_extension.h
 +++ b/ui/platform_window/extensions/wayland_extension.h
-@@ -68,6 +68,8 @@
+@@ -68,6 +68,8 @@ class COMPONENT_EXPORT(PLATFORM_WINDOW) WaylandToplevelExtension {
    // Unsets the appmenu associated with this toplevel.
    virtual void UnsetAppmenu() = 0;
  
@@ -318,7 +318,7 @@ came from the default size, not from saved or copied bounds that happen to match
  
 --- a/chrome/browser/ui/views/BUILD.gn
 +++ b/chrome/browser/ui/views/BUILD.gn
-@@ -741,6 +741,7 @@
+@@ -744,6 +744,7 @@ if (is_linux) {
        "//chrome/browser/ui/views/frame:browser_frame_view_linux",
        "//chrome/common:constants",
        "//components/prefs",
@@ -337,7 +337,7 @@ came from the default size, not from saved or copied bounds that happen to match
  class WindowSizerLinux : public WindowSizer {
   public:
    WindowSizerLinux(std::unique_ptr<StateProvider> state_provider,
-@@ -19,6 +21,8 @@
+@@ -19,6 +21,8 @@ class WindowSizerLinux : public WindowSizer {
  
   protected:
    void AdjustWorkAreaForPlatform(gfx::Rect& work_area) override;
@@ -377,7 +377,7 @@ came from the default size, not from saved or copied bounds that happen to match
  // static
  void WindowSizer::GetBrowserWindowBoundsAndShowState(
      std::unique_ptr<StateProvider> state_provider,
-@@ -51,3 +64,11 @@
+@@ -51,3 +64,11 @@ void WindowSizerLinux::AdjustWorkAreaForPlatform(gfx::Rect& work_area) {
          BrowserFrameViewLinux::GetShadowValues(true)));
    }
  }

@@ -1,9 +1,13 @@
-use super::{whole_scene_layer, window_move_follows_press};
+use super::{
+    HandedMoveStep, HandedWindowMove, handed_move_step, native_move_declined, whole_scene_layer,
+    window_move_follows_press,
+};
 use gpui::{
     AppContext as _, Bounds, ComposedSceneLayer, CompositionSurfaceId, ContentMask, Context,
     DevicePixels, IntoElement, ParentElement as _, PlatformHeadlessRenderer as _, Quad, Render,
     ScaledPixels, Scene, Styled as _, TestAppContext, Window, div, point, px, size,
 };
+use objc2_foundation::NSPoint;
 
 use objc2_app_kit::NSEventType;
 
@@ -141,4 +145,78 @@ fn a_window_move_started_by_a_drag_follows_the_press_that_began_it() {
     ] {
         assert!(!window_move_follows_press(current), "{current:?}");
     }
+}
+
+fn handed(following: bool) -> HandedWindowMove {
+    HandedWindowMove {
+        serial: 7,
+        pointer: NSPoint::new(400., 300.),
+        origin: NSPoint::new(100., 50.),
+        following,
+        travelled: false,
+    }
+}
+
+#[test]
+fn a_window_move_macos_declines_with_the_button_held_is_followed_from_the_press() {
+    let waiting = handed(false);
+    assert!(native_move_declined(&waiting, 7, true));
+    assert!(!native_move_declined(&waiting, 7, false));
+    assert!(!native_move_declined(&waiting, 8, true));
+    assert!(!native_move_declined(&handed(true), 7, true));
+    assert_eq!(
+        handed(true).origin_at(NSPoint::new(484., 277.)),
+        Some(NSPoint::new(184., 27.))
+    );
+}
+
+#[test]
+fn a_double_click_wobble_never_moves_a_followed_window() {
+    let mut followed = handed(true);
+    assert_eq!(followed.origin_at(NSPoint::new(402., 301.)), None);
+    assert_eq!(followed.origin_at(NSPoint::new(400., 303.)), None);
+    assert_eq!(
+        followed.origin_at(NSPoint::new(404., 300.)),
+        Some(NSPoint::new(104., 50.))
+    );
+    assert_eq!(
+        followed.origin_at(NSPoint::new(401., 300.)),
+        Some(NSPoint::new(101., 50.))
+    );
+}
+
+#[test]
+fn only_a_followed_move_takes_the_drags_and_the_release_ends_it() {
+    let following = handed(true);
+    let waiting = handed(false);
+    assert_eq!(
+        handed_move_step(Some(&following), NSEventType::LeftMouseDragged),
+        HandedMoveStep::Follow
+    );
+    assert_eq!(
+        handed_move_step(Some(&following), NSEventType::LeftMouseUp),
+        HandedMoveStep::FollowAndRelease
+    );
+    assert_eq!(
+        handed_move_step(Some(&waiting), NSEventType::LeftMouseDragged),
+        HandedMoveStep::Pass
+    );
+    assert_eq!(
+        handed_move_step(Some(&waiting), NSEventType::LeftMouseUp),
+        HandedMoveStep::Release
+    );
+    for move_state in [&following, &waiting] {
+        assert_eq!(
+            handed_move_step(Some(move_state), NSEventType::LeftMouseDown),
+            HandedMoveStep::Release
+        );
+        assert_eq!(
+            handed_move_step(Some(move_state), NSEventType::MouseMoved),
+            HandedMoveStep::Pass
+        );
+    }
+    assert_eq!(
+        handed_move_step(None, NSEventType::LeftMouseDragged),
+        HandedMoveStep::Pass
+    );
 }

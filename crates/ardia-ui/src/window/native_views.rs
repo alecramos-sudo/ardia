@@ -13,6 +13,7 @@ use crate::keybindings::RunReservedCommand;
 struct Owned {
     window: WindowId,
     view: NativeView,
+    retired_seen: u64,
     corners: Option<Corners<Pixels>>,
     hole: Corners<Pixels>,
 }
@@ -52,7 +53,7 @@ pub fn page_retired(handle: NativeViewHandle) {
     RETIRED_LATEST.store(next, std::sync::atomic::Ordering::Release);
 }
 
-fn retired_since(seen: u64) -> (u64, Vec<usize>) {
+fn retired_since(seen: u64) -> (u64, Vec<(u64, usize)>) {
     let latest = RETIRED_LATEST.load(std::sync::atomic::Ordering::Acquire);
     if latest == seen {
         return (latest, Vec::new());
@@ -61,12 +62,12 @@ fn retired_since(seen: u64) -> (u64, Vec<usize>) {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let latest = retired.back().map_or(latest, |(at, _)| *at);
-    let pointers = retired
+    let since = retired
         .iter()
         .filter(|(at, _)| *at > seen)
-        .map(|(_, pointer)| *pointer)
+        .copied()
         .collect();
-    (latest, pointers)
+    (latest, since)
 }
 
 fn key_of(handle: NativeViewHandle) -> usize {
@@ -174,6 +175,27 @@ fn release(pointer: usize, owner: WindowId, cx: &mut App) -> bool {
     false
 }
 
+fn let_go_of_a_reused_address(pointer: usize, cx: &mut App) {
+    let latest = RETIRED_LATEST.load(std::sync::atomic::Ordering::Acquire);
+    let checked = cx
+        .try_global::<NativeOwners>()
+        .and_then(|owners| owners.views.get(&pointer))
+        .is_none_or(|owned| owned.retired_seen == latest);
+    if checked {
+        return;
+    }
+    let views = &mut cx.global_mut::<NativeOwners>().views;
+    let gone = views.get_mut(&pointer).is_some_and(|owned| {
+        let (latest, retired) = retired_since(owned.retired_seen);
+        owned.retired_seen = latest;
+        retired.iter().any(|(_, gone)| *gone == pointer)
+    });
+    if gone {
+        let gone = views.remove(&pointer);
+        drop(gone);
+    }
+}
+
 impl NativeViews {
     pub fn attach(
         &mut self,
@@ -199,6 +221,7 @@ impl NativeViews {
             self.slots.remove(&slot);
             release(previous, me, cx);
         }
+        let_go_of_a_reused_address(pointer, cx);
         let existing = cx
             .try_global::<NativeOwners>()
             .and_then(|owners| owners.views.get(&pointer))
@@ -208,6 +231,7 @@ impl NativeViews {
         }
         match existing {
             Some((owner, view)) if owner == me => {
+                view.set_background(background, cx);
                 self.slots.insert(slot, pointer);
                 return Some(view);
             }
@@ -219,7 +243,12 @@ impl NativeViews {
             None => {}
         }
         let raw = NonNull::new(handle.as_ptr().cast::<c_void>())?;
-        let view = match unsafe { NativeView::new(raw, window, cx) } {
+        let attached =
+            NativeView::try_adopt_staged(raw, window, cx).and_then(|adopted| match adopted {
+                Some(view) => Ok(view),
+                None => unsafe { NativeView::new(raw, window, cx) },
+            });
+        let view = match attached {
             Ok(view) => view,
             Err(error) => {
                 if self.refused.insert(pointer) {
@@ -237,6 +266,7 @@ impl NativeViews {
             Owned {
                 window: me,
                 view: view.clone(),
+                retired_seen: RETIRED_LATEST.load(std::sync::atomic::Ordering::Acquire),
                 corners: None,
                 hole: Corners::default(),
             },
@@ -369,20 +399,49 @@ impl NativeViews {
         gone
     }
 
-    pub fn release_retired(&mut self, owner: WindowId, cx: &mut App) -> Vec<usize> {
+    pub fn retain_handing_focus_to(
+        &mut self,
+        owner: WindowId,
+        keep: impl Fn(&TabId) -> bool,
+        fallback: &FocusHandle,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        let released_held_focus = self
+            .slots
+            .iter()
+            .filter(|((tab, _), _)| !keep(tab))
+            .any(|(_, &pointer)| view_holds_focus(pointer, window, cx));
+        if released_held_focus {
+            window.focus(fallback, cx);
+        }
+        self.retain(owner, keep, cx);
+        released_held_focus
+    }
+
+    pub fn release_retired(&mut self, owner: WindowId, cx: &mut App) {
         let (latest, retired) = retired_since(self.retired_seen);
         self.retired_seen = latest;
         if retired.is_empty() {
-            return Vec::new();
+            return;
         }
-        self.refused.retain(|pointer| !retired.contains(pointer));
+        let attached_here_since = |pointer: usize| {
+            cx.try_global::<NativeOwners>()
+                .and_then(|owners| owners.views.get(&pointer))
+                .filter(|owned| owned.window == owner)
+                .map_or(0, |owned| owned.retired_seen)
+        };
+        let gone: std::collections::HashSet<usize> = retired
+            .into_iter()
+            .filter(|(at, pointer)| *at > attached_here_since(*pointer))
+            .map(|(_, pointer)| pointer)
+            .collect();
+        self.refused.retain(|pointer| !gone.contains(pointer));
         let gone: Vec<usize> = self
             .slots
-            .values()
-            .copied()
-            .filter(|pointer| retired.contains(pointer))
+            .extract_if(|_, pointer| gone.contains(pointer))
+            .map(|(_, pointer)| pointer)
             .collect();
-        self.slots.retain(|_, pointer| !retired.contains(pointer));
         let released = gone
             .iter()
             .filter(|pointer| release(**pointer, owner, cx))
@@ -393,7 +452,6 @@ impl NativeViews {
                 released as u64,
             );
         }
-        gone
     }
 
     pub fn release_all(&mut self, owner: WindowId, cx: &mut App) {
@@ -402,11 +460,11 @@ impl NativeViews {
         }
     }
 
-    pub fn attached(&self) -> impl Iterator<Item = (&TabId, usize)> {
+    pub fn attached(&self) -> impl Iterator<Item = &TabId> {
         self.slots
             .iter()
             .filter(|((_, devtools), _)| !devtools)
-            .map(|((tab, _), pointer)| (tab, *pointer))
+            .map(|((tab, _), _)| tab)
     }
 
     pub fn len(&self) -> usize {

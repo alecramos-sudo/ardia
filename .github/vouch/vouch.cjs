@@ -54,12 +54,33 @@ const MEDIA_PATTERNS = [
 const REVIEW_BOT_BLOCKS = [
   /<!--\s*greptile_comment\s*-->[\s\S]*?(?:<!--\s*\/greptile_comment\s*-->|$)/gi,
   /<!--\s*This is an auto-generated comment\b[^>]*-->[\s\S]*?(?:<!--\s*end of auto-generated comment\b[^>]*-->|$)/gi,
+  /<!--\s*codesmith:footer\s*-->[\s\S]*?(?:<!--\s*\/codesmith:footer\s*-->|$)/gi,
 ];
+const CODE_SPAN = /^ {0,3}(`{3,})[^`\n]*$[\s\S]*?(?:^ {0,3}\1|(?![\s\S]))|^ {0,3}(~{3,}).*$[\s\S]*?(?:^ {0,3}\2|(?![\s\S]))|(`+)(?!`)(?:(?!\n\s*\n)[\s\S])*?(?<!`)\3(?!`)/gm;
 const CLOSING_REFERENCE = /(?:^|[^A-Za-z0-9_])(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?[^\S\n]+#(\d+)/gim;
-const GATED_WORKFLOWS = ["ios.yml", "android.yml", "linux.yml", "linux-engine-fixtures.yml", "windows.yml", "rust.yml", "gpui.yml", "engine-series.yml"];
+const GATED_WORKFLOWS = [
+  "bot.yml",
+  "mobile-core.yml",
+  "arch.yml",
+  "perf-gate.yml",
+  "linux.yml",
+  "linux-engine-fixtures.yml",
+  "windows.yml",
+  "rust.yml",
+  "gpui.yml",
+  "kani.yml",
+  "merge-check.yml",
+  "engine-series.yml",
+  "checks.yml",
+  "conventions.yml",
+  "windows-engine-inputs.yml",
+  "engine-ci.yml",
+  "verus.yml",
+];
 const GATE_JOB = "gate";
+const GATE_JOB_BY_WORKFLOW = { "engine-ci.yml": "vouch" };
 const ROUTE_JOB = "route";
-const NOT_BUILD_JOBS = [GATE_JOB, ROUTE_JOB];
+const NOT_BUILD_JOBS = [GATE_JOB, ROUTE_JOB, ...Object.values(GATE_JOB_BY_WORKFLOW)];
 const TRUSTED_STATUSES = ["bot", "team", "collaborator", "vouched"];
 const WRITE_PERMISSIONS = ["admin", "write"];
 const COLLABORATOR_ASSOCIATIONS = ["OWNER", "MEMBER", "COLLABORATOR"];
@@ -69,6 +90,10 @@ const SWEEP_WRITE_INTERVAL_MS = 1000;
 const RUN_SETTLE_INTERVAL_MS = 15000;
 const RUN_SETTLE_ATTEMPTS = 6;
 const REPO_ROOT = path.resolve(__dirname, "..", "..");
+
+function gateJobOf(workflow) {
+  return GATE_JOB_BY_WORKFLOW[workflow] || GATE_JOB;
+}
 
 function loadRepoFiles(root = REPO_ROOT) {
   const read = (relative) => fs.readFileSync(path.join(root, relative), "utf8");
@@ -159,7 +184,7 @@ function authorsWords(body) {
 }
 
 function hasMedia(body) {
-  const text = authorsWords(body);
+  const text = authorsWords(String(body || "").replace(CODE_SPAN, ""));
   return MEDIA_PATTERNS.some((pattern) => pattern.test(text));
 }
 
@@ -503,7 +528,7 @@ function runBelongsTo(pr) {
     run.head_repository.full_name === headRepository;
 }
 
-async function newestRun(session, workflow, pr, { waitForCompletion }) {
+async function runsNewestFirst(session, workflow, pr, { waitForCompletion }) {
   const { github, repo } = session;
   for (let attempt = 1; ; attempt += 1) {
     const { data } = await github.rest.actions.listWorkflowRuns({
@@ -513,11 +538,35 @@ async function newestRun(session, workflow, pr, { waitForCompletion }) {
       head_sha: pr.head.sha,
       per_page: 100,
     });
-    const newest = data.workflow_runs.find(runBelongsTo(pr)) || null;
-    const settled = !newest || newest.status === "completed";
-    if (settled || !waitForCompletion || attempt === RUN_SETTLE_ATTEMPTS) return newest;
+    const runs = data.workflow_runs.filter(runBelongsTo(pr)).sort((a, b) => b.id - a.id);
+    const settled = !runs.length || runs[0].status === "completed";
+    if (settled || !waitForCompletion || attempt === RUN_SETTLE_ATTEMPTS) return runs;
     await session.settle();
   }
+}
+
+async function skippedBuildRun(session, workflow, pr, { waitForCompletion }) {
+  const { github, repo } = session;
+  const gateJob = gateJobOf(workflow);
+  for (const run of await runsNewestFirst(session, workflow, pr, { waitForCompletion })) {
+    if (run.status !== "completed") return null;
+    if (run.conclusion === "skipped") continue;
+    if (run.conclusion !== "success") return null;
+    const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, {
+      ...repo,
+      run_id: run.id,
+      filter: "latest",
+      per_page: 100,
+    });
+    if (jobs.length > 0 && jobs.every((job) => job.conclusion === "skipped")) continue;
+    const buildJobs = jobs.filter((job) => !NOT_BUILD_JOBS.includes(job.name));
+    const gateSkippedTheBuild =
+      jobs.some((job) => job.name === gateJob && job.conclusion === "success") &&
+      buildJobs.length > 0 &&
+      buildJobs.every((job) => job.conclusion === "skipped");
+    return gateSkippedTheBuild ? run : null;
+  }
+  return null;
 }
 
 async function rerunSkippedBuilds(session, pr, { waitForCompletion = false } = {}) {
@@ -526,26 +575,14 @@ async function rerunSkippedBuilds(session, pr, { waitForCompletion = false } = {
   const started = [];
   if (!headSha) return started;
   for (const workflow of GATED_WORKFLOWS) {
-    const newest = await newestRun(session, workflow, pr, { waitForCompletion });
-    if (!newest || newest.status !== "completed" || newest.conclusion !== "success") continue;
-    const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, {
-      ...repo,
-      run_id: newest.id,
-      filter: "latest",
-      per_page: 100,
-    });
-    const buildJobs = jobs.filter((job) => !NOT_BUILD_JOBS.includes(job.name));
-    const gateSkippedTheBuild =
-      jobs.some((job) => job.name === GATE_JOB && job.conclusion === "success") &&
-      buildJobs.length > 0 &&
-      buildJobs.every((job) => job.conclusion === "skipped");
-    if (!gateSkippedTheBuild) continue;
+    const run = await skippedBuildRun(session, workflow, pr, { waitForCompletion });
+    if (!run) continue;
     try {
-      await write(session, () => github.rest.actions.reRunWorkflow({ ...repo, run_id: newest.id }));
-      started.push({ workflow, runId: newest.id, number: pr.number });
-      core.info(`Re-ran ${workflow} run ${newest.id} for #${pr.number}`);
+      await write(session, () => github.rest.actions.reRunWorkflow({ ...repo, run_id: run.id }));
+      started.push({ workflow, runId: run.id, number: pr.number });
+      core.info(`Re-ran ${workflow} run ${run.id} for #${pr.number}`);
     } catch (error) {
-      core.warning(`Could not re-run ${workflow} run ${newest.id} for #${pr.number}: ${error.message}`);
+      core.warning(`Could not re-run ${workflow} run ${run.id} for #${pr.number}: ${error.message}`);
     }
   }
   return started;
@@ -688,6 +725,8 @@ mutation VouchMinimize($id: ID!, $classifier: ReportedContentClassifiers!) {
 
 const RETIRED_CHECK_WORKFLOWS = new Map([["Linked issue", "pull_request_target"]]);
 const LAND_GATE_CHECK = "Land gate";
+const LAND_WORKFLOW = "Land";
+const DRAFT_RUN = " (draft)";
 const ACTIONS_APP = "github-actions";
 
 function nodesOf(connection) {
@@ -704,7 +743,8 @@ function latestChecks(checks) {
   const startedAt = (check) => (check.startedAt ? Date.parse(check.startedAt) : Infinity);
   for (const check of checks) {
     const held = newest.get(check.key);
-    if (!held || startedAt(check) >= startedAt(held)) newest.set(check.key, check);
+    const replaces = !held || (Boolean(held.draft) === Boolean(check.draft) ? startedAt(check) >= startedAt(held) : Boolean(held.draft));
+    if (replaces) newest.set(check.key, check);
   }
   return [...newest.values()].map(({ name, conclusion }) => ({ name, conclusion }));
 }
@@ -716,7 +756,8 @@ function rollupChecks(commit) {
     const run = node.__typename === "CheckRun" && node.checkSuite && node.checkSuite.workflowRun;
     return Boolean(run && run.workflow && RETIRED_CHECK_WORKFLOWS.get(run.workflow.name) === run.event);
   };
-  const landVerdict = (node) => node.__typename === "CheckRun" && node.name === LAND_GATE_CHECK && Boolean(node.checkSuite && node.checkSuite.app && node.checkSuite.app.slug === ACTIONS_APP);
+  const byActions = (node) => node.__typename === "CheckRun" && Boolean(node.checkSuite && node.checkSuite.app && node.checkSuite.app.slug === ACTIONS_APP);
+  const landVerdict = (node) => byActions(node) && (node.name === LAND_GATE_CHECK || Boolean(node.checkSuite.workflowRun && node.checkSuite.workflowRun.workflow && node.checkSuite.workflowRun.workflow.name === LAND_WORKFLOW));
   return latestChecks(
     contexts.filter((node) => !ownStatus(node) && !retired(node) && !landVerdict(node)).map((node) => {
       if (node.__typename === "StatusContext") {
@@ -726,7 +767,8 @@ function rollupChecks(commit) {
       const workflow = suite.workflowRun && suite.workflowRun.workflow ? suite.workflowRun.workflow.name : null;
       const source = workflow || (suite.app ? suite.app.slug : "");
       return {
-        key: `check:${source}/${node.name}`,
+        key: `check:${source}/${node.name.endsWith(DRAFT_RUN) ? node.name.slice(0, -DRAFT_RUN.length) : node.name}`,
+        draft: node.name.endsWith(DRAFT_RUN),
         name: node.name,
         conclusion: node.status === "COMPLETED" ? node.conclusion : null,
         startedAt: node.startedAt,
@@ -1449,11 +1491,14 @@ async function gate(args) {
 }
 
 module.exports = {
+  rollupChecks,
+  DRAFT_RUN,
   TRUSTED,
   UNVOUCHED,
   DENOUNCED,
   RUN_CI,
   GATED_WORKFLOWS,
+  gateJobOf,
   LABEL_SPECS,
   NOT_A_BUG_FIX,
   OVER_LIMIT,
@@ -1469,6 +1514,7 @@ module.exports = {
   OPEN_PR_LIMIT,
   BUG_FIX_STATUS_CONTEXT,
   LAND_GATE_CHECK,
+  LAND_WORKFLOW,
   loadRepoFiles,
   parseVouchedList,
   listStatus,

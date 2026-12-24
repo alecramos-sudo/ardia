@@ -6,7 +6,8 @@ use crate::telemetry_events::{ago, bucket};
 
 pub const LAST_WINDOW_RESTORED_EVENT: &str = "last_window_restored";
 pub const LAST_WINDOW_QUITS: &str = "last_window_quits";
-pub const QUITS_WITH_LAST_WINDOW: bool = cfg!(not(target_os = "macos"));
+pub const QUITS_WITH_LAST_WINDOW: bool =
+    ardia_platform::HostCapabilities::current().quits_with_last_window();
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LastWindowSource {
@@ -53,6 +54,11 @@ pub fn opens_a_fresh_window(state: &BrowserState) -> bool {
         && !state.closed.windows.last().is_some_and(|c| c.last_window)
 }
 
+pub fn closed_window_waits(state: &BrowserState) -> bool {
+    state.main_window_for(None).is_none()
+        && state.closed.windows.last().is_some_and(|c| c.last_window)
+}
+
 pub fn quits_without_windows(state: &BrowserState, background: bool, downloading: u32) -> bool {
     !background && downloading == 0 && state.windows.is_empty()
 }
@@ -78,10 +84,11 @@ impl AppCoordinator {
     pub(crate) fn quit_if_no_window_is_left(&self) {
         if self.is_shutting_down()
             || !quits_without_windows(
-                &self.store().snapshot(),
+                &self.shown_state(),
                 self.config().background,
                 self.downloads_in_progress(),
             )
+            || self.hold_quit_for_undecided_links()
         {
             return;
         }
@@ -91,7 +98,7 @@ impl AppCoordinator {
     }
 
     pub(crate) fn note_downloads_without_windows(&self) {
-        if self.store().snapshot().windows.is_empty() && self.downloads_in_progress() == 0 {
+        if self.shown_state().windows.is_empty() && self.downloads_in_progress() == 0 {
             self.effect(crate::coordinator::ShellEffect::WindowsRanOut);
         }
     }
@@ -157,13 +164,9 @@ mod tests {
     }
 
     fn windowed_app(background: bool) -> Arc<AppCoordinator> {
-        let store = Arc::new(BrowserStore::in_memory(
-            BrowserState::from_session(
-                SessionData::fresh(LoadOptions::default()),
-                1_795_000_000_000,
-            ),
-            IdGen::with_launch("w7140"),
-        ));
+        let store = Arc::new(crate::test_fixtures::fresh_store(IdGen::with_launch(
+            "w7140",
+        )));
         let engine: Arc<dyn BrowserEngine> = Arc::new(MockBrowserEngine::started());
         let config = crate::CoordinatorConfig {
             background,
@@ -206,7 +209,17 @@ mod tests {
 
     #[test]
     fn only_the_mac_keeps_running_once_its_last_window_closes() {
-        assert_eq!(QUITS_WITH_LAST_WINDOW, !cfg!(target_os = "macos"));
+        assert_eq!(
+            QUITS_WITH_LAST_WINDOW,
+            ardia_platform::HostCapabilities::current().quits_with_last_window()
+        );
+        for os in ardia_platform::OsKind::ALL {
+            assert_eq!(
+                ardia_platform::HostCapabilities::for_os(os).quits_with_last_window(),
+                !os.is_mac(),
+                "{os:?}"
+            );
+        }
     }
 
     #[test]

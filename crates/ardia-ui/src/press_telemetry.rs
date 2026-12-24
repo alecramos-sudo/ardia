@@ -1,8 +1,10 @@
+pub(crate) mod dead_click;
+
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use ardia_state::windows::{BrowserWindow, WindowKind};
+use ardia_state::windows::BrowserWindow;
 use ardia_telemetry::consent::{self, Consent};
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
@@ -14,7 +16,7 @@ const MAX_SAMPLES: usize = 500;
 const PAGE_CLICK_WINDOW: Duration = Duration::from_secs(60);
 const CORRECTION_WINDOW: Duration = Duration::from_millis(2000);
 const SWITCH_MATCH: Duration = Duration::from_millis(3000);
-const KEPT_SWITCHER_PRESSES: usize = 4;
+const KEPT_SWITCH_INTENTS: usize = 4;
 
 pub const HEAVY_DRAG_ROWS: u64 = 120;
 
@@ -294,14 +296,62 @@ impl Presses {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SwitchVia {
+    Switcher,
+    Swipe,
+    WheelLines,
+    WheelPixels,
+}
+
+impl SwitchVia {
+    pub const fn name(self) -> &'static str {
+        match self {
+            SwitchVia::Switcher => "switcher",
+            SwitchVia::Swipe => "swipe",
+            SwitchVia::WheelLines => "wheel_lines",
+            SwitchVia::WheelPixels => "wheel_pixels",
+        }
+    }
+}
+
+pub const UNATTRIBUTED_SWITCH: &str = "other";
+
 #[derive(Clone, Debug)]
-struct SwitcherPress {
+struct SwitchIntent {
     window: String,
     profile: String,
+    via: SwitchVia,
     icons: bool,
     corrected: bool,
     at: Instant,
     matched: bool,
+}
+
+#[derive(Clone, Debug)]
+struct SwitcherPress {
+    window: String,
+    profile: String,
+    at: Instant,
+}
+
+#[derive(Debug, Default)]
+struct SwitchIntents {
+    pending: VecDeque<SwitchIntent>,
+    last_switcher_press: Option<SwitcherPress>,
+}
+
+impl SwitchIntents {
+    const fn new() -> Self {
+        SwitchIntents {
+            pending: VecDeque::new(),
+            last_switcher_press: None,
+        }
+    }
+
+    fn clear(&mut self) {
+        *self = SwitchIntents::new();
+    }
 }
 
 struct PressStore(Mutex<Option<Presses>>);
@@ -334,7 +384,23 @@ fn presses<R>(f: impl FnOnce(&mut Option<Presses>) -> R) -> R {
     PRESSES.with(|store| store.with(f))
 }
 
-static SWITCHER: Mutex<VecDeque<SwitcherPress>> = Mutex::new(VecDeque::new());
+#[cfg(not(test))]
+static SWITCHER: Mutex<SwitchIntents> = Mutex::new(SwitchIntents::new());
+
+#[cfg(not(test))]
+fn switcher<R>(f: impl FnOnce(&mut SwitchIntents) -> R) -> R {
+    f(&mut SWITCHER.lock())
+}
+
+#[cfg(test)]
+thread_local! {
+    static SWITCHER: Mutex<SwitchIntents> = const { Mutex::new(SwitchIntents::new()) };
+}
+
+#[cfg(test)]
+fn switcher<R>(f: impl FnOnce(&mut SwitchIntents) -> R) -> R {
+    SWITCHER.with(|intents| f(&mut intents.lock()))
+}
 static WATCHING: AtomicBool = AtomicBool::new(false);
 
 fn sharing() -> Option<Consent> {
@@ -354,7 +420,7 @@ pub fn start() {
     }
     consent::on_period_change(|| {
         presses(|p| *p = None);
-        SWITCHER.lock().clear();
+        switcher(SwitchIntents::clear);
     });
 }
 
@@ -448,88 +514,136 @@ pub fn emit_tab_presses() {
 }
 
 pub fn note_switcher_press(window: &str, profile: &str, icons: bool) {
-    if sharing().is_none() {
-        return;
-    }
-    remember_switcher_press(&mut SWITCHER.lock(), window, profile, icons, Instant::now());
+    note_switch_intent(window, profile, SwitchVia::Switcher, icons);
 }
 
-fn remember_switcher_press(
-    presses: &mut VecDeque<SwitcherPress>,
+pub fn note_pager_switch(window: &str, profile: &str, via: SwitchVia) {
+    note_switch_intent(window, profile, via, false);
+}
+
+fn note_switch_intent(window: &str, profile: &str, via: SwitchVia, icons: bool) {
+    if consent::try_consent_now().is_none() {
+        return;
+    }
+    switcher(|intents| {
+        remember_switch_intent(intents, window, profile, via, icons, Instant::now())
+    });
+}
+
+fn remember_switch_intent(
+    intents: &mut SwitchIntents,
     window: &str,
     profile: &str,
+    via: SwitchVia,
     icons: bool,
     now: Instant,
 ) {
-    let corrected = presses.back().is_some_and(|previous| {
-        previous.window == window
-            && previous.profile != profile
-            && now.saturating_duration_since(previous.at) < CORRECTION_WINDOW
-    });
-    presses.push_back(SwitcherPress {
+    let switcher = via == SwitchVia::Switcher;
+    let corrected = switcher
+        && intents
+            .last_switcher_press
+            .as_ref()
+            .is_some_and(|previous| {
+                previous.window == window
+                    && previous.profile != profile
+                    && now.saturating_duration_since(previous.at) < CORRECTION_WINDOW
+            });
+    if switcher {
+        intents.last_switcher_press = Some(SwitcherPress {
+            window: window.to_owned(),
+            profile: profile.to_owned(),
+            at: now,
+        });
+    }
+    intents.pending.push_back(SwitchIntent {
         window: window.to_owned(),
         profile: profile.to_owned(),
+        via,
         icons,
         corrected,
         at: now,
         matched: false,
     });
-    while presses.len() > KEPT_SWITCHER_PRESSES {
-        presses.pop_front();
+    while intents.pending.len() > KEPT_SWITCH_INTENTS {
+        intents.pending.pop_front();
     }
 }
 
-fn switch_properties(
-    presses: &mut VecDeque<SwitcherPress>,
+#[derive(Default)]
+struct SwitchSource {
+    via: Option<SwitchVia>,
+    icons: bool,
+    corrected: bool,
+}
+
+fn take_switch_source(
+    intents: &mut SwitchIntents,
     window: &str,
     profile: &str,
     now: Instant,
-) -> Map<String, Value> {
-    let mut props = Map::new();
-    let press = presses.iter_mut().rev().find(|p| {
+) -> SwitchSource {
+    let intent = intents.pending.iter_mut().rev().find(|p| {
         !p.matched
             && p.window == window
             && p.profile == profile
             && now.saturating_duration_since(p.at) < SWITCH_MATCH
     });
-    match press {
-        Some(press) => {
-            press.matched = true;
-            props.insert("via_switcher".into(), json!(true));
-            props.insert("switcher_icons".into(), json!(press.icons));
-            props.insert("switcher_corrected".into(), json!(press.corrected));
-        }
-        None => {
-            props.insert("via_switcher".into(), json!(false));
-        }
+    let Some(intent) = intent else {
+        return SwitchSource::default();
+    };
+    intent.matched = true;
+    SwitchSource {
+        via: Some(intent.via),
+        icons: intent.icons,
+        corrected: intent.corrected,
     }
-    props
+}
+
+impl SwitchSource {
+    fn properties(self, profiles: usize, elapsed: Duration) -> Map<String, Value> {
+        let mut props = Map::new();
+        let switcher = self.via == Some(SwitchVia::Switcher);
+        if switcher {
+            props.insert("switcher_icons".into(), json!(self.icons));
+            props.insert("switcher_corrected".into(), json!(self.corrected));
+        }
+        props.insert("via_switcher".into(), json!(switcher));
+        props.insert(
+            "via".into(),
+            json!(self.via.map_or(UNATTRIBUTED_SWITCH, SwitchVia::name)),
+        );
+        props.insert("switch_ms".into(), json!(elapsed.as_millis() as u64));
+        props.insert("profiles".into(), json!(profiles));
+        props
+    }
 }
 
 pub fn profile_switched(browser: &BrowserWindow, profiles: usize, window: &mut gpui::Window) {
-    if browser.kind == WindowKind::Incognito {
-        return;
-    }
-    let consent = sharing();
+    let pending = ardia_telemetry::DeferredCapture::try_current();
     let start = Instant::now();
-    let via = switch_properties(
-        &mut SWITCHER.lock(),
-        browser.id.as_str(),
-        browser.profile_id.as_str(),
-        start,
-    );
+    let source = switcher(|intents| {
+        take_switch_source(
+            intents,
+            browser.id.as_str(),
+            browser.profile_id.as_str(),
+            start,
+        )
+    });
+    let Some(pending) = pending else {
+        return;
+    };
     window.on_next_frame(move |window, _| {
-        window.on_next_frame(move |_, _| {
-            let mut props = Map::new();
-            props.insert(
-                "switch_ms".into(),
-                json!(start.elapsed().as_millis() as u64),
-            );
-            props.insert("profiles".into(), json!(profiles));
-            for (key, value) in via {
-                props.insert(key, value);
-            }
-            ardia_telemetry::capture_for(PROFILE_SWITCHED_EVENT, props, consent.as_ref());
+        window.on_next_frame(move |_, cx| {
+            let elapsed = start.elapsed();
+            let capture = pending.at_frame(ardia_telemetry::ids::now_ms());
+            cx.background_executor()
+                .spawn(async move {
+                    capture(
+                        PROFILE_SWITCHED_EVENT,
+                        &source.properties(profiles, elapsed),
+                    );
+                })
+                .detach();
         });
     });
 }
@@ -537,6 +651,30 @@ pub fn profile_switched(browser: &BrowserWindow, profiles: usize, window: &mut g
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn switch_properties(
+        intents: &mut SwitchIntents,
+        window: &str,
+        profile: &str,
+        now: Instant,
+    ) -> Map<String, Value> {
+        take_switch_source(intents, window, profile, now).properties(2, Duration::ZERO)
+    }
+
+    #[test]
+    fn delayed_reporting_keeps_the_original_switch_and_frame_time() {
+        let now = Instant::now();
+        let mut intents = SwitchIntents::default();
+        remember_switch_intent(&mut intents, "w", "b", SwitchVia::Swipe, false, now);
+        let source = take_switch_source(&mut intents, "w", "b", now);
+        intents.clear();
+        remember_switch_intent(&mut intents, "w", "b", SwitchVia::Switcher, true, now);
+        let props = source.properties(5, Duration::from_micros(16_667));
+        assert_eq!(props["via"], "swipe");
+        assert_eq!(props["profiles"], 5);
+        assert_eq!(props["switch_ms"], 16);
+        assert_eq!(props.len(), 4);
+    }
 
     #[test]
     fn a_click_a_drag_and_an_abandoned_press_are_tallied_like_the_old_app() {
@@ -673,12 +811,13 @@ mod tests {
     #[test]
     fn switcher_presses_match_the_switch_once_and_flag_corrections() {
         let t0 = Instant::now();
-        let mut presses = VecDeque::new();
-        remember_switcher_press(&mut presses, "w", "a", false, t0);
-        remember_switcher_press(
+        let mut presses = Default::default();
+        remember_switch_intent(&mut presses, "w", "a", SwitchVia::Switcher, false, t0);
+        remember_switch_intent(
             &mut presses,
             "w",
             "b",
+            SwitchVia::Switcher,
             true,
             t0 + Duration::from_millis(500),
         );
@@ -691,5 +830,80 @@ mod tests {
         assert!(!again.contains_key("switcher_icons"));
         let late = switch_properties(&mut presses, "w", "a", t0 + Duration::from_secs(10));
         assert_eq!(late["via_switcher"], false);
+        assert_eq!(late["via"], UNATTRIBUTED_SWITCH);
+    }
+
+    #[test]
+    fn wheel_pages_between_two_switcher_presses_keep_the_correction() {
+        let t0 = Instant::now();
+        let mut intents = Default::default();
+        remember_switch_intent(&mut intents, "w", "a", SwitchVia::Switcher, false, t0);
+        switch_properties(&mut intents, "w", "a", t0);
+        for (step, profile) in ["c", "d", "c", "d", "c"].into_iter().enumerate() {
+            let at = t0 + Duration::from_millis(250 * (step as u64 + 1));
+            remember_switch_intent(
+                &mut intents,
+                "w",
+                profile,
+                SwitchVia::WheelPixels,
+                false,
+                at,
+            );
+            assert_eq!(
+                switch_properties(&mut intents, "w", profile, at)["via"],
+                "wheel_pixels"
+            );
+        }
+        let pressed_at = t0 + Duration::from_millis(1600);
+        remember_switch_intent(
+            &mut intents,
+            "w",
+            "b",
+            SwitchVia::Switcher,
+            false,
+            pressed_at,
+        );
+        let props = switch_properties(&mut intents, "w", "b", pressed_at);
+        assert_eq!(props["via"], "switcher");
+        assert_eq!(
+            props["switcher_corrected"], true,
+            "five wheel pages inside the correction window leave the earlier dot press in view"
+        );
+    }
+
+    #[test]
+    fn pager_pages_name_their_input_and_never_count_as_switcher_presses() {
+        let t0 = Instant::now();
+        let mut intents = Default::default();
+        let cases = [
+            ("a", SwitchVia::Swipe, "swipe"),
+            ("b", SwitchVia::WheelLines, "wheel_lines"),
+            ("c", SwitchVia::WheelPixels, "wheel_pixels"),
+        ];
+        for (profile, via, name) in cases {
+            remember_switch_intent(&mut intents, "w", profile, via, false, t0);
+            let props = switch_properties(&mut intents, "w", profile, t0);
+            assert_eq!(props["via"], name);
+            assert_eq!(props["via_switcher"], false);
+            assert!(!props.contains_key("switcher_icons"));
+            assert!(!props.contains_key("switcher_corrected"));
+        }
+        remember_switch_intent(&mut intents, "w", "a", SwitchVia::WheelPixels, false, t0);
+        remember_switch_intent(
+            &mut intents,
+            "w",
+            "b",
+            SwitchVia::Switcher,
+            false,
+            t0 + Duration::from_millis(100),
+        );
+        let pressed = switch_properties(&mut intents, "w", "b", t0 + Duration::from_millis(150));
+        assert_eq!(pressed["via"], "switcher");
+        assert_eq!(
+            pressed["switcher_corrected"], false,
+            "a wheel page before a dot press is not a mis-click being corrected"
+        );
+        let elsewhere = switch_properties(&mut intents, "other", "a", t0);
+        assert_eq!(elsewhere["via"], UNATTRIBUTED_SWITCH);
     }
 }

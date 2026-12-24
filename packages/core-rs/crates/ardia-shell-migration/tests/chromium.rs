@@ -1036,6 +1036,32 @@ fn a_malformed_webui_local_state_is_kept_aside_and_replaced() {
 
 #[cfg(unix)]
 #[test]
+fn the_lock_frees_up_while_a_spawned_child_still_holds_a_copy_of_it() {
+    let scratch = Scratch::new("chromium-lock-copy");
+    let sealer = FakeDpapi::new();
+    let layout = layout(&scratch.0);
+    seed_rnw(&layout, &sealer);
+    let copying = CopiesLockFd::new(&sealer, &layout.webui_data);
+    let first = run(&layout, &copying);
+    assert_eq!(first.outcome, Outcome::Migrated, "{}", first.to_json());
+    let spawned_child_copy = copying
+        .spawned_child_copy()
+        .expect("the run opens the Chromium key while it holds the lock");
+    assert_eq!(
+        run(&layout, &sealer).outcome,
+        Outcome::AlreadyMigrated,
+        "the lock frees up when the run ends even while a forked child hasn't exec'd yet"
+    );
+    assert_ne!(
+        ardia_shell_migration::migrate(&layout, &sealer, &FakeVault::empty(), &Faults::default()).outcome,
+        Outcome::Busy,
+        "the other migration gets the shared lock too"
+    );
+    drop(spawned_child_copy);
+}
+
+#[cfg(unix)]
+#[test]
 fn a_running_shell_makes_the_run_wait_without_writing_anything() {
     for side in ["rnw", "webui"] {
         let scratch = Scratch::new("chromium-busy");

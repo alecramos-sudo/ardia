@@ -1,19 +1,19 @@
---- a/chrome/common/channel_info_posix.cc
-+++ b/chrome/common/channel_info_posix.cc
-@@ -144,11 +144,11 @@
+--- a/base/version_info/nix/version_extra_utils.cc
++++ b/base/version_info/nix/version_extra_utils.cc
+@@ -112,11 +112,11 @@
    // Allow $CHROME_DESKTOP to override the built-in value, so that development
    // versions can set themselves as the default without interfering with
    // non-official, packaged versions using the built-in value.
--  std::optional<std::string> name = env->GetVar("CHROME_DESKTOP");
-+  std::optional<std::string> name = env->GetVar("ARDIA_DESKTOP");
-   if (name.has_value() && !name.value().empty()) {
-     return name.value();
+-  std::string name = env.GetVar("CHROME_DESKTOP").value_or(std::string());
++  std::string name = env.GetVar("ARDIA_DESKTOP").value_or(std::string());
+   if (!name.empty()) {
+     return name;
    }
 -  return "chromium-browser.desktop";
 +  return "ardia.desktop";
  #endif
  }
- #endif  // BUILDFLAG(IS_LINUX)
+ 
 --- a/chrome/common/chrome_paths_linux.cc
 +++ b/chrome/common/chrome_paths_linux.cc
 @@ -81,7 +81,7 @@
@@ -25,18 +25,18 @@
    if (chrome_config_home_str.has_value() &&
        base::IsStringUTF8(chrome_config_home_str.value())) {
      config_dir = base::FilePath::FromUTF8Unsafe(chrome_config_home_str.value());
-@@ -95,7 +95,7 @@
+@@ -96,7 +96,7 @@
  #elif BUILDFLAG(GOOGLE_CHROME_BRANDING)
    std::string data_dir_basename = "google-chrome";
  #else
 -  std::string data_dir_basename = "chromium";
 +  std::string data_dir_basename = "ardia";
  #endif
+   // LINT.ThenChange(//chrome/installer/linux/snap/build.py:ConfigDirName)
    *result = config_dir.Append(data_dir_basename + GetChannelSuffixForDataDir());
-   return true;
 --- a/chrome/browser/shell_integration_linux.cc
 +++ b/chrome/browser/shell_integration_linux.cc
-@@ -598,7 +598,7 @@
+@@ -604,7 +604,7 @@
  #if BUILDFLAG(GOOGLE_CHROME_BRANDING)
    return "google-chrome";
  #else  // BUILDFLAG(CHROMIUM_BRANDING)

@@ -1,35 +1,9 @@
-use std::time::Duration;
-
 use ardia_state::TabId;
-use gpui::{AppContext as _, TestAppContext};
+use gpui::TestAppContext;
 
-use super::support::Browser;
-use crate::window::browser_window::{PAGE_FOCUS_RESTORE_WINDOW, PAGE_FOCUS_RETRY};
-
-const FRAME: Duration = Duration::from_micros(16_667);
-
-fn frames(browser: &Browser, cx: &mut TestAppContext, count: usize) {
-    for _ in 0..count {
-        std::thread::sleep(FRAME);
-        cx.executor().advance_clock(FRAME);
-        cx.update_window(browser.handle.into(), |_, window, cx| {
-            window.simulate_next_frame(cx);
-        })
-        .expect("the window is open");
-        cx.run_until_parked();
-    }
-}
-
-fn page_holds_focus(browser: &Browser, cx: &mut TestAppContext, tab: &TabId) -> bool {
-    browser
-        .handle
-        .update(cx, |view, window, cx| {
-            view.natives
-                .focus_handle(tab, cx)
-                .is_some_and(|handle| handle.is_focused(window))
-        })
-        .expect("the window is open")
-}
+use super::support::{
+    Browser, outlast_page_focus_wait, page_holds_focus, retry_frames, sleep_frames as frames,
+};
 
 fn focused_page(cx: &mut TestAppContext) -> (Browser, TabId) {
     let browser = Browser::open(cx);
@@ -44,17 +18,13 @@ fn focused_page(cx: &mut TestAppContext) -> (Browser, TabId) {
     );
     browser.redraw(cx);
     browser.settle_rows(cx);
-    std::thread::sleep(PAGE_FOCUS_RESTORE_WINDOW + Duration::from_millis(50));
+    outlast_page_focus_wait(cx);
     frames(&browser, cx, retry_frames());
     assert!(
         page_holds_focus(&browser, cx, &tab),
         "the page has the keyboard"
     );
     (browser, tab)
-}
-
-fn retry_frames() -> usize {
-    (PAGE_FOCUS_RETRY.as_micros() / FRAME.as_micros()) as usize + 3
 }
 
 #[gpui::test]
@@ -93,10 +63,7 @@ fn a_page_that_gets_its_view_during_the_switcher_takes_the_keyboard_after_it(
     browser.redraw(cx);
     browser.settle_rows(cx);
     assert!(
-        browser
-            .handle
-            .read_with(cx, |view, _| view.waits_for_page_focus())
-            .expect("the window is open"),
+        browser.view(cx, |view| view.waits_for_page_focus()),
         "the page has no view yet, so focus waits for it"
     );
     browser.keys(cx, "ctrl-tab");
@@ -107,14 +74,11 @@ fn a_page_that_gets_its_view_during_the_switcher_takes_the_keyboard_after_it(
         )),
         None,
     );
-    std::thread::sleep(PAGE_FOCUS_RESTORE_WINDOW + Duration::from_millis(50));
+    outlast_page_focus_wait(cx);
     frames(&browser, cx, retry_frames());
-    let attached = browser
-        .handle
-        .update(cx, |view, _, cx| {
-            view.natives.focus_handle(&tab, cx).is_some()
-        })
-        .expect("the window is open");
+    let attached = browser.update(cx, |view, _, cx| {
+        view.natives.focus_handle(&tab, cx).is_some()
+    });
     assert!(
         attached,
         "the page's view attached while the switcher was open"

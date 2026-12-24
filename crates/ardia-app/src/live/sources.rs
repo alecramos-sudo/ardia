@@ -13,6 +13,7 @@ use ardia_state::live::{
 };
 use parking_lot::Mutex;
 use serde_json::{Value, json};
+use url::Url;
 
 use crate::net::{NetError, Reply, Transport, encode, form};
 use crate::secrets::{SecretRead, SecretStore};
@@ -559,6 +560,15 @@ pub fn retry_at_from(reply: &Reply, now: i64) -> Option<i64> {
         .map(|r| r.min(now.saturating_add(MAX_RETRY_AFTER_MS)))
 }
 
+#[derive(Clone, Copy)]
+pub struct GithubFetch<'a> {
+    pub auth: &'a Mutex<GithubAuth>,
+    pub net: &'a Net<'a>,
+    pub state: &'a LiveState,
+    pub interactive: bool,
+    pub now: i64,
+}
+
 impl GithubClient {
     fn adopt(&mut self, token: &str) {
         if self.token.as_deref() != Some(token) {
@@ -699,17 +709,19 @@ impl GithubClient {
         self.oauth_pause = Some(Self::next_pause(self.oauth_pause, retry_at, now));
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn renew_github(
         &mut self,
-        auth: &Mutex<GithubAuth>,
-        net: &Net,
-        state: &LiveState,
+        fetch: GithubFetch<'_>,
         generation: u64,
         failed: Option<&str>,
-        interactive: bool,
-        now: i64,
     ) -> Result<Option<GithubTokens>, LiveError> {
+        let GithubFetch {
+            auth,
+            net,
+            state,
+            interactive,
+            now,
+        } = fetch;
         let consent = ardia_telemetry::counts::consent_in_scope();
         if !interactive && self.paused_until(now).is_some() {
             self.last_held = true;
@@ -853,16 +865,18 @@ impl GithubClient {
         ))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn active_token(
         &mut self,
-        auth: &Mutex<GithubAuth>,
-        net: &Net,
-        state: &LiveState,
-        interactive: bool,
-        now: i64,
+        fetch: GithubFetch<'_>,
         expected_gen: Option<u64>,
     ) -> Result<(String, u64), LiveError> {
+        let GithubFetch {
+            auth,
+            net,
+            state,
+            interactive,
+            now,
+        } = fetch;
         let (generation, mut tokens) = {
             let mut guard = auth.lock();
             let generation = guard.generation;
@@ -896,22 +910,14 @@ impl GithubClient {
             ));
         }
         if github_expires_soon(&tokens, now)
-            && let Some(renewed) = self.renew_github(
-                auth,
-                net,
-                state,
-                generation,
-                Some(&tokens.access_token),
-                interactive,
-                now,
-            )?
+            && let Some(renewed) =
+                self.renew_github(fetch, generation, Some(&tokens.access_token))?
         {
             tokens = renewed;
         }
         Ok((tokens.access_token, generation))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn graphql_once(
         &mut self,
         net: &Net,
@@ -1020,13 +1026,15 @@ impl GithubClient {
                 };
                 let sent = self.token.clone();
                 let Some(renewed) = self.renew_github(
-                    auth,
-                    net,
-                    state,
+                    GithubFetch {
+                        auth,
+                        net,
+                        state,
+                        interactive,
+                        now: elapsed_from(now, started),
+                    },
                     generation,
                     sent.as_deref(),
-                    interactive,
-                    elapsed_from(now, started),
                 )?
                 else {
                     return Err(error);
@@ -1176,26 +1184,13 @@ impl GithubClient {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn fetch_folder_for_gen(
         &mut self,
-        auth: &Mutex<GithubAuth>,
-        net: &Net,
-        state: &LiveState,
+        fetch: GithubFetch<'_>,
         folder: &LiveFolder,
-        interactive: bool,
-        now: i64,
         expected_gen: u64,
     ) -> Result<Vec<LiveItem>, LiveError> {
-        self.fetch_folder_stored_inner(
-            auth,
-            net,
-            state,
-            folder,
-            interactive,
-            now,
-            Some(expected_gen),
-        )
+        self.fetch_folder_stored_inner(fetch, folder, Some(expected_gen))
     }
 
     pub fn fetch_folder_stored(
@@ -1207,31 +1202,32 @@ impl GithubClient {
         interactive: bool,
         now: i64,
     ) -> Result<Vec<LiveItem>, LiveError> {
-        self.fetch_folder_stored_inner(auth, net, state, folder, interactive, now, None)
+        let fetch = GithubFetch {
+            auth,
+            net,
+            state,
+            interactive,
+            now,
+        };
+        self.fetch_folder_stored_inner(fetch, folder, None)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn fetch_folder_stored_inner(
         &mut self,
-        auth: &Mutex<GithubAuth>,
-        net: &Net,
-        state: &LiveState,
+        fetch: GithubFetch<'_>,
         folder: &LiveFolder,
-        interactive: bool,
-        now: i64,
         expected_gen: Option<u64>,
     ) -> Result<Vec<LiveItem>, LiveError> {
         self.last_held = false;
         let started = std::time::Instant::now();
-        let (token, generation) =
-            self.active_token(auth, net, state, interactive, now, expected_gen)?;
+        let (token, generation) = self.active_token(fetch, expected_gen)?;
         self.token = Some(token);
         self.fetch_folder_inner(
-            net,
-            Some((auth, state, generation)),
+            fetch.net,
+            Some((fetch.auth, fetch.state, generation)),
             folder,
-            interactive,
-            elapsed_from(now, started),
+            fetch.interactive,
+            elapsed_from(fetch.now, started),
         )
     }
 
@@ -1282,41 +1278,23 @@ impl GithubClient {
         Ok(gh::with_stacks(items))
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn resolve_gone_for_gen(
         &mut self,
-        auth: &Mutex<GithubAuth>,
-        net: &Net,
-        state: &LiveState,
+        fetch: GithubFetch<'_>,
         items: &[LiveItem],
-        interactive: bool,
-        now: i64,
         expected_gen: u64,
     ) -> Result<HashMap<String, CompletionState>, LiveError> {
         self.last_held = false;
         let started = std::time::Instant::now();
-        let (token, generation) =
-            self.active_token(auth, net, state, interactive, now, Some(expected_gen))?;
+        let (token, generation) = self.active_token(fetch, Some(expected_gen))?;
         self.token = Some(token);
         self.resolve_gone_inner(
-            net,
-            Some((auth, state, generation)),
+            fetch.net,
+            Some((fetch.auth, fetch.state, generation)),
             items,
-            interactive,
-            elapsed_from(now, started),
+            fetch.interactive,
+            elapsed_from(fetch.now, started),
         )
-    }
-
-    pub fn resolve_gone(
-        &mut self,
-        net: &Net,
-        token: &str,
-        items: &[LiveItem],
-        interactive: bool,
-        now: i64,
-    ) -> Result<HashMap<String, CompletionState>, LiveError> {
-        self.adopt(token);
-        self.resolve_gone_inner(net, None, items, interactive, now)
     }
 
     fn resolve_gone_inner(
@@ -1524,14 +1502,34 @@ pub fn fetch_notion(net: &Net, state: &LiveState) -> Result<Vec<LiveItem>, LiveE
     Ok(map_notion(&pages, users.as_ref(), workspace.as_deref()))
 }
 
-pub fn fetch_confluence(net: &Net, state: &LiveState) -> Result<Vec<LiveItem>, LiveError> {
-    let site = state.config.confluence_site.clone();
-    if site.is_empty() {
-        return Err(LiveError::new(
-            LiveErrorKind::NotConfigured,
-            "No Confluence site",
-        ));
+pub const CONFLUENCE_NEEDS_HTTPS: &str =
+    "Use an address that starts with https://, like https://your-team.atlassian.net";
+pub const CONFLUENCE_ADDRESS_HAS_SIGN_IN: &str =
+    "Leave the user name and password out of the address";
+
+pub fn confluence_site(typed: &str) -> Result<String, LiveError> {
+    let refused = |message| LiveError::new(LiveErrorKind::NotConfigured, message);
+    let typed = typed.trim();
+    let names_a_scheme = typed
+        .split_once(':')
+        .is_some_and(|(_, rest)| !rest.starts_with(|c: char| c.is_ascii_digit()));
+    let address = if names_a_scheme {
+        typed.to_owned()
+    } else {
+        format!("https://{typed}")
+    };
+    let url = Url::parse(&address)
+        .ok()
+        .filter(|url| url.scheme() == "https")
+        .ok_or_else(|| refused(CONFLUENCE_NEEDS_HTTPS))?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(refused(CONFLUENCE_ADDRESS_HAS_SIGN_IN));
     }
+    Ok(url.as_str().trim_end_matches('/').to_owned())
+}
+
+pub fn fetch_confluence(net: &Net, state: &LiveState) -> Result<Vec<LiveItem>, LiveError> {
+    let site = confluence_site(&state.config.confluence_site)?;
     let auth = basic(
         &state.config.confluence_email,
         &net.secret(state, LiveSourceId::Confluence)?,

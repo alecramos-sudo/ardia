@@ -14,10 +14,11 @@ use super::official::tests::{Served, approve_v2, archive, entry, install_v2, rec
 use super::official::{NOT_IN_CATALOG, TAMPERED_OFFICIAL, read_receipts};
 use super::programs::{LinkState, UNREVIEWED, v3_places};
 use super::programs_tests::{
-    Bench, NoBrowser, Quiet, bench, enable, launcher, programs_manifest, tool, write_plugin,
+    Bench, bench, enable, launcher, programs_manifest, tool, write_plugin,
 };
 use super::safe_mode::SafeModeReason;
 use super::settings_route::Route;
+use super::test_support::{NoBrowser, Quiet};
 use crate::plugins::programs::tests::{program_file, write_script};
 use crate::plugins::programs::{self, Bin, Places, owned_launchers, remove_still_held};
 
@@ -175,14 +176,22 @@ fn migration_writes_one_grant_with_every_opt_in_off() {
         Ok(Migration::Migrated)
     );
     let grants = book.get("cli").unwrap().clone();
-    assert!(grants.enabled);
+    assert!(grants.is_enabled());
     assert_eq!(grants.approved, manifest.capability_hash());
-    assert!(!grants.ui_overrides && !grants.subprocesses && !grants.private_windows);
-    assert!(!grants.window_root && !grants.tab_viewport && !grants.webview_origins);
+    assert!(
+        grants.has(super::grants::Grant::UiOverrides)
+            && grants.has(super::grants::Grant::Subprocesses)
+            && grants.has(super::grants::Grant::PrivateWindows)
+    );
+    assert!(
+        grants.has(super::grants::Grant::WindowRoot)
+            && grants.has(super::grants::Grant::TabViewport)
+            && grants.has(super::grants::Grant::WebViewOrigins)
+    );
     let data = tempfile::tempdir().unwrap();
     let mut failing = GrantBook::load(data.path());
     let folder = data.path().join(super::grants::GRANTS_FOLDER);
-    std::fs::create_dir_all(folder.join("grants.json.tmp")).unwrap();
+    let _refused = ardia_fs::durable::refuse_writes_to(&folder.join(super::grants::GRANTS_FILE));
     assert!(
         migrate::carry_over(
             &mut failing,
@@ -224,17 +233,40 @@ fn a_forged_v2_record_never_approves_a_v3_copy() {
 
 fn manager_at(bench: &Bench) -> Arc<Manager> {
     let manager = Manager::new(
-        ManagerConfig {
-            data_dir: bench.data.clone(),
-            config_dir: bench.config.clone(),
-            isolated: true,
-            persist_grants: true,
-        },
+        ManagerConfig::isolated(&bench.data, &bench.config, true),
         Arc::new(NoBrowser),
         Arc::new(Quiet),
     );
     manager.set_program_places(Ok(v3_places(bench.scratch.places.clone())));
     manager
+}
+
+#[test]
+fn a_removal_that_cannot_forget_the_approval_says_so_instead_of_calling_it_clean() {
+    let bench = bench();
+    let good = archive("1.0.0", "");
+    let manager = manager_at(&bench);
+    manager.set_official_catalog(vec![entry(&good, None)]);
+    manager
+        .install_official_archive("cli", &saved(&bench, &good))
+        .unwrap();
+    manager
+        .set_grant("cli", AccessToggle::Enabled, true)
+        .unwrap();
+    let identity = manager.removal_identity("cli").unwrap();
+    let grants = bench
+        .data
+        .join(super::grants::GRANTS_FOLDER)
+        .join(super::grants::GRANTS_FILE);
+    std::fs::remove_file(&grants).unwrap();
+    std::fs::create_dir_all(grants.join("blocked")).unwrap();
+
+    let removal = manager.remove_confirmed_official("cli", &identity);
+
+    assert!(removal.removed, "{removal:?}");
+    let said = removal.reason.unwrap_or_default();
+    assert!(said.contains("approval couldn't be cleared"), "{said:?}");
+    manager.shutdown();
 }
 
 #[test]
@@ -251,13 +283,12 @@ fn startup_withdraws_commands_of_plugins_removed_or_changed_while_closed() {
     drop(first);
     let gone = bench.data.join("Plugins").join("gone");
     std::fs::remove_dir_all(&gone).unwrap();
-    let grown = bench.data.join("Plugins").join("grown");
-    let both = format!("{},{}", tool("grown"), tool("more"));
-    write_plugin(
-        &grown,
-        &programs_manifest("grown", "1.0.0", &both, ""),
-        &["grown", "more"],
-    );
+    let broken = bench.data.join("Plugins").join("grown");
+    std::fs::write(
+        broken.join("plugin.json"),
+        r#"{"manifest":3,"id":"grown","name":"","main":"main.js"}"#,
+    )
+    .unwrap();
     let second = manager_at(&bench);
     second.start();
     second.shutdown();
@@ -615,4 +646,98 @@ fn an_official_extension_folder_spelled_with_other_case_still_verifies() {
         verified.contributions.extensions[0].permissions,
         vec!["permissions: storage".to_owned()]
     );
+}
+
+#[test]
+fn official_update_with_changed_manifest_relinks_instead_of_looping_on_unreviewed() {
+    let bench = bench();
+    let manager = manager_at(&bench);
+    let route = Route { v3: Some(&manager) };
+    let old = archive("0.9.0", "");
+    manager.set_official_catalog(vec![entry(&old, None)]);
+    manager
+        .install_official_archive("cli", &saved(&bench, &old))
+        .unwrap();
+    enable(&manager, "cli");
+    let updated = archive("0.11.0", r#","process":true"#);
+    let mut moved = entry(&updated, None);
+    moved.version = "0.11.0".into();
+    manager.set_official_catalog(vec![moved]);
+    let delivered = manager
+        .deliver_official("cli", &Served(updated))
+        .unwrap()
+        .unwrap();
+    assert_eq!(delivered.version, "0.11.0");
+    assert!(manager.is_running("cli"));
+    assert!(
+        matches!(
+            manager.programs().state("cli"),
+            Some(LinkState::Linked { ref linked, ref version, .. })
+                if linked == &["ardia"] && version.starts_with("0.11.0-")
+        ),
+        "unexpected state: {:?}",
+        manager.programs().state("cli")
+    );
+    let listed = route.plugin_programs();
+    assert_eq!(listed.len(), 1);
+    assert!(!listed[0].can_relink(), "{:?}", listed[0]);
+    assert!(route.relink_programs("cli").is_ok());
+    assert!(matches!(
+        manager.programs().state("cli"),
+        Some(LinkState::Linked { ref version, .. }) if version.starts_with("0.11.0-")
+    ));
+    let expected_hash = parse(&super::official::tests::cli_manifest(
+        "0.11.0",
+        r#","process":true"#,
+    ))
+    .unwrap()
+    .capability_hash();
+    assert_eq!(
+        GrantBook::load(&bench.data).get("cli").unwrap().approved,
+        expected_hash
+    );
+    manager.shutdown();
+}
+
+#[test]
+fn startup_heals_verified_official_plugin_with_stale_approved_hash() {
+    let bench = bench();
+    let first = manager_at(&bench);
+    let updated = archive("0.11.0", r#","process":true"#);
+    let mut moved = entry(&updated, None);
+    moved.version = "0.11.0".into();
+    first.set_official_catalog(vec![moved.clone()]);
+    first
+        .install_official_archive("cli", &saved(&bench, &updated))
+        .unwrap();
+    let old_manifest = parse(&super::official::tests::cli_manifest("0.9.0", "")).unwrap();
+    let mut book = GrantBook::load(&bench.data);
+    book.turn_on_with_access(&old_manifest).unwrap();
+    first.shutdown();
+    drop(first);
+
+    let second = manager_at(&bench);
+    second.set_official_catalog(vec![moved]);
+    second.start();
+    assert!(second.is_running("cli"));
+    assert!(
+        matches!(
+            second.programs().state("cli"),
+            Some(LinkState::Linked { ref linked, ref version, .. })
+                if linked == &["ardia"] && version.starts_with("0.11.0-")
+        ),
+        "unexpected state: {:?}",
+        second.programs().state("cli")
+    );
+    let expected_hash = parse(&super::official::tests::cli_manifest(
+        "0.11.0",
+        r#","process":true"#,
+    ))
+    .unwrap()
+    .capability_hash();
+    assert_eq!(
+        GrantBook::load(&bench.data).get("cli").unwrap().approved,
+        expected_hash
+    );
+    second.shutdown();
 }

@@ -59,9 +59,13 @@ export const visitorOnSql = (device: ChosenDevice, prop: (key: string) => string
 
 export const EXTENSION_FRAME = /^(chrome|moz|safari(-web)?)-extension:/;
 
-export function classifyNoise({ message, frames, userAgent }: { message: string; frames: { filename?: string }[]; userAgent: string }) {
+export function classifyNoise({ message, frames, userAgent }: { message: string; frames: { filename?: string; function?: string }[]; userAgent: string }) {
   if (/^Script error\.?$/.test(message)) return "cross-origin Script error.";
   if (frames.some((f) => EXTENSION_FRAME.test(f.filename ?? ""))) return "browser extension";
+  const origin = frames[frames.length - 1];
+  if (origin?.filename === "<anonymous>" && origin.function === "addEL_hook" && message === "Cannot read properties of null (reading 'tagName')") {
+    return "injected event listener";
+  }
   if (/webkit\.messageHandlers|Twitter for|Instagram|FBAN|FBAV/.test(message + userAgent)) return "in-app browser";
   if (/Non-Error promise rejection captured with value: \{\}/.test(message)) return "Safari empty promise rejection (known)";
   if (/ResizeObserver loop/.test(message)) return "ResizeObserver";

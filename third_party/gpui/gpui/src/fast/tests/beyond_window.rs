@@ -16,7 +16,7 @@ use crate::{
     canvas, deferred, div,
     fast::beyond_window::{
         bands::BAND_SHIFT,
-        test_host::{place_popups, set_screens, simulate_placement, with_host},
+        test_host::{fail_presents, place_popups, set_screens, simulate_placement, with_host},
     },
     point, px, rgb, size,
 };
@@ -345,6 +345,27 @@ fn a_popup_draws_in_its_band_and_is_shown_beyond_the_window(cx: &mut TestAppCont
         base
     });
     assert_eq!(base, 0);
+}
+
+#[crate::test]
+fn a_popup_the_host_cannot_show_is_drawn_again_in_the_window(cx: &mut TestAppContext) {
+    let fixture = fixture(cx, true, Placement::Beyond, Nested::No);
+    fixture.frame(cx);
+    fixture.read(cx, fail_presents);
+    fixture.set_open(cx, true);
+
+    assert_eq!(fixture.presents_and_hides(cx), (1, 0));
+    assert!(fixture.shown(cx).is_empty());
+    let orders = fixture.quad_orders(cx, MENU);
+    assert_eq!(orders.len(), 1);
+    assert!(
+        orders[0] < 1 << BAND_SHIFT,
+        "the menu is drawn in the window"
+    );
+
+    fixture.frame(cx);
+    assert_eq!(fixture.presents_and_hides(cx), (1, 0));
+    assert!(fixture.shown(cx).is_empty());
 }
 
 #[crate::test]
@@ -1598,4 +1619,109 @@ fn where_the_platform_places_popups_a_moved_frame_stays_on_device_pixels(cx: &mu
         let (_, bounds, _) = frame(cx);
         assert!(on_device_pixels(bounds), "moved {moved}: {bounds:?}");
     }
+}
+
+#[crate::test]
+fn closing_a_submenu_while_parent_stays_open_evicts_submenu_atlas_tiles(cx: &mut TestAppContext) {
+    use crate::{ImageSource, RenderImage, img};
+    use std::sync::Arc;
+
+    struct MenuWithSubmenu {
+        parent_img: Arc<RenderImage>,
+        submenu_img: Option<Arc<RenderImage>>,
+    }
+
+    impl Render for MenuWithSubmenu {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let parent_img = Arc::clone(&self.parent_img);
+            let submenu_img = self.submenu_img.clone();
+            div().size_full().child(
+                deferred(
+                    div()
+                        .absolute()
+                        .left(px(40.))
+                        .top(px(20.))
+                        .w(px(120.))
+                        .h(px(120.))
+                        .bg(rgb(MENU))
+                        .child(img(ImageSource::Render(parent_img)).size(px(16.)))
+                        .when_some(submenu_img, |this, sub| {
+                            this.child(
+                                deferred(
+                                    div()
+                                        .absolute()
+                                        .left(px(170.))
+                                        .top(px(30.))
+                                        .w(px(100.))
+                                        .h(px(80.))
+                                        .bg(rgb(SUBMENU))
+                                        .child(img(ImageSource::Render(sub)).size(px(16.))),
+                                )
+                                .beyond_window(),
+                            )
+                        }),
+                )
+                .beyond_window(),
+            )
+        }
+    }
+
+    let make_img = |rgba: [u8; 4]| {
+        Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(
+            image::RgbaImage::from_pixel(2, 2, image::Rgba(rgba))
+        )]))
+    };
+    let parent_img = make_img([20, 200, 80, 255]);
+    let submenu_img = make_img([80, 120, 240, 255]);
+    let parent_id = parent_img.id;
+    let submenu_id = submenu_img.id;
+
+    let window = cx.add_window(|window, _| {
+        window.simulate_popup_room(Some(room()));
+        MenuWithSubmenu {
+            parent_img,
+            submenu_img: Some(submenu_img),
+        }
+    });
+    let any: AnyWindowHandle = window.into();
+    let entity = window.entity(cx).unwrap();
+    let probe_in = |cx: &mut TestAppContext, id| {
+        cx.update_window(any, |_, window, _| {
+            let mut probe = RenderImage::new(smallvec::smallvec![image::Frame::new(
+                image::RgbaImage::from_pixel(2, 2, image::Rgba([0, 0, 0, 255]))
+            )]);
+            probe.id = id;
+            window.has_image_atlas_entry(&probe)
+        })
+        .unwrap()
+    };
+
+    cx.update_window(any, |_, window, cx| {
+        window.draw(cx).clear(cx);
+        crate::fast::composition::present(window);
+        with_host(window, |host| {
+            assert_eq!(host.shown.len(), 2);
+            assert!(host.presents >= 2);
+        });
+        assert!(window.fast_popups.scene.paint_operations.is_empty());
+        assert!(window.fast_popups.scene.polychrome_sprites.is_empty());
+    })
+    .unwrap();
+    assert!(probe_in(cx, parent_id));
+    assert!(probe_in(cx, submenu_id));
+
+    entity.update(cx, |menu, cx| {
+        menu.submenu_img = None;
+        cx.notify();
+    });
+    cx.update_window(any, |_, window, cx| {
+        window.draw(cx).clear(cx);
+        crate::fast::composition::present(window);
+        with_host(window, |host| assert_eq!(host.shown.len(), 1));
+        window.sweep_unused_atlas_images();
+        assert!(!window.has_deferred_atlas_drops);
+    })
+    .unwrap();
+    assert!(probe_in(cx, parent_id));
+    assert!(!probe_in(cx, submenu_id));
 }

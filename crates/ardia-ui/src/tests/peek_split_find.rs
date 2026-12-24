@@ -14,7 +14,7 @@ use gpui::{
     WindowHandle, point,
 };
 
-use super::support::Browser;
+use super::support::{Browser, MacGlass};
 use crate::content::peek_motion::PeekPhase;
 use crate::content::split_view::{
     DropContext, DropRules, PaneDrop, PaneDropSide, drop_actions, drop_rules, pane_drop_target,
@@ -127,6 +127,15 @@ impl<'a> Harness<'a> {
 
     fn peek_open(&self) -> bool {
         self.state().shown_peek(self.window.as_str()).is_some()
+    }
+
+    fn show_preview(&mut self, url: &str) -> TabId {
+        self.open_peek(url, None, false);
+        self.state()
+            .shown_peek(self.window.as_str())
+            .expect("peek")
+            .tab_id
+            .clone()
     }
 
     fn peek_phase(&mut self) -> PeekPhase {
@@ -330,8 +339,513 @@ fn find_steps_only_on_enter_and_reopens_from_find_next(cx: &mut TestAppContext) 
     assert_eq!(h.find_of(&tab).active, 1);
     h.keys("enter");
     assert_eq!(h.find_of(&tab).active, 2);
-    let w = h.bounds("find-bar").expect("bar").size.width;
-    assert_eq!(w, px(crate::content::find_bar::FIND_WIDTH));
+    let bar = h.bounds("find-bar").expect("bar");
+    assert_eq!(bar.size.width, px(crate::content::find_bar::FIND_WIDTH));
+    let close = h.bounds("find-close").expect("close");
+    assert_eq!(bar.right() - close.right(), close.top() - bar.top());
+}
+
+fn check_find_controls(h: &mut Harness<'_>) {
+    h.b.redraw(h.cx);
+    let tab = h.active();
+    let pane = h.bounds(split_sel("pane", &tab)).expect("pane");
+    let bar = h.bounds("find-bar").expect("bar");
+    assert!(bar.is_contained_within(&pane), "{bar:?} in {pane:?}");
+    check_find_targets(h, bar);
+}
+
+fn check_find_targets(h: &mut Harness<'_>, bar: Bounds<Pixels>) {
+    let find = h.find_of(&h.active());
+    let mut controls = Vec::new();
+    if find.replace {
+        controls.extend([
+            ("find-replace-all", 24.),
+            ("find-replace-one", 24.),
+            ("find-replace-input", 44.),
+        ]);
+    }
+    controls.extend([
+        ("find-input", 44.),
+        ("find-previous", 26.),
+        ("find-next", 26.),
+        ("find-close", 26.),
+    ]);
+    if find.count.is_some() && !find.query.is_empty() {
+        controls.push(("find-count", 1.));
+    }
+    let mut seen = Vec::new();
+    for (name, minimum) in controls {
+        let bounds = h.bounds(name).unwrap_or_else(|| panic!("missing {name}"));
+        assert!(
+            bounds.is_contained_within(&bar)
+                && bounds.size.width >= px(minimum)
+                && bounds.size.height > px(0.),
+            "{name} {bounds:?} in {bar:?}"
+        );
+        for (other, rect) in &seen {
+            assert!(!bounds.intersects(rect), "{name} overlaps {other}");
+        }
+        seen.push((name, bounds));
+    }
+}
+
+#[gpui::test]
+fn find_and_replace_controls_fit_and_work_in_narrow_splits(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    for count in [2, 3] {
+        let mut h = if count == 2 {
+            split_two(cx).0
+        } else {
+            three_pane_split(cx)
+        };
+        let tab = h.active();
+        let other = h
+            .panes_of(&tab)
+            .into_iter()
+            .find(|id| *id != tab)
+            .expect("other pane");
+        let small = gpui::size(gpui::px(500.), gpui::px(400.));
+        h.visual().simulate_resize(small);
+        h.send(Msg::Find(FindMsg::OpenReplace));
+        check_find_controls(&mut h);
+        h.click("find-replace-all");
+        assert!(
+            !h.host
+                .calls()
+                .iter()
+                .any(|call| matches!(call, HostCall::Replace { .. }))
+        );
+        h.click("find-input");
+        h.typed("docs");
+        check_find_controls(&mut h);
+        h.click("find-next");
+        assert_eq!(h.find_of(&tab).active, 2);
+        h.click("find-previous");
+        assert_eq!(h.find_of(&tab).active, 1);
+        h.click("find-replace-input");
+        h.typed("pages");
+        h.click("find-replace-one");
+        let request = |all| HostCall::Replace {
+            tab: tab.clone(),
+            query: "docs".into(),
+            replacement: "pages".into(),
+            all,
+        };
+        assert!(h.host.calls().contains(&request(false)));
+        h.click(split_sel("pane", &other));
+        assert_eq!(h.active(), other);
+        h.keys("cmd-f");
+        h.typed("missing");
+        assert_eq!(h.find_of(&other).query, "missing");
+        h.act(Action::SetFind {
+            tab: other.clone(),
+            find: FindState {
+                active: 0,
+                count: Some(0),
+                ..h.find_of(&other)
+            },
+        });
+        check_find_controls(&mut h);
+        h.click("find-next");
+        assert_eq!(h.find_of(&other).active, 0);
+        let inactive = h.bounds("find-bar-pane").expect("original bar");
+        assert!(!inactive.intersects(&h.bounds("find-bar").expect("second bar")));
+        h.click("find-close");
+        assert!(!h.find_of(&other).open && h.find_of(&tab).open);
+        h.visual()
+            .simulate_resize(gpui::size(gpui::px(1500.), gpui::px(700.)));
+        h.click(split_sel("pane", &tab));
+        assert_eq!(h.active(), tab);
+        check_find_controls(&mut h);
+        assert_eq!(
+            h.bounds("find-bar").expect("wide bar").size.width,
+            px(crate::content::find_bar::FIND_WIDTH)
+        );
+        h.visual().simulate_resize(small);
+        check_find_controls(&mut h);
+        h.click("find-replace-all");
+        assert!(h.host.calls().contains(&request(true)));
+        h.keys("escape");
+        assert!(!h.find_of(&tab).open);
+        h.keys("cmd-f");
+        assert_eq!(h.find_of(&tab).query, "docs");
+        check_find_controls(&mut h);
+        let original = h.state();
+        h.act(Action::UpdateSettings {
+            patch: SettingsPatch::new()
+                .set("interfaceScale", 1.5)
+                .set("language", "zh-Hans"),
+            from_sync: false,
+        });
+        h.visual()
+            .simulate_resize(gpui::size(gpui::px(750.), gpui::px(600.)));
+        h.send(Msg::Find(FindMsg::OpenReplace));
+        check_find_controls(&mut h);
+        h.click("find-close");
+        assert!(!h.find_of(&tab).open);
+        h.act(Action::UpdateSettings {
+            patch: SettingsPatch::new()
+                .set("interfaceScale", original.settings.interface_scale)
+                .set("language", original.settings.language),
+            from_sync: false,
+        });
+    }
+}
+
+#[gpui::test]
+fn find_borrows_only_overlay_space_after_a_divider_drag_and_resize(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    for direction in [-1., 1.] {
+        let (mut h, left, right) = split_two(cx);
+        let (small, other) = if direction < 0. {
+            (&left, &right)
+        } else {
+            (&right, &left)
+        };
+        let mut visual = h.visual();
+        let wide = gpui::size(gpui::px(2008.), gpui::px(700.));
+        visual.simulate_resize(wide);
+        h.b.redraw(h.cx);
+        let start = h.bounds("split-handle-0").expect("divider").center();
+        let end = point(start.x + px(direction * 800.), start.y);
+        visual.simulate_mouse_move(start, None, Modifiers::none());
+        visual.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+        for at in [point(start.x + px(direction * 30.), start.y), end] {
+            visual.simulate_mouse_move(at, Some(MouseButton::Left), Modifiers::none());
+        }
+        visual.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+        visual.run_until_parked();
+        h.click(split_sel("pane", other));
+        h.keys("cmd-f");
+        h.typed("other");
+        h.click(split_sel("pane", small));
+        h.keys("cmd-f");
+        h.typed("docs");
+        h.act(Action::UpdateSettings {
+            patch: SettingsPatch::new().set("interfaceScale", 1.5),
+            from_sync: false,
+        });
+        visual.simulate_resize(gpui::size(gpui::px(500.), gpui::px(400.)));
+        h.b.redraw(h.cx);
+        let pane = h.bounds(split_sel("pane", small)).expect("shrunk pane");
+        let neighbor = h.bounds(split_sel("pane", other)).expect("other pane");
+        let bar = h.bounds("find-bar").expect("active bar");
+        let inactive = h.bounds("find-bar-pane").expect("other bar");
+        assert!(pane.size.width < px(26.) && bar.intersects(&pane));
+        assert!(bar.is_contained_within(&pane.union(&neighbor)));
+        assert!(!bar.intersects(&inactive));
+        check_find_targets(&mut h, bar);
+        h.click("find-next");
+        assert_eq!(h.find_of(small).active, 2);
+        assert_eq!(h.find_of(other).active, 1);
+        h.keys("alt-cmd-f");
+        visual.simulate_event(gpui::ScrollEvent {
+            position: bar.center(),
+            delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-200.))),
+            ..Default::default()
+        });
+        visual.run_until_parked();
+        h.click("find-replace-input");
+        h.typed("pages");
+        h.act(Action::UpdateSettings {
+            patch: SettingsPatch::new().set("interfaceScale", 1.),
+            from_sync: false,
+        });
+        visual.simulate_resize(wide);
+        check_find_controls(&mut h);
+        h.click("find-replace-all");
+        assert!(h.host.calls().contains(&HostCall::Replace {
+            tab: small.clone(),
+            query: "docs".into(),
+            replacement: "pages".into(),
+            all: true,
+        }));
+    }
+}
+
+#[gpui::test]
+fn replace_feedback_wraps_then_leaves_the_controls_in_place(cx: &mut TestAppContext) {
+    use crate::host::{REPLACE_NOTE_MS, ReplaceNote};
+    use crate::sidebar::motion_clock;
+    use std::time::Duration;
+
+    for (width, height, still) in [
+        (500., 400., true),
+        (500., 400., false),
+        (1140., 620., false),
+    ] {
+        cx.update(|cx| cx.set_reduce_motion(still));
+        let _clock = super::support::SteppedClock::start();
+        let (mut h, _, _) = split_two(cx);
+        h.b.settle_split_motion(h.cx);
+        let tab = h.active();
+        h.visual()
+            .simulate_resize(gpui::size(gpui::px(width), gpui::px(height)));
+        let _clock = super::support::SteppedClock::start();
+        h.keys("alt-cmd-f");
+        h.typed("section 6");
+        h.click("find-replace-input");
+        h.typed("part");
+        let entrance = crate::primitives::tokens::duration::base() * 2;
+        motion_clock::advance(entrance);
+        h.cx.executor().advance_clock(entrance);
+        h.b.redraw(h.cx);
+        let bar = h.bounds("find-bar").expect("bar");
+        let button = h.bounds("find-replace-one").expect("replace");
+        h.click("find-replace-one");
+        let request = |all| HostCall::Replace {
+            tab: tab.clone(),
+            query: "section 6".into(),
+            replacement: "part".into(),
+            all,
+        };
+        assert!(h.host.calls().contains(&request(false)));
+        let note =
+            ReplaceNote::of(false, 0, false, motion_clock::now_ms()).expect("non-editable page");
+        h.host.set_replace_note(tab.clone(), note);
+        let check_feedback = |h: &mut Harness<'_>| {
+            let panel = h.bounds("find-bar").expect("panel with feedback");
+            let feedback = h.bounds("find-replace-note").expect("feedback");
+            assert!(
+                feedback.size.width > px(0.)
+                    && feedback.size.height > px(0.)
+                    && feedback.size.height <= bar.size.height,
+                "{feedback:?} in {panel:?}, original bar {bar:?}"
+            );
+            assert!(feedback.is_contained_within(&panel));
+            assert!(panel.size.height <= bar.size.height + feedback.size.height + px(4.));
+            for id in ["find-replace-input", "find-replace-one", "find-replace-all"] {
+                let control = h.bounds(id).expect(id);
+                assert!(control.is_contained_within(&panel) && !control.intersects(&feedback));
+            }
+        };
+        check_feedback(&mut h);
+        let feedback = h.bounds("find-replace-note").expect("feedback");
+        let field = h.bounds("find-replace-input").expect("replacement");
+        assert_eq!(
+            feedback.top() >= field.bottom(),
+            width < 1000.,
+            "the note wraps under the field only in a narrow pane: {feedback:?} vs {field:?}"
+        );
+        let before_expiry = Duration::from_millis(REPLACE_NOTE_MS as u64 - 1);
+        motion_clock::advance(before_expiry);
+        h.cx.executor().advance_clock(before_expiry);
+        h.b.redraw(h.cx);
+        check_feedback(&mut h);
+        motion_clock::advance(Duration::from_millis(1));
+        h.cx.executor().advance_clock(Duration::from_millis(1));
+        assert!(h.bounds("find-replace-note").is_none());
+        assert_eq!(h.bounds("find-bar"), Some(bar));
+        assert_eq!(h.bounds("find-replace-one"), Some(button));
+        h.click("find-replace-all");
+        assert!(h.host.calls().contains(&request(true)));
+        let note = ReplaceNote::of(true, 3, true, motion_clock::now_ms()).expect("replaced count");
+        h.host.set_replace_note(tab.clone(), note);
+        check_feedback(&mut h);
+    }
+}
+
+#[gpui::test]
+fn replace_feedback_leaves_on_the_motion_clock_when_the_executor_runs_ahead(
+    cx: &mut TestAppContext,
+) {
+    use crate::host::{REPLACE_NOTE_MS, ReplaceNote};
+    use crate::sidebar::motion_clock;
+    use std::time::Duration;
+
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let (mut h, _, _) = split_two(cx);
+    let tab = h.active();
+    h.keys("alt-cmd-f");
+    h.typed("section 6");
+    let _clock = super::support::SteppedClock::start();
+    let note = ReplaceNote::of(false, 0, false, motion_clock::now_ms()).expect("non-editable page");
+    h.host.set_replace_note(tab, note);
+    assert!(h.bounds("find-replace-note").is_some());
+    let life = Duration::from_millis(REPLACE_NOTE_MS as u64);
+    h.cx.executor().advance_clock(life);
+    h.b.redraw(h.cx);
+    assert!(
+        h.bounds("find-replace-note").is_some(),
+        "the motion clock has not reached the end of the note"
+    );
+    motion_clock::advance(life);
+    h.cx.executor().advance_clock(life);
+    assert!(
+        h.bounds("find-replace-note").is_none(),
+        "the note re-arms until the motion clock passes its end, then leaves on its own"
+    );
+}
+
+#[gpui::test]
+fn a_short_find_panel_keeps_its_glass_and_reveals_the_refocused_query(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let mut h = Harness::open(cx);
+    let first = h.active();
+    for url in ["https://b.example", "https://c.example"] {
+        h.send(Msg::Store(Action::OpenSplitPane {
+            window: h.window.clone(),
+            side: SplitSide::Bottom,
+            url: Some(url.into()),
+        }));
+    }
+    h.activate(&first);
+    let mut visual = h.visual();
+    visual.composite_mac_glass(true);
+    crate::look::note_liquid_glass_available(true);
+    h.act(Action::UpdateSettings {
+        patch: SettingsPatch::new().set("interfaceScale", 1.5),
+        from_sync: false,
+    });
+    visual.simulate_resize(gpui::size(gpui::px(600.), gpui::px(480.)));
+    h.keys("alt-cmd-f");
+    h.typed("docs");
+    let bar = h.bounds("find-bar").expect("short bar");
+    visual.simulate_event(gpui::ScrollEvent {
+        position: bar.center(),
+        delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-200.))),
+        ..Default::default()
+    });
+    visual.run_until_parked();
+    h.b.redraw(h.cx);
+    assert!(
+        h.bounds("find-input")
+            .is_none_or(|field| !field.intersects(&bar))
+    );
+    assert!(
+        h.bounds("find-replace-input")
+            .expect("replacement")
+            .is_contained_within(&bar)
+    );
+    visual.update(|window, _| {
+        let panel = bar.scale(window.scale_factor());
+        let scene = window.rendered_scene().flatten_groups();
+        let pixel = gpui::ScaledPixels(1.);
+        let mut layers = scene
+            .liquid_glass_regions
+            .iter()
+            .map(|glass| glass.visible_bounds())
+            .filter(|visible| visible.is_contained_within(&panel.dilate(pixel)));
+        let shell = layers
+            .next()
+            .expect("Find and Replace shares a native glass shell");
+        assert!(panel.is_contained_within(&shell.dilate(pixel)));
+        assert!(
+            layers.next().is_none(),
+            "Find controls must not stack glass"
+        );
+    });
+    h.click("find-replace-input");
+    h.typed("pages");
+    assert_eq!(h.find_of(&first).query, "docs");
+    h.keys("alt-cmd-f");
+    assert!(
+        h.bounds("find-input")
+            .expect("query")
+            .is_contained_within(&bar)
+    );
+    h.typed("new");
+    assert_eq!(h.find_of(&first).query, "new");
+}
+
+#[gpui::test]
+fn a_tab_keeps_its_find_scroll_while_another_tab_is_shown(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let mut h = Harness::open(cx);
+    let first = h.active();
+    for url in ["https://b.example", "https://c.example"] {
+        h.send(Msg::Store(Action::OpenSplitPane {
+            window: h.window.clone(),
+            side: SplitSide::Bottom,
+            url: Some(url.into()),
+        }));
+    }
+    h.activate(&first);
+    h.act(Action::UpdateSettings {
+        patch: SettingsPatch::new().set("interfaceScale", 1.5),
+        from_sync: false,
+    });
+    let mut visual = h.visual();
+    visual.simulate_resize(gpui::size(gpui::px(600.), gpui::px(480.)));
+    h.keys("alt-cmd-f");
+    h.typed("docs");
+    let bar = h.bounds("find-bar").expect("short bar");
+    visual.simulate_event(gpui::ScrollEvent {
+        position: bar.center(),
+        delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-200.))),
+        ..Default::default()
+    });
+    visual.run_until_parked();
+    h.b.redraw(h.cx);
+    let scrolled = |h: &mut Harness<'_>| {
+        let bar = h.bounds("find-bar").expect("bar");
+        h.bounds("find-input")
+            .is_none_or(|field| !field.is_contained_within(&bar))
+    };
+    assert!(scrolled(&mut h), "the panel scrolled to Replace");
+    let other = h.new_tab("https://elsewhere.example");
+    h.activate(&other);
+    assert!(h.find_of(&first).open);
+    h.activate(&first);
+    h.b.redraw(h.cx);
+    assert!(
+        scrolled(&mut h),
+        "the tab's Find panel comes back where it was scrolled"
+    );
+}
+
+#[gpui::test]
+fn a_find_opened_elsewhere_keeps_its_scroll_in_this_window(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let mut h = Harness::open(cx);
+    let first = h.active();
+    for url in ["https://b.example", "https://c.example"] {
+        h.send(Msg::Store(Action::OpenSplitPane {
+            window: h.window.clone(),
+            side: SplitSide::Bottom,
+            url: Some(url.into()),
+        }));
+    }
+    h.activate(&first);
+    h.act(Action::UpdateSettings {
+        patch: SettingsPatch::new().set("interfaceScale", 1.5),
+        from_sync: false,
+    });
+    let mut visual = h.visual();
+    visual.simulate_resize(gpui::size(gpui::px(600.), gpui::px(480.)));
+    h.act(Action::SetFind {
+        tab: first.clone(),
+        find: FindState {
+            open: true,
+            query: "docs".into(),
+            count: None,
+            active: 0,
+            replace: true,
+        },
+    });
+    h.b.redraw(h.cx);
+    let bar = h.bounds("find-bar").expect("short bar");
+    visual.simulate_event(gpui::ScrollEvent {
+        position: bar.center(),
+        delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-200.))),
+        ..Default::default()
+    });
+    visual.run_until_parked();
+    h.b.redraw(h.cx);
+    let scrolled = |h: &mut Harness<'_>| {
+        let bar = h.bounds("find-bar").expect("bar");
+        h.bounds("find-input")
+            .is_none_or(|field| !field.is_contained_within(&bar))
+    };
+    assert!(scrolled(&mut h), "the panel scrolled to Replace");
+    let other = h.new_tab("https://elsewhere.example");
+    h.activate(&other);
+    h.activate(&first);
+    h.b.redraw(h.cx);
+    assert!(
+        scrolled(&mut h),
+        "a Find this window never opened still comes back where it was scrolled"
+    );
 }
 
 #[gpui::test]
@@ -540,9 +1054,15 @@ fn little_ardia_history_actions_and_pinch_work_end_to_end(cx: &mut TestAppContex
         x(&mut v, "little-copy"),
         x(&mut v, "little-open"),
     );
-    assert_eq!(bx, crate::little_ardia::nav_left());
+    assert_eq!(
+        bx,
+        crate::little_ardia::nav_left(crate::window::caption_buttons::WindowFrame::OWN)
+    );
     assert_eq!(fx - bx, crate::little_ardia::nav_pitch());
-    assert_eq!(ax, crate::little_ardia::field_left());
+    assert_eq!(
+        ax,
+        crate::little_ardia::field_left(crate::window::caption_buttons::WindowFrame::OWN)
+    );
     assert_eq!(ox - cx_pos, 30.0);
     assert!(v.debug_bounds("little-profile").is_none() && v.debug_bounds("history-menu").is_none());
     v.simulate_mouse_down(back.center(), MouseButton::Right, Modifiers::none());
@@ -841,8 +1361,8 @@ fn split_row_close_limits_and_toolbar_flip_work_end_to_end(cx: &mut TestAppConte
 }
 
 #[gpui::test]
-#[cfg(target_os = "macos")]
 fn the_mac_split_shortcuts_open_splits_through_the_keymap(cx: &mut TestAppContext) {
+    cx.update(|cx| crate::platform::set(ardia_state::platform::Platform::Mac, cx));
     let mut h = Harness::open(cx);
     let first = h.active();
     h.keys("cmd-\\");
@@ -865,6 +1385,79 @@ fn the_mac_split_shortcuts_open_splits_through_the_keymap(cx: &mut TestAppContex
     let empty = h.active();
     h.keys("ctrl-shift-=");
     assert!(h.state().split_of(empty.as_str()).is_some());
+}
+
+#[gpui::test]
+fn peek_address_shortcut_selects_and_edits_only_the_preview(cx: &mut TestAppContext) {
+    for placement in ["field", "centred"] {
+        let mut h = Harness::open(cx);
+        h.act(Action::UpdateSettings {
+            patch: SettingsPatch::new().set("commandBarPlacement", placement),
+            from_sync: false,
+        });
+        let source = h.new_tab("https://source.example/");
+        let url = "https://preview.example/story";
+        let peek = h.show_preview(url);
+        h.keys("cmd-l");
+        h.update(|v, w, cx| {
+            let input = v.panel.input.read(cx);
+            assert_eq!(input.text(), url);
+            assert_eq!(input.selection(), 0..url.len());
+            assert!(input.is_focused(w));
+            assert_eq!(v.panel.variant, crate::omnibox::Variant::Floating);
+        });
+        h.typed("https://edited.example/");
+        h.keys("enter");
+        assert!(h.peek_open());
+        assert_eq!(h.active(), source);
+        assert_eq!(
+            h.state().tab(source.as_str()).expect("source").url,
+            "https://source.example/"
+        );
+        assert_eq!(
+            h.state().tab(peek.as_str()).expect("peek").url,
+            "https://edited.example/"
+        );
+        assert!(h.host.calls().contains(&HostCall::BarLoad(peek)));
+    }
+}
+
+#[gpui::test]
+fn peek_address_shortcut_dismisses_back_to_the_preview_over_new_tab(cx: &mut TestAppContext) {
+    let mut h = Harness::open(cx);
+    h.keys("cmd-t");
+    let url = "https://preview.example/";
+    let peek = h.show_preview(url);
+    h.cmd("focusCommandBar");
+    assert_eq!(h.view(|v| v.panel.field_text()), url);
+    h.keys("escape");
+    assert!(h.peek_open());
+    assert!(!h.update(|v, w, cx| v.panel.input.read(cx).is_focused(w)));
+    h.keys("cmd-r");
+    assert!(h.host.calls().contains(&HostCall::Reload {
+        tab: peek,
+        hard: false
+    }));
+    h.keys("cmd-l cmd-w");
+    assert!(h.peek_open());
+    assert!(!h.view(|v| v.panel.is_open()));
+}
+
+#[gpui::test]
+fn peek_address_shortcut_does_not_leave_an_editor_on_the_source(cx: &mut TestAppContext) {
+    let mut h = Harness::open(cx);
+    let source = h.new_tab("https://source.example/");
+    h.show_preview("https://preview.example/");
+    h.keys("cmd-l");
+    h.typed("unfinished");
+    h.act(Action::ClosePeek {
+        window: h.window.clone(),
+    });
+    assert!(!h.peek_open());
+    assert!(!h.view(|v| v.panel.is_open()));
+    assert_eq!(h.active(), source);
+    h.keys("cmd-l");
+    assert_eq!(h.view(|v| v.panel.field_text()), "https://source.example/");
 }
 
 #[gpui::test]

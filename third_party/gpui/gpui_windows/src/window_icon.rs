@@ -36,10 +36,17 @@ impl WindowIcon {
         };
         send(hwnd, ICON_BIG, big);
         send(hwnd, ICON_SMALL, small);
+        crate::taskbar_icon::show(hwnd, image.is_some());
         destroy(self.big.replace(big));
         destroy(self.small.replace(small));
         self.source.replace(image);
         true
+    }
+
+    pub(crate) fn forget_taskbar(&self, hwnd: HWND) {
+        if self.source.borrow().is_some() {
+            crate::taskbar_icon::forget(hwnd);
+        }
     }
 
     pub(crate) fn rescale(&self, hwnd: HWND, dpi: u32) -> bool {

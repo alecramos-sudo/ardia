@@ -4,8 +4,10 @@
 #   .claude/skills/release/scripts/nightly-gate.sh <version> <dry-run id> [--host mini] [--previous <version>] [--fresh]
 #   .claude/skills/release/scripts/nightly-gate.sh <version> --dmg <Ardia-<version>.dmg> [--host mini] [--fresh]
 #
-# Downloads the dry run's release artifact (gh), copies its DMG and this checkout's perf tooling to <host>
-# (~/ardia-scratch/ng/<key>/<attempt>), runs scripts/benchmarks/desktop/quick-gate.sh
+# Fetches the dry run's DMG here (only its bytes out of the release artifact over parallel Range reads, falling back
+# to gh run download: scripts/release/candidate-dmg.sh) and the control nightly's DMG (gh), copies both and this
+# checkout's perf tooling to <host> (~/ardia-scratch/ng/<key>/<attempt>), so the bench Mac never needs to reach GitHub, runs
+# scripts/benchmarks/desktop/quick-gate.sh --control
 # there detached under the perflab lock, waits for it (NIGHTLY_GATE_DEADLINE seconds, default 2400), prints the verdict
 # table and exits with the gate's status: 0 pass, 1 a row fails (don't publish; report the rows), 2 invalid (rerun),
 # 75 the lock stayed busy, 76 the deadline passed (the gate keeps running there; rerun this to read it). Copies the
@@ -31,16 +33,17 @@ done
 local_dir="$root/dist/$version-gate"
 mkdir -p "$local_dir"
 if [ -z "$dmg" ]; then
-  gh run download "$run" -R ardia-browser/ardia -n release -D "$local_dir/artifact" || { echo "nightly-gate: couldn't download run $run's release artifact" >&2; exit 10; }
-  shopt -s nullglob
-  dmgs=("$local_dir"/artifact/Ardia-*.dmg)
-  shopt -u nullglob
-  dmg="${dmgs[0]:-}"
+  dmg="$("$root/scripts/release/candidate-dmg.sh" "$run" "$local_dir/artifact")" || { echo "nightly-gate: couldn't fetch run $run's candidate DMG" >&2; exit 10; }
 fi
 [ -s "$dmg" ] || { echo "nightly-gate: no DMG to gate" >&2; exit 10; }
 dmg_sha="$(shasum -a 256 "$dmg" | awk '{ print $1 }')"
-prev_id="${previous:-auto}"
-prev_id="${prev_id//[^A-Za-z0-9._-]/_}"
+if [ -z "$previous" ]; then
+  previous="$(gh api --paginate "repos/ardia-browser/ardia/releases?per_page=100" --jq ".[] | select((.draft | not) and (.tag_name | test(\"-nightly\\\\.\")) and .tag_name != \"v$version\") | .tag_name" | awk 'NR == 1')" ||
+    { echo "nightly-gate: couldn't list the published nightlies" >&2; exit 10; }
+  previous="${previous#v}"
+  [ -n "$previous" ] || { echo "nightly-gate: no published nightly other than $version to compare with" >&2; exit 10; }
+fi
+prev_id="${previous//[^A-Za-z0-9._-]/_}"
 key="$(printf '%s:%s:%s' "$version" "$dmg_sha" "$prev_id" | shasum -a 256 | cut -c1-6)"
 base="ardia-scratch/ng/$key"
 attempt=""
@@ -89,6 +92,17 @@ EOF
   esac
 fi
 if [ -z "$attempt" ]; then
+  control_dmg="$local_dir/control/Ardia-$previous.dmg"
+  if [ ! -s "$control_dmg" ]; then
+    mkdir -p "$local_dir/control"
+    control_part="$control_dmg.part.$$"
+    trap 'rm -f "$control_part"' EXIT
+    if ! gh release download "v$previous" -R ardia-browser/ardia -p "Ardia-$previous.dmg" -O "$control_part" --clobber || [ ! -s "$control_part" ]; then
+      echo "nightly-gate: couldn't download v$previous's DMG" >&2
+      exit 10
+    fi
+    mv -f "$control_part" "$control_dmg" || exit 10
+  fi
   attempt_rel="$base/a$(printf '%04x' $((RANDOM % 65536)))"
   attempt="$(ssh "$host" bash -s -- "$attempt_rel" <<'EOF'
 set -euo pipefail
@@ -101,25 +115,22 @@ EOF
 )" || exit 10
   (cd "$root" && rsync -a --no-times --checksum -R scripts/benchmarks/desktop scripts/lib scripts/agent package.json "$host:$attempt_rel/repo/") || exit 10
   rsync -a "$dmg" "$host:$attempt_rel/candidate.dmg" || exit 10
-  ssh "$host" bash -s -- "$attempt" "$base" "$previous" <<'EOF' || exit 10
+  rsync -a "$control_dmg" "$host:$attempt_rel/control.dmg" || exit 10
+  ssh "$host" bash -s -- "$attempt" "$base" <<'EOF' || exit 10
 set -euo pipefail
 dir="$1"
 base="$HOME/$2"
-previous="${3:-}"
 cd "$dir"
 nohup zsh -lc '
   dir="$1"
   base="$2"
-  previous="${3:-}"
   printf "%s\n" "$$" > "$dir/runner.pid"
   ln -sfn "$dir" "$base/current"
-  args=("$dir/candidate.dmg" --out "$dir/g")
-  if [ -n "$previous" ]; then args+=(--previous "$previous"); fi
-  "$dir/repo/scripts/benchmarks/desktop/quick-gate.sh" "${args[@]}"
+  "$dir/repo/scripts/benchmarks/desktop/quick-gate.sh" "$dir/candidate.dmg" --control "$dir/control.dmg" --out "$dir/g"
   rc=$?
   printf "%s\n" "$rc" > "$dir/status.tmp"
   mv "$dir/status.tmp" "$dir/status"
-' _ "$dir" "$base" "$previous" > "$dir/gate.log" 2>&1 < /dev/null &
+' _ "$dir" "$base" > "$dir/gate.log" 2>&1 < /dev/null &
 EOF
 fi
 echo "nightly-gate: running on $host ($attempt/gate.log)"

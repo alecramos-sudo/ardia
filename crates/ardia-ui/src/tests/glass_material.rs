@@ -1,16 +1,12 @@
-use std::time::Duration;
-
 use ardia_state::Action;
 use ardia_state::settings::SettingsPatch;
 use ardia_state::windows::Popover;
-use gpui::AppContext as _;
-use gpui::{TestAppContext, VisualTestContext};
+use gpui::TestAppContext;
 
-use super::support::Browser;
 use super::support::MacGlass;
+use super::support::{Browser, FRAME, InWindow};
 use crate::msg::Msg;
 
-const FRAME: Duration = Duration::from_micros(16_667);
 const FRAMES: usize = 24;
 
 #[derive(Clone, Debug)]
@@ -20,7 +16,7 @@ struct Frame {
 }
 
 fn capture(browser: &Browser, cx: &mut TestAppContext) -> Frame {
-    cx.update_window(browser.handle.into(), |_, window, cx| {
+    cx.in_window(browser.handle.into(), |_, window, cx| {
         window.refresh();
         window.draw(cx).clear(cx);
         let scene = window.rendered_scene();
@@ -36,29 +32,19 @@ fn capture(browser: &Browser, cx: &mut TestAppContext) -> Frame {
             paths: scene.paths.len(),
         }
     })
-    .expect("the window is open")
 }
 
 fn open_the_site_panel(cx: &mut TestAppContext, composites: bool) -> (Frame, Vec<Frame>) {
     let browser = Browser::open(cx);
     browser.new_tab(cx, "https://news.example/story");
-    VisualTestContext::from_window(browser.handle.into(), cx).composite_mac_glass(composites);
+    browser.visual(cx).composite_mac_glass(composites);
     crate::look::note_liquid_glass_available(true);
-    browser.act(
-        cx,
-        Action::UpdateSettings {
-            patch: SettingsPatch::new().set("glassTintAmount", 0.5),
-            from_sync: false,
-        },
-    );
+    browser.patch(cx, SettingsPatch::new().set("glassTintAmount", 0.5));
     browser.redraw(cx);
     let before = capture(&browser, cx);
-    browser
-        .handle
-        .update(cx, |view, window, cx| {
-            view.handle(Msg::TogglePopover(Popover::SiteControls), window, cx)
-        })
-        .expect("the window is open");
+    browser.update(cx, |view, window, cx| {
+        view.handle(Msg::TogglePopover(Popover::SiteControls), window, cx)
+    });
     let mut frames = Vec::with_capacity(FRAMES);
     for _ in 0..FRAMES {
         frames.push(capture(&browser, cx));
@@ -134,23 +120,14 @@ fn a_fading_panel_is_frost_where_the_window_cannot_composite_glass(cx: &mut Test
 fn an_open_glass_panel_casts_a_soft_shadow_around_its_glass(cx: &mut TestAppContext) {
     let browser = Browser::open(cx);
     browser.new_tab(cx, "https://news.example/story");
-    VisualTestContext::from_window(browser.handle.into(), cx).composite_mac_glass(true);
+    browser.visual(cx).composite_mac_glass(true);
     crate::look::note_liquid_glass_available(true);
-    browser.act(
-        cx,
-        Action::UpdateSettings {
-            patch: SettingsPatch::new().set("glassTintAmount", 0.5),
-            from_sync: false,
-        },
-    );
+    browser.patch(cx, SettingsPatch::new().set("glassTintAmount", 0.5));
     browser.redraw(cx);
     let before = capture(&browser, cx);
-    browser
-        .handle
-        .update(cx, |view, window, cx| {
-            view.handle(Msg::TogglePopover(Popover::SiteControls), window, cx)
-        })
-        .expect("the window is open");
+    browser.update(cx, |view, window, cx| {
+        view.handle(Msg::TogglePopover(Popover::SiteControls), window, cx)
+    });
     for _ in 0..FRAMES {
         std::thread::sleep(FRAME);
         cx.executor().advance_clock(FRAME);
@@ -161,7 +138,7 @@ fn an_open_glass_panel_casts_a_soft_shadow_around_its_glass(cx: &mut TestAppCont
         .into_iter()
         .max_by(|a, b| a.2.total_cmp(&b.2))
         .expect("the open panel is glass");
-    cx.update_window(browser.handle.into(), |_, window, cx| {
+    cx.in_window(browser.handle.into(), |_, window, cx| {
         window.refresh();
         window.draw(cx).clear(cx);
         let scale = window.scale_factor();
@@ -197,13 +174,12 @@ fn an_open_glass_panel_casts_a_soft_shadow_around_its_glass(cx: &mut TestAppCont
             assert!((blur - want_blur).abs() < 0.01, "{around:?}");
             assert!((alpha - want_alpha).abs() < 0.01, "{around:?}");
         }
-    })
-    .expect("the window is open");
+    });
 }
 
 fn pinned_tiles(cx: &mut TestAppContext, count: usize) -> Browser {
     let browser = Browser::open(cx);
-    VisualTestContext::from_window(browser.handle.into(), cx).composite_mac_glass(true);
+    browser.visual(cx).composite_mac_glass(true);
     crate::look::note_liquid_glass_available(true);
     for index in 0..count {
         let tab = browser.new_tab(cx, &format!("https://tile{index}.example/"));
@@ -216,29 +192,46 @@ fn pinned_tiles(cx: &mut TestAppContext, count: usize) -> Browser {
         );
     }
     browser.new_tab(cx, "https://page.example/");
-    browser.act(
-        cx,
-        Action::UpdateSettings {
-            patch: SettingsPatch::new().set("glassTintAmount", 0.5),
-            from_sync: false,
-        },
-    );
+    browser.patch(cx, SettingsPatch::new().set("glassTintAmount", 0.5));
     browser.settle_rows(cx);
     browser.redraw(cx);
     browser
 }
 
 #[gpui::test]
+fn toolbar_address_stays_painted_over_the_opaque_page_toolbar(cx: &mut TestAppContext) {
+    let browser = pinned_tiles(cx, 1);
+    browser.act(
+        cx,
+        Action::UpdateSettings {
+            patch: SettingsPatch::new().set("addressBar", "toolbar"),
+            from_sync: false,
+        },
+    );
+    browser.redraw(cx);
+    let field = browser.bounds(cx, "url-field").expect("address");
+    cx.in_window(browser.handle.into(), |_, window, cx| {
+        window.refresh();
+        window.draw(cx).clear(cx);
+        let rect = field.scale(window.scale_factor());
+        let region = window
+            .rendered_scene()
+            .liquid_glass_regions
+            .iter()
+            .find(|region| region.bounds == rect);
+        assert!(
+            region.is_none(),
+            "horizontal toolbar URL pill must not punch a native glass hole through the opaque toolbar"
+        );
+    });
+}
+
+#[gpui::test]
 fn pinned_tiles_are_one_native_glass_group_at_the_old_apps_strength(cx: &mut TestAppContext) {
     let browser = pinned_tiles(cx, 4);
-    let profile = browser
-        .state()
-        .window(browser.window.as_str())
-        .expect("window")
-        .profile_id
-        .clone();
+    let profile = browser.profile();
     let expected_group = crate::primitives::glass::pinned_grid_glass_group(profile.as_str());
-    cx.update_window(browser.handle.into(), |_, window, cx| {
+    cx.in_window(browser.handle.into(), |_, window, cx| {
         window.refresh();
         window.draw(cx).clear(cx);
         let scene = window.rendered_scene();
@@ -249,12 +242,8 @@ fn pinned_tiles_are_one_native_glass_group_at_the_old_apps_strength(cx: &mut Tes
             .collect();
         assert_eq!(tiles.len(), 4, "every tile is native glass");
         for tile in &tiles {
-            assert!(
-                (tile.alpha - crate::primitives::glass::CONTROL_GLASS_STRENGTH).abs() < 1e-6,
-                "{}",
-                tile.alpha
-            );
-            assert_eq!(tile.style, gpui::LiquidGlassStyle::Clear);
+            assert!((tile.alpha - 0.5).abs() < 1e-6, "{}", tile.alpha);
+            assert_eq!(tile.style, gpui::LiquidGlassStyle::InteractiveClear);
             assert!(tile.tint.is_some_and(|tint| tint.a > 0.0));
             let around: Vec<_> = scene
                 .shadows
@@ -284,8 +273,7 @@ fn pinned_tiles_are_one_native_glass_group_at_the_old_apps_strength(cx: &mut Tes
             }),
             "no tile paints frost"
         );
-    })
-    .expect("the window is open");
+    });
 }
 
 #[gpui::test]
@@ -293,20 +281,8 @@ fn sliding_profiles_keep_distinct_glass_groups_and_stationary_viewport_clips(
     cx: &mut TestAppContext,
 ) {
     let browser = pinned_tiles(cx, 1);
-    let home = browser
-        .state()
-        .window(browser.window.as_str())
-        .expect("window")
-        .profile_id
-        .clone();
-    browser.act(
-        cx,
-        Action::CreateProfile {
-            name: "Work".into(),
-            color: Some(ardia_theme::ProfileColor::Green),
-            icon: None,
-        },
-    );
+    let home = browser.profile();
+    browser.create_profile(cx, "Work", Some(ardia_theme::ProfileColor::Green));
     let work = browser
         .state()
         .profile_order
@@ -314,13 +290,7 @@ fn sliding_profiles_keep_distinct_glass_groups_and_stationary_viewport_clips(
         .find(|p| **p != home)
         .cloned()
         .expect("the work profile");
-    browser.act(
-        cx,
-        Action::SwitchProfile {
-            window: browser.window.clone(),
-            profile: work.clone(),
-        },
-    );
+    browser.switch_profile(cx, &work);
     for index in 0..2 {
         let tab = browser.new_tab(cx, &format!("https://work{index}.example/"));
         browser.act(
@@ -331,22 +301,16 @@ fn sliding_profiles_keep_distinct_glass_groups_and_stationary_viewport_clips(
             },
         );
     }
-    browser.act(
-        cx,
-        Action::SwitchProfile {
-            window: browser.window.clone(),
-            profile: home.clone(),
-        },
-    );
+    browser.switch_profile(cx, &home);
     browser.settle_rows(cx);
     browser.redraw(cx);
 
-    let pages_bounds = browser.bounds(cx, "sidebar-pages").expect("sidebar-pages");
+    let pages_bounds = browser.drawn(cx, "sidebar-pages");
     let home_group = crate::primitives::glass::pinned_grid_glass_group(home.as_str());
     let work_group = crate::primitives::glass::pinned_grid_glass_group(work.as_str());
     assert_ne!(home_group, work_group);
 
-    let sidebar = browser.bounds(cx, "sidebar").expect("the sidebar");
+    let sidebar = browser.drawn(cx, "sidebar");
     let at = sidebar.center();
     let swipe_event = |dx: f32, gesture_phase: gpui::ScrollPhase| gpui::ScrollEvent {
         position: at,
@@ -354,7 +318,7 @@ fn sliding_profiles_keep_distinct_glass_groups_and_stationary_viewport_clips(
         gesture_phase,
         ..gpui::ScrollEvent::default()
     };
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+    let mut visual = browser.visual(cx);
     visual.simulate_mouse_move(at, None, gpui::Modifiers::none());
     visual.simulate_event(swipe_event(0.0, gpui::ScrollPhase::Began));
     for _ in 0..6 {
@@ -363,7 +327,7 @@ fn sliding_profiles_keep_distinct_glass_groups_and_stationary_viewport_clips(
     visual.run_until_parked();
     browser.redraw(cx);
 
-    cx.update_window(browser.handle.into(), |_, window, cx| {
+    cx.in_window(browser.handle.into(), |_, window, cx| {
         window.refresh();
         window.draw(cx).clear(cx);
         let scale = window.scale_factor();
@@ -384,6 +348,5 @@ fn sliding_profiles_keep_distinct_glass_groups_and_stationary_viewport_clips(
         for tile in home_tiles.into_iter().chain(work_tiles) {
             assert_eq!(tile.content_mask, expected_mask);
         }
-    })
-    .expect("the window is open");
+    });
 }

@@ -1,9 +1,11 @@
 use std::collections::{HashMap, HashSet};
 
+use crate::duplicate_tabs::{PageKey, same_page_key};
 use crate::groups::pinned_group_members;
 use crate::model::Millis;
 use crate::state::BrowserState;
 use crate::tab_share::{family_key, shares_tabs};
+use crate::tab_use::KeptOpen;
 use crate::tabs::Tab;
 use crate::windows::WindowKind;
 use crate::{ProfileId, TabId, WindowId};
@@ -13,79 +15,10 @@ pub const RETRY_FLOOR_MS: Millis = 1000;
 pub const MAX_CLEANED: usize = crate::closed::MAX_CLEANED;
 const HIDDEN_REPLACES_CLEANED_AFTER_MS: Millis = 24 * 60 * 60 * 1000;
 
-#[derive(Clone, Debug, Default)]
-pub struct Deselected {
-    at: HashMap<std::sync::Arc<str>, Millis>,
-}
+mod deselected;
+mod times;
 
-fn family_of(t: &Tab) -> (&str, &str) {
-    (t.profile_id.as_str(), t.pin_key())
-}
-
-impl Deselected {
-    pub fn note(&mut self, s: &BrowserState, ids: &[TabId], at: Millis) {
-        if s.tabs
-            .values()
-            .any(|t| t.profile_id.as_str().contains('\u{1}'))
-        {
-            self.note_by_encoded_keys(s, ids, at);
-            return;
-        }
-        let open_families: HashSet<(&str, &str)> = s.tabs.values().map(|t| family_of(t)).collect();
-        self.at.retain(|key, _| {
-            s.tabs.contains_key(&**key)
-                || key
-                    .split_once('\u{1}')
-                    .is_some_and(|family| open_families.contains(&family))
-        });
-        let left: Vec<&Tab> = ids
-            .iter()
-            .filter_map(|id| s.tabs.get(id))
-            .map(|t| &**t)
-            .collect();
-        if left.is_empty() {
-            return;
-        }
-        let left_families: HashSet<(&str, &str)> = left.iter().map(|t| family_of(t)).collect();
-        for t in &left {
-            self.at.insert(std::sync::Arc::from(family_key(t)), at);
-        }
-        for t in s.tabs.values() {
-            if left_families.contains(&family_of(t)) {
-                self.at.insert(std::sync::Arc::from(t.id.as_str()), at);
-            }
-        }
-    }
-
-    fn note_by_encoded_keys(&mut self, s: &BrowserState, ids: &[TabId], at: Millis) {
-        let open: HashSet<String> = s
-            .tabs
-            .values()
-            .flat_map(|t| [t.id.as_str().to_owned(), family_key(t)])
-            .collect();
-        self.at.retain(|key, _| open.contains(&**key));
-        let left: HashSet<String> = ids
-            .iter()
-            .filter_map(|id| s.tabs.get(id))
-            .map(|t| family_key(t))
-            .collect();
-        if left.is_empty() {
-            return;
-        }
-        for key in &left {
-            self.at.insert(std::sync::Arc::from(key.as_str()), at);
-        }
-        for t in s.tabs.values() {
-            if left.contains(&family_key(t)) {
-                self.at.insert(std::sync::Arc::from(t.id.as_str()), at);
-            }
-        }
-    }
-
-    fn of(&self, key: &str) -> Millis {
-        self.at.get(key).copied().unwrap_or(0)
-    }
-}
+pub use deselected::Deselected;
 
 pub fn active_tab_in(
     s: &BrowserState,
@@ -121,6 +54,10 @@ pub fn deselected_tabs(s: &BrowserState, prev: &BrowserState) -> Vec<TabId> {
 }
 
 pub fn settle(next: &mut BrowserState, prev: &BrowserState, now: Millis) -> bool {
+    settle_changes(next, prev, now)
+}
+
+pub(crate) fn settle_changes(next: &mut BrowserState, prev: &BrowserState, now: Millis) -> bool {
     if std::sync::Arc::ptr_eq(&next.windows, &prev.windows) {
         return false;
     }
@@ -238,6 +175,7 @@ struct Inactivity<'a> {
     grouped: HashSet<TabId>,
     in_split: HashSet<TabId>,
     kept: HashSet<String>,
+    open: KeptOpen<'a>,
 }
 
 impl<'a> Inactivity<'a> {
@@ -252,6 +190,7 @@ impl<'a> Inactivity<'a> {
                 .collect(),
             in_split: s.splits.values().flat_map(|v| v.tab_ids()).collect(),
             kept: protected_families(s),
+            open: KeptOpen::of(s),
         }
     }
 
@@ -259,7 +198,7 @@ impl<'a> Inactivity<'a> {
         Some(&t.id) == self.active.as_ref()
             || self.kept.contains(&family_key(t))
             || s.in_pinned_container(t.id.as_str())
-            || t.live.audible
+            || self.open.keeps(&t.id)
     }
 
     fn expires(&self, s: &BrowserState, t: &Tab) -> bool {
@@ -292,14 +231,6 @@ fn swept_view(s: &BrowserState, window: &WindowId, profile: Option<&ProfileId>) 
         .collect()
 }
 
-pub(crate) fn without_fragment(url: &str) -> &str {
-    match url.split_once('#') {
-        Some((_, fragment)) if fragment.starts_with('/') || fragment.starts_with("!/") => url,
-        Some((page, _)) => page,
-        None => url,
-    }
-}
-
 pub fn candidates(
     s: &BrowserState,
     window: &WindowId,
@@ -326,12 +257,12 @@ fn candidates_with(
         .collect();
     let mut out: HashSet<TabId> = HashSet::new();
     if include_duplicates {
-        let mut by_page: Vec<(&str, Vec<&Tab>)> = Vec::new();
+        let mut by_page: Vec<(PageKey<'_>, Vec<&Tab>)> = Vec::new();
         for t in &tabs {
             if t.url.is_empty() {
                 continue;
             }
-            let key = without_fragment(&t.url);
+            let key = same_page_key(&t.url);
             match by_page.iter_mut().find(|(k, _)| *k == key) {
                 Some((_, same)) => same.push(t),
                 None => by_page.push((key, vec![t])),
@@ -502,7 +433,8 @@ pub fn next_auto_clean_up_at(
 }
 
 pub fn timer_delay(at: Millis, now: Millis, swept: bool) -> Millis {
-    (at - now).max(if swept { RETRY_FLOOR_MS } else { 0 })
+    at.saturating_sub(now)
+        .max(if swept { RETRY_FLOOR_MS } else { 0 })
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -601,6 +533,13 @@ mod tests {
             }));
         }
         (window, tabs)
+    }
+
+    #[test]
+    fn timer_delay_saturates_before_applying_the_retry_floor() {
+        assert_eq!(timer_delay(i64::MIN, 2, true), RETRY_FLOOR_MS);
+        assert_eq!(timer_delay(i64::MIN, 2, false), 0);
+        assert_eq!(timer_delay(i64::MAX, -1, false), i64::MAX);
     }
 
     #[test]
@@ -729,6 +668,25 @@ mod tests {
     }
 
     #[test]
+    fn manual_clean_up_keeps_distinct_query_slashes() {
+        let store = BrowserStore::in_memory(BrowserState::default(), IdGen::with_launch("queries"));
+        let (window, tabs) = window_with(
+            &store,
+            WindowKind::Main,
+            &[
+                "https://app.test/x?q=/",
+                "https://app.test/x?q=",
+                "https://app.test/#/search?q=/",
+                "https://app.test/#/search?q=",
+                "https://app.test/x/?q=1",
+                "https://app.test/x?q=1",
+            ],
+        );
+        let manual = store.read(|s| clean_up_candidates(s, window.as_str(), 24 * HOUR, T0 + HOUR));
+        assert_eq!(manual, vec![tabs[4].clone()]);
+    }
+
+    #[test]
     fn auto_clean_up_does_not_close_recent_duplicate_or_hash_route_tabs() {
         let store = BrowserStore::in_memory(BrowserState::default(), IdGen::with_launch("recent"));
         let (window, tabs) = window_with(
@@ -738,7 +696,7 @@ mod tests {
                 "https://app.test/#/inbox",
                 "https://app.test/#/settings",
                 "https://app.test/doc",
-                "https://app.test/doc#section",
+                "https://app.test/doc/#",
             ],
         );
         let thirty_days = 30 * 24 * HOUR;

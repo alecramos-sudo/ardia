@@ -8,7 +8,7 @@ icon and no extra top border, so the page meets the frame's edge on all four sid
 window is unchanged. The hook is null outside the Linux host.
 --- a/chrome/browser/ui/views/frame/browser_native_widget_aura_linux.cc
 +++ b/chrome/browser/ui/views/frame/browser_native_widget_aura_linux.cc
-@@ -20,6 +20,8 @@
+@@ -23,6 +23,8 @@
  #include "ui/platform_window/platform_window.h"
  #include "ui/views/widget/widget.h"
  
@@ -17,7 +17,7 @@ window is unchanged. The hook is null outside the Linux host.
  BrowserNativeWidgetAuraLinux::BrowserNativeWidgetAuraLinux(
      BrowserWidget* browser_widget,
      BrowserView* browser_view)
-@@ -130,6 +132,10 @@
+@@ -139,6 +141,10 @@
      return false;
    }
  
@@ -30,7 +30,7 @@ window is unchanged. The hook is null outside the Linux host.
    if (!ui::OzonePlatform::GetInstance()
 --- a/chrome/browser/ui/views/frame/browser_view.cc
 +++ b/chrome/browser/ui/views/frame/browser_view.cc
-@@ -452,6 +452,18 @@
+@@ -450,6 +450,18 @@
                                           const gfx::Point& location) = nullptr;
  void (*g_ardia_linux_minimum_size)(const BrowserWindowInterface*,
                                     gfx::Size* minimum) = nullptr;
@@ -49,7 +49,7 @@ window is unchanged. The hook is null outside the Linux host.
  
  namespace {
  
-@@ -4778,11 +4790,17 @@
+@@ -4318,11 +4330,17 @@
  }
  
  bool BrowserView::ShouldShowWindowTitle() const {

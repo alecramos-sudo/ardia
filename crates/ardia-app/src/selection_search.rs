@@ -1,32 +1,20 @@
 use std::sync::Arc;
 
-use ardia_engine::{ContextMenuItem, ContextMenuTarget, EngineTabId};
+use ardia_engine::{
+    BrowserEngine, ContextMenuItem, ContextMenuTarget, EngineBackend, EngineError, EngineTabId,
+    GlobalCommand,
+};
 use ardia_state::BrowserState;
+use ardia_state::omnibox::engines::engine_by_id;
 use ardia_ui::UiHost;
 use serde_json::Value;
 
 use crate::coordinator::AppCoordinator;
 
 pub const SEARCH_ITEM: &str = "search";
+const PLUGIN_MENU: &str = "ardia.pluginPageMenu";
 const CHROME_SEARCH: &str = "search";
-const LABEL_LIMIT: usize = 50;
-const LABEL_MIN_WORD_CUT: usize = 25;
-
-pub fn selection_label(text: &str) -> String {
-    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let chars: Vec<char> = collapsed.chars().collect();
-    if chars.len() <= LABEL_LIMIT {
-        return collapsed;
-    }
-    let head: String = chars[..LABEL_LIMIT].iter().collect();
-    let end = head
-        .rfind(' ')
-        .map(|at| head[..at].chars().count())
-        .filter(|&at| at > LABEL_MIN_WORD_CUT)
-        .unwrap_or(LABEL_LIMIT);
-    let cut: String = chars[..end].iter().collect();
-    format!("{cut}…")
-}
+pub use ardia_webkit::context_menu::selection_label;
 
 pub fn selection_items(state: &BrowserState, target: &ContextMenuTarget) -> Vec<ContextMenuItem> {
     match target {
@@ -48,6 +36,49 @@ fn flag(modifiers: &Value, key: &str) -> bool {
 }
 
 impl AppCoordinator {
+    pub(crate) fn apply_selection_search(&self, state: &BrowserState, engine: &dyn BrowserEngine) {
+        if !matches!(
+            engine.backend(),
+            EngineBackend::Linux | EngineBackend::Windows
+        ) {
+            return;
+        }
+        let settings = &state.settings;
+        let last = {
+            let mut bridge = self.bridge.lock();
+            if bridge
+                .search_settings_sent
+                .as_ref()
+                .is_some_and(|last| Arc::ptr_eq(last, settings))
+            {
+                return;
+            }
+            bridge.search_settings_sent.replace(settings.clone())
+        };
+        if last.is_some_and(|last| {
+            last.search_engine == settings.search_engine
+                && last.custom_search_url == settings.custom_search_url
+                && last.custom_search_engines == settings.custom_search_engines
+                && last.extension_search_engines == settings.extension_search_engines
+        }) {
+            return;
+        }
+        let provider = engine_by_id(&state.search_engines(), &settings.search_engine);
+        if let Err(error) = engine.global(GlobalCommand::SetDefaultSearchEngine {
+            name: provider.name,
+            keyword: provider.keyword,
+            url: provider.url,
+        }) {
+            log::debug!("Could not set the page menu search engine: {error}");
+            if !matches!(
+                error,
+                EngineError::Unsupported(_) | EngineError::Service { .. }
+            ) {
+                self.bridge.lock().search_settings_sent = None;
+            }
+        }
+    }
+
     pub fn context_menu_items_for(
         &self,
         tab: EngineTabId,
@@ -60,15 +91,36 @@ impl AppCoordinator {
     }
 
     fn page_menu_items(&self, tab: EngineTabId) -> Vec<ContextMenuItem> {
-        self.state_tab(tab)
-            .and_then(|tab| self.translate_page_menu_item(&tab))
+        let Some(tab) = self.state_tab(tab) else {
+            return Vec::new();
+        };
+        let mut items: Vec<_> = self
+            .translate_page_menu_item(&tab)
             .map(|(id, title)| ContextMenuItem {
                 id: id.to_owned(),
                 title,
                 replaces: None,
             })
             .into_iter()
-            .collect()
+            .collect();
+        let state = self.store().snapshot();
+        if let Some(window) = state
+            .tab(tab.as_str())
+            .and_then(|tab| state.windows.get(&tab.window_id))
+            && window.kind != ardia_state::windows::WindowKind::LittleArdia
+            && ardia_ui::chrome_slots::shown_for(
+                ardia_ui::chrome_slots::SlotId::MenusPage,
+                window.id.as_str(),
+                Some(tab.as_str()),
+            )
+        {
+            items.push(ContextMenuItem {
+                id: PLUGIN_MENU.into(),
+                title: "Plugin actions…".into(),
+                replaces: None,
+            });
+        }
+        items
     }
 
     pub(crate) fn context_menu_command(
@@ -78,6 +130,12 @@ impl AppCoordinator {
         text: &str,
         modifiers: &Value,
     ) {
+        if item == PLUGIN_MENU {
+            if let Some(tab) = self.state_tab(tab) {
+                self.effect(crate::coordinator::ShellEffect::PluginPageMenu(tab));
+            }
+            return;
+        }
         if let Some(state_tab) = self.state_tab(tab)
             && let Some(me) = self.weak().upgrade()
             && me.translate_page_menu_command(state_tab, item)
@@ -118,6 +176,7 @@ impl AppCoordinator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ardia_webkit::context_menu::LABEL_LIMIT;
 
     #[test]
     fn a_long_selection_is_cut_at_a_word_like_the_old_label() {

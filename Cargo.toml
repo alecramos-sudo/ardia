@@ -2,14 +2,38 @@
 resolver = "2"
 members = [
   "crates/ardia-theme",
+  "crates/ardia-motion",
   "crates/ardia-state",
   "crates/ardia-engine",
+  "crates/ardia-engine-ipc",
+  "crates/ardia-import-readers",
+  "crates/ardia-fs",
+  "crates/ardia-platform",
+  "crates/ardia-units",
+  "crates/ardia-doctor",
+  "crates/ardia-sync",
+  "crates/ardia-webkit",
   "crates/ardia-ui",
   "crates/ardia-app",
   "crates/ardia-app-host",
   "crates/ardia-telemetry",
+  "crates/ardia-flight-recorder",
   "crates/ardia-profile",
   "crates/ardia-shell",
+  "crates/ardia-sync-merge",
+  "crates/ardia-browsing-core",
+  "crates/ardia-sync-protocol",
+  "crates/ardia-omnibox",
+  "crates/ardia-content-rules",
+  "crates/ardia-mobile-sync",
+  "crates/ardia-mobile-store",
+  "crates/ardia-storage",
+  "crates/ardia-mobile-ux",
+  "crates/ardia-mobile",
+  "crates/ardia-uniffi-bindgen",
+  "crates/ardia-hotpatch",
+  "crates/ardia-test-features",
+  "crates/ardia-dev-dylib",
   "third_party/gpui/gpui",
   "third_party/gpui/gpui_macos",
   "third_party/gpui/gpui_platform",
@@ -26,7 +50,8 @@ license = "Apache-2.0"
 publish = false
 
 [workspace.lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("boringssl"))'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(feature, values("boringssl"))', 'cfg(verus_only)', 'cfg(verus_keep_ghost)', 'cfg(pdd_refute, values(any()))'] }
+clashing_extern_declarations = "deny"
 
 [workspace.lints.clippy]
 perf = { level = "deny", priority = -1 }
@@ -37,6 +62,8 @@ inefficient_to_string = "deny"
 unnecessary_to_owned = "deny"
 manual_memcpy = "deny"
 large_stack_arrays = "deny"
+too_many_arguments = "warn"
+type_complexity = "warn"
 trivially_copy_pass_by_ref = "warn"
 let_underscore_future = "deny"
 await_holding_lock = "deny"
@@ -59,9 +86,24 @@ ardia-state = { path = "crates/ardia-state" }
 ardia-engine = { path = "crates/ardia-engine" }
 ardia-ui = { path = "crates/ardia-ui" }
 ardia-telemetry = { path = "crates/ardia-telemetry" }
+ardia-flight-recorder = { path = "crates/ardia-flight-recorder" }
 ardia-profile = { path = "crates/ardia-profile" }
 ardia-shell = { path = "crates/ardia-shell" }
+ardia-sync-merge = { path = "crates/ardia-sync-merge" }
+ardia-browsing-core = { path = "crates/ardia-browsing-core" }
+ardia-sync-protocol = { path = "crates/ardia-sync-protocol" }
+ardia-omnibox = { path = "crates/ardia-omnibox" }
+ardia-content-rules = { path = "crates/ardia-content-rules" }
+ardia-mobile-store = { path = "crates/ardia-mobile-store" }
+ardia-mobile-ux = { path = "crates/ardia-mobile-ux" }
 ardia-sync-core = { path = "packages/core-rs/crates/ardia-sync-core", default-features = false }
+ardia-import-readers = { path = "crates/ardia-import-readers" }
+ardia-fs = { path = "crates/ardia-fs" }
+ardia-platform = { path = "crates/ardia-platform" }
+ardia-units = { path = "crates/ardia-units" }
+ardia-sync = { path = "crates/ardia-sync" }
+ardia-webkit = { path = "crates/ardia-webkit" }
+ardia-dev-dylib = { path = "crates/ardia-dev-dylib" }
 ardia-import-core = { path = "packages/core-rs/crates/ardia-import-core" }
 ardia-crypto = { path = "packages/core-rs/crates/ardia-crypto", default-features = false }
 ardia-update-core = { path = "packages/core-rs/crates/ardia-update-core", default-features = false }
@@ -96,12 +138,106 @@ gpui_linux = { path = "third_party/gpui/gpui_linux" }
 gpui_apple = { path = "third_party/gpui/gpui_apple" }
 gpui_wgpu = { path = "third_party/gpui/gpui_wgpu" }
 
+[profile.mobile]
+inherits = "release"
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "unwind"
+debug = "line-tables-only"
+incremental = false
+
+[profile.mobile.package.ardia-omnibox]
+opt-level = 3
+
+[profile.mobile.package.ardia-mobile-sync]
+opt-level = 3
+
+[profile.mobile.package.ardia-sync-merge]
+opt-level = 3
+
 [profile.dev]
 opt-level = 1
 
 [profile.dev.package."*"]
 opt-level = 2
+debug = 0
+
+[profile.test.package.ardia-state]
+opt-level = 2
+
+[profile.test.package.ardia-sync]
+opt-level = 2
+
+[profile.test.package.ardia-sync-merge]
+opt-level = 2
+
+[profile.test.package.ardia-storage]
+opt-level = 2
+
+[profile.dev-hot]
+inherits = "dev"
+opt-level = 0
+debug = "line-tables-only"
+incremental = true
+codegen-units = 256
+
+[profile.dev-hot.package."*"]
+opt-level = 2
+debug = false
+
+[profile.dev-fast]
+inherits = "dev"
+opt-level = 0
+debug = 0
+split-debuginfo = "unpacked"
+
+[profile.dev-fast.package."*"]
+opt-level = 2
+debug = 0
+
+[profile.dev-fast.package.gpui]
+opt-level = 2
+debug = 0
+
+[profile.dev-fast.package.gpui_macos]
+opt-level = 2
+debug = 0
+
+[profile.dev-fast.package.gpui_apple]
+opt-level = 2
+debug = 0
+
+[profile.dev-fast.package.ardia-state]
+opt-level = 2
+debug = 0
+
+[profile.dev-fast.package.ardia-engine]
+opt-level = 2
+debug = 0
 
 [profile.release]
 opt-level = "s"
 lto = "thin"
+codegen-units = 32
+
+[profile.ci-package]
+inherits = "release"
+opt-level = 0
+lto = false
+codegen-units = 256
+debug = 0
+
+[profile.ci-package.package."*"]
+opt-level = 2
+
+[profile.mobile-ci]
+inherits = "release"
+opt-level = 0
+lto = false
+codegen-units = 64
+debug = 0
+panic = "unwind"
+
+[profile.mobile-ci.package."*"]
+opt-level = 1

@@ -1,5 +1,6 @@
 ---
 import { base, homeUrl } from "../data/site";
+import "../styles/guides.css";
 import Base from "../layouts/Base.astro";
 import Header from "../components/Header.astro";
 import Showcase from "../components/Showcase.astro";
@@ -9,21 +10,20 @@ import { aboutArdiaPage, breadcrumbs } from "../data/jsonLd";
 
 const home = homeUrl(Astro.site);
 const url = new URL("try/", home).href;
-const title = "Try Ardia live · an Arc and Dia alternative you can click";
+const title = "Try Ardia · Interactive browser demo";
 const description =
-  "Click around the real GPUI Ardia sidebar right here: tabs, split view, the command bar and profiles. Free once you’re done kicking the tires.";
+  "Try Ardia in your browser. Switch tabs, explore profiles and open the command bar without installing anything.";
 const jsonLd = [aboutArdiaPage({ home, url, title, description }), breadcrumbs(home, ["Demo", url])];
 ---
 
 <Base title={title} description={description} jsonLd={jsonLd}>
   <Header home={`${base}/`} current="try" />
   <main id="main">
-    <section class="intro" aria-labelledby="try-title">
+    <section class="guide-intro" aria-labelledby="try-title">
       <div class="wrap">
-        <p class="label kicker">Live demo</p>
-        <h1 class="poster" id="try-title"><span class="visually-hidden">Try Ardia in your browser: </span>Kick the tires.</h1>
+        <h1 class="poster" id="try-title">Try Ardia here.</h1>
         <p class="lede">
-          The real GPUI browser chrome, running in this page over WebAssembly. Click a tab, split two side by side, put the tabs on top, open the command bar.
+          Select a tab in the sidebar, open two pages in Split View or move your tabs to the top. The demo runs right in this page.
         </p>
       </div>
     </section>
@@ -32,26 +32,25 @@ const jsonLd = [aboutArdiaPage({ home, url, title, description }), breadcrumbs(h
 
     <section class="what paint edge" data-paint="midmorning" aria-labelledby="what-title">
       <div class="wrap">
-        <p class="label kicker">What you just clicked</p>
-        <h2 class="poster" id="what-title">Arc’s sidebar. Dia’s look.</h2>
-        <div class="cols">
-          <div class="col">
+        <h2 class="poster" id="what-title">Inside the desktop app</h2>
+        <div class="guide-columns">
+          <div>
             <h3>Import from Arc</h3>
             <p>
-              Bring over your spaces, pinned tabs, folders, splits, themes and Air Traffic Control rules in one step. Updates ship most weeks; see the{" "}
+              Keep your spaces, pinned tabs, folders, split views, themes and link routing rules. For the latest changes, see the{" "}
               <a class="link" href={`${base}/release-notes/`}>release notes</a>.
             </p>
           </div>
-          <div class="col">
-            <h3>Chromium underneath</h3>
+          <div>
+            <h3>Use your extensions</h3>
             <p>
-              Looks like Dia by default, or Arc in Settings. Sites and Chrome extensions run as expected, with no built-in AI.
+              Ardia runs on Chromium. Install extensions from the Chrome Web Store. uBlock Origin comes built in.
             </p>
           </div>
-          <div class="col">
-            <h3>Measured speed</h3>
+          <div>
+            <h3>Compare performance</h3>
             <p>
-              Benchmarked against Dia and Helium on launch, memory, CPU and power. <a class="link" href={`${base}/benchmarks/`}
+              We measured startup time, memory, CPU and power use on the same Mac with Ardia, Dia and Helium. <a class="link" href={`${base}/benchmarks/`}
                 >See the benchmarks</a
               >.
             </p>
@@ -66,48 +65,12 @@ const jsonLd = [aboutArdiaPage({ home, url, title, description }), breadcrumbs(h
 </Base>
 
 <style>
-  .intro {
-    padding: clamp(36px, 5vw, 80px) 0 clamp(8px, 1.5vw, 24px);
-  }
-  .intro h1 {
-    font-size: var(--t-mega);
-    margin-left: -0.04em;
-  }
-  .lede {
-    margin-top: clamp(20px, 2.4vw, 32px);
-    max-width: 30em;
-    font-size: var(--t-lede);
-    color: var(--ink-2);
-  }
-  .what {
-    padding: clamp(64px, 8vw, 120px) 0 var(--section);
+  .guide-intro {
+    --guide-lede-width: 30em;
   }
   .what h2 {
     font-size: var(--t-h2);
     max-width: 12em;
-  }
-  .cols {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: clamp(24px, 3vw, 48px);
-    margin-top: clamp(36px, 4vw, 64px);
-    border-top: 2px solid var(--ink);
-    padding-top: 24px;
-  }
-  .col h3 {
-    font-weight: 640;
-    font-size: 1.25rem;
-    line-height: 1.25;
-    letter-spacing: -0.022em;
-  }
-  .col p {
-    margin-top: 10px;
-    color: var(--ink-2);
-  }
-  @media (max-width: 820px) {
-    .cols {
-      grid-template-columns: 1fr;
-    }
   }
 </style>
 

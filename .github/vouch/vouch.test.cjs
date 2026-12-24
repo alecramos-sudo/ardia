@@ -1,3 +1,4 @@
+const { requirePackage } = require("../../scripts/lib/packages.cjs");
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -15,7 +16,7 @@ const FILES = {
     "  carol  ",
     "gitlab:dave",
   ].join("\n"),
-  team: "shivamhwp\nmantrakp04\n",
+  team: "araeyn\nmantrakp04\nnarasaka\nshivamhwp\n",
   unvouchedNote: "Hi @{author}, see {owner}/{repo} on {default_branch}.",
   denouncedNote: "Closed for @{author}.",
   overLimitNote: "@{author}, more than {limit} open, see {owner}/{repo} on {default_branch}.",
@@ -172,6 +173,7 @@ function fakeGithub({
   androidRuns = {},
   linuxEngineRuns = {},
   gpuiRuns = {},
+  engineRuns = {},
   jobs = {},
   currentList = FILES.list,
   defaultBranch = "main",
@@ -247,7 +249,7 @@ function fakeGithub({
     },
     actions: {
       listWorkflowRuns: record("actions.listWorkflowRuns", ({ head_sha, workflow_id }) => {
-        const found = ({ "ios.yml": runs, "android.yml": androidRuns, "linux-engine-fixtures.yml": linuxEngineRuns, "gpui.yml": gpuiRuns }[workflow_id] || {})[head_sha] || [];
+        const found = ({ "mobile-core.yml": runs, "android.yml": androidRuns, "linux-engine-fixtures.yml": linuxEngineRuns, "gpui.yml": gpuiRuns, "engine-ci.yml": engineRuns }[workflow_id] || {})[head_sha] || [];
         return { data: { workflow_runs: typeof found === "function" ? found() : found } };
       }),
       listJobsForWorkflowRun: record("actions.listJobsForWorkflowRun", ({ run_id }) => ({ data: jobs[run_id] || [] })),
@@ -645,7 +647,7 @@ test("the run-ci label waits for a run that is still deciding, then starts its s
     eventName: "pull_request_target",
     payload: { action: "labeled", label: { name: "run-ci" }, pull_request: pr(9, "stranger", { sha: "s9" }) },
   });
-  assert.equal(github.named("actions.listWorkflowRuns").filter((call) => call.params.workflow_id === "ios.yml").length, 3);
+  assert.equal(github.named("actions.listWorkflowRuns").filter((call) => call.params.workflow_id === "mobile-core.yml").length, 3);
   assert.deepEqual(github.named("actions.reRunWorkflow").map((call) => call.params.run_id), [900]);
 });
 
@@ -704,17 +706,62 @@ test("a build that ran, with a job its own condition skipped, is not started aga
 test("the run-ci label re-runs the skipped build of every gated workflow", async () => {
   const github = fakeGithub({
     runs: { s9: [runOf(9, 900)] },
-    androidRuns: { s9: [runOf(9, 950)] },
     linuxEngineRuns: { s9: [runOf(9, 970)] },
     gpuiRuns: { s9: [runOf(9, 990)] },
-    jobs: { 900: GATE_SKIPPED, 950: GATE_SKIPPED, 970: GATE_SKIPPED, 990: [{ name: "gate", conclusion: "success" }, { name: "compile (Debug)", conclusion: "skipped" }] },
+    jobs: { 900: GATE_SKIPPED, 970: GATE_SKIPPED, 990: [{ name: "gate", conclusion: "success" }, { name: "compile (Debug)", conclusion: "skipped" }] },
   });
   await invoke("run", {
     github,
     eventName: "pull_request_target",
     payload: { action: "labeled", label: { name: "run-ci" }, pull_request: pr(9, "stranger", { sha: "s9" }) },
   });
-  assert.deepEqual(github.named("actions.reRunWorkflow").map((call) => call.params.run_id), [900, 950, 970, 990]);
+  assert.deepEqual(github.named("actions.reRunWorkflow").map((call) => call.params.run_id), [900, 970, 990]);
+});
+
+test("Engine CI re-runs when its vouch job let nothing through, whatever its engine gate decided", async () => {
+  const waiting = (engineGate) => [{ name: "gate", conclusion: engineGate }, { name: "vouch", conclusion: "success" }, { name: "checks", conclusion: "skipped" }, { name: "plan", conclusion: "skipped" }];
+  const github = fakeGithub({
+    engineRuns: { s9: [runOf(9, 930)], s10: [runOf(10, 931)], s11: [runOf(11, 932)], s12: [runOf(12, 933)] },
+    jobs: {
+      930: waiting("success"),
+      931: waiting("skipped"),
+      932: [{ name: "gate", conclusion: "success" }, { name: "vouch", conclusion: "skipped" }, { name: "checks", conclusion: "skipped" }],
+      933: [{ name: "gate", conclusion: "skipped" }, { name: "vouch", conclusion: "success" }, { name: "checks", conclusion: "success" }],
+    },
+  });
+  for (const [number, sha] of [[9, "s9"], [10, "s10"], [11, "s11"], [12, "s12"]]) {
+    await invoke("run", {
+      github,
+      eventName: "pull_request_target",
+      payload: { action: "labeled", label: { name: "run-ci" }, pull_request: pr(number, "stranger", { sha }) },
+    });
+  }
+  assert.deepEqual(github.named("actions.reRunWorkflow").map((call) => call.params.run_id), [930, 931]);
+  assert.equal(vouch.gateJobOf("engine-ci.yml"), "vouch");
+  assert.equal(vouch.gateJobOf("checks.yml"), "gate");
+});
+
+test("a newer run that ran nothing, such as Engine CI's run for a title edit, doesn't hide the build its gate held back", async () => {
+  const nothingRan = [{ name: "gate", conclusion: "skipped" }, { name: "vouch", conclusion: "skipped" }, { name: "checks", conclusion: "skipped" }];
+  const held = [{ name: "gate", conclusion: "success" }, { name: "vouch", conclusion: "success" }, { name: "checks", conclusion: "skipped" }];
+  const built = [{ name: "gate", conclusion: "success" }, { name: "vouch", conclusion: "success" }, { name: "checks", conclusion: "success" }];
+  const github = fakeGithub({
+    engineRuns: {
+      s9: [runOf(9, 942), runOf(9, 941, "completed", "skipped"), runOf(9, 940)],
+      s10: [runOf(10, 952), runOf(10, 951)],
+      s11: [runOf(11, 962, "in_progress"), runOf(11, 961)],
+    },
+    jobs: { 942: nothingRan, 940: held, 952: nothingRan, 951: built, 961: held },
+  });
+  for (const [number, sha] of [[9, "s9"], [10, "s10"], [11, "s11"]]) {
+    await invoke("run", {
+      github,
+      eventName: "pull_request_target",
+      payload: { action: "labeled", label: { name: "run-ci" }, pull_request: pr(number, "stranger", { sha }) },
+    });
+  }
+  assert.deepEqual(github.named("actions.reRunWorkflow").map((call) => call.params.run_id), [940]);
+  assert.ok(!github.named("actions.listJobsForWorkflowRun").some((call) => call.params.run_id === 941), "a skipped run's jobs are never read");
 });
 
 test("every gated workflow has a gate job that only fork pull requests run, and builds when it is skipped", () => {
@@ -723,20 +770,351 @@ test("every gated workflow has a gate job that only fork pull requests run, and 
   const buildsWhenSkipped = "needs.gate.result == 'skipped' || (needs.gate.result == 'success' && needs.gate.outputs.run == 'true')";
   for (const workflow of vouch.GATED_WORKFLOWS) {
     const text = fs.readFileSync(path.join(workflows, workflow), "utf8");
-    const gateJob = text.match(/^  gate:\n((?:    .*\n|\n)*)/m);
-    assert.ok(gateJob, `${workflow} has a gate job`);
-    assert.ok(gateJob[1].includes(`    ${forkOnly}\n`), `${workflow}'s gate runs for fork pull requests only`);
-    assert.ok(gateJob[1].includes("vouch.gate("), `${workflow}'s gate asks vouch.gate`);
-    assert.ok(text.includes(buildsWhenSkipped), `${workflow} builds when its gate is skipped`);
-    assert.ok(!/^    if: needs\.gate\.outputs\.run == 'true'$/m.test(text), `${workflow} has no job that a skipped gate would skip`);
-    const runChecks = text.match(/[^\n]{0,40}needs\.gate\.outputs\.run == 'true'/g) || [];
+    const name = vouch.gateJobOf(workflow);
+    const needs = `needs\\.${name}\\.`;
+    const gateJob = text.match(new RegExp(`^  ${name}:\\n((?:    .*\\n|\\n)*)`, "m"));
+    assert.ok(gateJob, `${workflow} has a ${name} job`);
+    assert.ok(new RegExp(`^    ${forkOnly.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?: && .*)?$`, "m").test(gateJob[1]), `${workflow}'s ${name} runs for fork pull requests only`);
+    assert.ok(gateJob[1].includes("vouch.gate("), `${workflow}'s ${name} asks vouch.gate`);
+    assert.ok(text.includes(buildsWhenSkipped.replaceAll("needs.gate.", `needs.${name}.`)), `${workflow} builds when its ${name} job is skipped`);
+    assert.ok(!new RegExp(`^    if: ${needs}outputs\\.run == 'true'$`, "m").test(text), `${workflow} has no job that a skipped gate would skip`);
+    const runChecks = text.match(new RegExp(`[^\\n]{0,40}${needs}outputs\\.run == 'true'`, "g")) || [];
     assert.ok(runChecks.length > 0, `${workflow} reads the gate's decision`);
     for (const check of runChecks) {
-      assert.ok(check.endsWith("needs.gate.result == 'success' && needs.gate.outputs.run == 'true'"), `${workflow} trusts run only from a gate that succeeded: ${check}`);
+      assert.ok(check.endsWith(`needs.${name}.result == 'success' && needs.${name}.outputs.run == 'true'`), `${workflow} trusts run only from a gate that succeeded: ${check}`);
     }
-    for (const line of text.match(/^    if: .*needs\.gate\..*$/gm) || []) {
+    for (const line of text.match(new RegExp(`^    if: .*${needs}.*$`, "gm")) || []) {
       assert.ok(line.startsWith("    if: ${{ !cancelled() && "), `${workflow}: ${line.trim()} starts with !cancelled()`);
     }
+  }
+});
+
+function tokenizeExpression(source) {
+  const tokens = [];
+  const pattern = /\s*(?:('(?:[^']|'')*')|(\d+(?:\.\d+)?)|([A-Za-z_][\w-]*)|(&&|\|\||==|!=|<=|>=|[!<>()[\].,*]))/y;
+  let at = 0;
+  while (at < source.length) {
+    if (/^\s*$/.test(source.slice(at))) break;
+    pattern.lastIndex = at;
+    const match = pattern.exec(source);
+    if (!match) throw new Error(`Can't read the expression at ${JSON.stringify(source.slice(at))}`);
+    at = pattern.lastIndex;
+    if (match[1] !== undefined) tokens.push({ kind: "value", value: match[1].slice(1, -1).replaceAll("''", "'") });
+    else if (match[2] !== undefined) tokens.push({ kind: "value", value: Number(match[2]) });
+    else if (match[3] !== undefined) tokens.push({ kind: "name", value: match[3] });
+    else tokens.push({ kind: "op", value: match[4] });
+  }
+  return tokens;
+}
+
+function expressionNumber(value) {
+  if (value === null || value === undefined) return 0;
+  if (typeof value === "boolean") return value ? 1 : 0;
+  if (typeof value === "string") return value.trim() === "" ? 0 : Number(value);
+  if (typeof value === "number") return value;
+  return NaN;
+}
+
+function expressionEquals(left, right) {
+  if (left === undefined) left = null;
+  if (right === undefined) right = null;
+  if (typeof left === "string" && typeof right === "string") return left.toLowerCase() === right.toLowerCase();
+  if (typeof left === "object" || typeof right === "object") return left === right;
+  if (typeof left === typeof right) return left === right;
+  return expressionNumber(left) === expressionNumber(right);
+}
+
+function truthy(value) {
+  return !(value === false || value === null || value === undefined || value === "" || value === 0 || Number.isNaN(value));
+}
+
+function member(value, key) {
+  if (value === null || value === undefined || typeof value !== "object") return null;
+  const found = Object.keys(value).find((name) => name.toLowerCase() === String(key).toLowerCase());
+  return found === undefined ? null : value[found];
+}
+
+function evaluateExpression(source, context, functions) {
+  const tokens = tokenizeExpression(source);
+  let at = 0;
+  const peek = (value) => tokens[at] && tokens[at].kind === "op" && tokens[at].value === value;
+  const expect = (value) => {
+    if (!peek(value)) throw new Error(`Expected ${value} in ${source}`);
+    at += 1;
+  };
+  const binary = (next, operators, apply) => () => {
+    let left = next();
+    while (operators.some(peek)) {
+      const operator = tokens[at++].value;
+      left = apply(operator, left, next);
+    }
+    return left;
+  };
+  const primary = () => {
+    const token = tokens[at++];
+    if (!token) throw new Error(`The expression ends early: ${source}`);
+    if (token.kind === "value") return token.value;
+    if (token.kind === "op" && token.value === "(") {
+      const value = or();
+      expect(")");
+      return value;
+    }
+    if (token.kind !== "name") throw new Error(`Unexpected ${token.value} in ${source}`);
+    if (token.value === "true") return true;
+    if (token.value === "false") return false;
+    if (token.value === "null") return null;
+    if (peek("(")) {
+      at += 1;
+      const args = [];
+      while (!peek(")")) {
+        args.push(or());
+        if (peek(",")) at += 1;
+      }
+      expect(")");
+      const fn = functions[token.value.toLowerCase()];
+      if (!fn) throw new Error(`The simulation has no ${token.value}()`);
+      return fn(...args);
+    }
+    return member(context, token.value);
+  };
+  const postfix = () => {
+    let value = primary();
+    for (;;) {
+      if (peek(".")) {
+        at += 1;
+        const token = tokens[at++];
+        if (token.kind === "op" && token.value === "*") value = Array.isArray(value) ? value : Object.values(value || {});
+        else value = Array.isArray(value) ? value.map((item) => member(item, token.value)) : member(value, token.value);
+      } else if (peek("[")) {
+        at += 1;
+        const key = or();
+        expect("]");
+        value = Array.isArray(value) && typeof key === "number" ? (value[key] ?? null) : member(value, key);
+      } else return value;
+    }
+  };
+  const unary = () => {
+    if (peek("!")) {
+      at += 1;
+      return !truthy(unary());
+    }
+    return postfix();
+  };
+  const compare = binary(unary, ["<", ">", "<=", ">="], (operator, left, next) => {
+    const a = expressionNumber(left);
+    const b = expressionNumber(next());
+    return { "<": a < b, ">": a > b, "<=": a <= b, ">=": a >= b }[operator];
+  });
+  const equality = binary(compare, ["==", "!="], (operator, left, next) => expressionEquals(left, next()) === (operator === "=="));
+  const and = binary(equality, ["&&"], (operator, left, next) => {
+    const right = next();
+    return truthy(left) ? right : left;
+  });
+  const or = binary(and, ["||"], (operator, left, next) => {
+    const right = next();
+    return truthy(left) ? left : right;
+  });
+  const value = or();
+  if (at !== tokens.length) throw new Error(`Unread tokens in ${source}`);
+  return value;
+}
+
+function jobRuns(condition, context, needResults) {
+  let text = condition === undefined || condition === null ? "" : String(condition).trim();
+  const wrapped = /^\$\{\{([\s\S]*)\}\}$/.exec(text);
+  if (wrapped && !wrapped[1].includes("}}")) text = wrapped[1].trim();
+  else if (text.includes("${{")) return true;
+  const statusCalled = /\b(?:success|failure|always|cancelled)\s*\(/i.test(text);
+  const succeeded = () => needResults.every((result) => result === "success");
+  const functions = {
+    success: succeeded,
+    failure: () => needResults.some((result) => result === "failure"),
+    always: () => true,
+    cancelled: () => false,
+    contains: (haystack, needle) => (Array.isArray(haystack) ? haystack.some((item) => expressionEquals(item, needle)) : String(haystack ?? "").toLowerCase().includes(String(needle ?? "").toLowerCase())),
+    startswith: (text, prefix) => String(text ?? "").toLowerCase().startsWith(String(prefix ?? "").toLowerCase()),
+    endswith: (text, suffix) => String(text ?? "").toLowerCase().endsWith(String(suffix ?? "").toLowerCase()),
+    format: (template, ...args) => String(template).replace(/\{(\d+)\}/g, (match, index) => String(args[Number(index)] ?? "")),
+    tojson: (value) => JSON.stringify(value ?? null),
+    fromjson: (value) => JSON.parse(String(value)),
+  };
+  if (!text) return succeeded();
+  const value = truthy(evaluateExpression(text, context, functions));
+  return statusCalled ? value : succeeded() && value;
+}
+
+const WORKFLOWS_DIR = path.join(__dirname, "..", "workflows");
+const REPOSITORY = "ardia-browser/ardia";
+const DEFAULT_PULL_ACTIONS = ["opened", "synchronize", "reopened"];
+
+function pullRequestWorkflows() {
+  const YAML = requirePackage("yaml");
+  return fs
+    .readdirSync(WORKFLOWS_DIR)
+    .filter((file) => /\.ya?ml$/.test(file))
+    .map((file) => ({ file, doc: YAML.parse(fs.readFileSync(path.join(WORKFLOWS_DIR, file), "utf8")) }))
+    .filter(({ doc }) => {
+      const on = doc.on ?? doc[true];
+      if (typeof on === "string") return on === "pull_request";
+      if (Array.isArray(on)) return on.includes("pull_request");
+      return Boolean(on) && Object.hasOwn(on, "pull_request");
+    });
+}
+
+function pullActionsOf(doc) {
+  const on = doc.on ?? doc[true];
+  const trigger = on && typeof on === "object" && !Array.isArray(on) ? on.pull_request : null;
+  return (trigger && trigger.types) || DEFAULT_PULL_ACTIONS;
+}
+
+function decisionJob(job) {
+  return (job.steps || []).some((step) => {
+    const script = String((step.with && step.with.script) || "");
+    return script.includes("vouch.gate(") || script.includes(".engineGate(");
+  });
+}
+
+function vouchGateJob(job) {
+  return (job.steps || []).some((step) => String((step.with && step.with.script) || "").includes("vouch.gate("));
+}
+
+function simulateRun(doc, { fork, action, vars, gateRun, labels = [], base = "main" }) {
+  const pullRequest = {
+    number: 4242,
+    changed_files: 12,
+    head: { ref: "patch-1", sha: "f".repeat(40), repo: { full_name: fork ? "stranger/ardia" : REPOSITORY } },
+    base: { ref: base, repo: { full_name: REPOSITORY } },
+    user: { login: fork ? "stranger" : "maintainer" },
+    labels: labels.map((name) => ({ name })),
+  };
+  const event = { action, pull_request: pullRequest, repository: { full_name: REPOSITORY, default_branch: "main" } };
+  if (action === "edited") event.changes = vars.baseChanged ? { base: { ref: { from: "release" } } } : { title: { from: "old" } };
+  const github = { event_name: "pull_request", event, repository: REPOSITORY, ref: "refs/pull/4242/merge", head_ref: "patch-1", base_ref: base, actor: pullRequest.user.login };
+  const jobs = doc.jobs || {};
+  const results = new Map();
+  const ran = [];
+  let progressed = true;
+  while (progressed && results.size < Object.keys(jobs).length) {
+    progressed = false;
+    for (const [id, job] of Object.entries(jobs)) {
+      if (results.has(id)) continue;
+      const needs = [].concat(job.needs || []);
+      if (!needs.every((need) => results.has(need))) continue;
+      const needsContext = Object.fromEntries(needs.map((need) => [need, results.get(need)]));
+      const context = { github, vars: vars.values, inputs: {}, needs: needsContext, env: {}, secrets: {} };
+      const runs = jobRuns(job.if, context, needs.map((need) => results.get(need).result));
+      const declared = runs ? Object.fromEntries(Object.keys(job.outputs || {}).map((name) => [name, "true"])) : {};
+      const outputs = runs && decisionJob(job) ? { run: gateRun ? "true" : "false" } : declared;
+      results.set(id, { result: runs ? "success" : "skipped", outputs });
+      if (runs) ran.push(id);
+      progressed = true;
+    }
+  }
+  assert.equal(results.size, Object.keys(jobs).length, "every job's needs resolve");
+  return ran;
+}
+
+const UNVOUCHED_VARIANTS = [
+  { values: {}, baseChanged: false },
+  { values: { ENGINE_CI_ENABLED: "true", ENGINE_MAIN_PUBLISH: "true" }, baseChanged: false },
+  { values: { ENGINE_CI_ENABLED: "true", ENGINE_MAIN_PUBLISH: "true" }, baseChanged: true },
+];
+
+test("the workflow simulation reads job conditions the way GitHub Actions does", () => {
+  const skipped = { changes: { result: "skipped", outputs: {} } };
+  assert.equal(jobRuns("${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.code == 'true') }}", { needs: skipped }, ["skipped"]), true);
+  assert.equal(jobRuns("needs.changes.result != 'success'", { needs: skipped }, ["skipped"]), false);
+  assert.equal(jobRuns(undefined, {}, ["skipped"]), false);
+  assert.equal(jobRuns(undefined, {}, []), true);
+  assert.equal(jobRuns("github.event_name == 'PULL_REQUEST' && vars.MISSING != 'true'", { github: { event_name: "pull_request" }, vars: {} }, []), true);
+  assert.equal(jobRuns("${{ always() && contains(toJSON(needs.*.outputs), '\"row-') }}", { needs: { a: { outputs: { x: "row-1" } } } }, ["skipped"]), true);
+  assert.equal(jobRuns("needs.plan.outputs[format('generation-{0}', 'linux')] == 'g7'", { needs: { plan: { outputs: { "generation-linux": "g7" } } } }, ["success"]), true);
+  assert.equal(jobRuns("github.event.changes.base", { github: { event: { changes: { title: {} } } } }, []), false);
+});
+
+test("a pull request with land is tested against main whatever its base, since the shepherd moving it to main starts no workflow", () => {
+  const { doc } = pullRequestWorkflows().find(({ file }) => file === "merge-check.yml");
+  for (const base of ["main", "stack/first"]) {
+    for (const action of pullActionsOf(doc)) {
+      const ran = (labels) => simulateRun(doc, { fork: false, action, vars: UNVOUCHED_VARIANTS[0], gateRun: false, labels, base });
+      assert.deepEqual([ran(["land"]), ran([])], [["merged"], []], `${action} on ${base}`);
+    }
+  }
+  for (const label of ["vouch:unvouched", "vouch:denounced"]) {
+    const ran = simulateRun(doc, { fork: true, action: "labeled", vars: UNVOUCHED_VARIANTS[0], gateRun: true, labels: ["land", "run-ci", label] });
+    assert.deepEqual(ran, ["gate"], `${label} never starts it, even with run-ci`);
+  }
+});
+
+test("an unvouched author's fork pull request runs no job in any pull_request workflow but the gates that decide it", () => {
+  const workflows = pullRequestWorkflows();
+  const files = workflows.map(({ file }) => file);
+  for (const expected of ["checks.yml", "conventions.yml", "windows-engine-inputs.yml", "engine-ci.yml", "mobile-core.yml", "gpui.yml"]) {
+    assert.ok(files.includes(expected), `the scan finds ${expected}`);
+  }
+  for (const { file, doc } of workflows) {
+    for (const action of pullActionsOf(doc)) {
+      for (const vars of UNVOUCHED_VARIANTS) {
+        const building = [[], ["land"]].flatMap((labels) => simulateRun(doc, { fork: true, action, vars, gateRun: false, labels })).filter((id) => !decisionJob(doc.jobs[id]));
+        assert.deepEqual(building, [], `${file} runs ${building.join(", ")} for an unvouched fork pull request (${action}, vars ${JSON.stringify(vars.values)})`);
+      }
+    }
+  }
+});
+
+test("an edited description starts Vouch only where it can change the answer", async () => {
+  const condition = requirePackage("yaml").parse(fs.readFileSync(path.join(WORKFLOWS_DIR, "vouch-check-pr.yml"), "utf8")).jobs.vouch.if;
+  const team = fs.readFileSync(path.join(__dirname, "..", "TEAM.td"), "utf8").split("\n").map((line) => line.trim()).filter((line) => line && !line.startsWith("#"));
+  assert.deepEqual(JSON.parse(/fromJSON\('(\[[^']*\])'\), github\.event\.pull_request\.user\.login/.exec(condition)[1]).sort(), [...team].sort());
+  const starts = (action, login, { type = "User", labels = [] } = {}) =>
+    jobRuns(condition, { github: { event_name: "pull_request_target", event: { action, label: { name: "land" }, pull_request: { user: { login, type }, labels: labels.map((name) => ({ name })) } } } }, []);
+  for (const login of team) {
+    assert.equal(starts("edited", login), false, login);
+    assert.equal(starts("edited", login, { labels: ["not-a-bug-fix"] }), true, login);
+    for (const action of ["opened", "reopened", "synchronize", "ready_for_review", "converted_to_draft", "closed"]) assert.equal(starts(action, login), true, `${login} ${action}`);
+  }
+  assert.equal(starts("edited", "dependabot[bot]", { type: "Bot" }), false);
+  assert.equal(starts("edited", "stranger"), true);
+  for (const login of [team[0], "dependabot[bot]"]) {
+    const pull = fresh(130, login, { checks: [] });
+    const github = fakeGithub({ pulls: [pull], issues: [BUG], permissions: { [login]: "write" } });
+    await event(github, "edited", pull);
+    assert.deepEqual(ruleWrites(github), [], `${login}'s edits change nothing when Vouch does run`);
+  }
+});
+
+test("every pull_request workflow asks vouch.gate from the default branch, and vouching re-runs it", () => {
+  for (const { file, doc } of pullRequestWorkflows()) {
+    const gates = Object.entries(doc.jobs || {}).filter(([, job]) => vouchGateJob(job));
+    assert.equal(gates.length, 1, `${file} has one job that asks vouch.gate`);
+    const [name, job] = gates[0];
+    assert.equal(name, vouch.gateJobOf(file), `${file}'s vouch gate is the job vouch re-runs it by`);
+    assert.ok(vouch.GATED_WORKFLOWS.includes(file), `${file} is in GATED_WORKFLOWS, so vouching or run-ci re-runs it`);
+    const checkout = job.steps.find((step) => String(step.uses || "").startsWith("actions/checkout@"));
+    assert.equal(checkout && checkout.with && checkout.with.ref, "${{ github.event.repository.default_branch }}", `${file}'s gate runs the default branch's vouch.cjs`);
+    assert.equal(job.outputs && job.outputs.run, "${{ steps.vouch.outputs.run }}", `${file}'s gate hands on its decision`);
+  }
+  for (const file of vouch.GATED_WORKFLOWS) assert.ok(fs.existsSync(path.join(WORKFLOWS_DIR, file)), `${file} exists`);
+});
+
+function dependsOn(jobs, id, target, seen = new Set()) {
+  if (seen.has(id)) return false;
+  seen.add(id);
+  return [].concat(jobs[id].needs || []).some((need) => need === target || dependsOn(jobs, need, target, seen));
+}
+
+test("a vouch gate that lets a pull request through takes nothing away from what a same-repository pull request builds", () => {
+  const newlyGated = ["checks.yml", "conventions.yml", "windows-engine-inputs.yml", "engine-ci.yml"];
+  for (const { file, doc } of pullRequestWorkflows()) {
+    const gate = vouch.gateJobOf(file);
+    const builds = (scenario) => simulateRun(doc, { ...scenario, action: "synchronize", vars: UNVOUCHED_VARIANTS[0], labels: ["land"] }).filter((id) => id !== gate);
+    const trusted = builds({ fork: false, gateRun: false });
+    assert.ok(trusted.some((id) => !decisionJob(doc.jobs[id])), `${file} builds nothing for a same-repository pull request`);
+    assert.deepEqual(builds({ fork: true, gateRun: true }), trusted, `${file} builds the same for a let-through fork as for a same-repository pull request`);
+    if (!newlyGated.includes(file)) continue;
+    const behindGate = Object.keys(doc.jobs).filter((id) => dependsOn(doc.jobs, id, gate));
+    assert.ok(behindGate.length > 0, `${file} has jobs behind its gate`);
+    assert.deepEqual(behindGate.filter((id) => !trusted.includes(id)), [], `${file} runs every job behind its gate when its filters match`);
   }
 });
 
@@ -1001,12 +1379,44 @@ test("a review bot's block in the description is not the author's media", () => 
     "![walkthrough](https://example.com/diagram.png)",
     "<!-- end of auto-generated comment: release notes by coderabbit.ai -->",
   ].join("\n");
+  const codesmith = [
+    "<!-- codesmith:footer -->",
+    "---",
+    '<a href="https://dashboardbackend.blacksmith.sh/track/run-proof?pr_number=5&variant=show_it_working"><picture><source media="(prefers-color-scheme: dark)" srcset="https://pr-comments-assets.blacksmith.sh/codesmith/proof-show-it-working-v2-dark.svg"><img alt="Show it working" src="https://pr-comments-assets.blacksmith.sh/codesmith/proof-show-it-working-v2-dark-3x.png" width="140" height="28"></picture></a>',
+    '<sup><a href="https://app.blacksmith.sh/owner/codesmith/repo/pr/5">Open in [code]smith</a></sup>',
+    "",
+    "<!-- codesmith:autofix:disabled -->",
+    "<!-- /codesmith:footer -->",
+  ].join("\n");
   const words = "Closes #5\n\n## Verification (screenshots and videos)\n\nRan the check, it passes.";
   assert.ok(!vouch.hasMedia(`${words}\n\n${greptile}`));
   assert.ok(!vouch.hasMedia(`${words}\n\n${coderabbit}`));
+  assert.ok(!vouch.hasMedia(`${words}\n\n${codesmith}`));
+  assert.ok(vouch.hasMedia(`${words}\n\n${SHOT}\n\n${codesmith}`));
   assert.ok(!vouch.hasMedia(`${words}\n\n<!-- greptile_comment -->\n<img src=x>`));
   assert.ok(vouch.hasMedia(`${words}\n\n${SHOT}\n\n${greptile}`));
   assert.ok(vouch.hasMedia(`${greptile}\n\n${coderabbit}\n\n${SHOT}`));
+});
+
+test("markup quoted in code is not the author's media", () => {
+  const words = "Closes #5\n\n## Verification\n\n";
+  assert.ok(!vouch.hasMedia(`${words}The footer's badge is a real \`<img>\`, so it counted.`));
+  assert.ok(!vouch.hasMedia(`${words}Write \`\`![shot](https://example.com/a.png)\`\` in the description.`));
+  assert.ok(!vouch.hasMedia(`${words}\`\`\`html\n<img src="https://example.com/a.png">\n<video src="https://example.com/a.mp4"></video>\n\`\`\``));
+  assert.ok(!vouch.hasMedia(`${words}~~~\n![shot](https://example.com/a.png)\n~~~`));
+  assert.ok(vouch.hasMedia(`${words}Quoting \`<img>\` here.\n\n${SHOT}`));
+  assert.ok(vouch.hasMedia(`${words}\`\`\`\nlog\n\`\`\`\n\n${SHOT}`));
+  assert.ok(vouch.hasMedia(`${words}A stray \` backtick.\n\n${SHOT}`));
+  assert.ok(vouch.hasMedia(`${words}A stray \` backtick.\n\n${SHOT}\n\nThen \`code\`.`));
+  assert.ok(vouch.hasMedia(`${words}Inline \`\`\` fence text.\n\n${SHOT}`));
+  assert.ok(vouch.hasMedia(`${words}\`\`\`command\`\`\`\n\n${SHOT}`));
+  assert.ok(!vouch.hasMedia(`${words}\`\`\`\`\n\`\`\`\n<img src=x>\n\`\`\`\`\n`));
+  assert.ok(vouch.hasMedia(`${words}~~~\nlog\n~~~\n\n${SHOT}`));
+  assert.ok(!vouch.hasMedia(`${words}\`\`\`\nunclosed\n${SHOT}`));
+  const footer = "<!-- codesmith:footer -->\n<img alt=\"Prove it works\" src=\"https://pr-comments-assets.blacksmith.sh/proof.png\">\n<!-- /codesmith:footer -->";
+  assert.ok(vouch.hasMedia(`${words}Vouch drops the \`<!-- codesmith:footer -->\` block.\n\n${SHOT}\n\n${footer}`));
+  assert.ok(vouch.hasMedia(`${words}Quoting \`<!-- greptile_comment -->\` here.\n\n${SHOT}`));
+  assert.ok(!vouch.hasMedia(`${words}Vouch drops the \`<!-- codesmith:footer -->\` block.\n\n${footer}`));
 });
 
 test("closing references use the Land gate's rule", () => {
@@ -1032,6 +1442,23 @@ test("only the newest run of each check counts", () => {
     { key: "Vouch/vouch", name: "vouch", conclusion: null, startedAt: null },
   ]);
   assert.deepEqual(checks, [{ name: "linked-issue", conclusion: "SUCCESS" }, { name: "vouch", conclusion: null }]);
+});
+
+test("a run that started as a draft gives way to the ready one, whichever started last", () => {
+  assert.equal(vouch.DRAFT_RUN, require("../land/gate.cjs").DRAFT_RUN);
+  const check = (workflow, name, conclusion, hour) => ({
+    __typename: "CheckRun", name, status: "COMPLETED", conclusion, startedAt: `2026-12-22T0${hour}:00:00Z`,
+    checkSuite: { app: { slug: "github-actions" }, workflowRun: { event: "pull_request", workflow: { name: workflow } } },
+  });
+  const read = (...nodes) => vouch.rollupChecks({ statusCheckRollup: { contexts: { nodes } } }).map(({ conclusion }) => conclusion);
+  for (const [workflow, name] of [["GPUI", "GPUI test scope"], ["Linux", "identity"], ["Windows", "identity"], ["Mobile core", "Mobile core check scope"]]) {
+    const draft = `${name}${vouch.DRAFT_RUN}`;
+    for (const [draftHour, readyHour] of [[1, 2], [2, 1]]) {
+      assert.deepEqual(read(check(workflow, draft, "FAILURE", draftHour), check(workflow, name, "SUCCESS", readyHour)), ["SUCCESS"], workflow);
+      assert.deepEqual(read(check(workflow, name, "FAILURE", readyHour), check(workflow, draft, "SUCCESS", draftHour)), ["FAILURE"], workflow);
+    }
+    assert.deepEqual(read(check(workflow, draft, "FAILURE", 1)), ["FAILURE"], `${workflow}: a draft's failure counts while it's alone`);
+  }
 });
 
 test("the bug-fix-only status is never a failure: every ruled pull request gets success", () => {
@@ -1328,6 +1755,21 @@ test("the Land gate's own failing check run never keeps a pull request incomplet
   assert.deepEqual(await verdicts(101, [gate({ checkSuite: null })]), ["add", 101, INCOMPLETE]);
   assert.deepEqual(await verdicts(102, [{ __typename: "StatusContext", context: "Land gate", state: "FAILURE", createdAt: "2026-11-15T03:00:00Z" }]), ["add", 102, INCOMPLETE]);
   assert.equal(vouch.LAND_GATE_CHECK, require("../land/gate.cjs").GATE);
+});
+
+test("the Land workflow's own jobs never keep a pull request incomplete, since a newer Land run routinely cancels them", async () => {
+  const job = (name, conclusion, overrides = {}) => ({ __typename: "CheckRun", name, status: "COMPLETED", conclusion, startedAt: "2026-11-15T03:00:00Z", checkSuite: { app: { slug: "github-actions" }, workflowRun: { event: "pull_request_target", workflow: { name: "Land" } } }, ...overrides });
+  const verdicts = async (number, checks) => {
+    const pull = fresh(number, "stranger", { checks });
+    const github = fakeGithub({ pulls: [pull], issues: [BUG] });
+    await event(github, "edited", pull);
+    return ruleWrites(github)[0];
+  };
+  assert.deepEqual(await verdicts(110, [job("evaluate", "CANCELLED"), job("nudge", "CANCELLED"), job("sweep", "FAILURE")]), ["add", 110, READY]);
+  assert.deepEqual(await verdicts(111, [job("evaluate", "CANCELLED", { checkSuite: { app: { slug: "github-actions" }, workflowRun: { event: "pull_request", workflow: { name: "Rust" } } } })]), ["add", 111, INCOMPLETE]);
+  assert.deepEqual(await verdicts(112, [job("evaluate", "FAILURE", { checkSuite: { app: { slug: "someone-else" }, workflowRun: { event: "pull_request_target", workflow: { name: "Land" } } } })]), ["add", 112, INCOMPLETE]);
+  assert.equal(vouch.LAND_WORKFLOW, require("../land/gate.cjs").GATE_WORKFLOW);
+  assert.match(fs.readFileSync(path.join(__dirname, "../workflows/land.yml"), "utf8"), new RegExp(`^name: ${vouch.LAND_WORKFLOW}$`, "m"));
 });
 
 test("open bot review threads and failing head checks keep a pull request incomplete", async () => {

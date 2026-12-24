@@ -28,6 +28,19 @@ MANIFEST_FORMAT = 2
 TARGET_OS = 'linux'
 TARGET_CPU = 'x64'
 ELF_MACHINES = {'x64': 62, 'arm64': 183}
+VALID_CPUS = tuple(ELF_MACHINES)
+LARGEST_PAGE_SIZES = {'x64': 0x1000, 'arm64': 0x10000}
+PT_LOAD = 1
+LoadSegment = collections.namedtuple('LoadSegment', 'kind offset vaddr align')
+ELF_LAYOUTS = {
+    1: ('HHIIIIIHHH', 'IIIIIIII', (4, 8, 9)),
+    2: ('HHIQQQIHHH', 'IIQQQQQQ', (4, 8, 9)),
+}
+ELF_SEGMENT_FIELDS = {
+    1: lambda kind, offset, vaddr, _paddr, _filesz, _memsz, _flags, align: LoadSegment(kind, offset, vaddr, align),
+    2: lambda kind, _flags, offset, vaddr, _paddr, _filesz, _memsz, align: LoadSegment(kind, offset, vaddr, align),
+}
+ELF_BYTE_ORDERS = {1: '<', 2: '>'}
 HEX40 = re.compile(r'^[0-9a-f]{40}$')
 HEX64 = re.compile(r'^[0-9a-f]{64}$')
 HERE = pathlib.Path(__file__).resolve().parent
@@ -58,6 +71,12 @@ Linking = collections.namedtuple('Linking', 'needed soname runpath rpath exports
 
 class MalformedElf(ValueError):
     pass
+
+
+def check_cpu(cpu):
+    if cpu not in VALID_CPUS:
+        raise ValueError(f'unsupported Linux CPU: {cpu}')
+    return cpu
 
 
 def archive_root(cpu=TARGET_CPU):
@@ -121,7 +140,7 @@ def sha256_of(path):
     return digest.hexdigest()
 
 
-def serves(directory, key, table):
+def serves(directory, key, table, cpu=TARGET_CPU):
     path = directory / 'manifest.json'
     if not HEX40.match(key) or not path.is_file():
         return False
@@ -131,20 +150,18 @@ def serves(directory, key, table):
         return False
     if not isinstance(manifest, dict):
         return False
-    expected = {'format': MANIFEST_FORMAT, 'target_os': TARGET_OS, 'target_cpu': TARGET_CPU}
+    expected = {'format': MANIFEST_FORMAT, 'target_os': TARGET_OS, 'target_cpu': check_cpu(cpu)}
     if any(manifest.get(name) != value for name, value in expected.items()):
         return False
     engine_key, chrome_sha256 = manifest.get('engine_key'), manifest.get('chrome_sha256')
     if not isinstance(engine_key, str) or not HEX40.match(engine_key) or not isinstance(chrome_sha256, str) or not HEX64.match(chrome_sha256):
         return False
-    if runtime_problems(directory) or sha256_of(directory / 'chrome') != chrome_sha256:
-        return False
-    if engine_key == key:
-        return True
-    listed = built_key(table, key)
-    if listed is not None:
-        return listed == engine_key
-    return fetched_built_key(directory, key) == engine_key
+    if engine_key != key:
+        listed = built_key(table, key)
+        expected_key = listed if listed is not None else fetched_built_key(directory, key)
+        if expected_key != engine_key:
+            return False
+    return not runtime_problems(directory) and sha256_of(directory / 'chrome') == chrome_sha256
 
 
 def runtime_problems(directory):
@@ -370,12 +387,128 @@ def elf_files(directory):
     return sorted(path for path in directory.rglob('*') if is_elf(path))
 
 
-def check_manifest(directory, key):
+def load_segments(path):
+    with path.open('rb') as handle:
+        return read_load_segments(handle)
+
+
+def read_load_segments(handle):
+    ident = handle.read(16)
+    if len(ident) < 16 or ident[:4] != b'\x7fELF' or ident[4] not in ELF_LAYOUTS or ident[5] not in ELF_BYTE_ORDERS:
+        return None
+    header_format, segment_format, fields = ELF_LAYOUTS[ident[4]]
+    order = ELF_BYTE_ORDERS[ident[5]]
+    header = handle.read(struct.calcsize(order + header_format))
+    if len(header) < struct.calcsize(order + header_format):
+        return None
+    phoff, phentsize, phnum = (struct.unpack(order + header_format, header)[index] for index in fields)
+    size = struct.calcsize(order + segment_format)
+    if phnum and phentsize != size:
+        return None
+    handle.seek(phoff)
+    table = handle.read(phnum * size)
+    if len(table) < phnum * size:
+        return None
+    segments = (ELF_SEGMENT_FIELDS[ident[4]](*struct.unpack_from(order + segment_format, table, index * size)) for index in range(phnum))
+    return [segment for segment in segments if segment.kind == PT_LOAD]
+
+
+SHT_NOTE = 7
+NT_GNU_BUILD_ID = 3
+ELF_SECTION_LAYOUTS = {1: (0x20, 0x2e, 'IIIIIIIIII'), 2: (0x28, 0x3a, 'IIQQQQIIQQ')}
+
+
+def build_id(path):
+    with pathlib.Path(path).open('rb') as handle:
+        ident = handle.read(16)
+        if len(ident) < 16 or ident[:4] != b'\x7fELF' or ident[4] not in ELF_SECTION_LAYOUTS or ident[5] not in ELF_BYTE_ORDERS:
+            return None
+        table_at, sizes_at, section_format = ELF_SECTION_LAYOUTS[ident[4]]
+        order = ELF_BYTE_ORDERS[ident[5]]
+        offset_format = order + ('Q' if ident[4] == 2 else 'I')
+        handle.seek(table_at)
+        header = handle.read(struct.calcsize(offset_format))
+        handle.seek(sizes_at)
+        sizes = handle.read(4)
+        if len(sizes) < 4 or len(header) < struct.calcsize(offset_format):
+            return None
+        shoff, = struct.unpack(offset_format, header)
+        shentsize, shnum = struct.unpack(order + 'HH', sizes)
+        if shentsize != struct.calcsize(order + section_format):
+            return None
+        handle.seek(shoff)
+        table = handle.read(shentsize * shnum)
+        if len(table) < shentsize * shnum:
+            return None
+        for index in range(shnum):
+            fields = struct.unpack_from(order + section_format, table, index * shentsize)
+            if fields[1] != SHT_NOTE:
+                continue
+            handle.seek(fields[4])
+            found = _gnu_build_id(handle.read(fields[5]), order)
+            if found:
+                return found
+    return None
+
+
+def _gnu_build_id(notes, order):
+    at = 0
+    while at + 12 <= len(notes):
+        name_size, desc_size, kind = struct.unpack_from(order + 'III', notes, at)
+        name_at = at + 12
+        desc_at = name_at + (name_size + 3 & ~3)
+        end = desc_at + (desc_size + 3 & ~3)
+        if desc_at + desc_size > len(notes):
+            return None
+        if kind == NT_GNU_BUILD_ID and notes[name_at:name_at + name_size] == b'GNU\0' and desc_size:
+            return notes[desc_at:desc_at + desc_size].hex()
+        at = end
+    return None
+
+
+def segments_problem(segments, cpu=TARGET_CPU):
+    page = LARGEST_PAGE_SIZES[check_cpu(cpu)]
+    if segments is None:
+        return 'has no readable program headers'
+    for segment in segments:
+        if segment.align < page:
+            return f'aligns a loadable segment to {segment.align:#x} bytes'
+        if (segment.vaddr - segment.offset) % page:
+            return f'maps a loadable segment at {segment.vaddr:#x} from offset {segment.offset:#x}, which differ modulo {page:#x}'
+    return None
+
+
+def page_size_problem(path, cpu=TARGET_CPU):
+    return segments_problem(load_segments(path), cpu)
+
+
+def packed_page_size_problem(packed, member, cpu=TARGET_CPU):
+    if not member.isfile():
+        return None
+    handle = packed.extractfile(member)
+    if handle.read(4) != b'\x7fELF':
+        return None
+    handle.seek(0)
+    return segments_problem(read_load_segments(handle), cpu)
+
+
+def refuse_page_size_problems(problems, cpu=TARGET_CPU):
+    page = LARGEST_PAGE_SIZES[check_cpu(cpu)]
+    if problems:
+        raise ValueError(f'these would not load on {cpu} kernels with {page // 1024}K pages; link them with -z max-page-size={page:#x}: '
+                         + '; '.join(problems))
+
+
+def check_page_sizes(paths, cpu=TARGET_CPU):
+    refuse_page_size_problems([f'{path} {problem}' for path in paths if (problem := page_size_problem(path, cpu))], cpu)
+
+
+def check_manifest(directory, key, cpu=TARGET_CPU):
     path = directory / 'manifest.json'
     if not path.is_file():
         raise ValueError('the engine archive holds no manifest.json')
     manifest = json.loads(path.read_text())
-    expected = {'format': MANIFEST_FORMAT, 'engine_key': key, 'target_os': TARGET_OS, 'target_cpu': TARGET_CPU}
+    expected = {'format': MANIFEST_FORMAT, 'engine_key': key, 'target_os': TARGET_OS, 'target_cpu': check_cpu(cpu)}
     wrong = [f'{key} is {manifest.get(key)!r}, not {value!r}' for key, value in expected.items() if manifest.get(key) != value]
     if wrong:
         raise ValueError('the engine manifest does not match: ' + '; '.join(wrong))
@@ -401,21 +534,22 @@ def check_member(member, root):
     raise ValueError(f'archive entry {name!r} is not a file, directory or link')
 
 
-def unpack(archive, into, key):
+def unpack(archive, into, key, cpu=TARGET_CPU):
+    root = archive_root(cpu)
     into.mkdir(parents=True, exist_ok=False)
     extract_filter = getattr(tarfile, 'data_filter', None)
     with tarfile.open(archive, 'r|xz') as packed:
         for member in packed:
-            check_member(member, ARCHIVE_ROOT)
+            check_member(member, root)
             if extract_filter is not None:
                 packed.extract(member, into, filter='data')
             else:
                 member.mode &= ~(stat.S_ISUID | stat.S_ISGID)
                 packed.extract(member, into)
-    engine = into / ARCHIVE_ROOT
+    engine = into / root
     if not engine.is_dir():
-        raise ValueError(f'the engine archive holds no {ARCHIVE_ROOT}/ directory')
-    check_manifest(engine, key)
+        raise ValueError(f'the engine archive holds no {root}/ directory')
+    check_manifest(engine, key, cpu)
     select(engine)
     return engine
 
@@ -435,7 +569,9 @@ def main():
     serving = commands.add_parser('serves', help='exit 0 when an engine dir is the published engine of an engine key: its manifest names the key, or the key\'s table row names the manifest\'s key as the one it was built under')
     serving.add_argument('--engine', type=pathlib.Path, required=True)
     serving.add_argument('--key', required=True)
-    serving.add_argument('--table', type=pathlib.Path, default=pathlib.Path(os.environ.get('ARDIACORE_PREBUILT_LINUX_TABLE') or pathlib.Path(__file__).resolve().parents[2] / 'packages/ardiacore/prebuilt-engines-linux.tsv'))
+    serving.add_argument('--table', type=pathlib.Path)
+    for command in (serving, unpacking):
+        command.add_argument('--cpu', choices=VALID_CPUS, default=TARGET_CPU)
     args = parser.parse_args()
     try:
         if args.command == 'list':
@@ -443,9 +579,12 @@ def main():
         elif args.command == 'copy':
             copy(args.source, args.destination)
         elif args.command == 'serves':
-            sys.exit(0 if serves(args.engine, args.key, args.table) else 1)
+            name = 'prebuilt-engines-linux-arm64.tsv' if args.cpu == 'arm64' else 'prebuilt-engines-linux.tsv'
+            default_table = HERE.parents[1] / 'packages' / 'ardiacore' / name
+            table = args.table or pathlib.Path(os.environ.get('ARDIACORE_PREBUILT_LINUX_TABLE') or default_table)
+            sys.exit(0 if serves(args.engine, args.key, table, args.cpu) else 1)
         else:
-            print(unpack(args.archive, args.into, args.key))
+            print(unpack(args.archive, args.into, args.key, args.cpu))
     except (ValueError, OSError, tarfile.TarError, lzma.LZMAError, EOFError, json.JSONDecodeError) as error:
         print(f'runtime_files.py: {error}', file=sys.stderr)
         sys.exit(1)

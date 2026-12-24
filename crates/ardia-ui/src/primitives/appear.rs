@@ -11,7 +11,6 @@ use crate::primitives::tokens::{Curve, duration};
 use crate::scale::px;
 
 pub const SHRUNK: f32 = 0.96;
-pub const SPRING_REST: f32 = 0.999;
 
 pub fn timing_default(t: f32) -> f32 {
     let ease = |x: f32| {
@@ -25,33 +24,6 @@ pub fn timing_default(t: f32) -> f32 {
     }
 }
 
-pub fn spring_remaining(seconds: f32, response: f32) -> f32 {
-    if seconds <= 0.0 || response <= 0.0 {
-        return 1.0;
-    }
-    let w = std::f32::consts::TAU / response;
-    (1.0 + w * seconds) * (-w * seconds).exp()
-}
-
-pub fn spring_span(response: f32) -> Duration {
-    let mut t = 0.0f32;
-    while 1.0 - spring_remaining(t, response) < SPRING_REST && t < 5.0 {
-        t += 0.001;
-    }
-    Duration::from_secs_f32(t)
-}
-
-pub fn spring_ease(response: f32) -> (Duration, impl Fn(f32) -> f32 + Clone + 'static) {
-    let span = spring_span(response);
-    let seconds = span.as_secs_f32();
-    (span, move |t: f32| {
-        if t >= 1.0 {
-            1.0
-        } else {
-            1.0 - spring_remaining(t * seconds, response)
-        }
-    })
-}
 pub const SHIFT: f32 = 4.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,6 +91,15 @@ pub fn pose(rise: Rise, t: f32, size: Option<(f32, f32)>) -> Pose {
     }
 }
 
+pub fn rise_pose(rise: Rise, t: f32, size: Option<(f32, f32)>) -> Pose {
+    let t = if crate::sidebar::motion_clock::still() {
+        1.0
+    } else {
+        t
+    };
+    pose(rise, t, size)
+}
+
 thread_local! {
     static SIZES: RefCell<HashMap<ElementId, (f32, f32)>> = RefCell::new(HashMap::new());
 }
@@ -149,7 +130,7 @@ fn measure(id: ElementId) -> impl IntoElement {
 }
 
 pub fn rise(id: impl Into<ElementId>, element: impl IntoElement, rise: Rise) -> AnyElement {
-    rise_over(id, element, rise, duration::BASE, Curve::Enter)
+    rise_over(id, element, rise, duration::base(), Curve::Enter)
 }
 
 pub fn rise_notifying(
@@ -190,7 +171,7 @@ fn rise_over_notifying(
             id,
             Animation::new(length).with_easing(move |t| curve.ease(t)),
             move |el, t| {
-                let pose = pose(rise, t, measured(&key));
+                let pose = rise_pose(rise, t, measured(&key));
                 on_pose(pose);
                 el.opacity(pose.opacity)
                     .when(rise.scaled, |el| el.scale(pose.scale))
@@ -201,16 +182,33 @@ fn rise_over_notifying(
         .into_any_element()
 }
 
-pub fn fall(element: impl IntoElement, rise: Rise, t: f32, size: Option<(f32, f32)>) -> AnyElement {
-    let pose = pose(rise, t, size);
-    div()
-        .relative()
-        .opacity(pose.opacity)
+fn styled(el: gpui::Div, rise: Rise, pose: Pose) -> gpui::Div {
+    el.opacity(pose.opacity)
         .opacity_group()
         .when(rise.scaled, |el| el.scale(pose.scale))
         .left(px(pose.dx))
         .top(px(pose.dy))
+}
+
+pub fn fall(element: impl IntoElement, rise: Rise, t: f32, size: Option<(f32, f32)>) -> AnyElement {
+    styled(div().relative(), rise, pose(rise, t, size))
         .child(element)
+        .into_any_element()
+}
+
+pub fn posed(
+    id: impl Into<ElementId>,
+    element: impl IntoElement,
+    rise: Rise,
+    shown: f32,
+) -> AnyElement {
+    let id: ElementId = id.into();
+    let pose = pose(rise, shown, measured(&id));
+    div()
+        .relative()
+        .when(shown < 1.0, |el| styled(el, rise, pose))
+        .child(element)
+        .child(measure(id))
         .into_any_element()
 }
 
@@ -257,23 +255,26 @@ mod tests {
     }
 
     #[test]
-    fn the_critical_spring_matches_the_peek_scrim_response() {
-        assert_eq!(spring_remaining(0.0, 0.26), 1.0);
-        let mid = 1.0 - spring_remaining(0.065, 0.26);
-        assert!((mid - 0.465).abs() < 0.01, "{mid}");
-        let (span, ease) = spring_ease(0.26);
-        assert!(span.as_millis() > 300 && span.as_millis() < 450, "{span:?}");
-        assert_eq!(ease(1.0), 1.0);
-        assert!(ease(0.5) > 0.9);
-    }
-
-    #[test]
     fn the_default_timing_curve_is_symmetric_ease_in_out() {
         assert_eq!(timing_default(0.0), 0.0);
         assert_eq!(timing_default(1.0), 1.0);
         assert!((timing_default(0.5) - 0.5).abs() < 1e-4);
         assert!(timing_default(0.25) < 0.25);
         assert!((timing_default(0.25) + timing_default(0.75) - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn reduced_motion_lands_a_rise_on_its_first_frame() {
+        let rise = Rise::popover(OriginX::Right, false);
+        crate::sidebar::motion_clock::note_still(true);
+        let first = rise_pose(rise, 0.0, Some((300.0, 200.0)));
+        crate::sidebar::motion_clock::note_still(false);
+        assert_eq!(first, pose(rise, 1.0, Some((300.0, 200.0))));
+        assert_eq!(first.opacity, 1.0);
+        assert_eq!(
+            rise_pose(rise, 0.0, Some((300.0, 200.0))),
+            pose(rise, 0.0, Some((300.0, 200.0)))
+        );
     }
 
     #[test]

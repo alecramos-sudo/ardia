@@ -713,6 +713,24 @@ test("a pile of identical batches left by an older build collapses to one on the
   assert.equal(a.state.applying?.filter((b) => b.l === "macA-old").every((b) => b.r), true);
 });
 
+test("a pile left by an older build whose failing set grew every cycle keeps one step per key and is still judged against what Chrome holds", async () => {
+  const { a } = await declinedPair(25, 1_000);
+  const step = (n: number): ApplyBatch["k"][string] => [null, JSON.stringify(`${n}`.repeat(1_000))];
+  const batch = (n: number): ApplyBatch => ({ id: n + 1, p: "b:", l: "macA-old", at: n + 1, f: 1, k: Object.fromEntries(Array.from({ length: 5 + Math.floor(n / 10) }, (_, i) => [`b:k${i}`, step(i)])) });
+  a.state.applying = Array.from({ length: 200 }, (_, n) => batch(n));
+  const bloated = stringifyUnderHermesLimit(a.state).length;
+  a.mode = { throttled: true };
+  a.tick(15_000);
+  await a.sync();
+  const old = a.state.applying?.filter((b) => b.l === "macA-old") ?? [];
+  assert.equal(old.flatMap((b) => Object.keys(b.k)).length, 24);
+  assert.ok(stringifyUnderHermesLimit(a.state).length * 20 < bloated, "the pile shrank to its distinct steps");
+  a.mode = {};
+  a.tick(15_000);
+  await a.sync();
+  assert.equal(a.memory.size, 25);
+});
+
 test("an expired duplicate recovery batch never deletes a still-live recovery batch", async () => {
   const { a } = await declinedPair(1, 20);
   a.tick(UNSEEN_KEPT_MS);
@@ -796,6 +814,28 @@ test("extending a repeated key's recovery deadline never extends an unrelated ke
   await b.sync();
   const keptKeys = (b.state.applying ?? []).filter((entry) => entry.l === "b-old").flatMap((entry) => Object.keys(entry.k));
   assert.deepEqual(keptKeys, ["b:t1"]);
+});
+
+test("a repeated unrecovered key outlives its first batch after recovery", async () => {
+  const { b } = await pairWith({ "b:k0": "0", "b:k1": "0", "b:k2": "0" });
+  b.killed();
+  b.tick(UNSEEN_KEPT_MS);
+  const hour = 3_600_000;
+  const step: ApplyBatch["k"][string] = [JSON.stringify("0"), JSON.stringify("1")];
+  b.state.applying = [
+    { id: 1, p: "b:", l: "b-old", at: b.folder.now - 23 * hour, f: 1, k: { "b:k0": step, "b:k1": step } },
+    { id: 2, p: "b:", l: "b-old", at: b.folder.now - hour, f: 1, k: { "b:k0": step, "b:k2": step } },
+  ];
+  b.mode = { ignores: (key) => key.startsWith("b:") };
+  const heldKeys = () => (b.state.applying ?? []).filter((entry) => entry.l === "b-old").flatMap((entry) => Object.keys(entry.k)).sort();
+  await b.sync();
+  assert.deepEqual(heldKeys(), ["b:k0", "b:k1", "b:k2"]);
+  b.tick(2 * hour);
+  await b.sync();
+  assert.deepEqual(heldKeys(), ["b:k0", "b:k2"]);
+  b.tick(21 * hour);
+  await b.sync();
+  assert.deepEqual(heldKeys(), []);
 });
 
 test("equal-id fragments split to preserve a repeated key's deadline stay one atomic recovery hypothesis", async () => {

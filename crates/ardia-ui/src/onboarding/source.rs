@@ -1,10 +1,18 @@
+use crate::primitives::controls::flow_buttons;
+use crate::primitives::tokens::typography::TextRole;
+mod picker;
+mod transfer;
+
+pub use picker::list_height;
+use picker::{mark_frame, pick_position};
+
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use ardia_theme::tokens::{radius, space};
 use gpui::{
-    AnyElement, Context, FontWeight, Image, ImageFormat, IntoElement, ParentElement, SharedString,
-    Styled, div, img, prelude::*,
+    AnyElement, Context, Image, ImageFormat, IntoElement, ParentElement, SharedString, Styled, div,
+    img, prelude::*,
 };
 
 use super::OnboardingWindowView;
@@ -12,12 +20,14 @@ use super::flow::Source;
 use super::parts::{self, BUTTON_HEIGHT, Ink};
 use crate::icon_picker::symbols::{SymbolWeight, symbol};
 use crate::scale::px;
+use crate::sidebar::motion_clock;
 use crate::window::motion::{Curve, Motion};
+use ardia_theme::motion::duration;
 
-pub const LAYOUT_SHIFT: Duration = Duration::from_millis(300);
-pub const SWAP_IN: Duration = Duration::from_millis(300);
-pub const SWAP_OUT: Duration = Duration::from_millis(150);
-pub const IMPORT_FLOW_MS: f32 = 2400.0;
+pub const LAYOUT_SHIFT: Duration = duration::SLOWER;
+pub const SWAP_IN: Duration = duration::SLOWER;
+pub const SWAP_OUT: Duration = duration::BASE;
+pub const IMPORT_FLOW_PERIOD_MS: f32 = 2400.0;
 
 pub const FLOW_ICON: f32 = 88.0;
 pub const FLOW_PATH: f32 = 196.0;
@@ -154,6 +164,11 @@ const GROUPS: &[&[Candidate]] = &[
         "Helium",
         "/Applications/Helium.app",
     )],
+    &[found_only(
+        Source::Aside,
+        "Aside",
+        "/Applications/Aside.app",
+    )],
     &[listed(Source::Chromium, "Chromium")],
     &[listed(Source::Vivaldi, "Vivaldi")],
     &[listed(Source::Opera, "Opera")],
@@ -168,22 +183,40 @@ pub struct SourceTile {
     pub import_id: Option<&'static str>,
 }
 
+#[cfg(test)]
+pub(crate) fn found_by_app() -> Vec<(Source, &'static str, &'static str)> {
+    GROUPS
+        .iter()
+        .flat_map(|group| group.iter())
+        .filter(|c| !c.app.is_empty() && !macos_only(c.source))
+        .map(|c| (c.source, c.name, c.import_id.unwrap_or(c.source.key())))
+        .collect()
+}
+
+pub fn found_tiles(tiles: &[SourceTile]) -> Vec<SourceTile> {
+    tiles.iter().filter(|t| t.found).cloned().collect()
+}
+
 pub fn macos_only(source: Source) -> bool {
     matches!(source, Source::Safari)
 }
 
 pub fn source_tiles(exists: impl Fn(&str) -> bool, detected: &[String]) -> Vec<SourceTile> {
-    source_tiles_on(cfg!(target_os = "macos"), exists, detected)
+    source_tiles_on(
+        ardia_state::platform::PlatformProfile::current()
+            .capabilities
+            .safari_import_tile(),
+        exists,
+        detected,
+    )
 }
 
 pub fn found_label() -> &'static str {
-    if cfg!(target_os = "macos") {
-        "Found on this Mac"
-    } else if cfg!(windows) {
-        "Found on this PC"
-    } else {
-        "Found on this computer"
-    }
+    found_label_on(crate::platform_copy::PLATFORM)
+}
+
+pub fn found_label_on(platform: crate::platform_copy::Platform) -> &'static str {
+    crate::platform_copy::found_on_this_computer(platform)
 }
 
 pub fn source_tiles_on(
@@ -290,6 +323,19 @@ bundled! {
     Brave => "brave.png",
     Edge => "edge.png",
     Helium => "helium.png",
+    Aside => "aside.png",
+}
+
+pub(crate) fn bundled_browser_icon(id: &str) -> Option<Arc<Image>> {
+    let source = match id {
+        "safari-export" => Source::Safari,
+        "chromeBeta" | "chromeDev" | "chromeCanary" => Source::Chrome,
+        "edgeBeta" | "edgeDev" | "edgeCanary" => Source::Edge,
+        "braveBeta" | "braveNightly" | "braveDev" | "braveOrigin" | "braveOriginBeta"
+        | "braveOriginNightly" => Source::Brave,
+        _ => Source::from_key(id)?,
+    };
+    bundled_image(source)
 }
 
 fn bundled_image(source: Source) -> Option<Arc<Image>> {
@@ -323,6 +369,25 @@ pub fn app_icon() -> Arc<Image> {
     }))
 }
 
+pub fn own_bundle() -> Option<&'static str> {
+    static BUNDLE: OnceLock<Option<String>> = OnceLock::new();
+    BUNDLE
+        .get_or_init(|| {
+            let exe = std::env::current_exe().ok()?;
+            let bundle = exe
+                .ancestors()
+                .find(|dir| dir.extension().is_some_and(|ext| ext == "app"))?;
+            Some(bundle.to_str()?.to_owned())
+        })
+        .as_deref()
+}
+
+pub fn system_app_icon(host: &dyn crate::host::UiHost, points: f32) -> Arc<Image> {
+    own_bundle()
+        .and_then(|path| host.file_icon(path, points))
+        .unwrap_or_else(app_icon)
+}
+
 pub fn glide(motion: &mut Motion, to: f32, now: Instant) {
     if (motion.target() - to).abs() > f32::EPSILON {
         motion.go(to, LAYOUT_SHIFT, Curve::EaseOut, now);
@@ -354,6 +419,10 @@ impl<T: Clone> Default for Swap<T> {
 
 impl<T: Clone> Swap<T> {
     pub fn show(&mut self, item: Option<(String, T)>, now: Instant) {
+        self.show_with_exit(item, now, Curve::EaseOut);
+    }
+
+    fn show_with_exit(&mut self, item: Option<(String, T)>, now: Instant, exit: Curve) {
         let key = item.as_ref().map(|(k, _)| k.clone());
         if key == self.key {
             if let Some((_, item)) = item
@@ -368,7 +437,7 @@ impl<T: Clone> Swap<T> {
         for layer in &mut self.layers {
             if layer.live {
                 layer.live = false;
-                layer.opacity.go(0.0, SWAP_OUT, Curve::EaseOut, now);
+                layer.opacity.go(0.0, SWAP_OUT, exit, now);
             }
         }
         let Some((key, item)) = item else {
@@ -440,12 +509,12 @@ impl Caption {
 pub struct SourceMotion {
     row_y: Motion,
     ardia_x: Motion,
-    list_y: Motion,
     list_opacity: Motion,
     path_opacity: Motion,
     flow_fade: Motion,
     flow_started: Option<Instant>,
     marks: Swap<Source>,
+    mark_origin: Option<(f32, f32)>,
     captions: Swap<Caption>,
     titles: Swap<(String, bool)>,
     texts: Swap<String>,
@@ -458,12 +527,12 @@ impl Default for SourceMotion {
         SourceMotion {
             row_y: Motion::rest(0.0),
             ardia_x: Motion::rest(CENTER_X),
-            list_y: Motion::rest(0.0),
             list_opacity: Motion::rest(0.0),
             path_opacity: Motion::rest(0.0),
             flow_fade: Motion::rest(0.0),
             flow_started: None,
             marks: Swap::default(),
+            mark_origin: None,
             captions: Swap::default(),
             titles: Swap::default(),
             texts: Swap::default(),
@@ -471,18 +540,6 @@ impl Default for SourceMotion {
             placed: false,
         }
     }
-}
-
-pub fn list_height(count: usize) -> f32 {
-    if count == 0 {
-        return 0.0;
-    }
-    let per_row = ((FLOW_TEXT_WIDTH + space::XL) / (PICK_MARK + space::XL))
-        .floor()
-        .max(1.0) as usize;
-    let rows = count.div_ceil(per_row) as f32;
-    let row = PICK_MARK + space::S + 14.0;
-    rows * row + (rows - 1.0) * space::XL + space::HUGE + FLOW_ARROW
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -558,7 +615,7 @@ impl OnboardingWindowView {
     ) -> AnyElement {
         let image = source.and_then(|tile| {
             tile.app
-                .and_then(|path| self.host.file_icon(path, side.max(64.)))
+                .and_then(|path| self.host.file_icon(path, FLOW_ICON))
                 .or_else(|| bundled_image(tile.source))
         });
         match image {
@@ -566,7 +623,7 @@ impl OnboardingWindowView {
             None => div()
                 .flex_none()
                 .size(px(side))
-                .rounded(px(radius::HERO))
+                .rounded(px(radius::SHEET))
                 .bg(ink.icon_container)
                 .flex()
                 .items_center()
@@ -616,15 +673,17 @@ impl OnboardingWindowView {
             style,
         ));
         let fill = match theme {
-            ardia_theme::IconTheme::Blur { mean, .. } => look
-                .fill
-                .blend(crate::primitives::theme_bridge::hsla(mean).opacity(0.22)),
+            ardia_theme::IconTheme::Blur { mean, .. } => look.fill.blend(
+                crate::primitives::theme_bridge::hsla(mean)
+                    .opacity(ardia_theme::tokens::opacity::TINT_BLEND),
+            ),
             _ => look.fill,
         };
         Some(parts::TileRing {
             ring: look.ring.map(|(color, width)| match theme {
                 ardia_theme::IconTheme::Blur { mean, .. } => (
-                    crate::primitives::theme_bridge::hsla(mean).opacity(0.85),
+                    crate::primitives::theme_bridge::hsla(mean)
+                        .opacity(ardia_theme::tokens::opacity::NEAR_OPAQUE),
                     width,
                 ),
                 _ => (color, width),
@@ -645,14 +704,8 @@ impl OnboardingWindowView {
                 .size(px(SOURCE_TILE_ICON))
                 .flex_none()
                 .into_any_element(),
-            None => div()
+            None => parts::icon_box(26., ink)
                 .m(px(space::XXS))
-                .size(px(26.))
-                .rounded(px(radius::tile()))
-                .bg(ink.icon_container)
-                .flex()
-                .items_center()
-                .justify_center()
                 .child(symbol(
                     self.host.as_ref(),
                     if tile.is_some() { "globe" } else { "sparkles" },
@@ -667,23 +720,18 @@ impl OnboardingWindowView {
 
     pub(crate) fn source_preview(
         &mut self,
+        interactive: bool,
         window: &mut gpui::Window,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let now = Instant::now();
+    ) -> (AnyElement, f32) {
+        let now = motion_clock::now();
         let ink = self.ink();
         let source = self.flow.source;
         let tile = source
             .filter(|s| *s != Source::Fresh)
             .and_then(|s| self.tiles.iter().find(|t| t.source == s).cloned());
         let fresh = source == Some(Source::Fresh);
-        let found: Vec<SourceTile> = self
-            .tiles
-            .iter()
-            .filter(|t| t.found)
-            .take(6)
-            .cloned()
-            .collect();
+        let found = found_tiles(&self.tiles);
         let can_import = tile.as_ref().is_some_and(|t| t.found);
         let progress = self.this_import();
         let finished = progress.as_ref().is_some_and(|p| p.finished);
@@ -723,41 +771,27 @@ impl OnboardingWindowView {
         );
         let motion = &mut self.source_motion;
         let flowing = tile.is_some() && can_import && !done;
-        if !motion.placed {
-            motion.placed = true;
-            motion.row_y.snap(layout.ardia_y);
-            motion.ardia_x.snap(if tile.is_some() {
-                ROW_WIDTH - FLOW_ICON
+        let ardia_target = if tile.is_some() {
+            ROW_WIDTH - FLOW_ICON
+        } else {
+            CENTER_X
+        };
+        for (value, target) in [
+            (&mut motion.row_y, layout.ardia_y),
+            (&mut motion.ardia_x, ardia_target),
+            (&mut motion.list_opacity, if list_shown { 1.0 } else { 0.0 }),
+            (
+                &mut motion.path_opacity,
+                if tile.is_some() { 1.0 } else { 0.0 },
+            ),
+        ] {
+            if !motion.placed || cx.reduce_motion() {
+                value.snap(target);
             } else {
-                CENTER_X
-            });
-            motion.list_y.snap(layout.top);
-            motion.list_opacity.snap(if list_shown { 1.0 } else { 0.0 });
-            motion
-                .path_opacity
-                .snap(if tile.is_some() { 1.0 } else { 0.0 });
+                glide(value, target, now);
+            }
         }
-        glide(&mut motion.row_y, layout.ardia_y, now);
-        glide(
-            &mut motion.ardia_x,
-            if tile.is_some() {
-                ROW_WIDTH - FLOW_ICON
-            } else {
-                CENTER_X
-            },
-            now,
-        );
-        glide(&mut motion.list_y, layout.top, now);
-        glide(
-            &mut motion.list_opacity,
-            if list_shown { 1.0 } else { 0.0 },
-            now,
-        );
-        glide(
-            &mut motion.path_opacity,
-            if tile.is_some() { 1.0 } else { 0.0 },
-            now,
-        );
+        motion.placed = true;
         glide(&mut motion.flow_fade, if flowing { 1.0 } else { 0.0 }, now);
         if flowing && motion.flow_started.is_none() {
             motion.flow_started = Some(now);
@@ -765,10 +799,14 @@ impl OnboardingWindowView {
         if !flowing && !motion.flow_fade.running(now) && motion.flow_fade.value(now) <= 0.0 {
             motion.flow_started = None;
         }
-        motion.marks.show(
-            tile.as_ref().map(|t| (t.source.key().to_owned(), t.source)),
-            now,
-        );
+        let selected = tile.as_ref().map(|t| t.source);
+        let origin = selected.and_then(|source| {
+            found
+                .iter()
+                .position(|t| t.source == source)
+                .map(|i| pick_position(i, found.len()))
+        });
+        motion.update_mark(selected, origin, now);
         motion
             .captions
             .show(caption.clone().map(|c| (c.key(), c)), now);
@@ -807,26 +845,32 @@ impl OnboardingWindowView {
         for m in [
             &motion.row_y,
             &motion.ardia_x,
-            &motion.list_y,
             &motion.list_opacity,
             &motion.path_opacity,
             &motion.flow_fade,
         ] {
             moving |= m.running(now);
         }
-        let flow_t = motion
-            .flow_started
-            .map(|at| (now.duration_since(at).as_secs_f32() * 1000.0 / IMPORT_FLOW_MS).fract());
-        if moving || flow_t.is_some() {
+        let flow_started = motion.flow_started;
+        if moving {
             window.request_animation_frame();
         }
         let row_y = motion.row_y.value(now);
         let ardia_x = motion.ardia_x.value(now);
-        let list_y = motion.list_y.value(now);
         let list_opacity = motion.list_opacity.value(now);
         let path_opacity = motion.path_opacity.value(now);
         let flow_fade = motion.flow_fade.value(now);
-        let caption_top = row_y + CAPTION_TOP;
+        let destination_y = if tile.is_some() && path_opacity < 1.0 {
+            layout.ardia_y
+        } else {
+            row_y
+        };
+        let caption_top = destination_y + CAPTION_TOP;
+        let reveal = if tile.is_some() && !can_import {
+            path_opacity.powi(4)
+        } else {
+            (1.0 - 3.0 * list_opacity).max(0.0)
+        };
         let marks: Vec<(Source, f32)> = motion
             .marks
             .layers
@@ -861,123 +905,83 @@ impl OnboardingWindowView {
             .iter()
             .map(|l| (l.item.clone(), l.opacity.value(now), l.live))
             .collect();
-        let pick_list = div()
-            .absolute()
-            .top(px(list_y))
-            .left_0()
-            .right_0()
-            .opacity(list_opacity)
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap(px(space::HUGE))
-            .child(
-                div()
-                    .max_w(px(FLOW_TEXT_WIDTH))
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .justify_center()
-                    .gap(px(space::XL))
-                    .children(found.iter().map(|t| {
-                        div()
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .gap(px(space::S))
-                            .child(self.browser_mark(Some(t), PICK_MARK, &ink))
-                            .child(
-                                div()
-                                    .text_size(px(crate::primitives::tokens::type_size::caption()))
-                                    .line_height(px(
-                                        crate::primitives::tokens::line_height::caption(),
-                                    ))
-                                    .text_color(ink.subtitle)
-                                    .child(SharedString::from(t.name.clone())),
-                            )
-                    })),
-            )
-            .child(symbol(
-                self.host.as_ref(),
-                "arrow.down",
-                16.,
-                FLOW_ARROW,
-                SymbolWeight::Medium,
-                ink.steps,
-            ));
-        let marks_el = marks.iter().map(|(source, opacity)| {
-            let tile = self.tiles.iter().find(|t| t.source == *source).cloned();
+        let mark_origin = motion.mark_origin;
+        let pick_list = (list_opacity > 0.0).then(|| {
             div()
                 .absolute()
-                .left_0()
-                .top(px(row_y))
-                .opacity(*opacity)
-                .child(self.browser_mark(tile.as_ref(), FLOW_ICON, &ink))
+                .inset_0()
+                .opacity(list_opacity * list_opacity)
+                .children(found.iter().enumerate().map(|(index, t)| {
+                    let (x, y) = pick_position(index, found.len());
+                    div()
+                        .absolute()
+                        .left(px(x))
+                        .top(px(y))
+                        .w(px(PICK_MARK))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(space::S))
+                        .child(if marks.iter().any(|(source, _)| *source == t.source) {
+                            div().size(px(PICK_MARK)).into_any_element()
+                        } else {
+                            self.browser_mark(Some(t), PICK_MARK, &ink)
+                        })
+                        .child(
+                            TextRole::Caption
+                                .apply(div())
+                                .whitespace_nowrap()
+                                .text_color(ink.subtitle)
+                                .child(SharedString::from(t.name.clone())),
+                        )
+                }))
+                .child(
+                    div()
+                        .absolute()
+                        .left(px((ROW_WIDTH - FLOW_ARROW) / 2.0))
+                        .top(px(list_height(found.len()) - FLOW_ARROW))
+                        .child(symbol(
+                            self.host.as_ref(),
+                            "arrow.down",
+                            16.,
+                            FLOW_ARROW,
+                            SymbolWeight::Medium,
+                            ink.steps,
+                        )),
+                )
+        });
+        let marks_el = marks.iter().map(|(source, opacity)| {
+            let tile = self.tiles.iter().find(|t| t.source == *source);
+            let (x, y, side, visibility) = mark_frame(
+                mark_origin,
+                list_opacity,
+                path_opacity,
+                destination_y,
+                *opacity,
+            );
+            div()
+                .absolute()
+                .left(px(x))
+                .top(px(y))
+                .opacity(visibility)
+                .child(self.browser_mark(tile, side, &ink))
                 .into_any_element()
         });
-        let glyph_flow = div()
-            .absolute()
-            .left(px(FLOW_ICON + space::L))
-            .top(px(row_y + (FLOW_ICON - FLOW_GLYPH) / 2.0))
-            .w(px(FLOW_PATH))
-            .h(px(FLOW_GLYPH))
-            .opacity(path_opacity)
-            .flex()
-            .items_center()
-            .child(
-                div()
-                    .w_full()
-                    .px(px(space::XS))
-                    .flex()
-                    .flex_row()
-                    .justify_between()
-                    .children((0..FLOW_DOTS).map(|_| {
-                        div()
-                            .size(px(FLOW_DOT))
-                            .rounded_full()
-                            .bg(ink.progress_track)
-                    })),
-            )
-            .children(
-                flow_t
-                    .into_iter()
-                    .flat_map(|t| {
-                        GLYPHS
-                            .iter()
-                            .enumerate()
-                            .map(move |(i, name)| (t, i, *name))
-                    })
-                    .map(|(t, i, name)| {
-                        let (x, lift, opacity) = flow_point(t, i as f32 / GLYPHS.len() as f32);
-                        div()
-                            .absolute()
-                            .left(px(x))
-                            .top(px(lift))
-                            .opacity(opacity * flow_fade)
-                            .child(
-                                parts::choice_card(FLOW_GLYPH / 2.0, false, false, &ink)
-                                    .size(px(FLOW_GLYPH))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(symbol(
-                                        self.host.as_ref(),
-                                        name,
-                                        FLOW_GLYPH_SYMBOL,
-                                        FLOW_GLYPH / 2.0,
-                                        SymbolWeight::Medium,
-                                        ink.flow_glyph,
-                                    )),
-                            )
-                            .into_any_element()
-                    }),
-            );
+        let glyph_flow = transfer::path(
+            transfer::Flow {
+                host: Arc::clone(&self.host),
+                ink,
+                opacity: path_opacity * reveal,
+                started: flow_started,
+                fade: flow_fade,
+            },
+            destination_y,
+        );
         let ardia = div()
             .absolute()
             .left(px(ardia_x))
             .top(px(row_y))
-            .child(img(app_icon()).size(px(FLOW_ICON)));
-        let host = self.host.clone();
+            .child(img(system_app_icon(self.host.as_ref(), FLOW_ICON)).size(px(FLOW_ICON)));
         let captions_el: Vec<AnyElement> = captions
             .into_iter()
             .map(|(caption, opacity, live)| {
@@ -997,9 +1001,8 @@ impl OnboardingWindowView {
                                 .items_center()
                                 .gap(px(space::S))
                                 .child(
-                                    div()
-                                        .text_size(px(crate::primitives::tokens::type_size::body()))
-                                        .font_weight(FontWeight::MEDIUM)
+                                    TextRole::BodyEmphasis
+                                        .apply(div())
                                         .text_color(ink.title)
                                         .child(SharedString::from(title.clone())),
                                 )
@@ -1009,44 +1012,48 @@ impl OnboardingWindowView {
                                 .into_any_element()
                         });
                         let texts = texts.iter().map(|(text, o)| {
-                            div()
+                            TextRole::Supporting
+                                .apply(div())
                                 .absolute()
                                 .top_0()
                                 .left_0()
                                 .right_0()
                                 .opacity(*o)
-                                .text_size(px(crate::primitives::tokens::type_size::small()))
-                                .line_height(px(crate::primitives::tokens::line_height::small()))
                                 .text_center()
                                 .text_color(ink.row_subtitle)
                                 .child(SharedString::from(text.clone()))
                                 .into_any_element()
                         });
                         let has_button = buttons.iter().any(|(_, _, live)| *live);
-                        let buttons_el = buttons.iter().map(|(name, o, live)| {
-                            let chosen = self.flow.source;
-                            let click: parts::Click =
-                                Box::new(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
-                                    if let Some(source) = chosen {
-                                        this.open_import(source, cx);
-                                    }
-                                }));
+                        let buttons_el = buttons.iter().map(|(name, opacity, button_live)| {
+                            let title = SharedString::from(format!("Import from {name}"));
+                            let button = if live
+                                && *button_live
+                                && interactive
+                                && let Some(source) = selected
+                            {
+                                flow_buttons::secondary_button(
+                                    "onboarding-import",
+                                    title,
+                                    true,
+                                    &ink.actions,
+                                    self.listen(cx, move |this, _, cx| {
+                                        this.open_import(source, cx)
+                                    }),
+                                )
+                            } else {
+                                flow_buttons::secondary_button_face(title, true, &ink.actions)
+                                    .into_any_element()
+                            };
                             div()
                                 .absolute()
                                 .top_0()
                                 .left_0()
                                 .right_0()
-                                .opacity(*o)
+                                .opacity(*opacity)
                                 .flex()
                                 .justify_center()
-                                .when(!*live, |this| this.occlude())
-                                .child(parts::secondary_button(
-                                    "onboarding-import",
-                                    format!("Import from {name}"),
-                                    true,
-                                    &ink,
-                                    click,
-                                ))
+                                .child(button)
                                 .into_any_element()
                         });
                         div()
@@ -1079,7 +1086,7 @@ impl OnboardingWindowView {
                     .top(px(caption_top))
                     .left_0()
                     .right_0()
-                    .opacity(opacity)
+                    .opacity(opacity * reveal)
                     .flex()
                     .justify_center()
                     .when(!live, |this| this.occlude())
@@ -1087,25 +1094,69 @@ impl OnboardingWindowView {
                     .into_any_element()
             })
             .collect();
-        drop(host);
-        div()
-            .id("onboarding-source-preview")
-            .debug_selector(|| "onboarding-source-preview".into())
-            .relative()
-            .w(px(ROW_WIDTH))
-            .h(px(layout.stage))
-            .child(pick_list)
-            .children(marks_el)
-            .child(glyph_flow)
-            .child(ardia)
-            .children(captions_el)
-            .into_any_element()
+        (
+            div()
+                .id("onboarding-source-preview")
+                .debug_selector(|| "onboarding-source-preview".into())
+                .relative()
+                .w(px(ROW_WIDTH))
+                .h(px(layout.stage))
+                .children(pick_list)
+                .child(glyph_flow)
+                .children(marks_el)
+                .child(ardia)
+                .children(captions_el)
+                .into_any_element(),
+            layout.stage,
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn the_import_flow_runs_alone_and_holds_through_gestures(cx: &mut gpui::TestAppContext) {
+        let host: Arc<dyn crate::host::UiHost> = crate::mock::MockUiHost::fresh();
+        let started = std::cell::OnceCell::new();
+        crate::tests::ambient_frames::an_isolated_loop_moves_alone_and_holds_through_gestures(
+            cx,
+            "transfer.rs",
+            move |_, _| {
+                transfer::path(
+                    transfer::Flow {
+                        host: Arc::clone(&host),
+                        ink: Ink::of(&crate::tests::ambient_frames::look()),
+                        opacity: 1.0,
+                        started: Some(*started.get_or_init(motion_clock::now)),
+                        fade: 1.0,
+                    },
+                    0.0,
+                )
+                .into_any_element()
+            },
+        );
+    }
+
+    #[test]
+    fn import_icons_use_the_matching_browser_when_no_app_is_installed() {
+        for (id, source) in [
+            ("chrome", Source::Chrome),
+            ("chromeCanary", Source::Chrome),
+            ("edgeDev", Source::Edge),
+            ("braveBeta", Source::Brave),
+            ("firefox", Source::Firefox),
+            ("safari", Source::Safari),
+        ] {
+            assert!(Arc::ptr_eq(
+                &bundled_browser_icon(id).unwrap(),
+                &bundled_image(source).unwrap()
+            ));
+        }
+        assert!(bundled_browser_icon("chromium").is_none());
+        assert!(bundled_browser_icon("unknown").is_none());
+    }
 
     #[test]
     fn safari_is_offered_only_on_macos() {
@@ -1124,7 +1175,9 @@ mod tests {
             source_tiles(|_| false, &[])
                 .iter()
                 .any(|t| t.source == Source::Safari),
-            cfg!(target_os = "macos")
+            ardia_state::platform::PlatformProfile::current()
+                .capabilities
+                .safari_import_tile()
         );
         let safari = |path: &str| path.contains("Safari.app");
         assert!(
@@ -1159,6 +1212,7 @@ mod tests {
             |path| {
                 path == "/Applications/Microsoft Edge Beta.app"
                     || path == "/Applications/Helium.app"
+                    || path == "/Applications/Aside.app"
             },
             &[],
         );
@@ -1171,7 +1225,25 @@ mod tests {
             ("Edge Beta", Some("edgeBeta"), true)
         );
         assert!(found.iter().any(|t| t.source == Source::Helium && t.found));
+        assert!(found.iter().any(|t| t.source == Source::Aside && t.found));
         assert!(!found.iter().any(|t| t.source == Source::Brave));
+    }
+
+    #[test]
+    fn every_found_browser_reaches_the_preview_list_past_six() {
+        let tiles = source_tiles_on(true, |path| !path.is_empty(), &[]);
+        let found = found_tiles(&tiles);
+        let names: Vec<&str> = found.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "Arc", "Dia", "Chrome", "Safari", "Firefox", "Zen", "Brave", "Helium", "Aside"
+            ]
+        );
+        assert_eq!(
+            source_layout(found.len(), false, None, true).stage,
+            list_height(found.len()) + space::HUGE + FLOW_ICON
+        );
     }
 
     #[test]
@@ -1259,6 +1331,20 @@ mod tests {
         assert_eq!(opacity, 1.0);
         assert_eq!(flow_point(0.0, 0.0).2, 0.0);
         assert!((flow_point(0.09, 0.0).2 - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn the_previous_icon_stays_visible_until_the_next_is_nearly_opaque() {
+        let start = Instant::now();
+        let mut swap = Swap::default();
+        swap.show(Some(("arc".into(), Source::Arc)), start);
+        swap.show_with_exit(Some(("dia".into(), Source::Dia)), start, Curve::EaseInQuad);
+        for step in 0..=30 {
+            let now = start + Duration::from_millis(step * 10);
+            let outgoing = swap.layers[0].opacity.value(now);
+            let incoming = swap.layers[1].opacity.value(now);
+            assert!(incoming + (1.0 - incoming) * outgoing >= 0.85);
+        }
     }
 
     #[test]

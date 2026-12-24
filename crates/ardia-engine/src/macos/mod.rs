@@ -1,8 +1,13 @@
+use crate::platform::wire::{
+    checked_container, checked_sleep_seconds, field_mac as field, tab_id, typed_mac as typed,
+    validate_profile_folder,
+};
 pub mod dialogs;
 pub mod dock_menu;
 mod ffi;
 pub mod menu;
 pub mod platform;
+mod validation;
 
 use std::collections::HashMap;
 use std::ffi::{CString, c_char, c_void};
@@ -11,12 +16,13 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
-use std::time::Duration;
 
 use parking_lot::{Mutex, RwLock};
 use serde::Serialize;
 use serde_json::{Value, json};
 use zeroize::{Zeroize, Zeroizing};
+
+use self::validation::preflight;
 
 use crate::BrowserEngine;
 use crate::abi::{self, AcEngineCall, AcEngineDispatch, ServiceRoute, c_string, text_of};
@@ -274,6 +280,25 @@ pub(crate) fn submit_async<T: Send + 'static>(
     decode: impl FnOnce(Completion) -> EngineResult<T> + Send + 'static,
     gone: impl FnOnce() -> EngineError,
 ) -> Reply<T> {
+    submit_async_with_latency(submit, request, decode, gone, true)
+}
+
+fn submit_async_untracked<T: Send + 'static>(
+    submit: impl FnOnce(*const c_char, u64) -> ffi::Status,
+    request: &impl Serialize,
+    decode: impl FnOnce(Completion) -> EngineResult<T> + Send + 'static,
+    gone: impl FnOnce() -> EngineError,
+) -> Reply<T> {
+    submit_async_with_latency(submit, request, decode, gone, false)
+}
+
+fn submit_async_with_latency<T: Send + 'static>(
+    submit: impl FnOnce(*const c_char, u64) -> ffi::Status,
+    request: &impl Serialize,
+    decode: impl FnOnce(Completion) -> EngineResult<T> + Send + 'static,
+    gone: impl FnOnce() -> EngineError,
+    track_latency: bool,
+) -> Reply<T> {
     let text = match serde_json::to_string(request) {
         Ok(text) => text,
         Err(error) => return Reply::err(EngineError::bad_argument(error.to_string())),
@@ -282,7 +307,7 @@ pub(crate) fn submit_async<T: Send + 'static>(
         Ok(encoded) => encoded,
         Err(error) => return Reply::err(error),
     };
-    let (id, reply) = REQUESTS.register_reply(decode);
+    let (id, reply) = REQUESTS.register_reply_with_latency(0, decode, track_latency);
     let status = submit(encoded.as_ptr(), id);
     if status != ffi::OK {
         REQUESTS.withdraw(id);
@@ -308,6 +333,25 @@ fn pixels(mut completion: Completion, max_pixels: u32) -> EngineResult<Option<Pa
     .map_err(|problem| EngineError::BadReply(format!("page image: {problem}")))
 }
 
+fn occlusion_preview_delay(args: &[String]) -> u32 {
+    const NATIVE_HOLD_SECONDS: u32 = 10 * 60;
+    args.iter()
+        .take_while(|arg| arg.as_str() != "--")
+        .filter_map(|arg| arg.strip_prefix("--enable-features="))
+        .flat_map(|list| list.split(','))
+        .find_map(|feature| {
+            if feature == "HoldCompositorWhileOccluded" {
+                return Some(NATIVE_HOLD_SECONDS);
+            }
+            feature
+                .strip_prefix("HoldCompositorWhileOccluded:hold_for/")?
+                .strip_suffix('s')?
+                .parse::<u32>()
+                .ok()
+        })
+        .map_or(0, |seconds| seconds.saturating_sub(2).max(1))
+}
+
 fn captured_frame(reply: &Value, frame: u64, bgra: Vec<u8>) -> Option<crate::CaptureFrame> {
     let frame = crate::CaptureFrame {
         frame,
@@ -322,19 +366,6 @@ fn captured_frame(reply: &Value, frame: u64, bgra: Vec<u8>) -> Option<crate::Cap
 
 fn page_window_drag_eligible(reply: &Value) -> EngineResult<bool> {
     field(reply, "eligible")
-}
-
-fn field<T: serde::de::DeserializeOwned>(value: &Value, name: &str) -> EngineResult<T> {
-    serde_json::from_value(value.get(name).cloned().unwrap_or(Value::Null))
-        .map_err(|e| EngineError::BadReply(format!("{name}: {e}")))
-}
-
-fn typed<T: serde::de::DeserializeOwned>(value: Value) -> EngineResult<T> {
-    serde_json::from_value(value).map_err(|e| EngineError::BadReply(e.to_string()))
-}
-
-fn tab_id(value: Value) -> EngineResult<Option<EngineTabId>> {
-    Ok(value.as_u64().and_then(EngineTabId::from_raw))
 }
 
 pub fn is_main_thread() -> bool {
@@ -386,16 +417,6 @@ pub fn class_check(library: Option<&EngineLibrary>) -> Result<ClassCheck, String
 }
 
 pub const SLEEP_IF_UNUSED_SELECTOR: &str = "sleepIfUnused";
-
-fn checked_sleep_seconds(seconds: f64) -> EngineResult<f64> {
-    if seconds.is_finite() && seconds >= 0.0 {
-        Ok(seconds)
-    } else {
-        Err(EngineError::bad_argument(
-            "sleep time must be a non-negative number",
-        ))
-    }
-}
 
 #[allow(clippy::missing_safety_doc)]
 pub unsafe fn sleep_tab_object_if_unused(tab: *mut c_void, seconds: f64) -> EngineResult<Vec<i32>> {
@@ -450,23 +471,6 @@ pub fn missing_classes() -> Vec<String> {
     }
 }
 
-fn preflight(library: &'static EngineLibrary) -> Result<(), String> {
-    if library.set_event_sink().is_none() {
-        return Err(format!("it has no {}", abi::SET_EVENT_SINK_SYMBOL));
-    }
-    let check = class_check(Some(library))?;
-    if !check.missing.is_empty() {
-        return Err(format!("it doesn't define {}", check.missing.join(", ")));
-    }
-    if !check.foreign.is_empty() {
-        return Err(format!(
-            "{} come from another image",
-            check.foreign.join(", ")
-        ));
-    }
-    Ok(())
-}
-
 #[allow(clippy::missing_safety_doc)]
 pub unsafe fn retain_view(view: *mut c_void) -> Option<NativeView> {
     if view.is_null() {
@@ -483,17 +487,6 @@ pub unsafe fn retain_window(window: *mut c_void) -> Option<NativeWindow> {
     }
     unsafe { ffi::ardia_bridge_retain(window) };
     Some(unsafe { NativeWindow::adopt_retained(NativeWindowHandle(window), ownership()) })
-}
-
-fn validate_profile_folder(name: &str) -> EngineResult<()> {
-    let bad = name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\', '\0']);
-    if bad {
-        Err(EngineError::bad_argument(
-            "a profile is a folder name inside the data folder",
-        ))
-    } else {
-        Ok(())
-    }
 }
 
 pub const PROFILE_ACQUIRED_PANIC_EXIT: i32 = 70;
@@ -568,7 +561,7 @@ impl MacEngine {
             )
         }
         .map_err(|attempts| EngineError::NotLoaded(describe_attempts(&attempts)))?;
-        unsafe { Self::with_library(library) }
+        Self::from_validated_library(library, EventBus::new())
     }
 
     #[allow(clippy::missing_safety_doc)]
@@ -587,6 +580,13 @@ impl MacEngine {
         preflight(library).map_err(|problem| {
             EngineError::NotLoaded(format!("{}: {problem}", library.path().display()))
         })?;
+        Self::from_validated_library(library, bus)
+    }
+
+    fn from_validated_library(
+        library: &'static EngineLibrary,
+        bus: EventBus,
+    ) -> EngineResult<Self> {
         let set_sink = library.set_event_sink().expect("checked by the preflight");
         ensure_bridge_host()?;
         platform::install_background_guard_if_requested()?;
@@ -614,12 +614,12 @@ impl MacEngine {
         self.library.path()
     }
 
-    pub fn has_dispatcher(&self) -> bool {
-        self.dispatch.is_some()
-    }
-
     pub fn reports_profile_acquisition(&self) -> bool {
         unsafe { ffi::ardia_bridge_reports_profile_acquisition() }
+    }
+
+    pub fn supports_native_display_picker(&self) -> bool {
+        unsafe { ffi::ardia_bridge_supports_native_display_picker() }
     }
 
     pub fn on_profile_acquired(&self, acquired: impl FnOnce(&Path) -> i32 + 'static) {
@@ -641,7 +641,11 @@ impl MacEngine {
         if options.background {
             platform::install_background_guard()?;
         }
-        self.run_with_args(&options.to_args())
+        let mut launch_options = options.clone();
+        if launch_options.native_share_picker && !self.supports_native_display_picker() {
+            launch_options.native_share_picker = false;
+        }
+        self.run_with_args(&launch_options.to_args())
     }
 
     pub fn resolves_service(&self, name: &str) -> bool {
@@ -657,6 +661,25 @@ impl MacEngine {
             .lock()
             .entry(name.clone())
             .or_insert_with(|| self.library.service(name))
+    }
+
+    fn service<T: abi::ServiceReply>(
+        &self,
+        name: &str,
+        profile_dir: &str,
+        args_json: &str,
+    ) -> Reply<T> {
+        let prepared = (|| {
+            self.require_main()?;
+            self.require_started()?;
+            let name = ServiceName::new(name)?;
+            let args = ServiceArgs::json(args_json)?;
+            Ok::<_, EngineError>((self.route(&name)?, name, args))
+        })();
+        match prepared {
+            Ok((route, name, args)) => abi::call_service_for(0, route, &name, profile_dir, args),
+            Err(error) => Reply::err(error),
+        }
     }
 
     fn route(&self, name: &ServiceName) -> EngineResult<ServiceRoute> {
@@ -871,7 +894,173 @@ fn tear_down(bus: &EventBus, requests: &PendingRequests, services: &PendingReque
     requests.cancel_all();
 }
 
+impl crate::wire_engine::WireTransport for MacEngine {
+    const DESKTOP_WIRE: bool = false;
+
+    fn wire_sync(
+        &self,
+        target: crate::wire_engine::WireTarget,
+        request: Value,
+    ) -> EngineResult<Value> {
+        match target {
+            crate::wire_engine::WireTarget::Engine => self.engine_call(&request),
+            crate::wire_engine::WireTarget::Profile(profile) => {
+                self.profile_call(profile, &request)
+            }
+            crate::wire_engine::WireTarget::Tab(tab) => self.tab_call(tab, &request, false),
+        }
+    }
+
+    fn wire_window_profile_sync(
+        &self,
+        window: EngineWindowId,
+        profile: EngineProfileId,
+        request: Value,
+    ) -> EngineResult<Value> {
+        self.window_profile_call(window, profile, &request)
+    }
+
+    fn wire_async<R: Send + 'static>(
+        &self,
+        target: crate::wire_engine::WireTarget,
+        request: Value,
+        decode: impl FnOnce(Value) -> EngineResult<R> + Send + 'static,
+    ) -> Reply<R> {
+        match target {
+            crate::wire_engine::WireTarget::Engine => {
+                self.engine_async(&request, move |completion| decode(payload(completion)?))
+            }
+            crate::wire_engine::WireTarget::Profile(profile) => {
+                self.profile_async(profile, &request, move |completion| {
+                    decode(payload(completion)?)
+                })
+            }
+            crate::wire_engine::WireTarget::Tab(tab) => {
+                self.tab_async(tab, &request, move |completion| {
+                    decode(payload(completion)?)
+                })
+            }
+        }
+    }
+
+    fn wire_validate_container(&self, container: &str) -> EngineResult<()> {
+        checked_container(Some(container))
+    }
+}
+
 impl BrowserEngine for MacEngine {
+    crate::wire_engine::delegate_wire_engine_methods!();
+
+    fn presents_extension_windows(&self) -> bool {
+        false
+    }
+
+    fn window_info(&self, window: EngineWindowId) -> EngineResult<WindowInfo> {
+        typed(self.window_call(window, &json!({ "op": "info" }))?)
+    }
+
+    fn off_the_record_profile(&self, profile: EngineProfileId) -> Reply<EngineProfileId> {
+        self.profile_async(profile, &json!({ "op": "offTheRecord" }), |c| {
+            field::<u64>(&payload(c)?, "profile").and_then(|raw| {
+                EngineProfileId::from_raw(raw).ok_or(EngineError::BadReply("no profile".into()))
+            })
+        })
+    }
+
+    fn open_extension_view(
+        &self,
+        window: EngineWindowId,
+        _source: EngineTabId,
+        url: &str,
+        profile: EngineProfileId,
+        kind: ExtensionViewKind,
+    ) -> EngineResult<Option<EngineTabId>> {
+        tab_id(self.window_profile_call(
+            window,
+            profile,
+            &json!({ "op": "openExtensionView", "url": url, "profile": profile, "kind": kind }),
+        )?)
+    }
+
+    fn restore_tab(
+        &self,
+        window: EngineWindowId,
+        state: Option<&str>,
+        profile: EngineProfileId,
+        foreground: bool,
+        container: Option<&str>,
+    ) -> EngineResult<Option<EngineTabId>> {
+        checked_container(container)?;
+        tab_id(self.window_profile_call(
+            window,
+            profile,
+            &json!({
+                "op": "restoreTab",
+                "state": state,
+                "profile": profile,
+                "foreground": foreground,
+                "container": container,
+            }),
+        )?)
+    }
+
+    fn duplicate_tab(
+        &self,
+        window: EngineWindowId,
+        source: EngineTabId,
+        profile: EngineProfileId,
+        foreground: bool,
+        container: Option<&str>,
+    ) -> EngineResult<Option<EngineTabId>> {
+        checked_container(container)?;
+        tab_id(self.window_profile_call(
+            window,
+            profile,
+            &json!({
+                "op": "duplicateTab",
+                "source": source,
+                "profile": profile,
+                "foreground": foreground,
+                "container": container,
+            }),
+        )?)
+    }
+
+    fn adopt_tab(&self, window: EngineWindowId, tab: EngineTabId) -> EngineResult<Adoption> {
+        let value = self.window_call(window, &json!({ "op": "adoptTab", "tab": tab }))?;
+        Ok(Adoption::from_raw(value.as_i64().unwrap_or(0)))
+    }
+
+    fn can_adopt_tab(&self, window: EngineWindowId, tab: EngineTabId) -> EngineResult<Adoption> {
+        let value = self.window_call(window, &json!({ "op": "canAdoptTab", "tab": tab }))?;
+        Ok(Adoption::from_raw(value.as_i64().unwrap_or(0)))
+    }
+
+    fn tabs_for_profile(
+        &self,
+        window: EngineWindowId,
+        profile: EngineProfileId,
+    ) -> EngineResult<Vec<EngineTabId>> {
+        let value = self.window_profile_call(
+            window,
+            profile,
+            &json!({ "op": "tabsForProfile", "profile": profile }),
+        )?;
+        Ok(value
+            .as_array()
+            .map(|ids| {
+                ids.iter()
+                    .filter_map(Value::as_u64)
+                    .filter_map(EngineTabId::from_raw)
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    fn tab_info(&self, tab: EngineTabId) -> EngineResult<TabInfo> {
+        typed(self.tab_call(tab, &json!({ "op": "info" }), false)?)
+    }
+
     fn backend(&self) -> EngineBackend {
         EngineBackend::Mac
     }
@@ -906,7 +1095,10 @@ impl BrowserEngine for MacEngine {
         let count = i32::try_from(pointers.len())
             .map_err(|_| EngineError::bad_argument("too many engine switches"))?;
         let mut exit_code = 0;
-        let status = unsafe { ffi::ardia_bridge_run(count, pointers.as_ptr(), &mut exit_code) };
+        let status = unsafe {
+            ffi::ardia_bridge_set_occlusion_preview_delay(occlusion_preview_delay(args));
+            ffi::ardia_bridge_run(count, pointers.as_ptr(), &mut exit_code)
+        };
         if status != ffi::OK {
             return Err(status_error(status, || EngineError::NotStarted));
         }
@@ -923,11 +1115,6 @@ impl BrowserEngine for MacEngine {
 
     fn query(&self, query: EngineQuery) -> EngineResult<Value> {
         self.engine_call(&query)
-    }
-
-    fn set_page_script(&self, script: Option<&str>) -> EngineResult<()> {
-        self.engine_call(&json!({ "op": "setPageScript", "script": script }))
-            .map(|_| ())
     }
 
     fn ask_before_terminating(&self) -> EngineResult<()> {
@@ -963,16 +1150,11 @@ impl BrowserEngine for MacEngine {
         Ok(())
     }
 
-    fn begin_tracing(&self) -> Reply<bool> {
-        self.engine_async(&json!({ "op": "beginTracing" }), |c| {
-            field(&payload(c)?, "started")
-        })
-    }
-
-    fn end_tracing(&self, keep: bool) -> Reply<Option<String>> {
-        self.engine_async(&json!({ "op": "endTracing", "keep": keep }), |c| {
-            field(&payload(c)?, "path")
-        })
+    fn pick_native_display_source(&self, window: bool) -> Reply<Option<String>> {
+        self.engine_async(
+            &json!({ "op": "pickNativeDisplaySource", "window": window }),
+            |c| field(&payload(c)?, "source"),
+        )
     }
 
     fn default_profile(&self) -> EngineResult<EngineProfileId> {
@@ -995,20 +1177,6 @@ impl BrowserEngine for MacEngine {
                 })
             },
         )
-    }
-
-    fn off_the_record_profile(&self, profile: EngineProfileId) -> Reply<EngineProfileId> {
-        self.profile_async(profile, &json!({ "op": "offTheRecord" }), |c| {
-            field::<u64>(&payload(c)?, "profile").and_then(|raw| {
-                EngineProfileId::from_raw(raw).ok_or(EngineError::BadReply("no profile".into()))
-            })
-        })
-    }
-
-    fn delete_profile(&self, profile: EngineProfileId) -> Reply<bool> {
-        self.profile_async(profile, &json!({ "op": "delete" }), |c| {
-            field(&payload(c)?, "deleted")
-        })
     }
 
     fn profile_info(&self, profile: EngineProfileId) -> EngineResult<ProfileInfo> {
@@ -1050,10 +1218,6 @@ impl BrowserEngine for MacEngine {
 
     fn hold_tabs_for_cli(&self, holds: &[CliHold]) -> EngineResult<CliHoldsKept> {
         typed(self.engine_call(&json!({ "op": "holdTabsForCli", "holds": holds }))?)
-    }
-
-    fn unload_idle_profile(&self, profile: EngineProfileId) -> EngineResult<String> {
-        typed(self.profile_call(profile, &json!({ "op": "unloadIdleProfile" }))?)
     }
 
     fn fetch_icon(
@@ -1108,24 +1272,6 @@ impl BrowserEngine for MacEngine {
         )
     }
 
-    fn clear_browsing_data(
-        &self,
-        profile: EngineProfileId,
-        kinds: &[BrowsingDataKind],
-        since_ms: Option<f64>,
-    ) -> Reply<()> {
-        if since_ms.is_some_and(|since| !since.is_finite()) {
-            return Reply::err(EngineError::bad_argument(
-                "the start time must be a finite number",
-            ));
-        }
-        self.profile_async(
-            profile,
-            &json!({ "op": "clearBrowsingData", "types": kinds, "sinceMs": since_ms }),
-            |c| payload(c).map(|_| ()),
-        )
-    }
-
     fn create_window(&self, frame: Rect) -> EngineResult<EngineWindowId> {
         if !frame.is_valid() {
             return Err(EngineError::bad_argument(
@@ -1147,10 +1293,6 @@ impl BrowserEngine for MacEngine {
         }
         EngineWindowId::from_raw(window)
             .ok_or_else(|| EngineError::failed("the engine made no window"))
-    }
-
-    fn window_info(&self, window: EngineWindowId) -> EngineResult<WindowInfo> {
-        typed(self.window_call(window, &json!({ "op": "info" }))?)
     }
 
     fn native_window_handle(&self, window: EngineWindowId) -> EngineResult<NativeWindow> {
@@ -1177,111 +1319,21 @@ impl BrowserEngine for MacEngine {
             | WindowCommand::PrepareProfile { profile } => self
                 .window_profile_call(window, *profile, &command)
                 .map(|_| ()),
+            WindowCommand::ExtensionWindow { .. }
+            | WindowCommand::ExtensionWindowClosing
+            | WindowCommand::ExtensionRequestFailed { .. } => Ok(()),
             _ => self.window_call(window, &command).map(|_| ()),
         }
     }
 
     fn open_tab(&self, window: EngineWindowId, request: OpenTab) -> EngineResult<EngineTabId> {
+        checked_container(request.container.as_deref())?;
         let value = self.window_profile_call(
             window,
             request.profile,
-            &json!({ "op": "openTab", "url": request.url, "profile": request.profile, "foreground": request.foreground }),
+            &json!({ "op": "openTab", "url": request.url, "profile": request.profile, "foreground": request.foreground, "container": request.container }),
         )?;
         tab_id(value)?.ok_or_else(|| EngineError::failed("the engine opened no tab"))
-    }
-
-    fn open_extension_view(
-        &self,
-        window: EngineWindowId,
-        url: &str,
-        profile: EngineProfileId,
-        kind: ExtensionViewKind,
-    ) -> EngineResult<Option<EngineTabId>> {
-        tab_id(self.window_profile_call(
-            window,
-            profile,
-            &json!({ "op": "openExtensionView", "url": url, "profile": profile, "kind": kind }),
-        )?)
-    }
-
-    fn restore_tab(
-        &self,
-        window: EngineWindowId,
-        state: Option<&str>,
-        profile: EngineProfileId,
-        foreground: bool,
-    ) -> EngineResult<Option<EngineTabId>> {
-        tab_id(self.window_profile_call(window, profile, &json!({ "op": "restoreTab", "state": state, "profile": profile, "foreground": foreground }))?)
-    }
-
-    fn duplicate_tab(
-        &self,
-        window: EngineWindowId,
-        source: EngineTabId,
-        profile: EngineProfileId,
-        foreground: bool,
-    ) -> EngineResult<Option<EngineTabId>> {
-        tab_id(self.window_profile_call(window, profile, &json!({ "op": "duplicateTab", "source": source, "profile": profile, "foreground": foreground }))?)
-    }
-
-    fn adopt_tab(&self, window: EngineWindowId, tab: EngineTabId) -> EngineResult<Adoption> {
-        let value = self.window_call(window, &json!({ "op": "adoptTab", "tab": tab }))?;
-        Ok(Adoption::from_raw(value.as_i64().unwrap_or(0)))
-    }
-
-    fn can_adopt_tab(&self, window: EngineWindowId, tab: EngineTabId) -> EngineResult<Adoption> {
-        let value = self.window_call(window, &json!({ "op": "canAdoptTab", "tab": tab }))?;
-        Ok(Adoption::from_raw(value.as_i64().unwrap_or(0)))
-    }
-
-    fn tabs_for_profile(
-        &self,
-        window: EngineWindowId,
-        profile: EngineProfileId,
-    ) -> EngineResult<Vec<EngineTabId>> {
-        let value = self.window_profile_call(
-            window,
-            profile,
-            &json!({ "op": "tabsForProfile", "profile": profile }),
-        )?;
-        Ok(value
-            .as_array()
-            .map(|ids| {
-                ids.iter()
-                    .filter_map(Value::as_u64)
-                    .filter_map(EngineTabId::from_raw)
-                    .collect()
-            })
-            .unwrap_or_default())
-    }
-
-    fn chrome_window_id(
-        &self,
-        window: EngineWindowId,
-        profile: EngineProfileId,
-    ) -> EngineResult<i32> {
-        typed(self.window_profile_call(
-            window,
-            profile,
-            &json!({ "op": "chromeWindowId", "profile": profile }),
-        )?)
-    }
-
-    fn execute_chrome_command(
-        &self,
-        window: EngineWindowId,
-        command: i32,
-        profile: EngineProfileId,
-    ) -> EngineResult<bool> {
-        typed(self.window_profile_call(
-            window,
-            profile,
-            &json!({ "op": "executeChromeCommand", "command": command, "profile": profile }),
-        )?)
-    }
-
-    fn tab_info(&self, tab: EngineTabId) -> EngineResult<TabInfo> {
-        typed(self.tab_call(tab, &json!({ "op": "info" }), false)?)
     }
 
     fn native_view_handle(&self, tab: EngineTabId) -> EngineResult<NativeView> {
@@ -1452,33 +1504,6 @@ impl BrowserEngine for MacEngine {
         )
     }
 
-    fn cover_page(&self, tab: EngineTabId, keep_shape: bool) -> Reply<Option<u64>> {
-        self.tab_async(
-            tab,
-            &json!({ "op": "coverPage", "keepShape": keep_shape }),
-            |c| {
-                let reply = payload(c)?;
-                let covered: bool = field(&reply, "covered")?;
-                let cover: u64 = field(&reply, "cover")?;
-                Ok((covered && cover > 0).then_some(cover))
-            },
-        )
-    }
-
-    fn uncover_page(&self, tab: EngineTabId, cover: u64, fade: bool) -> EngineResult<()> {
-        if cover == 0 {
-            return Err(EngineError::bad_argument(
-                "uncover needs the cover it lifts",
-            ));
-        }
-        self.tab_call(
-            tab,
-            &json!({ "op": "uncoverPage", "cover": cover, "fade": fade }),
-            false,
-        )
-        .map(|_| ())
-    }
-
     fn capture_frame(&self, tab: EngineTabId) -> Reply<Option<crate::CaptureFrame>> {
         self.tab_async(tab, &json!({ "op": "captureFrame" }), |mut completion| {
             let bgra = completion.bytes.take().unwrap_or_default();
@@ -1582,67 +1607,12 @@ impl BrowserEngine for MacEngine {
         dialogs::FilePanel::open_files().show(parent.as_ref())
     }
 
-    fn enter_pip(&self, tab: EngineTabId, click_time: f64) -> Reply<PipEntry> {
-        if !click_time.is_finite() {
-            return Reply::err(EngineError::bad_argument(
-                "the click time must be a finite number",
-            ));
-        }
-        self.tab_async(
-            tab,
-            &json!({ "op": "enterPip", "clickTime": click_time }),
-            |c| typed(payload(c)?),
-        )
-    }
-
-    fn devtools_call(
-        &self,
-        tab: EngineTabId,
-        method: &str,
-        params: Option<Value>,
-        timeout: Duration,
-    ) -> Reply<Value> {
-        if method.is_empty() || timeout.is_zero() {
-            return Reply::err(EngineError::bad_argument(
-                "a DevTools call needs a method and a timeout",
-            ));
-        }
-        self.tab_async(
-            tab,
-            &json!({ "op": "devToolsCall", "method": method, "params": params, "timeoutSeconds": timeout.as_secs_f64() }),
-            |c| Ok(payload(c)?.get("result").cloned().unwrap_or(Value::Null)),
-        )
-    }
-
-    fn devtools_layout(&self, tab: EngineTabId, size: Size) -> EngineResult<DevToolsLayout> {
-        if !(size.width.is_finite()
-            && size.height.is_finite()
-            && size.width >= 0.0
-            && size.height >= 0.0)
-        {
-            return Err(EngineError::bad_argument(
-                "the size must be finite and not negative",
-            ));
-        }
-        typed(self.tab_call(
-            tab,
-            &json!({ "op": "devToolsLayout", "width": size.width, "height": size.height }),
-            false,
-        )?)
-    }
-
     fn call_service(&self, name: &str, profile_dir: &str, args_json: &str) -> Reply<Value> {
-        let prepared = (|| {
-            self.require_main()?;
-            self.require_started()?;
-            let name = ServiceName::new(name)?;
-            let args = ServiceArgs::json(args_json)?;
-            Ok::<_, EngineError>((self.route(&name)?, name, args))
-        })();
-        match prepared {
-            Ok((route, name, args)) => abi::call_service(route, &name, profile_dir, args),
-            Err(error) => Reply::err(error),
-        }
+        self.service(name, profile_dir, args_json)
+    }
+
+    fn call_service_raw(&self, name: &str, profile_dir: &str, args_json: &str) -> Reply<Vec<u8>> {
+        self.service(name, profile_dir, args_json)
     }
 
     fn call_service_secret(
@@ -1766,10 +1736,6 @@ mod hosted {
             let value = unsafe { (self.invoke)(self.thunk) };
             self.done.set(Some(value));
             value
-        }
-
-        pub fn was_called(&self) -> bool {
-            self.done.get().is_some()
         }
     }
 
@@ -2282,6 +2248,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn occlusion_preview_only_precedes_the_effective_compositor_deadline() {
+        let mut launch = crate::launch::LaunchOptions::new("profile");
+        assert_eq!(occlusion_preview_delay(&launch.to_args()), 118);
+        launch.extra_switches = vec!["--enable-features=HoldCompositorWhileOccluded".into()];
+        assert_eq!(occlusion_preview_delay(&launch.to_args()), 598);
+        launch.extra_switches =
+            vec!["--enable-features=HoldCompositorWhileOccluded:hold_for/5s".into()];
+        assert_eq!(occlusion_preview_delay(&launch.to_args()), 3);
+        launch
+            .extra_switches
+            .push("--disable-features=HoldCompositorWhileOccluded".into());
+        launch.extra_switches.push("--".into());
+        launch
+            .extra_switches
+            .push("--enable-features=HoldCompositorWhileOccluded:hold_for/7s".into());
+        assert_eq!(occlusion_preview_delay(&launch.to_args()), 0);
+    }
+
+    #[test]
     fn page_window_drag_requires_a_boolean_renderer_reply() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let output = std::process::Command::new("node")
@@ -2766,16 +2751,10 @@ mod tests {
         assert!(!unsafe { wake_tab_object_if_sleeping(std::ptr::null_mut()) });
     }
 
-    #[test]
-    fn document_commit_dismisses_popup_sheets_and_clears_early_asks() {
-        unsafe extern "C" {
-            fn ardia_bridge_test_popup_external_ask_commit_cleanup(
-                out_error: *mut *mut c_char,
-            ) -> bool;
-        }
+    fn assert_bridge_test(run: unsafe extern "C" fn(*mut *mut c_char) -> bool) {
         let _slot = HOST_SLOT.lock();
         let mut error = std::ptr::null_mut();
-        let ok = unsafe { ardia_bridge_test_popup_external_ask_commit_cleanup(&mut error) };
+        let ok = unsafe { run(&mut error) };
         let detail = if error.is_null() {
             String::new()
         } else {
@@ -2788,5 +2767,21 @@ mod tests {
             text
         };
         assert!(ok, "{detail}");
+    }
+
+    unsafe extern "C" {
+        fn ardia_bridge_test_popup_external_ask_commit_cleanup(out_error: *mut *mut c_char)
+        -> bool;
+        fn ardia_bridge_test_lost_panel_sessions(out_error: *mut *mut c_char) -> bool;
+    }
+
+    #[test]
+    fn document_commit_dismisses_popup_sheets_and_clears_early_asks() {
+        assert_bridge_test(ardia_bridge_test_popup_external_ask_commit_cleanup);
+    }
+
+    #[test]
+    fn a_lost_save_panel_knows_the_session_of_page_popups() {
+        assert_bridge_test(ardia_bridge_test_lost_panel_sessions);
     }
 }

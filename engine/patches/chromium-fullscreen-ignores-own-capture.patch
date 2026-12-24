@@ -9,7 +9,7 @@ diff --git a/chrome/browser/ui/exclusive_access/fullscreen_controller.cc b/chrom
  #include "base/auto_reset.h"
  #include "base/check.h"
  #include "base/command_line.h"
-@@ -712,7 +713,9 @@
+@@ -713,7 +714,9 @@
    }
  
    if (enter_fullscreen) {
@@ -23,7 +23,7 @@ diff --git a/chrome/browser/ui/exclusive_access/fullscreen_controller.cc b/chrom
 diff --git a/content/browser/web_contents/web_contents_impl.cc b/content/browser/web_contents/web_contents_impl.cc
 --- a/content/browser/web_contents/web_contents_impl.cc
 +++ b/content/browser/web_contents/web_contents_impl.cc
-@@ -2882,10 +2882,27 @@
+@@ -2918,10 +2918,27 @@
    return visible_capturer_count_ + hidden_capturer_count_ > 0;
  }
  

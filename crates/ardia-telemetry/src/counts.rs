@@ -20,17 +20,24 @@ thread_local! {
 }
 
 struct Restore {
-    id: u64,
+    id: Option<u64>,
     _same_thread: PhantomData<*const ()>,
 }
 
 fn pinned(consent: Option<Consent>) -> Restore {
-    let id = NEXT_SCOPE.with(|next| {
-        let id = next.get() + 1;
-        next.set(id);
-        id
-    });
-    COUNTING_UNDER.with(|stack| stack.borrow_mut().push((id, consent)));
+    let id = COUNTING_UNDER
+        .try_with(|stack| {
+            let id = NEXT_SCOPE
+                .try_with(|next| {
+                    let id = next.get() + 1;
+                    next.set(id);
+                    id
+                })
+                .unwrap_or(0);
+            stack.borrow_mut().push((id, consent));
+            id
+        })
+        .ok();
     Restore {
         id,
         _same_thread: PhantomData,
@@ -39,9 +46,12 @@ fn pinned(consent: Option<Consent>) -> Restore {
 
 impl Drop for Restore {
     fn drop(&mut self) {
+        let Some(target) = self.id else {
+            return;
+        };
         let _ = COUNTING_UNDER.try_with(|stack| {
             let mut stack = stack.borrow_mut();
-            if let Some(at) = stack.iter().rposition(|(id, _)| *id == self.id) {
+            if let Some(at) = stack.iter().rposition(|(id, _)| *id == target) {
                 stack.remove(at);
             }
         });
@@ -84,9 +94,12 @@ pub fn counting_in<F: Future>(
 }
 
 pub fn consent_in_scope() -> Option<Consent> {
-    COUNTING_UNDER
-        .with(|stack| stack.borrow().last().map(|(_, consent)| consent.clone()))
-        .unwrap_or_else(consent::consent_now)
+    match COUNTING_UNDER.try_with(|stack| stack.borrow().last().map(|(_, consent)| consent.clone()))
+    {
+        Ok(Some(consent)) => consent,
+        Ok(None) => consent::consent_now(),
+        Err(_) => None,
+    }
 }
 
 pub fn count(field: &'static str) {
@@ -240,5 +253,93 @@ mod tests {
             move || set.store(true, std::sync::atomic::Ordering::SeqCst),
             wait,
         )
+    }
+
+    #[test]
+    fn counting_and_scope_lookups_during_thread_local_teardown_never_panic() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct Probe {
+            saw_destroyed_counting: Arc<AtomicBool>,
+            saw_destroyed_scope: Arc<AtomicBool>,
+            panicked: Arc<AtomicBool>,
+        }
+
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                let counting_destroyed = COUNTING_UNDER.try_with(|_| ()).is_err();
+                if counting_destroyed {
+                    self.saw_destroyed_counting.store(true, Ordering::SeqCst);
+                }
+                if crate::scope::entered_destroyed_for_test() {
+                    self.saw_destroyed_scope.store(true, Ordering::SeqCst);
+                }
+                let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let current = consent_in_scope();
+                    count("tls_teardown_probe");
+                    let _ = crate::consent::consent_now();
+                    let carried = crate::scope::Carried::here();
+                    let _ = carried.run(crate::consent::consent_now);
+                    let suppressed = counting_under(None, consent_in_scope);
+                    if counting_destroyed {
+                        assert_eq!(current, None);
+                        assert_eq!(suppressed, None);
+                    }
+                    let _guard = counting_scope(None);
+                }))
+                .is_ok();
+                if !ok {
+                    self.panicked.store(true, Ordering::SeqCst);
+                }
+            }
+        }
+
+        thread_local! {
+            static BEFORE: RefCell<Option<Probe>> = const { RefCell::new(None) };
+            static AFTER: RefCell<Option<Probe>> = const { RefCell::new(None) };
+        }
+
+        let saw_destroyed_counting = Arc::new(AtomicBool::new(false));
+        let saw_destroyed_scope = Arc::new(AtomicBool::new(false));
+        let panicked = Arc::new(AtomicBool::new(false));
+
+        let c1 = saw_destroyed_counting.clone();
+        let s1 = saw_destroyed_scope.clone();
+        let p1 = panicked.clone();
+        std::thread::spawn(move || {
+            BEFORE.with(|slot| {
+                *slot.borrow_mut() = Some(Probe {
+                    saw_destroyed_counting: c1.clone(),
+                    saw_destroyed_scope: s1.clone(),
+                    panicked: p1.clone(),
+                });
+            });
+            let _scope = crate::scope::isolated();
+            counting_under(None, || {
+                let _ = consent_in_scope();
+            });
+            AFTER.with(|slot| {
+                *slot.borrow_mut() = Some(Probe {
+                    saw_destroyed_counting: c1,
+                    saw_destroyed_scope: s1,
+                    panicked: p1,
+                });
+            });
+        })
+        .join()
+        .unwrap();
+
+        assert!(
+            saw_destroyed_counting.load(Ordering::SeqCst),
+            "the teardown probe never observed destroyed COUNTING_UNDER"
+        );
+        assert!(
+            saw_destroyed_scope.load(Ordering::SeqCst),
+            "the teardown probe never observed destroyed ENTERED"
+        );
+        assert!(
+            !panicked.load(Ordering::SeqCst),
+            "telemetry lookups panicked during thread-local teardown"
+        );
     }
 }

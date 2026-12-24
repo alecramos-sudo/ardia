@@ -32,7 +32,7 @@
  base::expected<std::vector<uint8_t>, OSStatus> KeychainV2::FindGenericPassword(
 --- a/crypto/apple/fake_keychain_v2.h
 +++ b/crypto/apple/fake_keychain_v2.h
-@@ -65,6 +65,10 @@
+@@ -73,6 +73,10 @@
    base::expected<std::vector<uint8_t>, OSStatus> FindGenericPassword(
        std::string_view service_name,
        std::string_view account_name) override;
@@ -45,7 +45,7 @@
    std::string GetEncryptionPassword() const;
 --- a/crypto/apple/fake_keychain_v2.mm
 +++ b/crypto/apple/fake_keychain_v2.mm
-@@ -402,6 +402,20 @@
+@@ -460,6 +460,20 @@
    return noErr;
  }
  

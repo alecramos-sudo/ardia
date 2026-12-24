@@ -629,7 +629,7 @@ fn pack_rows(bytes: &[u8], stride: usize, row_bytes: usize, height: usize) -> Co
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::{
         BYTES_PER_PIXEL, DYNAMIC_INDEX_BASE, DynamicTexture, DynamicTextureId,
         DynamicTexturePlatform, create, live_size, mark_written, pack_rows, painted_version,
@@ -693,9 +693,6 @@ mod tests {
         }
     }
 
-    /// Serializes the tests that share the process-wide backend.
-    static MOCK_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
-
     /// The process-wide mock backend, installed on first use.
     fn shared_mock() -> &'static Arc<MockPlatform> {
         static MOCK: std::sync::OnceLock<Arc<MockPlatform>> = std::sync::OnceLock::new();
@@ -712,9 +709,15 @@ mod tests {
         })
     }
 
+    static BACKEND_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+    pub(crate) fn accepting_backend() -> parking_lot::MutexGuard<'static, ()> {
+        fresh_mock().0
+    }
+
     /// Takes the test lock and resets the mock's records and flags.
     fn fresh_mock() -> (parking_lot::MutexGuard<'static, ()>, Arc<MockPlatform>) {
-        let lock = MOCK_LOCK.lock();
+        let lock = BACKEND_LOCK.lock();
         let mock = shared_mock();
         mock.created.lock().clear();
         mock.updated.lock().clear();

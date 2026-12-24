@@ -5,12 +5,20 @@ use crate::control_scope::PerScope;
 use futures::StreamExt as _;
 use serde_json::{Map, Value, json};
 
+use super::kit::{bad, failed, no_window, or_done, refused};
 use super::source_maps::safe_whole;
 use super::tab_engine::{engine_failure, engine_tab};
-use super::table::{Done, Run, SocketMethod};
+use super::table::{Done, SocketMethod, method};
 use super::targets::{STOPPED, Serving, tab_of};
 use crate::coordinator::AppCoordinator;
 use crate::ipc::ControlError;
+
+mod held;
+
+#[cfg(test)]
+pub use held::tests::gate_next_parse;
+use held::{Events, HeldEvents};
+pub use held::{Loss, TRANSPORT_LOSS};
 
 pub const MAX_BATCH: usize = 64;
 const MAX_PARALLEL_BATCH: usize = 8;
@@ -108,6 +116,10 @@ pub fn owner_of(connection: u64) -> String {
     format!("s{}c{connection}", epoch())
 }
 
+pub fn attached_tabs() -> Vec<String> {
+    with_sessions(|sessions| sessions.values().map(|owned| owned.tab.clone()).collect())
+}
+
 pub fn live_sessions() -> usize {
     with_sessions(|sessions| sessions.len())
 }
@@ -127,8 +139,7 @@ fn method_name(method: &str) -> bool {
 fn checked_method(method: Option<&Value>) -> Result<String, ControlError> {
     match method.and_then(Value::as_str).filter(|m| method_name(m)) {
         Some(m) => Ok(m.to_owned()),
-        None => Err(ControlError::new(
-            "bad_request",
+        None => Err(bad(
             "method must be a DevTools method name like Page.navigate.",
         )),
     }
@@ -142,8 +153,7 @@ fn checked_child(child: Option<&Value>) -> Result<Option<String>, ControlError> 
         {
             Ok(Some(id.clone()))
         }
-        Some(_) => Err(ControlError::new(
-            "bad_request",
+        Some(_) => Err(bad(
             "sessionId must be a sessionId from Target.attachedToTarget.",
         )),
     }
@@ -153,10 +163,7 @@ fn checked_params(params: Option<&Value>) -> Result<Option<Value>, ControlError>
     match params {
         None => Ok(None),
         Some(value @ Value::Object(_)) => Ok(Some(value.clone())),
-        Some(_) => Err(ControlError::new(
-            "bad_request",
-            "params must be an object.",
-        )),
+        Some(_) => Err(bad("params must be an object.")),
     }
 }
 
@@ -164,10 +171,9 @@ pub fn owned_session(connection: u64, session: i64) -> Result<Owned, ControlErro
     with_sessions(|sessions| sessions.get(&session).cloned())
         .filter(|owned| owned.connection == connection)
         .ok_or_else(|| {
-            ControlError::new(
-                "no_window",
-                format!("There's no DevTools session {session} on this connection."),
-            )
+            no_window(format!(
+                "There's no DevTools session {session} on this connection."
+            ))
         })
 }
 
@@ -177,21 +183,14 @@ fn session_of(params: &Value) -> i64 {
 
 fn attach(c: &AppCoordinator, connection: u64, params: Value, done: Done) {
     if connection == 0 {
-        return done(Err(ControlError::new(
-            "refused",
+        return done(Err(refused(
             "A DevTools session needs a socket connection that stays open.",
         )));
     }
     let state = c.store().snapshot();
-    let tab = match tab_of(&state, params.get("tab")) {
-        Ok(tab) => tab,
-        Err(problem) => return done(Err(problem)),
-    };
+    let tab = or_done!(tab_of(&state, params.get("tab")), done);
     let (Some(engine), Some(target)) = (c.engine(), engine_tab(c, &tab)) else {
-        return done(Err(ControlError::new(
-            "failed",
-            format!("Tab {tab} has no page open."),
-        )));
+        return done(Err(failed(format!("Tab {tab} has no page open."))));
     };
     let owner = owner_of(connection);
     let started_in = epoch();
@@ -221,7 +220,7 @@ fn attach(c: &AppCoordinator, connection: u64, params: Value, done: Done) {
         if epoch() != started_in || !serving.serving() {
             let close = json!({ "session": session, "owner": owner });
             drop(engine.call_service("ac_cli_devtools_close", &target.profile, &close.to_string()));
-            return done(Err(ControlError::new("failed", STOPPED)));
+            return done(Err(failed(STOPPED)));
         }
         if !alive {
             return done(Err(ended_as_it_opened(&tab)));
@@ -281,27 +280,21 @@ fn devtools_send(
 
 fn send(c: &AppCoordinator, connection: u64, params: Value, done: Done) {
     let session = session_of(&params);
-    let owned = match owned_session(connection, session) {
-        Ok(owned) => owned,
-        Err(problem) => return done(Err(problem)),
-    };
-    let command = match (|| {
-        Ok::<_, ControlError>(Command {
-            method: checked_method(params.get("method"))?,
-            params: checked_params(params.get("params"))?,
-            session_id: checked_child(params.get("sessionId"))?,
-        })
-    })() {
-        Ok(command) => command,
-        Err(problem) => return done(Err(problem)),
-    };
+    let owned = or_done!(owned_session(connection, session), done);
+    let command = or_done!(
+        (|| {
+            Ok::<_, ControlError>(Command {
+                method: checked_method(params.get("method"))?,
+                params: checked_params(params.get("params"))?,
+                session_id: checked_child(params.get("sessionId"))?,
+            })
+        })(),
+        done
+    );
     let Some(engine) = c.engine() else {
-        return done(Err(ControlError::new("failed", STOPPED)));
+        return done(Err(failed(STOPPED)));
     };
-    let write = match crate::request_ticket::admit_write() {
-        Ok(write) => write,
-        Err(problem) => return done(Err(problem)),
-    };
+    let write = or_done!(crate::request_ticket::admit_write(), done);
     let args = send_args(connection, session, &command, params.get("timeoutMs"));
     let reply = devtools_send(engine.as_ref(), &owned.profile, &args, write);
     c.spawn(async move {
@@ -328,19 +321,17 @@ fn batch_commands(params: &Value) -> Result<Vec<Command>, ControlError> {
         .enumerate()
         .map(|(index, command)| {
             let Some(fields) = command.as_object() else {
-                return Err(ControlError::new(
-                    "bad_request",
-                    format!("commands[{index}] must be {{method, params?, sessionId?}}."),
-                ));
+                return Err(bad(format!(
+                    "commands[{index}] must be {{method, params?, sessionId?}}."
+                )));
             };
             if let Some(unknown) = fields
                 .keys()
                 .find(|k| !matches!(k.as_str(), "method" | "params" | "sessionId"))
             {
-                return Err(ControlError::new(
-                    "bad_request",
-                    format!("commands[{index}] has {unknown}, which a command doesn't take."),
-                ));
+                return Err(bad(format!(
+                    "commands[{index}] has {unknown}, which a command doesn't take."
+                )));
             }
             Ok(Command {
                 method: checked_method(fields.get("method"))?,
@@ -354,10 +345,7 @@ fn batch_commands(params: &Value) -> Result<Vec<Command>, ControlError> {
 fn batch_mode(params: &Value) -> Result<(bool, bool), ControlError> {
     let parallel = params.get("parallel") == Some(&Value::Bool(true));
     if parallel && params.get("stopOnError") == Some(&Value::Bool(true)) {
-        return Err(ControlError::new(
-            "bad_request",
-            "parallel and stopOnError cannot both be true.",
-        ));
+        return Err(bad("parallel and stopOnError cannot both be true."));
     }
     let stop_on_error = !parallel && params.get("stopOnError") != Some(&Value::Bool(false));
     Ok((parallel, stop_on_error))
@@ -378,6 +366,25 @@ struct BatchBudget {
     exhausted: bool,
 }
 
+struct ByteCounter(usize);
+
+impl std::io::Write for ByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn json_byte_len(value: &Value) -> usize {
+    let mut counter = ByteCounter(0);
+    let _ = serde_json::to_writer(&mut counter, value);
+    counter.0
+}
+
 impl BatchBudget {
     fn new() -> Self {
         Self {
@@ -390,7 +397,7 @@ impl BatchBudget {
         if entry["error"]["code"] == "over_budget" {
             self.exhausted = true;
         }
-        let size = entry.to_string().len() + 1;
+        let size = json_byte_len(&entry) + 1;
         if size <= self.left {
             self.left -= size;
             return entry;
@@ -420,17 +427,11 @@ async fn batch_send(
 }
 
 fn batch(c: &AppCoordinator, connection: u64, params: Value, done: Done) {
-    let commands = match batch_commands(&params) {
-        Ok(commands) => commands,
-        Err(problem) => return done(Err(problem)),
-    };
+    let commands = or_done!(batch_commands(&params), done);
     let session = session_of(&params);
-    let (parallel, stop_on_error) = match batch_mode(&params) {
-        Ok(mode) => mode,
-        Err(problem) => return done(Err(problem)),
-    };
+    let (parallel, stop_on_error) = or_done!(batch_mode(&params), done);
     let Some(engine) = c.engine() else {
-        return done(Err(ControlError::new("failed", STOPPED)));
+        return done(Err(failed(STOPPED)));
     };
     let serving = Serving::new(c, connection, "devtools.batch");
     c.spawn(async move {
@@ -510,10 +511,7 @@ fn batch(c: &AppCoordinator, connection: u64, params: Value, done: Done) {
 
 fn detach(c: &AppCoordinator, connection: u64, params: Value, done: Done) {
     let session = session_of(&params);
-    let owned = match owned_session(connection, session) {
-        Ok(owned) => owned,
-        Err(problem) => return done(Err(problem)),
-    };
+    let owned = or_done!(owned_session(connection, session), done);
     with_sessions(|sessions| sessions.remove(&session));
     let Some(engine) = c.engine() else {
         return done(Ok(json!({ "closed": false })));
@@ -552,19 +550,16 @@ fn sessions(_c: &AppCoordinator, connection: u64, _params: &Value) -> Result<Val
 struct Watched {
     profile: String,
     owner: String,
-    events: Vec<(String, Value)>,
+    events: HeldEvents,
 }
 
-type HeldEvents = HashMap<i64, Watched>;
+type Inspections = HashMap<i64, Watched>;
 
-static INSPECTING: PerScope<HeldEvents> = PerScope::new();
+static INSPECTING: PerScope<Inspections> = PerScope::new();
 
-fn with_inspecting<R>(run: impl FnOnce(&mut HeldEvents) -> R) -> R {
+fn with_inspecting<R>(run: impl FnOnce(&mut Inspections) -> R) -> R {
     INSPECTING.with(run)
 }
-
-pub const INSPECT_HELD_EVENTS: usize = 20_000;
-pub const TRANSPORT_LOSS: &str = "Ardia.transportLoss";
 
 pub fn inspection_open(session: i64) -> bool {
     with_inspecting(|book| book.contains_key(&session))
@@ -581,17 +576,16 @@ pub fn watch_inspection(session: i64, profile: &str, owner: &str) {
             Watched {
                 profile: profile.to_owned(),
                 owner: owner.to_owned(),
-                events: Vec::new(),
+                events: HeldEvents::default(),
             },
         )
     });
 }
 
-pub fn inspection_events(session: i64) -> Option<Vec<(String, Value)>> {
-    with_inspecting(|book| {
-        book.get_mut(&session)
-            .map(|watched| std::mem::take(&mut watched.events))
-    })
+pub async fn inspection_events(session: i64) -> Option<Events> {
+    let taken =
+        with_inspecting(|book| book.get_mut(&session).map(|watched| watched.events.take()))?;
+    Some(taken.read().await)
 }
 
 pub fn forget_inspection(session: i64) {
@@ -612,24 +606,13 @@ pub fn route(payload: &Value) {
             ended = true;
             return true;
         }
-        let lost = payload.get("cut") == Some(&Value::Bool(true))
-            || ["dropped", "droppedByHost"].iter().any(|k| {
-                payload
-                    .get(*k)
-                    .and_then(Value::as_f64)
-                    .is_some_and(|n| n > 0.0)
-            });
-        if lost && events.len() < INSPECT_HELD_EVENTS {
-            events.push((TRANSPORT_LOSS.to_owned(), json!({})));
-        }
+        let told = |key| payload.get(key).and_then(Value::as_f64).unwrap_or(0.0) as u64;
+        let cut = u64::from(payload.get("cut") == Some(&Value::Bool(true)));
+        events.lose(cut + told("dropped") + told("droppedByHost"));
         if let Some(method) = payload.get("method").and_then(Value::as_str)
             && payload.get("cut") != Some(&Value::Bool(true))
-            && events.len() < INSPECT_HELD_EVENTS
         {
-            events.push((
-                method.to_owned(),
-                payload.get("params").cloned().unwrap_or(json!({})),
-            ));
+            events.hold(method, payload.get("params").unwrap_or(&json!({})));
         }
         true
     });
@@ -700,10 +683,9 @@ pub const SESSION_GONE: &str = "no such DevTools session";
 pub const LOST_REASON: &str = "lost";
 
 fn ended_as_it_opened(tab: &impl std::fmt::Display) -> ControlError {
-    ControlError::new(
-        "failed",
-        format!("The DevTools session on tab {tab} ended as it opened."),
-    )
+    failed(format!(
+        "The DevTools session on tab {tab} ended as it opened."
+    ))
 }
 
 async fn session_gone(
@@ -721,6 +703,17 @@ async fn session_gone(
     )
 }
 
+pub fn lose_from_every_inspection() -> Vec<(i64, String, String)> {
+    with_inspecting(|book| {
+        book.iter_mut()
+            .map(|(session, watched)| {
+                watched.events.lose_uncounted();
+                (*session, watched.profile.clone(), watched.owner.clone())
+            })
+            .collect()
+    })
+}
+
 pub fn reconcile(c: &AppCoordinator) {
     LOSSES.with(|losses| *losses += 1);
     let held: Vec<(i64, Owned)> = with_sessions(|sessions| {
@@ -729,16 +722,7 @@ pub fn reconcile(c: &AppCoordinator) {
             .map(|(session, owned)| (*session, owned.clone()))
             .collect()
     });
-    let inspected: Vec<(i64, String, String)> = with_inspecting(|book| {
-        book.iter_mut()
-            .map(|(session, watched)| {
-                if watched.events.len() < INSPECT_HELD_EVENTS {
-                    watched.events.push((TRANSPORT_LOSS.to_owned(), json!({})));
-                }
-                (*session, watched.profile.clone(), watched.owner.clone())
-            })
-            .collect()
-    });
+    let inspected = lose_from_every_inspection();
     if held.is_empty() && inspected.is_empty() {
         return;
     }
@@ -804,65 +788,41 @@ const ATTACH_WAIT: Option<Duration> = Some(Duration::from_secs(30));
 const SEND_WAIT: Option<Duration> = Some(Duration::from_secs(125));
 
 pub const METHODS: &[SocketMethod] = &[
-    SocketMethod {
-        name: "devtools.attach",
-        mutates: false,
-        description: "Open a DevTools session on a tab over this connection, with no approval prompt (the socket already checked who you are): every domain of that tab, its own iframes and workers through Target.setAutoAttach with flatten, and nothing else (no Target.getTargets, attachToTarget or createTarget; never a private tab or a chrome:// page). Events the tab sends arrive on this connection as devtools.event {session, method, params, sessionId?} (cut: true with bytes when one is over 900 KiB), and devtools.detached {session, reason} when it ends. It ends with devtools.detach, when the tab closes, when this connection closes or when control goes off. A tab that isn't on screen keeps drawing while the session is open",
-        params: || json!({ "type": "object", "properties": { "tab": { "type": "string", "description": "A tab id from windows or tabs.list" } }, "required": ["tab"], "additionalProperties": false }),
-        result: "{session, targetId, tab}",
-        run: Run::Later(attach),
-        wait: ATTACH_WAIT,
+    method! {
+        "devtools.attach", false, Later(attach) wait ATTACH_WAIT, "{session, targetId, tab}",
+        "Open a DevTools session on a tab over this connection, with no approval prompt (the socket already checked who you are): every domain of that tab, its own iframes and workers through Target.setAutoAttach with flatten, and nothing else (no Target.getTargets, attachToTarget or createTarget; never a private tab or a chrome:// page). Events the tab sends arrive on this connection as devtools.event {session, method, params, sessionId?} (cut: true with bytes when one is over 900 KiB), and devtools.detached {session, reason} when it ends. It ends with devtools.detach, when the tab closes, when this connection closes or when control goes off. A tab that isn't on screen keeps drawing while the session is open",
+        json!({ "type": "object", "properties": { "tab": { "type": "string", "description": "A tab id from windows or tabs.list" } }, "required": ["tab"], "additionalProperties": false })
     },
-    SocketMethod {
-        name: "devtools.send",
-        mutates: true,
-        description: "Send one DevTools command on a session from devtools.attach and answer its result. Target.setAutoAttach with flatten gives child sessions whose sessionId you pass here. Page.captureScreenshot on a tab that isn't on screen is answered from an offscreen copy of its surface (offscreen: true)",
-        params: || {
-            json!({ "type": "object", "properties": {
-                "session": session_param(),
-                "method": { "type": "string", "description": "A DevTools method, like Runtime.evaluate" },
-                "params": { "type": "object", "description": "The method's params, as DevTools takes them" },
-                "sessionId": { "type": "string", "description": "A child target's sessionId from Target.attachedToTarget, for flattened sessions" },
-                "timeoutMs": { "type": "integer", "description": "Give up after this long (default 10000)", "minimum": 1, "maximum": 120000 }
-            }, "required": ["session", "method"], "additionalProperties": false })
-        },
-        result: "{result, offscreen?}",
-        run: Run::Later(send),
-        wait: SEND_WAIT,
+    method! {
+        "devtools.send", true, Later(send) wait SEND_WAIT, "{result, offscreen?}",
+        "Send one DevTools command on a session from devtools.attach and answer its result. Target.setAutoAttach with flatten gives child sessions whose sessionId you pass here. Page.captureScreenshot on a tab that isn't on screen is answered from an offscreen copy of its surface (offscreen: true)",
+        json!({ "type": "object", "properties": {
+            "session": session_param(),
+            "method": { "type": "string", "description": "A DevTools method, like Runtime.evaluate" },
+            "params": { "type": "object", "description": "The method's params, as DevTools takes them" },
+            "sessionId": { "type": "string", "description": "A child target's sessionId from Target.attachedToTarget, for flattened sessions" },
+            "timeoutMs": { "type": "integer", "description": "Give up after this long (default 10000)", "minimum": 1, "maximum": 120000 }
+        }, "required": ["session", "method"], "additionalProperties": false })
     },
-    SocketMethod {
-        name: "devtools.batch",
-        mutates: true,
-        description: "Send up to 64 DevTools commands on one session and answer every result in order; runs one after another and stops at the first error by default, or up to 8 in parallel when parallel is true (which implies stopOnError false); results share one 1 MiB reply, and a result that doesn't fit (or that the engine refuses as too large) comes back as an over_budget error and stops the batch from sending more, though commands already running in parallel still finish",
-        params: || {
-            json!({ "type": "object", "properties": {
-                "session": session_param(),
-                "commands": { "type": "array", "minItems": 1, "maxItems": MAX_BATCH, "items": { "type": "object" }, "description": "[{method, params?, sessionId?}]" },
-                "stopOnError": { "type": "boolean", "description": "Stop at the first command that fails (default true)" },
-                "parallel": { "type": "boolean", "description": "Run up to 8 commands in parallel on this session and answer in order; implies stopOnError false (default false)" }
-            }, "required": ["session", "commands"], "additionalProperties": false })
-        },
-        result: "{results: [{result} | {error}], completed, stopped, overBudget}",
-        run: Run::Later(batch),
-        wait: SEND_WAIT,
+    method! {
+        "devtools.batch", true, Later(batch) wait SEND_WAIT, "{results: [{result} | {error}], completed, stopped, overBudget}",
+        "Send up to 64 DevTools commands on one session and answer every result in order; runs one after another and stops at the first error by default, or up to 8 in parallel when parallel is true (which implies stopOnError false); results share one 1 MiB reply, and a result that doesn't fit (or that the engine refuses as too large) comes back as an over_budget error and stops the batch from sending more, though commands already running in parallel still finish",
+        json!({ "type": "object", "properties": {
+            "session": session_param(),
+            "commands": { "type": "array", "minItems": 1, "maxItems": MAX_BATCH, "items": { "type": "object" }, "description": "[{method, params?, sessionId?}]" },
+            "stopOnError": { "type": "boolean", "description": "Stop at the first command that fails (default true)" },
+            "parallel": { "type": "boolean", "description": "Run up to 8 commands in parallel on this session and answer in order; implies stopOnError false (default false)" }
+        }, "required": ["session", "commands"], "additionalProperties": false })
     },
-    SocketMethod {
-        name: "devtools.detach",
-        mutates: false,
-        description: "End a DevTools session from devtools.attach",
-        params: || json!({ "type": "object", "properties": { "session": session_param() }, "required": ["session"], "additionalProperties": false }),
-        result: "{closed}",
-        run: Run::Later(detach),
-        wait: None,
+    method! {
+        "devtools.detach", false, Later(detach), "{closed}",
+        "End a DevTools session from devtools.attach",
+        json!({ "type": "object", "properties": { "session": session_param() }, "required": ["session"], "additionalProperties": false })
     },
-    SocketMethod {
-        name: "devtools.sessions",
-        mutates: false,
-        description: "The DevTools sessions this connection has open",
-        params: || json!({ "type": "object", "properties": {}, "required": [], "additionalProperties": false }),
-        result: "[{session, tab, targetId}]",
-        run: Run::Now(sessions),
-        wait: None,
+    method! {
+        "devtools.sessions", false, Now(sessions), "[{session, tab, targetId}]",
+        "The DevTools sessions this connection has open",
+        json!({ "type": "object", "properties": {}, "required": [], "additionalProperties": false })
     },
 ];
 

@@ -1,4 +1,3 @@
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -6,32 +5,37 @@ use crate::primitives::a11y::Accessible;
 use crate::scale::px;
 use ardia_state::TabId;
 use ardia_theme::layout::sidebar;
+use ardia_theme::motion::duration;
 use gpui::{
-    AnchoredPositionMode, AnyElement, Hsla, IntoElement, MouseButton, ParentElement, Pixels,
-    Styled, anchored, deferred, div, point, prelude::*,
+    AnyElement, ElementId, IntoElement, MouseButton, ParentElement, Pixels, SharedString, Styled,
+    div, point, prelude::*,
 };
 
-use crate::primitives::controls::shadow;
+use crate::primitives::controls::pill_surface;
 use crate::primitives::favicon::render_favicon;
+use crate::primitives::glass_states::{
+    GLASS_CONTROL_GROUP, GlassBacking, GlassStates, stateful_glass,
+};
 use crate::primitives::icons::{Icon, icon};
+use crate::primitives::tokens::capsule;
 use crate::sidebar::{list_motion, row_look, scroll_edge};
 use crate::window::chrome::Chrome;
 
 pub const HEIGHT: f32 = 28.0;
-pub const GAP: f32 = 6.0;
+pub const GAP: f32 = ardia_theme::tokens::space::S;
 pub const ICON: f32 = 16.0;
 pub const PAD_LEFT: f32 = 10.0;
 pub const PAD_RIGHT: f32 = 9.0;
-pub const ICON_GAP: f32 = 6.0;
+pub const ICON_GAP: f32 = ardia_theme::tokens::space::S;
 pub const ARROW: f32 = 10.0;
-pub const ENTER_SCALE_RISE: f32 = 18.0;
-pub const EXIT_DROP: f32 = 4.0;
-pub const ENTER_MS: u64 = 140;
-pub const ENTER_SCALE: f32 = 0.3;
-pub const EXIT_SCALE: f32 = 0.8;
-pub const EXIT_MS: u64 = 60;
+pub const ENTER_SCALE_RISE: f32 = 13.0;
+pub const EXIT_DROP: f32 = 2.0;
+pub const ENTER_MS: u64 = duration::BASE.as_millis() as u64;
+pub const ENTER_SCALE: f32 = 0.2;
+pub const EXIT_SCALE: f32 = 0.5;
+pub const EXIT_MS: u64 = duration::INSTANT.as_millis() as u64;
 pub const SETTLE_MS: u64 = 400;
-pub const REVEAL_MARGIN: f32 = 6.0;
+pub const REVEAL_MARGIN: f32 = ardia_theme::tokens::space::S;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Side {
@@ -61,29 +65,136 @@ pub fn row_away(row_top: f32, row_height: f32, view_top: f32, view_bottom: f32) 
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PillPose {
+    pub opacity: f32,
+    pub travel: f32,
+    pub scale: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct PillTransition {
+    pub side: Side,
+    pub tab: TabId,
+    pub entering: bool,
+    from: PillPose,
+    started: Instant,
+    span: Duration,
+}
+
+impl PillTransition {
+    fn enter_start(side: Side) -> PillPose {
+        PillPose {
+            opacity: 0.0,
+            travel: ENTER_SCALE_RISE * side.outward(),
+            scale: ENTER_SCALE,
+        }
+    }
+
+    fn rest() -> PillPose {
+        PillPose {
+            opacity: 1.0,
+            travel: 0.0,
+            scale: 1.0,
+        }
+    }
+
+    fn exit_end(side: Side) -> PillPose {
+        PillPose {
+            opacity: 0.0,
+            travel: EXIT_DROP * side.outward(),
+            scale: EXIT_SCALE,
+        }
+    }
+
+    pub fn enter_fresh(side: Side, tab: TabId, now: Instant, still: bool) -> Self {
+        Self {
+            side,
+            tab,
+            entering: true,
+            from: Self::enter_start(side),
+            started: now,
+            span: if still {
+                Duration::ZERO
+            } else {
+                Duration::from_millis(ENTER_MS)
+            },
+        }
+    }
+
+    pub fn retarget(&self, entering: bool, now: Instant, still: bool) -> Self {
+        let from = self.pose(now, still);
+        let distance = if entering {
+            (1.0 - from.opacity).clamp(0.0, 1.0)
+        } else {
+            from.opacity.clamp(0.0, 1.0)
+        };
+        let base = if entering { ENTER_MS } else { EXIT_MS };
+        let ms = if still || distance < 1e-4 {
+            0
+        } else {
+            ((base as f32) * distance).round().max(1.0) as u64
+        };
+        Self {
+            side: self.side,
+            tab: self.tab.clone(),
+            entering,
+            from,
+            started: now,
+            span: Duration::from_millis(ms),
+        }
+    }
+
+    pub fn pose(&self, now: Instant, still: bool) -> PillPose {
+        if still || self.span.is_zero() {
+            return if self.entering {
+                Self::rest()
+            } else {
+                Self::exit_end(self.side)
+            };
+        }
+        let t = (now.saturating_duration_since(self.started).as_secs_f32()
+            / self.span.as_secs_f32())
+        .clamp(0.0, 1.0);
+        if self.entering {
+            let (o, rest) = enter_progress(t);
+            let done = 1.0 - rest;
+            let target = Self::rest();
+            PillPose {
+                opacity: self.from.opacity + (target.opacity - self.from.opacity) * o,
+                travel: self.from.travel + (target.travel - self.from.travel) * done,
+                scale: self.from.scale + (target.scale - self.from.scale) * done,
+            }
+        } else {
+            let (o, gone) = exit_progress(t);
+            let target = Self::exit_end(self.side);
+            PillPose {
+                opacity: self.from.opacity * o,
+                travel: self.from.travel + (target.travel - self.from.travel) * gone,
+                scale: self.from.scale + (target.scale - self.from.scale) * gone,
+            }
+        }
+    }
+
+    pub fn running(&self, now: Instant, still: bool) -> bool {
+        !still && !self.span.is_zero() && now.saturating_duration_since(self.started) < self.span
+    }
+
+    pub fn finished_exit(&self, now: Instant, still: bool) -> bool {
+        !self.entering && !self.running(now, still)
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 struct PillState {
-    shown: Option<(Side, TabId, Instant)>,
-    leaving: Option<(Side, TabId, Instant)>,
+    transition: Option<PillTransition>,
     selected: Option<TabId>,
     quiet_until: Option<Instant>,
     woken_for: Option<Instant>,
 }
 
-thread_local! {
-    static PILLS: RefCell<HashMap<String, PillState>> = RefCell::new(HashMap::new());
-}
-
-pub(crate) fn forget_window(window: &str) {
-    PILLS.with(|cell| crate::window::forget::drop_window_keys(&mut cell.borrow_mut(), window));
-}
-
-#[cfg(test)]
-pub(crate) fn kept_for(window: &str) -> Vec<(&'static str, usize)> {
-    vec![(
-        "selected_pill::PILLS",
-        PILLS.with(|cell| crate::window::forget::count_window_keys(&cell.borrow(), window)),
-    )]
+crate::window::forget::window_state! {
+    static PILLS: HashMap<String, PillState>;
 }
 
 pub fn enter_progress(t: f32) -> (f32, f32) {
@@ -118,18 +229,15 @@ pub fn listed_row(state: &ardia_state::BrowserState, window_key: &str, tab: &Tab
     }
 }
 
-fn away_now(window_key: &str, pill_key: &str, row: &TabId) -> bool {
-    let view = scroll_edge::handle(pill_key).bounds();
-    list_motion::row_top(window_key, row)
-        .and_then(|top| {
-            row_away(
-                top,
-                sidebar::row_height() * crate::scale::current(),
-                f32::from(view.origin.y),
-                f32::from(view.bottom()),
-            )
-        })
-        .is_some()
+fn away_side(window_key: &str, view: gpui::Bounds<Pixels>, row: &TabId) -> Option<Side> {
+    list_motion::row_top(window_key, row).and_then(|top| {
+        row_away(
+            top,
+            sidebar::row_height() * crate::scale::current(),
+            f32::from(view.origin.y),
+            f32::from(view.bottom()),
+        )
+    })
 }
 
 fn settle_wake(
@@ -155,10 +263,10 @@ fn settle_wake(
                         .timer(until.saturating_duration_since(crate::sidebar::motion_clock::now()))
                         .await;
                     let _ = cx.update(|window, cx| {
-                        if row
-                            .as_ref()
-                            .is_some_and(|row| away_now(&window_key, &pill_key, row))
-                        {
+                        if row.as_ref().is_some_and(|row| {
+                            away_side(&window_key, scroll_edge::handle(&pill_key).bounds(), row)
+                                .is_some()
+                        }) {
                             redraw.run(window, cx);
                         }
                     });
@@ -178,66 +286,59 @@ fn page_key(c: &Chrome) -> String {
     format!("{}:{profile}", c.window.id)
 }
 
-pub fn active_on_page(c: &Chrome, slot_key: &str, active: Option<&TabId>) -> bool {
-    let now = crate::sidebar::motion_clock::now();
-    let (shown, leaving, quiet) = PILLS.with(|cell| {
-        let pills = cell.borrow();
-        let Some(state) = pills.get(slot_key) else {
-            return (false, false, false);
-        };
-        let leaving = state.leaving.as_ref().is_some_and(|(_, _, at)| {
-            crate::sidebar::motion_clock::since(*at) < Duration::from_millis(EXIT_MS)
-        });
-        let selected_changed = state.selected.is_some() && state.selected.as_ref() != active;
-        let quiet = selected_changed || state.quiet_until.is_some_and(|until| now < until);
-        (state.shown.is_some(), leaving, quiet)
-    });
-    if shown || leaving {
-        return true;
-    }
-    if quiet {
-        return false;
-    }
-    let Some(active) = active else {
-        return false;
-    };
-    let handle = scroll_edge::handle(slot_key);
-    let view = handle.bounds();
-    let scale = crate::scale::current();
-    let row = listed_row(c.state, c.window.id.as_str(), active);
-    let Some(top) = list_motion::row_top(c.window.id.as_str(), &row) else {
-        return false;
-    };
-    row_away(
-        top,
-        sidebar::row_height() * scale,
-        f32::from(view.origin.y),
-        f32::from(view.bottom()),
-    )
-    .is_some()
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Snapshot {
+    Hidden,
+    Visible(Side),
 }
 
-pub fn selected_row_pill(c: &Chrome) -> Option<AnyElement> {
+pub(super) fn snapshot(
+    c: &Chrome,
+    slot_key: &str,
+    view: gpui::Bounds<Pixels>,
+    active: Option<&TabId>,
+) -> Option<Snapshot> {
+    let now = crate::sidebar::motion_clock::now();
+    let still = crate::sidebar::motion_clock::still();
+    let window = c.window.id.as_str();
+    PILLS.with_borrow(|pills| {
+        let state = pills.get(slot_key);
+        let transition = state.and_then(|s| s.transition.as_ref());
+        if transition.is_some_and(|tr| tr.running(now, still)) {
+            return None;
+        }
+        let quiet = state.is_some_and(|s| {
+            (s.selected.is_some() && s.selected.as_ref() != active)
+                || s.quiet_until.is_some_and(|until| now < until)
+        });
+        let wanted = active.filter(|_| !quiet).and_then(|tab| {
+            let row = listed_row(c.state, window, tab);
+            away_side(window, view, &row).map(|side| (tab, side))
+        });
+        match (transition.filter(|tr| tr.entering), wanted) {
+            (None, None) => Some(Snapshot::Hidden),
+            (Some(tr), Some((tab, side))) if &tr.tab == tab && tr.side == side => {
+                Some(Snapshot::Visible(side))
+            }
+            _ => None,
+        }
+    })
+}
+
+pub fn selected_row_pill(c: &Chrome, inner: f32) -> Option<AnyElement> {
     let window_key = c.window.id.as_str().to_owned();
     let pill_key = page_key(c);
     let handle = scroll_edge::handle(&pill_key);
-    let view = handle.bounds();
-    let scale = crate::scale::current();
     let active = c.active.map(|t| t.id.clone());
     let now = crate::sidebar::motion_clock::now();
     let listed = active
         .as_ref()
         .map(|tab| listed_row(c.state, &window_key, tab));
-    let side = listed.as_ref().and_then(|row| {
-        let top = list_motion::row_top(&window_key, row)?;
-        row_away(
-            top,
-            sidebar::row_height() * scale,
-            f32::from(view.origin.y),
-            f32::from(view.bottom()),
-        )
-    });
-    let (shown, leaving) = PILLS.with(|cell| {
+    let side = listed
+        .as_ref()
+        .and_then(|row| away_side(&window_key, handle.bounds(), row));
+    let still = crate::sidebar::motion_clock::still();
+    let transition = PILLS.with(|cell| {
         let mut pills = cell.borrow_mut();
         let state = pills.entry(pill_key.clone()).or_default();
         if state.selected != active {
@@ -252,24 +353,29 @@ pub fn selected_row_pill(c: &Chrome) -> Option<AnyElement> {
         } else {
             side.zip(active.clone())
         };
-        match (&state.shown, wanted) {
-            (Some((s, t, _)), Some((side, tab))) if *s == side && *t == tab => {}
+        match (state.transition.as_ref(), wanted) {
+            (Some(tr), Some((side, tab))) if tr.side == side && tr.tab == tab => {
+                if !tr.entering {
+                    ardia_telemetry::counts::count("selected_row_pill_shows");
+                    state.transition = Some(tr.retarget(true, now, still));
+                }
+            }
             (_, Some((side, tab))) => {
                 ardia_telemetry::counts::count("selected_row_pill_shows");
-                state.shown = Some((side, tab, now));
+                state.transition = Some(PillTransition::enter_fresh(side, tab, now, still));
             }
-            (Some(shown), None) => {
-                state.leaving = Some((shown.0, shown.1.clone(), now));
-                state.shown = None;
+            (Some(tr), None) if tr.entering => {
+                let next = tr.retarget(false, now, still);
+                state.transition = (!next.finished_exit(now, still)).then_some(next);
+            }
+            (Some(tr), None) => {
+                if tr.finished_exit(now, still) {
+                    state.transition = None;
+                }
             }
             (None, None) => {}
         }
-        if state.leaving.as_ref().is_some_and(|(_, _, at)| {
-            crate::sidebar::motion_clock::since(*at) >= Duration::from_millis(EXIT_MS)
-        }) {
-            state.leaving = None;
-        }
-        (state.shown.clone(), state.leaving.clone())
+        state.transition.clone()
     });
     let quiet_until = PILLS.with(|cell| {
         cell.borrow()
@@ -279,108 +385,114 @@ pub fn selected_row_pill(c: &Chrome) -> Option<AnyElement> {
     });
     let quiet_wake = quiet_until
         .map(|until| settle_wake(window_key.clone(), pill_key.clone(), listed.clone(), until));
-    let (side, tab, since, entering) = match (shown, leaving) {
-        (Some((side, tab, since)), _) => (side, tab, since, true),
-        (None, Some((side, tab, since))) => (side, tab, since, false),
-        (None, None) => {
-            return quiet_wake;
-        }
+    let Some(transition) = transition else {
+        return quiet_wake;
     };
-    let still = crate::sidebar::motion_clock::still();
-    if still && !entering {
+    if transition.finished_exit(now, still) {
         return quiet_wake;
     }
-    let tab = c.state.tab(tab.as_str())?.clone();
-    let elapsed = if still {
-        f32::INFINITY
-    } else {
-        crate::sidebar::motion_clock::since(since).as_secs_f32() * 1000.0
-    };
-    let (opacity, travel, scale_now, running) = if entering {
-        let t = elapsed / ENTER_MS as f32;
-        let (o, rest) = enter_progress(t);
-        (
-            o,
-            rest * ENTER_SCALE_RISE * side.outward(),
-            1.0 - rest * (1.0 - ENTER_SCALE),
-            t < 1.0,
-        )
-    } else {
-        let t = elapsed / EXIT_MS as f32;
-        let (o, gone) = exit_progress(t);
-        (
-            o,
-            gone * EXIT_DROP * side.outward(),
-            1.0 - gone * (1.0 - EXIT_SCALE),
-            t < 1.0,
-        )
-    };
-    let tokens_dark = c.p.dark;
-    let fill: Hsla = if tokens_dark {
-        gpui::rgb(0x141617).into()
-    } else {
-        Hsla::white()
-    };
-    let stroke = if tokens_dark {
-        Hsla::white().opacity(0.1)
-    } else {
-        Hsla::black().opacity(0.1)
-    };
+    let side = transition.side;
+    let tab = c.state.tab(transition.tab.as_str())?.clone();
+    let pose = transition.pose(now, still);
+    let running = transition.running(now, still);
     let width = PAD_LEFT + ICON + ICON_GAP + ARROW + PAD_RIGHT;
-    let x = f32::from(view.center().x) - width * scale / 2.0;
-    let y = match side {
-        Side::Above => f32::from(view.origin.y) + GAP * scale,
-        Side::Below => f32::from(view.bottom()) - (GAP + HEIGHT) * scale,
-    } + travel * scale;
+    let x = (inner - width) / 2.0;
     let marks = row_look::row_marks(c.state, &tab);
     let favicon = c.favicon(&tab);
     let reveal_handle = handle;
     let reveal_key = window_key;
     let reveal_tab = listed.unwrap_or_else(|| tab.id.clone());
-    let face = div()
-        .id("selected-row-pill")
-        .a11y_button(match side {
-            Side::Below => "Scroll down to the selected tab",
-            Side::Above => "Scroll up to the selected tab",
-        })
-        .debug_selector(|| "selected-row-pill".into())
-        .occlude()
+    let pill_id = ElementId::Name(SharedString::from(format!("selected-row-pill:{pill_key}")));
+    let face = pill_face_with_id(pill_id, "selected-row-pill", side, c.look, &favicon, marks)
         .when(c.layout.sidebar.is_none(), |this| {
             this.on_drop::<crate::bookmarks_bar::BarDrag>(
                 crate::bookmarks_bar::drop_on_floating_sidebar(c),
             )
         })
-        .h(px(HEIGHT))
-        .pl(px(PAD_LEFT))
-        .pr(px(PAD_RIGHT))
-        .rounded(px(HEIGHT / 2.0))
-        .bg(fill)
-        .border(px(0.5))
-        .border_color(stroke)
-        .shadow(vec![shadow(
-            Hsla::black().opacity(if tokens_dark { 0.3 } else { 0.1 }),
-            2.,
-            12.,
-        )])
-        .opacity(opacity)
-        .scale(scale_now)
-        .flex()
-        .items_center()
-        .gap(px(ICON_GAP))
-        .cursor_pointer()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .opacity(pose.opacity)
+        .scale(pose.scale)
         .on_click(move |_, window, _| {
             ardia_telemetry::counts::count("selected_row_pill_presses");
             reveal(&reveal_handle, &reveal_key, &reveal_tab);
             window.refresh();
         })
+        .when(running, |d| d.child(crate::sidebar::tab_row::frame_pump()))
+        .children(quiet_wake);
+    let placed = div().absolute().left(px(x));
+    let placed = match side {
+        Side::Above => placed.top(px(GAP + pose.travel)),
+        Side::Below => placed.bottom(px(GAP - pose.travel)),
+    };
+    Some(placed.child(face).into_any_element())
+}
+
+pub(crate) fn pill_face(
+    id: &'static str,
+    side: Side,
+    look: &crate::look::Look,
+    favicon: &crate::primitives::favicon::Favicon,
+    marks: row_look::RowMarks,
+) -> gpui::Stateful<gpui::Div> {
+    pill_face_with_id(
+        ElementId::Name(SharedString::new_static(id)),
+        id,
+        side,
+        look,
+        favicon,
+        marks,
+    )
+}
+
+fn pill_face_with_id(
+    element_id: ElementId,
+    selector: &'static str,
+    side: Side,
+    look: &crate::look::Look,
+    favicon: &crate::primitives::favicon::Favicon,
+    marks: row_look::RowMarks,
+) -> gpui::Stateful<gpui::Div> {
+    let p = &look.p;
+    let radius = capsule(HEIGHT);
+    let fill = if look.glass {
+        p.tab_selected
+    } else {
+        p.theme_panel
+    };
+    let lift = row_look::favicon_lift_on(look, favicon, row_look::surfaces_under(look, &[fill]));
+    let arrow_ink = if look.glass { p.text } else { p.icon };
+    pill_surface(element_id, look.glass, HEIGHT, PAD_LEFT, PAD_RIGHT, p)
+        .a11y_button(match side {
+            Side::Below => "Scroll down to the selected tab",
+            Side::Above => "Scroll up to the selected tab",
+        })
+        .debug_selector(move || selector.into())
+        .relative()
+        .occlude()
+        .when(look.glass, |this| {
+            this.group(GLASS_CONTROL_GROUP).child(stateful_glass(
+                look,
+                radius,
+                GlassStates::TILE,
+                GlassBacking::Native,
+            ))
+        })
+        .flex()
+        .items_center()
+        .gap(px(ICON_GAP))
+        .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(
             div()
-                .when(marks.faded, |d| d.opacity(row_look::SLEEPING_ICON_OPACITY))
-                .child(render_favicon(&favicon, ICON, c.p)),
+                .relative()
+                .when(marks.icon_dimmed(), |d| {
+                    d.opacity(marks.icon_opacity(&lift))
+                })
+                .children(row_look::favicon_chip(&lift, ICON))
+                .child(render_favicon(favicon, ICON, p)),
         )
         .child(
             div()
+                .relative()
                 .w(px(ARROW))
                 .h(px(ARROW + 2.))
                 .flex()
@@ -392,21 +504,9 @@ pub fn selected_row_pill(c: &Chrome) -> Option<AnyElement> {
                         Side::Below => Icon::ArrowDown,
                     },
                     ARROW,
-                    c.p.text_secondary,
+                    arrow_ink,
                 )),
         )
-        .when(running, |d| d.child(crate::sidebar::tab_row::frame_pump()))
-        .children(quiet_wake);
-    Some(
-        deferred(
-            anchored()
-                .position_mode(AnchoredPositionMode::Window)
-                .position(point(gpui::px(x), gpui::px(y)))
-                .child(face),
-        )
-        .with_priority(1)
-        .into_any_element(),
-    )
 }
 
 pub fn reveal_offset(
@@ -426,7 +526,7 @@ pub fn reveal_offset(
     }
 }
 
-fn reveal(handle: &gpui::ScrollHandle, window_key: &str, tab: &TabId) {
+pub(crate) fn reveal(handle: &gpui::ScrollHandle, window_key: &str, tab: &TabId) {
     let Some(top) = list_motion::row_top(window_key, tab) else {
         return;
     };

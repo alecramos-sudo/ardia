@@ -1,33 +1,31 @@
+use crate::content::toolbar::page_host_label;
+use crate::primitives::tokens::typography::TextRole;
 use crate::scale::px;
-use ardia_state::omnibox::url::breadcrumb_host;
 use ardia_state::tabs::{SecurityState, Tab};
-use gpui::{
-    AnyElement, FontWeight, IntoElement, ParentElement, SharedString, Styled, div, prelude::*,
-};
+use gpui::{AnyElement, IntoElement, ParentElement, SharedString, Styled, div, prelude::*};
 
 use crate::look::Palette;
 use crate::primitives::controls::IconButton;
 use crate::primitives::fade_label::fade_label;
 use crate::primitives::favicon::render_favicon;
 use crate::primitives::icons::{Icon, icon};
+use crate::primitives::tokens::space;
 use crate::window::chrome::Chrome;
 
 pub const SMALL_BAR_BUTTON: f32 = 28.0;
-pub const SMALL_BAR_GAP: f32 = 2.0;
-pub const SMALL_FIELD_GAP: f32 = 6.0;
-pub const SMALL_FIELD_HEIGHT: f32 = 28.0;
-pub const SMALL_BUTTON_RADIUS: f32 = 7.0;
-pub const SMALL_BUTTON_GLYPH: f32 = 13.0;
+pub const SMALL_BAR_GAP: f32 = ardia_theme::tokens::space::XXS;
+pub const SMALL_FIELD_GAP: f32 = ardia_theme::tokens::space::S;
+pub const SMALL_FIELD_HEIGHT: f32 = crate::primitives::controls::field_metrics::TEXT_HEIGHT;
+pub const SMALL_BUTTON_GLYPH: f32 = crate::primitives::controls::ROW_GLYPH;
 pub const SMALL_INSET: f32 = ardia_theme::layout::CARD_INSET;
 pub const SMALL_WINDOW_RADIUS: f32 = 16.0;
-pub const TRAFFIC_LIGHT_PITCH: f32 = 23.0;
+pub const TRAFFIC_LIGHT_PITCH: f32 = crate::window::caption_buttons::LIGHT_PITCH;
 pub const NAV_CENTER_PAST_ZOOM: f32 = 27.0;
 pub const PAGE_ICON_BOX: f32 = 16.0;
 pub const PAGE_ICON_GLYPH: f32 = 12.0;
-pub const FIELD_RADIUS: f32 = 8.0;
 pub const HOST_MAX_SHARE: f32 = 0.6;
 pub const TITLE_FADE: f32 = 14.0;
-pub const TITLE_LEAD: f32 = 2.0;
+pub const TITLE_LEAD: f32 = space::XXS;
 pub const SEARCH_PLACEHOLDER: &str = "Search or enter address";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -59,16 +57,12 @@ pub const fn small_window_frame(dark: bool) -> SmallWindowFrame {
     }
 }
 
-pub fn buttons_width(count: usize) -> f32 {
-    count as f32 * SMALL_BAR_BUTTON + count.saturating_sub(1) as f32 * SMALL_BAR_GAP
+pub fn bar_trailing(window_edge_radius: f32) -> f32 {
+    SMALL_INSET.max(window_edge_radius)
 }
 
-pub fn page_host_label(url: &str) -> String {
-    if url.starts_with("file:") {
-        "File".to_owned()
-    } else {
-        breadcrumb_host(url)
-    }
+pub fn buttons_width(count: usize) -> f32 {
+    count as f32 * SMALL_BAR_BUTTON + count.saturating_sub(1) as f32 * SMALL_BAR_GAP
 }
 
 pub struct SmallButton {
@@ -80,7 +74,7 @@ pub struct SmallButton {
 }
 
 pub fn small_button(c: &Chrome, button: SmallButton) -> AnyElement {
-    shaped_small_button(c, button, SMALL_BUTTON_RADIUS)
+    shaped_small_button(c, button, ardia_theme::tokens::radius::toolbar())
 }
 
 pub fn shaped_small_button(c: &Chrome, button: SmallButton, radius: f32) -> AnyElement {
@@ -167,12 +161,11 @@ pub fn page_label(c: &Chrome, tab: &Tab, hovered: bool) -> AnyElement {
             .items_center()
             .overflow_hidden()
             .child(
-                div()
+                TextRole::BodyEmphasis
+                    .apply(div())
                     .flex_none()
                     .max_w(gpui::relative(HOST_MAX_SHARE))
                     .truncate()
-                    .text_size(px(crate::primitives::tokens::type_size::body()))
-                    .font_weight(FontWeight::MEDIUM)
                     .text_color(p.text)
                     .child(SharedString::from(host.clone())),
             )
@@ -184,8 +177,12 @@ pub fn page_label(c: &Chrome, tab: &Tab, hovered: bool) -> AnyElement {
                         .pl(px(TITLE_LEAD))
                         .h(px(18.))
                         .child(
-                            fade_label(format!("\u{a0}\u{a0}{title}"), p.text_secondary, 13.)
-                                .fade_width(TITLE_FADE),
+                            fade_label(
+                                format!("\u{a0}\u{a0}{title}"),
+                                p.text_secondary,
+                                crate::primitives::tokens::type_size::body(),
+                            )
+                            .fade_width(TITLE_FADE),
                         ),
                 )
             })
@@ -195,9 +192,9 @@ pub fn page_label(c: &Chrome, tab: &Tab, hovered: bool) -> AnyElement {
         .size_full()
         .flex()
         .items_center()
-        .gap(px(8.))
-        .px(px(8.))
-        .rounded(px(FIELD_RADIUS))
+        .gap(px(space::M))
+        .px(px(space::M))
+        .rounded(px(ardia_theme::tokens::radius::field()))
         .when(hovered, |this| this.bg(p.toolbar_hover))
         .child(leading)
         .child(body)
@@ -231,7 +228,7 @@ mod tests {
         assert_eq!(page_host_label("file:///Users/me/a.html"), "File");
         assert_eq!(
             page_host_label("https://www.example.com/a"),
-            breadcrumb_host("https://www.example.com/a")
+            ardia_state::omnibox::url::breadcrumb_host("https://www.example.com/a")
         );
     }
 }

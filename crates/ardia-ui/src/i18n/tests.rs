@@ -131,6 +131,20 @@ fn fill_replaces_every_named_placeholder() {
         "2 of 5"
     );
     assert_eq!(fill("no slots", &[("count", "2")]), "no slots");
+    assert_eq!(fill("{a}, {a}", &[("a", "x")]), "x, x");
+    assert_eq!(fill("{a} {missing} {", &[("a", "x")]), "x {missing} {");
+}
+
+#[test]
+fn fill_keeps_a_value_that_looks_like_a_placeholder() {
+    assert_eq!(
+        fill(
+            "{first} and {second}",
+            &[("first", "{second} Helper"), ("second", "B")]
+        ),
+        "{second} Helper and B"
+    );
+    assert_eq!(fill("{name} 和", &[("name", "{name}")]), "{name} 和");
 }
 
 #[test]

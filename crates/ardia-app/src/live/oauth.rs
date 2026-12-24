@@ -6,9 +6,7 @@ use std::time::{Duration, Instant};
 
 use ardia_state::live::{LiveError, LiveErrorKind, LiveSourceId};
 use ardia_state::{Action, NewTab, WindowId};
-use base64::Engine as _;
 use serde_json::Value;
-use sha2::Digest;
 
 use super::sources::{
     GithubTokens, GoogleTokens, Net, account, bearer, github_expiry_of, stored_google_tokens,
@@ -51,10 +49,7 @@ fn random_hex(chars: usize) -> String {
     out
 }
 
-pub fn pkce_challenge(verifier: &str) -> String {
-    base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .encode(sha2::Sha256::digest(verifier.as_bytes()))
-}
+pub use ardia_sync::oauth::pkce_challenge;
 
 pub fn is_google_callback_address(url: &str) -> bool {
     url.strip_prefix(GOOGLE_REDIRECT)
@@ -215,10 +210,6 @@ impl LiveHub {
             endpoints: &self.endpoints,
             secrets: &self.secrets,
         })
-    }
-
-    pub fn start_github_device(&self, client_id: &str) -> Result<DeviceStart, LiveError> {
-        self.start_github_device_unless(client_id, None, None)
     }
 
     pub(crate) fn start_github_device_unless(
@@ -522,10 +513,7 @@ impl LiveHub {
         if cancel.load(Ordering::Acquire) {
             return Err(signed_out("Cancelled"));
         }
-        if !self.secrets.set(
-            &self.endpoints.account(LiveSourceId::Gdrive),
-            &stored_google_tokens(&tokens),
-        ) {
+        if !self.store_account_secret(LiveSourceId::Gdrive, &stored_google_tokens(&tokens)) {
             return Err(LiveError::new(
                 LiveErrorKind::Other,
                 "The Keychain didn't save the sign-in",

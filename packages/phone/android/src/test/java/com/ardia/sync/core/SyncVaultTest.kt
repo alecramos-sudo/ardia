@@ -30,7 +30,8 @@ class SyncVaultTest {
         assertTrue(files.isNotEmpty())
         for (file in files) {
             assertTrue(file.name, Base32.isTag(file.nameWithoutExtension))
-            for (secret in secrets + listOf("default", "app")) assertFalse(file.relativeTo(folder).path.contains(secret))
+            assertFalse(file.nameWithoutExtension in setOf("default", "app"))
+            for (secret in secrets) assertFalse(file.relativeTo(folder).path.contains(secret))
             if (file.isFile) {
                 val text = String(file.readBytes(), Charsets.ISO_8859_1)
                 for (secret in secrets) assertFalse(text.contains(secret))

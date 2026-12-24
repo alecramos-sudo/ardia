@@ -1,5 +1,6 @@
 export const SECTION_NAMES = [
   "attention",
+  "insights",
   "users.active",
   "users.versions",
   "users.optedIn",

@@ -408,14 +408,23 @@ impl<'a> ComposedScene<'a> {
     /// its own, ready to draw onto the layer's surface.
     pub fn layer_scene(&self, layer: &ComposedSceneLayer) -> Result<Scene> {
         let mut scene = Scene::default();
+        self.replay_layer_into(layer, &mut scene)?;
+        Ok(scene)
+    }
+
+    #[doc(hidden)]
+    pub fn replay_layer_into(&self, layer: &ComposedSceneLayer, scene: &mut Scene) -> Result<()> {
+        scene.clear();
+        let mut cursor = ReplayCursor::default();
         for range in &layer.ranges {
-            scene.replay_balanced(range.clone(), self.scene)?;
+            scene.replay_from(range.clone(), self.scene, &mut cursor)?;
         }
         scene.finish();
+        scene.copy_platform_state_from(self.scene);
         if let Some(elapsed) = self.scene.last_animation_elapsed {
             scene.advance_animations(elapsed);
         }
-        Ok(scene)
+        Ok(())
     }
 }
 
@@ -451,8 +460,11 @@ pub enum PlatformCompositionSurfaceContent {
 
 /// What `PlatformWindow::draw_composed` does on a platform without
 /// composition: draws the whole scene on the window's one surface.
-pub(crate) fn draw_uncomposed<W: PlatformWindow + ?Sized>(window: &W, scene: ComposedScene<'_>) {
-    let _submitted = window.draw(scene.scene());
+pub(crate) fn draw_uncomposed<W: PlatformWindow + ?Sized>(
+    window: &W,
+    scene: ComposedScene<'_>,
+) -> bool {
+    window.draw(scene.scene())
 }
 
 /// What the `PlatformWindow` composition methods return on a platform
@@ -477,6 +489,55 @@ impl crate::Background {
     }
 }
 
+#[cfg(target_os = "macos")]
+type PointerSample = (*const Scene, Point<Pixels>, Option<crate::NativeViewId>);
+
+#[cfg(target_os = "macos")]
+thread_local! {
+    static DRAW_POINTER: Cell<Option<PointerSample>> = const { Cell::new(None) };
+}
+
+#[cfg(target_os = "macos")]
+struct NativePointer(Option<PointerSample>);
+
+#[cfg(target_os = "macos")]
+impl NativePointer {
+    fn for_draw(window: &Window, scene: &Scene) -> Option<Self> {
+        if !window.has_native_view_handles()
+            || window.pointer_exited()
+            || !std::ptr::eq(scene, &window.rendered_frame.scene)
+            || scene.fast_rounded_clip.native_batches.is_some()
+            || window.fast_composition.0.borrow().enabled
+        {
+            return None;
+        }
+        let top = window.mouse_hit_test.ids.first()?;
+        let view = scene
+            .attached_native_views()
+            .find(|view| view.hitbox_id == *top)
+            .map(|view| view.id);
+        Some(Self(DRAW_POINTER.replace(Some((
+            scene,
+            window.mouse_position,
+            view,
+        )))))
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for NativePointer {
+    fn drop(&mut self) {
+        DRAW_POINTER.set(self.0);
+    }
+}
+
+#[derive(Default)]
+struct ReplayCursor {
+    next: usize,
+    layers: Vec<Bounds<crate::ScaledPixels>>,
+    clips: Vec<crate::fast::rounded_clip::Shape>,
+}
+
 impl Scene {
     /// Returns whether the scene contains no drawable primitives.
     ///
@@ -499,20 +560,42 @@ impl Scene {
     /// were active at the start of the range and closing those still active at
     /// its end. The scroll layers whose tiles the range composites come along.
     pub fn replay_balanced(&mut self, range: Range<usize>, previous_scene: &Scene) -> Result<()> {
+        self.replay_from(range, previous_scene, &mut ReplayCursor::default())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[doc(hidden)]
+    pub fn native_pointer_hitbox(&self) -> Option<(Point<Pixels>, Option<crate::NativeViewId>)> {
+        let (scene, position, view) = DRAW_POINTER.get()?;
+        std::ptr::eq(scene, self).then_some((position, view))
+    }
+
+    fn replay_from(
+        &mut self,
+        range: Range<usize>,
+        previous_scene: &Scene,
+        cursor: &mut ReplayCursor,
+    ) -> Result<()> {
+        if cursor.next > range.start {
+            cursor.next = 0;
+            cursor.layers.clear();
+            cursor.clips.clear();
+        }
         anyhow::ensure!(
             range.start <= range.end,
             "scene replay range starts after its end"
         );
         let prefix = previous_scene
             .paint_operations
-            .get(..range.start)
+            .get(cursor.next..range.start)
             .context("scene replay range starts past the scene")?;
         let operations = previous_scene
             .paint_operations
             .get(range.clone())
             .context("scene replay range ends past the scene")?;
-        let mut active_layers = Vec::new();
-        let mut active_clips = Vec::new();
+        cursor.next = range.end;
+        let active_layers = &mut cursor.layers;
+        let active_clips = &mut cursor.clips;
         for operation in prefix {
             match operation {
                 PaintOperation::StartLayer(bounds) => active_layers.push(*bounds),
@@ -528,17 +611,17 @@ impl Scene {
                 | PaintOperation::StartGroup(_)
                 | PaintOperation::EndGroup => {}
                 PaintOperation::FastRoundedClip(clip) => {
-                    crate::fast::rounded_clip::track(*clip, &mut active_clips)?
+                    crate::fast::rounded_clip::track(*clip, active_clips)?
                 }
             }
         }
 
         let range_start = range.start;
         crate::fast::layers::paint::replay_layers(self, range, previous_scene);
-        for bounds in &active_layers {
+        for bounds in active_layers.iter() {
             self.push_layer(*bounds);
         }
-        for shape in &active_clips {
+        for shape in active_clips.iter() {
             crate::fast::rounded_clip::record(
                 self,
                 crate::fast::rounded_clip::ClipOperation::Begin(*shape),
@@ -577,15 +660,15 @@ impl Scene {
                     self.pop_layer();
                 }
                 PaintOperation::FastRoundedClip(clip) => {
-                    crate::fast::rounded_clip::track(*clip, &mut active_clips)?;
+                    crate::fast::rounded_clip::track(*clip, active_clips)?;
                     crate::fast::rounded_clip::record(self, *clip);
                 }
             }
         }
-        for _ in active_layers {
+        for _ in 0..active_layers.len() {
             self.pop_layer();
         }
-        for _ in active_clips {
+        for _ in 0..active_clips.len() {
             crate::fast::rounded_clip::record(self, crate::fast::rounded_clip::ClipOperation::End);
         }
         Ok(())
@@ -602,18 +685,29 @@ pub(crate) struct SurfaceStarts(Vec<(CompositionSurfaceId, usize)>);
 #[derive(Default)]
 pub(crate) struct SurfaceInput {
     order: Vec<(CompositionSurfaceId, Option<Bounds<Pixels>>)>,
+    fresh_tail: Option<(usize, HitboxId)>,
     scope: Option<CompositionSurfaceId>,
     base: Option<CompositionSurfaceId>,
     owners: FxHashMap<HitboxId, CompositionSurfaceId>,
+    clips: FxHashMap<CompositionSurfaceId, Option<Bounds<Pixels>>>,
     hitboxes: FxHashMap<CompositionSurfaceId, Vec<Hitbox>>,
 }
 
 impl SurfaceInput {
+    pub(crate) fn all_fresh(&self, hitboxes: &[Hitbox]) -> bool {
+        hitboxes.is_empty()
+            || self.fresh_tail.is_some_and(|(count, last)| {
+                count == hitboxes.len() && hitboxes.last().is_some_and(|hitbox| hitbox.id == last)
+            })
+    }
+
     pub(crate) fn clear(&mut self) {
+        self.fresh_tail = None;
         self.scope = None;
         self.base = None;
         self.order.clear();
         self.owners.clear();
+        self.clips.clear();
         for hitboxes in self.hitboxes.values_mut() {
             hitboxes.clear();
         }
@@ -656,7 +750,14 @@ pub(crate) fn note_native_view_placement(window: &Window) {
 }
 
 pub(crate) fn record_input(window: &mut Window, id: HitboxId) {
+    let track_native = window.has_native_view_handles();
     let input = &mut window.next_frame.fast_composition_input;
+    if track_native {
+        let hitboxes = &window.next_frame.hitboxes;
+        input.fresh_tail = input
+            .all_fresh(&hitboxes[..hitboxes.len() - 1])
+            .then_some((hitboxes.len(), id));
+    }
     if let (Some(base), Some(surface)) = (input.base, input.scope) {
         if surface != base {
             input.owners.insert(id, surface);
@@ -683,7 +784,17 @@ pub(crate) fn finish_input(window: &mut Window) {
         });
         input.order.push((surface, native));
     }
-    let preview_hitboxes = window.next_frame.drag_preview_hitboxes.clone();
+    for surface in [state.base_surface, state.overlay_surface]
+        .into_iter()
+        .chain(state.input_order.iter().copied())
+    {
+        if matches!(state.tree.kind(surface), Ok(CompositionSurfaceKind::Gpui)) {
+            input.clips.entry(surface).or_insert_with(|| {
+                input_clip(&state, surface, scale).unwrap_or(Some(Bounds::default()))
+            });
+        }
+    }
+    let preview_hitboxes = &window.next_frame.drag_preview_hitboxes;
     for (index, hitbox) in window.next_frame.hitboxes.iter().enumerate() {
         if preview_hitboxes.contains(&index) {
             continue;
@@ -700,16 +811,14 @@ pub(crate) fn finish_input(window: &mut Window) {
             })
             .copied()
             .unwrap_or(state.base_surface);
-        if !matches!(state.tree.kind(surface), Ok(CompositionSurfaceKind::Gpui)) {
+        let Some(clip) = input.clips.get(&surface) else {
             continue;
-        }
+        };
         if surface != state.base_surface {
             input.owners.insert(hitbox.id, surface);
         }
         let bounds = hitbox.bounds.intersect(&hitbox.content_mask.bounds);
-        let Some(bounds) = input_bounds(&state, surface, bounds, scale) else {
-            continue;
-        };
+        let bounds = clip.map_or(bounds, |clip| bounds.intersect(&clip));
         if !bounds.is_empty() {
             let mut clipped = hitbox.clone();
             clipped.bounds = bounds;
@@ -1522,12 +1631,14 @@ fn ordered_plain_scene(
         crate::fast::beyond_window::present::leave_out(&mut layers, popups);
     }
     let mut ordered = Scene::default();
+    let mut cursor = ReplayCursor::default();
     for layer in layers {
         for range in layer.ranges {
-            ordered.replay_balanced(range, scene)?;
+            ordered.replay_from(range, scene, &mut cursor)?;
         }
     }
     ordered.finish();
+    ordered.copy_platform_state_from(scene);
     if let Some(elapsed) = scene.last_animation_elapsed {
         ordered.advance_animations(elapsed);
     }
@@ -1570,9 +1681,10 @@ fn present_window(window: &mut Window, popups: Option<&[Range<usize>]>) -> bool 
         } else {
             None
         };
-        return window
-            .platform_window
-            .draw(ordered.as_ref().unwrap_or(&frame.scene));
+        let scene = ordered.as_ref().unwrap_or(&frame.scene);
+        #[cfg(target_os = "macos")]
+        let _pointer = NativePointer::for_draw(window, scene);
+        return window.platform_window.draw(scene);
     }
     synchronize_geometry(window);
     let state = state.borrow();
@@ -1597,17 +1709,27 @@ fn present_window(window: &mut Window, popups: Option<&[Range<usize>]>) -> bool 
         scene,
         layers,
         &window.rendered_frame.fast_composition_input,
-    ));
-    true
+    ))
 }
 
 /// Visibility and ancestor clips come from the existing managed surface tree.
 fn input_bounds(
     state: &WindowCompositionState,
     surface: CompositionSurfaceId,
-    mut bounds: Bounds<Pixels>,
+    bounds: Bounds<Pixels>,
     scale: f32,
 ) -> Option<Bounds<Pixels>> {
+    let clip = input_clip(state, surface, scale)?;
+    let bounds = clip.map_or(bounds, |clip| bounds.intersect(&clip));
+    (!bounds.is_empty()).then_some(bounds)
+}
+
+fn input_clip(
+    state: &WindowCompositionState,
+    surface: CompositionSurfaceId,
+    scale: f32,
+) -> Option<Option<Bounds<Pixels>>> {
+    let mut clip: Option<Bounds<Pixels>> = None;
     let mut current = Some(surface);
     while let Some(id) = current {
         state.tree.kind(id).ok()?;
@@ -1615,11 +1737,12 @@ fn input_bounds(
             return None;
         }
         if let Some(native) = state.platform_surfaces.get(&id) {
-            bounds = bounds.intersect(&native.bounds().to_pixels(scale));
+            let bounds = native.bounds().to_pixels(scale);
+            clip = Some(clip.map_or(bounds, |clip| clip.intersect(&bounds)));
         }
         current = state.tree.parent(id).ok()?;
     }
-    (!bounds.is_empty()).then_some(bounds)
+    Some(clip)
 }
 
 fn visible_surface(state: &WindowCompositionState, surface: CompositionSurfaceId) -> bool {
@@ -1826,6 +1949,26 @@ pub(crate) fn dispatch_native(
         *propagate &= result.propagate;
         window.default_prevented |= result.default_prevented;
     }
+}
+
+#[doc(hidden)]
+pub fn whole_scene_layer<'a>(
+    scene: &'a Scene,
+    layers: &[ComposedSceneLayer],
+) -> Option<(usize, &'a Scene)> {
+    let mut target = None;
+    for (index, layer) in layers.iter().enumerate() {
+        if !layer.ranges.is_empty() {
+            let [range] = layer.ranges.as_slice() else {
+                return None;
+            };
+            if target.is_some() || range.start != 0 || range.end != scene.len() {
+                return None;
+            }
+            target = Some((index, scene));
+        }
+    }
+    target
 }
 
 #[cfg(test)]
@@ -2180,6 +2323,39 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn replay_cursor_crosses_gaps_and_rewinds() {
+        let mut source = Scene::default();
+        let bounds = square(20.);
+        let quad = Quad {
+            bounds,
+            content_mask: ContentMask { bounds },
+            ..Default::default()
+        };
+        source.push_layer(bounds);
+        source.insert_primitive(quad);
+        source.pop_layer();
+        source.insert_primitive(quad);
+        let mut actual = Scene::default();
+        let mut expected = Scene::default();
+        let mut cursor = super::ReplayCursor::default();
+        for range in [1..2, 3..4, 0..2, 2..4] {
+            actual
+                .replay_from(range.clone(), &source, &mut cursor)
+                .unwrap();
+            expected.replay_balanced(range, &source).unwrap();
+        }
+        assert_eq!(actual.len(), expected.len());
+        assert_eq!(actual.quads.len(), expected.quads.len());
+        for (a, b) in actual
+            .paint_operations
+            .iter()
+            .zip(&expected.paint_operations)
+        {
+            assert_eq!(std::mem::discriminant(a), std::mem::discriminant(b));
+        }
+    }
+
+    #[test]
     fn balanced_replay_rejects_invalid_ranges() {
         let source = Scene::default();
         let mut replayed = Scene::default();
@@ -2495,6 +2671,55 @@ pub(crate) mod tests {
             assert_eq!(ids, [base]);
         }
         assert_eq!(builds.get(), 1, "the badge is drawn again from last frame");
+    }
+
+    #[crate::test]
+    fn a_split_frame_is_submitted_only_when_the_platform_draws_its_base(cx: &mut TestAppContext) {
+        let window = cx.add_window(|window, cx| {
+            let mut state = window.fast_composition.0.borrow_mut();
+            state.enabled = true;
+            let overlay = state.overlay_surface;
+            drop(state);
+            Panel {
+                badge: cx.new(|_| Badge {
+                    overlay,
+                    builds: Rc::new(Cell::new(0)),
+                }),
+            }
+        });
+        cx.update_window(window.into(), |_, window, _| {
+            let mut state = window.fast_composition.0.borrow_mut();
+            let overlay = state.overlay_surface;
+            let id = state
+                .tree
+                .insert(CompositionSurfaceKind::Native, None)
+                .unwrap();
+            state.tree.place_below(id, overlay).unwrap();
+            let surface = Rc::new(ManagedPlatformSurface::new(test_platform_surface(), &state));
+            state.platform_surfaces.insert(id, surface);
+        })
+        .unwrap();
+        let platform_window = cx.test_window(window.into());
+        let present = |cx: &mut TestAppContext| {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+                assert!(
+                    window.fast_composition.0.borrow().splits(),
+                    "the frame is split"
+                );
+                super::present(window)
+            })
+            .unwrap()
+        };
+        assert!(present(cx), "a split frame the platform draws is submitted");
+        platform_window.set_skips_draws(true);
+        assert!(
+            !present(cx),
+            "a split frame whose base draw the platform refuses is not submitted"
+        );
+        platform_window.set_skips_draws(false);
+        assert!(present(cx), "it is submitted again once the platform draws");
     }
 
     /// Lays what it holds onto `surface` as it is prepainted and painted, as

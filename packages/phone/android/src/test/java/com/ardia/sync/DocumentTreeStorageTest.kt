@@ -1,17 +1,36 @@
 package com.ardia.sync
 
+import android.content.ContentProvider
+import android.content.ContentValues
+import android.database.Cursor
+import android.database.MatrixCursor
+import android.net.Uri
+import android.os.OperationCanceledException
+import android.provider.DocumentsContract.Document
 import com.ardia.sync.core.RecoveryPhrase
 import com.ardia.sync.core.SyncKeys
 import com.ardia.sync.core.SyncVault
 import java.io.FileNotFoundException
 import java.io.IOException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowContentResolver
 
 class FakeDocumentTree(var clock: Long = 1_800_000_000_000L) : DocumentTree, CoordinatedStorage {
     class Node(var name: String, val directory: Boolean, var parent: String?) {
@@ -425,5 +444,97 @@ class DocumentTreeStorageTest {
             fail("a file isn't a folder")
         } catch (expected: IOException) {
         }
+    }
+}
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34])
+class DocumentTreeRecoveryTest {
+    @get:Rule
+    val temp = TemporaryFolder()
+
+    @Test
+    fun recoveryTimeoutLeavesTheProviderUsableWhileNormalTimeoutStaysSticky() {
+        var timeout = true
+        val (tree, host) = host {
+            if (timeout) throw OperationCanceledException()
+        }
+
+        assertEquals("""{"error":"TimeoutError"}""", host.read(SCOPE, emptyList(), recovering = true))
+        assertFalse(tree.timedOut)
+        assertFalse(host.timedOut)
+
+        timeout = false
+        assertEquals(EMPTY, host.read(SCOPE, emptyList(), recovering = false))
+        timeout = true
+        assertThrows(SyncStorageTimedOut::class.java) { host.read(SCOPE, emptyList(), recovering = false) }
+        assertTrue(tree.timedOut)
+        timeout = false
+        assertThrows(SyncStorageTimedOut::class.java) { host.read(SCOPE, emptyList(), recovering = false) }
+    }
+
+    @Test
+    fun cancellingAnActiveRecoveryReadReturnsAbortAndKeepsCancellationForTheEngine() {
+        val reading = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val (tree, host) = host {
+            reading.countDown()
+            check(release.await(10, TimeUnit.SECONDS))
+        }
+        val worker = Executors.newSingleThreadExecutor()
+        try {
+            val read = worker.submit<String> { host.read(SCOPE, emptyList(), recovering = true) }
+            assertTrue(reading.await(10, TimeUnit.SECONDS))
+            tree.cancelAll()
+
+            assertEquals("""{"error":"AbortError"}""", read.get(10, TimeUnit.SECONDS))
+            assertNotNull(host.recoveryCancellation)
+            assertFalse(tree.timedOut)
+            assertFalse(host.timedOut)
+
+            host.beginCycle()
+            release.countDown()
+            assertNull(host.recoveryCancellation)
+            assertEquals(EMPTY, host.read(SCOPE, emptyList(), recovering = false))
+        } finally {
+            release.countDown()
+            worker.shutdownNow()
+        }
+    }
+
+    private fun host(onScopeListing: () -> Unit): Pair<ResolverDocumentTree, SyncHost> {
+        val keys = SyncKeys(ByteArray(32))
+        val scopeTag = keys.scopeTag(SCOPE)
+        val authority = "com.ardia.test.sync"
+        val provider = object : ContentProvider() {
+            override fun onCreate() = true
+
+            override fun query(
+                uri: Uri, projection: Array<out String>?, selection: String?, selectionArgs: Array<out String>?, sortOrder: String?,
+            ): Cursor = MatrixCursor(checkNotNull(projection)).apply {
+                val id = uri.pathSegments[3]
+                val directory = Document.MIME_TYPE_DIR
+                when {
+                    id == "root" && uri.lastPathSegment == "children" -> addRow(arrayOf(keys.chainTag, keys.chainTag, directory, 0L, 0))
+                    id == "root" -> addRow(arrayOf("root", "Sync", directory, 0L, 0))
+                    id == keys.chainTag -> addRow(arrayOf(scopeTag, scopeTag, directory, 0L, 0))
+                    id == scopeTag -> onScopeListing()
+                }
+            }
+
+            override fun getType(uri: Uri): String? = null
+            override fun insert(uri: Uri, values: ContentValues?): Uri? = null
+            override fun delete(uri: Uri, selection: String?, selectionArgs: Array<out String>?) = 0
+            override fun update(uri: Uri, values: ContentValues?, selection: String?, selectionArgs: Array<out String>?) = 0
+        }
+        ShadowContentResolver.registerProviderInternal(authority, provider)
+        val tree = ResolverDocumentTree(RuntimeEnvironment.getApplication().contentResolver, Uri.parse("content://$authority/tree/root"))
+        val storage = DocumentTreeStorage(tree, null, "Sync")
+        return tree to SyncHost("phone", SyncFiles(temp.root), keys, storage)
+    }
+
+    private companion object {
+        const val SCOPE = "p:work"
+        const val EMPTY = """{"files":[],"pending":[],"damaged":[],"present":[]}"""
     }
 }

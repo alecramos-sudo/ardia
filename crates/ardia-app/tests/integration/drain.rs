@@ -38,6 +38,40 @@ fn nothing_reaches_the_profile_after_the_drain() {
 }
 
 #[test]
+fn a_session_that_may_end_saves_at_once_and_keeps_saving_when_it_goes_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _) = BrowserStore::open(DataDir::new(dir.path()), LoadOptions::default()).unwrap();
+    let store = Arc::new(store);
+    let engine: Arc<dyn BrowserEngine> = Arc::new(MockBrowserEngine::started());
+    let app = AppCoordinator::new(store.clone(), engine, CoordinatorConfig::default());
+    app.start();
+    let open = |url: &str| {
+        store
+            .dispatch(ardia_state::actions::Action::OpenWindow {
+                kind: ardia_state::windows::WindowKind::Main,
+                profile: None,
+                url: Some(url.into()),
+                frame: None,
+            })
+            .unwrap();
+    };
+    let saved = || std::fs::read_to_string(dir.path().join("session.json")).unwrap_or_default();
+    for url in [
+        "https://before-sign-out.example/",
+        "https://sign-out-was-cancelled.example/",
+    ] {
+        open(url);
+        app.save_before_the_session_ends();
+        assert!(saved().contains(url), "{url} wasn't saved at once");
+    }
+    let later = "https://saved-as-usual.example/";
+    open(later);
+    assert!(store.flush(Duration::from_secs(5)));
+    assert!(saved().contains(later));
+    assert!(ardia_app::boot::drain_profile_writers(&app));
+}
+
+#[test]
 fn a_change_queued_just_before_quitting_is_on_disk_after_the_drain() {
     let dir = tempfile::tempdir().unwrap();
     let url = "https://queued-at-quit.example/";
@@ -116,10 +150,36 @@ fn both_drains_fit_inside_chromiums_own_shutdown_watchdogs() {
     );
 }
 
-#[cfg(not(target_os = "macos"))]
 #[test]
-fn an_app_icon_picked_just_before_quitting_holds_the_drain_until_it_is_on_disk() {
-    use ardia_ui::UiHost;
+fn a_state_file_refused_before_the_quit_is_on_disk_after_the_drain() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _) = BrowserStore::open(DataDir::new(dir.path()), LoadOptions::default()).unwrap();
+    let engine: Arc<dyn BrowserEngine> = Arc::new(MockBrowserEngine::started());
+    let config = CoordinatorConfig {
+        data_dir: Some(dir.path().to_path_buf()),
+        ..CoordinatorConfig::default()
+    };
+    let app = AppCoordinator::new(Arc::new(store), engine, config);
+    let owed = dir.path().join("owed.json");
+    let refused = ardia_fs::durable::refuse_writes_to(&owed);
+    ardia_fs::durable::save_later(
+        owed.clone(),
+        b"{}".to_vec(),
+        ardia_fs::durable::Options::PLAIN,
+    );
+    assert!(!ardia_fs::durable::flush_path(
+        &owed,
+        Duration::from_millis(100)
+    ));
+    drop(refused);
+    assert!(ardia_app::boot::drain_profile_writers(&app));
+    assert_eq!(std::fs::read(&owed).unwrap(), b"{}");
+}
+
+fn link_sender_held_open_at_quit(
+    quit_within: Duration,
+    finish_after: Option<Duration>,
+) -> (bool, Duration, Vec<String>) {
     let _scope = ardia_app::control_scope::ControlScope::isolated();
     let dir = tempfile::tempdir().unwrap();
     let (store, _) = BrowserStore::open(DataDir::new(dir.path()), LoadOptions::default()).unwrap();
@@ -130,13 +190,18 @@ fn an_app_icon_picked_just_before_quitting_holds_the_drain_until_it_is_on_disk()
         ..CoordinatorConfig::default()
     };
     let app = AppCoordinator::new(store.clone(), engine, config);
-    app.start();
     assert!(store.flush(Duration::from_secs(5)));
     let (reached, resume) = ardia_state::persistence::pause_next_rename_in(dir.path());
-    app.set_app_icon("plum".into());
+    ardia_app::link_sources::note(
+        dir.path(),
+        &ardia_state::air_traffic::LinkSource {
+            bundle_id: Some("com.example.mail".into()),
+            app_name: Some("Mail".into()),
+        },
+    );
     reached
         .recv_timeout(Duration::from_secs(10))
-        .expect("the icon save reached its rename");
+        .expect("the link sender's save reached its rename");
     let held = std::fs::read_dir(dir.path())
         .unwrap()
         .filter_map(Result::ok)
@@ -144,28 +209,55 @@ fn an_app_icon_picked_just_before_quitting_holds_the_drain_until_it_is_on_disk()
             entry
                 .file_name()
                 .to_string_lossy()
-                .starts_with(".app-icon.json.")
+                .starts_with(".link-sources.json.")
         });
-    assert!(held, "the held write is the icon's");
-
+    assert!(held, "the held write is the link sender's");
+    let finishing = finish_after.map(|after| {
+        let resume = resume.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(after);
+            resume.send(()).unwrap();
+        })
+    });
     let started = Instant::now();
     let drained = ardia_app::boot::drain_profile_writers_by(
         &app,
         ardia_app::boot::QUIT_DRAIN,
-        started + Duration::from_secs(2),
+        started + quit_within,
     );
-    assert!(!drained, "the drain waits for the held icon save");
+    let took = started.elapsed();
+    let saved = ardia_state::persistence::documents::load_recent_apps(&DataDir::new(dir.path()))
+        .into_iter()
+        .map(|app| app.name)
+        .collect();
+    match finishing {
+        Some(finishing) => finishing.join().unwrap(),
+        None => resume.send(()).unwrap(),
+    }
     assert!(
-        started.elapsed() < Duration::from_secs(4),
-        "the drain kept to its deadline"
+        ardia_app::link_sources::saved_by(Instant::now() + Duration::from_secs(10)).finished,
+        "the resumed save never stopped"
     );
+    (drained, took, saved)
+}
 
-    resume.send(()).unwrap();
-    assert_eq!(
-        ardia_app::app_icon_choice::saved_by(Instant::now() + Duration::from_secs(10)),
-        ardia_state::settled::Settled::DONE
+#[test]
+fn a_quit_waits_for_a_link_senders_save_that_finishes_late() {
+    let (drained, _, saved) = link_sender_held_open_at_quit(
+        ardia_app::boot::QUIT_DRAIN.total,
+        Some(Duration::from_millis(500)),
     );
-    let saved: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(dir.path().join("app-icon.json")).unwrap()).unwrap();
-    assert_eq!(saved, serde_json::json!({ "icon": "plum" }));
+    assert!(drained, "the late save finished inside the quit's limit");
+    assert_eq!(saved, ["Mail"], "it is on disk when the drain ends");
+}
+
+#[test]
+fn a_link_senders_save_that_never_finishes_ends_the_quit_on_time() {
+    let (drained, took, saved) = link_sender_held_open_at_quit(Duration::from_secs(2), None);
+    assert!(!drained, "the drain reports the save it gave up on");
+    assert!(
+        took < Duration::from_secs(4),
+        "the quit kept its limit: {took:?}"
+    );
+    assert!(saved.is_empty());
 }
