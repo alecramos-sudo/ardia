@@ -579,3 +579,58 @@ fn a_malformed_declaration_beside_a_handoff_still_sweeps_the_valid_dropped_one()
         "a dropped command with a valid declaration is swept"
     );
 }
+
+#[test]
+fn a_launcher_a_removed_plugin_left_never_blocks_the_plugin_that_declares_it_next() {
+    let bench = bench();
+    let first_dir = bench.data.join("Plugins").join("first");
+    write_plugin(
+        &first_dir,
+        &programs_manifest("first", "1.0.0", &tool("tool"), ""),
+        &["tool"],
+    );
+    let entry = launcher(&bench.scratch, "tool");
+    let first = persisted(&bench);
+    enable(&first, "first");
+    assert!(linked(&entry));
+    let second_dir = bench.data.join("Plugins").join("second");
+    write_plugin(
+        &second_dir,
+        &programs_manifest("second", "1.0.0", &tool("tool"), ""),
+        &["tool"],
+    );
+    enable(&first, "second");
+    first.shutdown();
+    std::fs::remove_dir_all(&first_dir).unwrap();
+    let next = persisted(&bench);
+    next.start();
+    assert!(
+        matches!(
+            next.programs().state("second"),
+            Some(LinkState::Linked { ref linked, ref failed, .. })
+                if linked == &["tool"] && failed.is_empty()
+        ),
+        "the launcher the removed plugin left is swept before the survivor links: {:?}",
+        next.programs().state("second")
+    );
+    assert!(linked(&entry));
+    next.shutdown();
+}
+
+#[test]
+fn a_program_edited_while_ardia_was_closed_reports_its_unapproved_files_after_start() {
+    let bench = bench();
+    let dir = tool_plugin(&bench);
+    let first = persisted(&bench);
+    enable(&first, "tool");
+    first.shutdown();
+    write_script(&dir.join("bin").join(program_file("tool")), "edited");
+    let next = persisted(&bench);
+    next.start();
+    assert_eq!(
+        next.programs().state("tool"),
+        Some(LinkState::Failed(FILES_UNAPPROVED.into())),
+        "the refusal this launch recorded stays for Settings to show"
+    );
+    next.shutdown();
+}

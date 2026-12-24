@@ -133,6 +133,31 @@ fn startup_keeps_only_the_v2_commands_a_verified_official_takes_over() {
 }
 
 #[test]
+fn startup_sweeps_the_v2_commands_of_an_official_plugin_the_catalog_no_longer_lists() {
+    let bench = bench();
+    let good = archive("1.0.0", "");
+    bench.manager.set_official_catalog(vec![entry(&good, None)]);
+    bench
+        .manager
+        .install_official_archive("cli", &saved(&bench, &good))
+        .unwrap();
+    bench.manager.discover();
+    bench
+        .manager
+        .set_grant("cli", AccessToggle::Enabled, true)
+        .unwrap();
+    let v2 = super::pinning_tests::legacy_v2(&bench, "cli", &["ardia"]);
+    bench.manager.set_official_catalog(Vec::new());
+    assert!(bench.manager.enter_safe_mode(SafeModeReason::Flag));
+    bench.manager.start();
+    assert!(
+        std::fs::symlink_metadata(&v2[0]).is_err(),
+        "an official the catalog no longer lists hands no v2 command over"
+    );
+    bench.manager.shutdown();
+}
+
+#[test]
 fn a_tampered_official_copy_never_starts() {
     let bench = bench();
     let good = archive("1.0.0", "");

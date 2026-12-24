@@ -174,23 +174,23 @@ mod tests {
     fn listed_and_unlisted_methods_match_the_wire_contract() {
         use sha2::{Digest, Sha256};
 
-        let fork_only: Vec<&str> = super::super::crawler::METHODS
-            .iter()
-            .map(|method| method.name)
-            .collect();
         let all = crate::control_protocol::catalog();
         let rows = all.as_array().expect("the catalog is a list");
-        for name in &fork_only {
-            assert!(
-                rows.iter().any(|row| row["name"] == *name),
-                "{name} is listed"
-            );
-        }
-        let listed: Vec<serde_json::Value> = rows
-            .iter()
-            .filter(|row| !fork_only.iter().any(|name| row["name"] == *name))
-            .cloned()
-            .collect();
+        let crawler = |row: &&serde_json::Value| {
+            row["name"]
+                .as_str()
+                .is_some_and(|name| name.starts_with("crawler."))
+        };
+        let mut fork_only =
+            serde_json::Value::Array(rows.iter().filter(crawler).cloned().collect());
+        fork_only.sort_all_objects();
+        assert_eq!(
+            format!("{:x}", Sha256::digest(fork_only.to_string())),
+            "fd5f74b8bd47f131c1aaa76796e32b09f4d1bc5d2881b76a0b31d05e120d2955",
+            "review changes to the fork's crawler socket methods and their schemas before updating the digest"
+        );
+        let listed: Vec<serde_json::Value> =
+            rows.iter().filter(|row| !crawler(row)).cloned().collect();
         let unlisted: Vec<_> = methods()
             .filter(|method| super::super::menus::UNLISTED.contains(&method.name))
             .map(SocketMethod::catalog_row)

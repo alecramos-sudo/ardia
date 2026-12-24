@@ -91,15 +91,35 @@ struct IntactCacheEntry {
 
 impl IntactCacheEntry {
     fn is_fresh(&self) -> bool {
-        #[cfg(unix)]
-        {
-            let _ = self.verified_at;
-            true
-        }
-        #[cfg(not(unix))]
-        {
-            self.verified_at.elapsed() < std::time::Duration::from_secs(30)
-        }
+        verified_recently(self.verified_at)
+    }
+}
+
+fn verified_recently(verified_at: Instant) -> bool {
+    #[cfg(unix)]
+    {
+        let _ = verified_at;
+        true
+    }
+    #[cfg(not(unix))]
+    {
+        verified_at.elapsed() < std::time::Duration::from_secs(30)
+    }
+}
+
+#[derive(Clone)]
+struct VerifiedCopy {
+    digest: String,
+    entry_sha: String,
+    stamp: super::official::TreeStamp,
+    manifest: super::manifest::ManifestV3,
+    pinned: Arc<crate::plugins::official::Pinned>,
+    verified_at: Instant,
+}
+
+impl VerifiedCopy {
+    fn is_fresh(&self) -> bool {
+        verified_recently(self.verified_at)
     }
 }
 
@@ -131,6 +151,7 @@ pub struct Manager {
     official_installs: Mutex<BTreeMap<String, Arc<AtomicBool>>>,
     official_transport: Mutex<Option<Arc<dyn crate::plugins::official::Download>>>,
     intact_cache: Mutex<BTreeMap<String, IntactCacheEntry>>,
+    verified_copies: Mutex<BTreeMap<String, VerifiedCopy>>,
     shown: shown::Shown,
     #[cfg(test)]
     tree_hashes_before: AtomicUsize,
@@ -208,6 +229,7 @@ impl Manager {
             official_installs: Mutex::new(BTreeMap::new()),
             official_transport: Mutex::new(official_transport),
             intact_cache: Mutex::new(BTreeMap::new()),
+            verified_copies: Mutex::new(BTreeMap::new()),
             shown,
             #[cfg(test)]
             tree_hashes_before: AtomicUsize::new(tree_hashes_before),
@@ -274,6 +296,7 @@ impl Manager {
             .collect();
         self.pillar_shared.reconcile_orphans(keep);
         self.pillar_shared.set_safe(self.refuses_in_safe_mode());
+        self.reconcile_programs_at_start();
         self.migrate_at_start();
         for id in self.ids() {
             if self.refuses_in_safe_mode()
@@ -288,7 +311,6 @@ impl Manager {
             }
         }
         self.look_at_officials();
-        self.reconcile_programs_at_start();
         self.watch_folders();
         self.start_hot_reload();
         self.env.changed();

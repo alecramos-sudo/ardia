@@ -167,34 +167,71 @@ impl Manager {
         if !self.pins(id, manifest.official) {
             return Ok((manifest, None));
         }
-        let receipts = official::read_receipts(&self.config.data_dir);
-        let before = (dir == self.official_root().join(id))
-            .then(|| official::tree_stamp(dir))
-            .flatten();
-        let verified = (dir == self.official_root().join(id))
-            .then(|| official::verified_copy(&self.official_catalog(), &receipts, id, dir))
-            .flatten();
-        let Some((manifest, pinned)) = verified else {
+        let Some((manifest, pinned, settled)) = self.verified_official(id, dir, false) else {
             self.invalidate_intact(id);
             self.unlink_programs(id, false);
             return Err(TAMPERED_OFFICIAL.to_owned());
         };
-        let settled = before.filter(|stamp| official::tree_stamp(dir).as_ref() == Some(stamp));
-        match (settled, receipts.get(id)) {
-            (Some(stamp), Some(receipt)) => {
-                self.record_intact(id, receipt.digest.clone(), stamp.clone(), true);
-                let launch_pin = LaunchPin {
-                    dir: dir.to_path_buf(),
-                    stamp,
-                    pinned,
-                };
-                Ok((manifest, Some(launch_pin)))
-            }
-            _ => {
-                self.invalidate_intact(id);
-                Ok((manifest, None))
-            }
+        Ok((
+            manifest,
+            settled.map(|stamp| LaunchPin {
+                dir: dir.to_path_buf(),
+                stamp,
+                pinned,
+            }),
+        ))
+    }
+
+    fn verified_official(
+        &self,
+        id: &str,
+        dir: &Path,
+        keep_for_launch: bool,
+    ) -> Option<(ManifestV3, Arc<Pinned>, Option<official::TreeStamp>)> {
+        if dir != self.official_root().join(id) {
+            return None;
         }
+        let receipts = official::read_receipts(&self.config.data_dir);
+        let catalog = self.official_catalog();
+        let digest = receipts.get(id)?.digest.clone();
+        let entry_sha = official::entry(&catalog, id)?.sha256.clone();
+        let before = official::tree_stamp(dir);
+        if let Some(stamp) = before.as_ref()
+            && let Some(cached) = self.verified_copies.lock().remove(id).filter(|cached| {
+                cached.digest == digest
+                    && cached.entry_sha == entry_sha
+                    && cached.stamp == *stamp
+                    && cached.is_fresh()
+            })
+        {
+            return Some((cached.manifest, cached.pinned, before));
+        }
+        let Some((manifest, pinned)) = official::verified_copy(&catalog, &receipts, id, dir) else {
+            self.invalidate_intact(id);
+            return None;
+        };
+        let settled = before.filter(|stamp| official::tree_stamp(dir).as_ref() == Some(stamp));
+        match settled.as_ref() {
+            Some(stamp) => {
+                self.record_intact(id, digest.clone(), stamp.clone(), true);
+                if !keep_for_launch {
+                    return Some((manifest, pinned, settled));
+                }
+                self.verified_copies.lock().insert(
+                    id.to_owned(),
+                    super::VerifiedCopy {
+                        digest,
+                        entry_sha,
+                        stamp: stamp.clone(),
+                        manifest: manifest.clone(),
+                        pinned: Arc::clone(&pinned),
+                        verified_at: std::time::Instant::now(),
+                    },
+                );
+            }
+            None => self.invalidate_intact(id),
+        }
+        Some((manifest, pinned, settled))
     }
 
     pub(super) fn reconcile_programs_at_start(&self) {
@@ -216,17 +253,13 @@ impl Manager {
     }
 
     fn official_handoffs(&self, eligible: &BTreeSet<String>) -> BTreeMap<String, BTreeSet<String>> {
-        let receipts = official::read_receipts(&self.config.data_dir);
         eligible
             .iter()
             .filter_map(|id| {
-                self.folder(id)
+                let dir = self
+                    .folder(id)
                     .filter(|dir| *dir == self.official_root().join(id))?;
-                let receipt = receipts.get(id)?;
-                if !self.intact_cached(id, receipt) {
-                    return None;
-                }
-                let verified = self.manifest(id)?;
+                let (verified, ..) = self.verified_official(id, &dir, true)?;
                 let names = verified
                     .contributions
                     .programs
@@ -324,6 +357,7 @@ impl Manager {
 
     pub(super) fn invalidate_intact(&self, name: &str) {
         self.intact_cache.lock().remove(name);
+        self.verified_copies.lock().remove(name);
     }
 
     pub(super) fn record_intact(
