@@ -15,6 +15,18 @@ use crate::plugins::official::{CANCELLED, Download, Limits};
 #[path = "manager_restore.rs"]
 mod restore;
 
+pub(super) struct CarriedV2 {
+    outcome: Migration,
+    manifest: ManifestV3,
+    approved_update: bool,
+}
+
+impl CarriedV2 {
+    pub(super) fn outcome(&self) -> &Migration {
+        &self.outcome
+    }
+}
+
 impl Manager {
     fn package<'a>(
         &'a self,
@@ -240,6 +252,24 @@ impl Manager {
 
     pub fn migrate_official_v2(self: &Arc<Self>, name: &str) -> Result<Migration, String> {
         let _serial = self.lifecycle.lock();
+        let carried = self.carry_over_official_v2(name)?;
+        let should_start = carried.outcome == Migration::Migrated
+            || (carried.outcome == Migration::Already && !self.is_running(name));
+        if should_start && !self.refuses_in_safe_mode() {
+            self.enable_locked(name)?;
+            self.env.changed();
+        }
+        self.finish_official_v2(name, &carried);
+        Ok(carried.outcome)
+    }
+
+    pub(super) fn finish_official_v2(&self, name: &str, carried: &CarriedV2) {
+        if carried.approved_update && self.is_running(name) {
+            self.restore_approved_control(&carried.manifest, true);
+        }
+    }
+
+    pub(super) fn carry_over_official_v2(&self, name: &str) -> Result<CarriedV2, String> {
         let discovered = self
             .manifest(name)
             .ok_or_else(|| format!("there's no manifest 3 {name} plugin"))?;
@@ -269,16 +299,11 @@ impl Manager {
             && outcome == Migration::Already
             && approved != migrate::LegacyApproval::Approved
             && self.book.lock().pending_control_grant(&manifest).is_none();
-        let should_start = outcome == Migration::Migrated
-            || (outcome == Migration::Already && !self.is_running(name));
-        if should_start && !self.refuses_in_safe_mode() {
-            self.enable_locked(name)?;
-            self.env.changed();
-        }
-        if approved_update && self.is_running(name) {
-            self.restore_approved_control(&manifest, true);
-        }
-        Ok(outcome)
+        Ok(CarriedV2 {
+            outcome,
+            manifest,
+            approved_update,
+        })
     }
 
     fn restore_approved_control(&self, manifest: &ManifestV3, updated: bool) {

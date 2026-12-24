@@ -443,7 +443,8 @@ fn relaunched_with_cli(turned_on: bool) -> (Bench, Arc<Manager>) {
 }
 
 #[test]
-fn start_hashes_an_enabled_official_plugin_once_and_serves_the_ui_from_that_verification() {
+fn start_verifies_an_enabled_official_plugin_before_any_handoff_and_again_at_launch_then_serves_the_ui()
+ {
     let (_bench, fresh) = relaunched_with_cli(true);
     fresh.start();
     assert!(fresh.is_running("cli"));
@@ -454,8 +455,8 @@ fn start_hashes_an_enabled_official_plugin_once_and_serves_the_ui_from_that_veri
     );
     assert_eq!(
         fresh.intact_hash_passes(),
-        1,
-        "launching, linking programs and warming the cache share one hash of the package"
+        2,
+        "the program cleanup verifies the package before honouring its handoff, and the launch verifies it again before running it"
     );
 
     let listed = fresh.official_plugins();
@@ -467,7 +468,11 @@ fn start_hashes_an_enabled_official_plugin_once_and_serves_the_ui_from_that_veri
             .iter()
             .any(|p| p == super::official::TAMPERED_OFFICIAL)
     );
-    assert_eq!(fresh.intact_hash_passes(), 1);
+    assert_eq!(
+        fresh.intact_hash_passes(),
+        2,
+        "the UI is served from those verifications without hashing again"
+    );
     fresh.shutdown();
 }
 

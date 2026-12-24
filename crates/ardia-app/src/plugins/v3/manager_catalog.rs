@@ -167,7 +167,7 @@ impl Manager {
         if !self.pins(id, manifest.official) {
             return Ok((manifest, None));
         }
-        let Some((manifest, pinned, settled)) = self.verified_official(id, dir, false) else {
+        let Some((manifest, pinned, settled)) = self.verified_official(id, dir) else {
             self.invalidate_intact(id);
             self.unlink_programs(id, false);
             return Err(TAMPERED_OFFICIAL.to_owned());
@@ -186,49 +186,22 @@ impl Manager {
         &self,
         id: &str,
         dir: &Path,
-        keep_for_launch: bool,
     ) -> Option<(ManifestV3, Arc<Pinned>, Option<official::TreeStamp>)> {
         if dir != self.official_root().join(id) {
             return None;
         }
         let receipts = official::read_receipts(&self.config.data_dir);
-        let catalog = self.official_catalog();
         let digest = receipts.get(id)?.digest.clone();
-        let entry_sha = official::entry(&catalog, id)?.sha256.clone();
         let before = official::tree_stamp(dir);
-        if let Some(stamp) = before.as_ref()
-            && let Some(cached) = self.verified_copies.lock().remove(id).filter(|cached| {
-                cached.digest == digest
-                    && cached.entry_sha == entry_sha
-                    && cached.stamp == *stamp
-                    && cached.is_fresh()
-            })
-        {
-            return Some((cached.manifest, cached.pinned, before));
-        }
-        let Some((manifest, pinned)) = official::verified_copy(&catalog, &receipts, id, dir) else {
+        let Some((manifest, pinned)) =
+            official::verified_copy(&self.official_catalog(), &receipts, id, dir)
+        else {
             self.invalidate_intact(id);
             return None;
         };
         let settled = before.filter(|stamp| official::tree_stamp(dir).as_ref() == Some(stamp));
         match settled.as_ref() {
-            Some(stamp) => {
-                self.record_intact(id, digest.clone(), stamp.clone(), true);
-                if !keep_for_launch {
-                    return Some((manifest, pinned, settled));
-                }
-                self.verified_copies.lock().insert(
-                    id.to_owned(),
-                    super::VerifiedCopy {
-                        digest,
-                        entry_sha,
-                        stamp: stamp.clone(),
-                        manifest: manifest.clone(),
-                        pinned: Arc::clone(&pinned),
-                        verified_at: std::time::Instant::now(),
-                    },
-                );
-            }
+            Some(stamp) => self.record_intact(id, digest, stamp.clone(), true),
             None => self.invalidate_intact(id),
         }
         Some((manifest, pinned, settled))
@@ -259,7 +232,7 @@ impl Manager {
                 let dir = self
                     .folder(id)
                     .filter(|dir| *dir == self.official_root().join(id))?;
-                let (verified, ..) = self.verified_official(id, &dir, true)?;
+                let (verified, ..) = self.verified_official(id, &dir)?;
                 let names = verified
                     .contributions
                     .programs
@@ -294,8 +267,9 @@ impl Manager {
         }
     }
 
-    pub(super) fn migrate_at_start(self: &Arc<Self>) {
+    pub(super) fn migrate_grants_at_start(&self) -> Vec<(String, super::delivery::CarriedV2)> {
         let receipts = official::read_receipts(&self.config.data_dir);
+        let mut carried = Vec::new();
         for id in self.ids() {
             if !receipts.contains_key(&id)
                 || self.book.lock().get(&id).is_some()
@@ -303,15 +277,18 @@ impl Manager {
             {
                 continue;
             }
-            match self.migrate_official_v2(&id) {
-                Ok(outcome) => {
-                    log::info!(target: "ardia_app::plugins::v3", "{id} migration: {outcome:?}")
+            let _serial = self.lifecycle.lock();
+            match self.carry_over_official_v2(&id) {
+                Ok(moved) => {
+                    log::info!(target: "ardia_app::plugins::v3", "{id} migration: {:?}", moved.outcome());
+                    carried.push((id, moved));
                 }
                 Err(problem) => {
                     log::warn!(target: "ardia_app::plugins::v3", "{id} didn't migrate: {problem}")
                 }
             }
         }
+        carried
     }
 
     pub fn awaiting_v3_upgrade(&self, name: &str) -> bool {
@@ -357,7 +334,6 @@ impl Manager {
 
     pub(super) fn invalidate_intact(&self, name: &str) {
         self.intact_cache.lock().remove(name);
-        self.verified_copies.lock().remove(name);
     }
 
     pub(super) fn record_intact(

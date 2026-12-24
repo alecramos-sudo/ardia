@@ -158,6 +158,28 @@ fn startup_sweeps_the_v2_commands_of_an_official_plugin_the_catalog_no_longer_li
 }
 
 #[test]
+fn startup_keeps_the_v2_command_of_an_official_plugin_whose_approval_it_migrates() {
+    let bench = bench();
+    let good = archive("1.0.0", "");
+    bench.manager.set_official_catalog(vec![entry(&good, None)]);
+    bench
+        .manager
+        .install_official_archive("cli", &saved(&bench, &good))
+        .unwrap();
+    approve_v2(&bench);
+    let v2 = super::pinning_tests::legacy_v2(&bench, "cli", &["ardia"]);
+    bench.manager.discover();
+    assert!(GrantBook::load(&bench.data).get("cli").is_none());
+    assert!(bench.manager.enter_safe_mode(SafeModeReason::Flag));
+    bench.manager.start();
+    assert!(
+        std::fs::symlink_metadata(&v2[0]).is_ok(),
+        "the v2 command the migrated official takes over stays until its handoff"
+    );
+    bench.manager.shutdown();
+}
+
+#[test]
 fn a_tampered_official_copy_never_starts() {
     let bench = bench();
     let good = archive("1.0.0", "");

@@ -91,35 +91,15 @@ struct IntactCacheEntry {
 
 impl IntactCacheEntry {
     fn is_fresh(&self) -> bool {
-        verified_recently(self.verified_at)
-    }
-}
-
-fn verified_recently(verified_at: Instant) -> bool {
-    #[cfg(unix)]
-    {
-        let _ = verified_at;
-        true
-    }
-    #[cfg(not(unix))]
-    {
-        verified_at.elapsed() < std::time::Duration::from_secs(30)
-    }
-}
-
-#[derive(Clone)]
-struct VerifiedCopy {
-    digest: String,
-    entry_sha: String,
-    stamp: super::official::TreeStamp,
-    manifest: super::manifest::ManifestV3,
-    pinned: Arc<crate::plugins::official::Pinned>,
-    verified_at: Instant,
-}
-
-impl VerifiedCopy {
-    fn is_fresh(&self) -> bool {
-        verified_recently(self.verified_at)
+        #[cfg(unix)]
+        {
+            let _ = self.verified_at;
+            true
+        }
+        #[cfg(not(unix))]
+        {
+            self.verified_at.elapsed() < std::time::Duration::from_secs(30)
+        }
     }
 }
 
@@ -151,7 +131,6 @@ pub struct Manager {
     official_installs: Mutex<BTreeMap<String, Arc<AtomicBool>>>,
     official_transport: Mutex<Option<Arc<dyn crate::plugins::official::Download>>>,
     intact_cache: Mutex<BTreeMap<String, IntactCacheEntry>>,
-    verified_copies: Mutex<BTreeMap<String, VerifiedCopy>>,
     shown: shown::Shown,
     #[cfg(test)]
     tree_hashes_before: AtomicUsize,
@@ -229,7 +208,6 @@ impl Manager {
             official_installs: Mutex::new(BTreeMap::new()),
             official_transport: Mutex::new(official_transport),
             intact_cache: Mutex::new(BTreeMap::new()),
-            verified_copies: Mutex::new(BTreeMap::new()),
             shown,
             #[cfg(test)]
             tree_hashes_before: AtomicUsize::new(tree_hashes_before),
@@ -296,8 +274,8 @@ impl Manager {
             .collect();
         self.pillar_shared.reconcile_orphans(keep);
         self.pillar_shared.set_safe(self.refuses_in_safe_mode());
+        let migrated = self.migrate_grants_at_start();
         self.reconcile_programs_at_start();
-        self.migrate_at_start();
         for id in self.ids() {
             if self.refuses_in_safe_mode()
                 || !self.effective(&id).is_some_and(|grant| grant.enabled)
@@ -309,6 +287,9 @@ impl Manager {
             } else if let Err(problem) = self.enable(&id) {
                 log::warn!(target: "ardia_app::plugins::v3", "{id} didn't start: {problem}");
             }
+        }
+        for (id, carried) in &migrated {
+            self.finish_official_v2(id, carried);
         }
         self.look_at_officials();
         self.watch_folders();
