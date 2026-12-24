@@ -265,6 +265,8 @@ bool PageChannel::AdmitDisplayMedia(content::RenderFrameHost& frame,
                     .first;
   return AdmitOne(budget->second,
                   base::TimeTicks::Now().since_origin().InSecondsF(), bytes);
+}
+
 bool PageChannel::MayRequestDisplayMedia(content::RenderFrameHost& frame) {
   if (!frame.IsFeatureEnabled(
           network::mojom::PermissionsPolicyFeature::kDisplayCapture)) {
