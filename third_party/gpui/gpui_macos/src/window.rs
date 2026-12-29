@@ -740,10 +740,28 @@ pub(crate) enum FrameSource {
     DisplayLink(Option<WindowFrameSource>),
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct RefreshIntervals {
     fastest: f64,
     slowest: f64,
+}
+
+fn connected_refresh_intervals() -> Vec<f64> {
+    let Some(marker) = MainThreadMarker::new() else {
+        return Vec::new();
+    };
+    NSScreen::screens(marker)
+        .iter()
+        .map(|screen| screen.maximumRefreshInterval())
+        .collect()
+}
+
+fn slowest_refresh_interval(intervals: &[f64]) -> f64 {
+    intervals
+        .iter()
+        .copied()
+        .filter(|interval| interval.is_finite())
+        .fold(0.0, f64::max)
 }
 
 pub(crate) struct MacWindowState {
@@ -947,13 +965,13 @@ impl MacWindowState {
             return intervals;
         }
         let screen: *mut AnyObject = unsafe { msg_send![self.native_window, screen] };
-        let intervals = if screen.is_null() {
-            RefreshIntervals::default()
-        } else {
-            RefreshIntervals {
-                fastest: unsafe { msg_send![screen, minimumRefreshInterval] },
-                slowest: unsafe { msg_send![screen, maximumRefreshInterval] },
-            }
+        let intervals = RefreshIntervals {
+            fastest: if screen.is_null() {
+                0.0
+            } else {
+                unsafe { msg_send![screen, minimumRefreshInterval] }
+            },
+            slowest: slowest_refresh_interval(&connected_refresh_intervals()),
         };
         self.cached_refresh_intervals
             .set(Some((generation, intervals)));
@@ -7608,6 +7626,19 @@ fn test_pasteboard() -> Retained<objc2_app_kit::NSPasteboard> {
 mod tests {
     use super::*;
     use objc2_app_kit::NSPasteboardTypeString;
+
+    #[test]
+    fn a_window_across_displays_waits_for_the_slowest_of_them() {
+        let (fast, slow) = (1. / 120., 1. / 30.);
+        for connected in [
+            vec![fast, slow],
+            vec![slow, fast],
+            vec![fast, f64::NAN, slow],
+        ] {
+            assert_eq!(slowest_refresh_interval(&connected), slow);
+        }
+        assert_eq!(slowest_refresh_interval(&[]), 0.0);
+    }
 
     #[test]
     fn an_occluded_burst_keeps_frame_demand_without_polling_an_absent_link() {
