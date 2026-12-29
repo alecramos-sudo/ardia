@@ -32,6 +32,7 @@ pub const SHARE_BAR_HEIGHT: f32 = 38.0;
 pub const KEY_PREFIX: &str = "sharePickerKey:";
 pub const SELECTED_RING: f32 = 2.0;
 pub const TAB_PREFIX: &str = "tab:";
+pub const CANCEL_WITHOUT_DISPLAY: std::time::Duration = std::time::Duration::from_secs(1);
 pub const NATIVE_WINDOW_PICK: &str = "window:pick";
 pub const NATIVE_SCREEN_PICK: &str = "screen:pick";
 
@@ -623,7 +624,15 @@ struct WindowPicker {
     since_frame: u64,
     dirty: bool,
     snapshot: Option<PickerSnapshot>,
+    drawn: Option<DrawnRequest>,
     pressed: Option<PressedTarget>,
+}
+
+#[derive(Clone)]
+struct DrawnRequest {
+    tab: TabId,
+    request: String,
+    since: std::time::Instant,
 }
 
 thread_local! {
@@ -714,6 +723,23 @@ pub fn shown_request(window: &gpui::Window, window_id: &str, tab: &TabId) -> Opt
     ready_picker(window, window_id, tab).map(|picker| picker.request)
 }
 
+fn cancellable_request(
+    window: &gpui::Window,
+    window_id: &str,
+    tab: &TabId,
+    now: std::time::Instant,
+) -> Option<String> {
+    shown_request(window, window_id, tab).or_else(|| {
+        WINDOWS.with(|windows| {
+            let windows = windows.borrow();
+            let drawn = windows.get(window_id)?.drawn.as_ref()?;
+            (drawn.tab == *tab
+                && now.saturating_duration_since(drawn.since) >= CANCEL_WITHOUT_DISPLAY)
+                .then(|| drawn.request.clone())
+        })
+    })
+}
+
 fn mark_picker_changing(window: &str) {
     WINDOWS.with(|windows| {
         if let Some(state) = windows.borrow_mut().get_mut(window) {
@@ -723,34 +749,46 @@ fn mark_picker_changing(window: &str) {
     });
 }
 
-fn note_frame(window: &str, frame_id: u64, snapshot: Option<PickerSnapshot>) {
+fn note_frame(
+    window: &str,
+    frame_id: u64,
+    snapshot: Option<PickerSnapshot>,
+    now: std::time::Instant,
+) {
     WINDOWS.with(|windows| {
         let mut windows = windows.borrow_mut();
-        match windows.get_mut(window) {
-            Some(state) if !state.dirty && state.snapshot == snapshot => {}
-            Some(state) => {
-                state.since_frame = frame_id;
-                state.dirty = false;
-                state.snapshot = snapshot;
-                state.pressed = None;
-            }
-            None => {
-                windows.insert(
-                    window.to_owned(),
-                    WindowPicker {
-                        since_frame: frame_id,
-                        dirty: false,
-                        snapshot,
-                        pressed: None,
-                    },
-                );
-            }
+        let state = windows
+            .entry(window.to_owned())
+            .or_insert_with(|| WindowPicker {
+                since_frame: frame_id,
+                dirty: true,
+                snapshot: None,
+                drawn: None,
+                pressed: None,
+            });
+        if !state.dirty && state.snapshot == snapshot {
+            return;
         }
+        state.drawn = snapshot.as_ref().map(|shown| {
+            state
+                .drawn
+                .take()
+                .filter(|drawn| drawn.tab == shown.tab && drawn.request == shown.request)
+                .unwrap_or_else(|| DrawnRequest {
+                    tab: shown.tab.clone(),
+                    request: shown.request.clone(),
+                    since: now,
+                })
+        });
+        state.since_frame = frame_id;
+        state.dirty = false;
+        state.snapshot = snapshot;
+        state.pressed = None;
     });
 }
 
 pub fn note_no_picker(window: &str, frame_id: u64) {
-    note_frame(window, frame_id, None);
+    note_frame(window, frame_id, None, motion_clock::now());
 }
 
 fn prune_pickers(state: &ardia_state::BrowserState, host: &Arc<dyn UiHost>) {
@@ -773,6 +811,7 @@ fn forget_closed(state: &ardia_state::BrowserState) {
                 .is_some_and(|picker| state.tab(picker.tab.as_str()).is_none())
             {
                 entry.snapshot = None;
+                entry.drawn = None;
                 entry.dirty = true;
                 entry.pressed = None;
             }
@@ -787,7 +826,17 @@ pub fn picker_key(
     tab: &TabId,
     key: &str,
     is_held: bool,
+    now: std::time::Instant,
 ) -> bool {
+    if key == "escape" {
+        let Some(request) = cancellable_request(window, window_id, tab, now) else {
+            return false;
+        };
+        if !is_held {
+            host.answer_display_request(tab.clone(), request, None, false);
+        }
+        return true;
+    }
     let Some(shown) = ready_picker(window, window_id, tab) else {
         return false;
     };
@@ -810,12 +859,6 @@ pub fn picker_key(
         })
     };
     let next = match key {
-        "escape" => {
-            if !is_held {
-                host.answer_display_request(tab.clone(), shown.request, None, false);
-            }
-            return true;
-        }
         "enter" => {
             if !is_held && let Some((id, kind)) = shown.picked {
                 share_shown(host, tab, &shown.request, id, kind, shown.audio);
@@ -857,7 +900,7 @@ pub fn share_picker(
     prune_pickers(c.state, c.host);
     let request = tab.and_then(|tab| c.host.display_request(tab));
     let (Some(tab), Some(request)) = (tab, request) else {
-        note_frame(c.window.id.as_str(), frame_id, None);
+        note_no_picker(c.window.id.as_str(), frame_id);
         return None;
     };
     let p = c.p;
@@ -1352,23 +1395,25 @@ pub fn share_picker(
                     div()
                         .debug_selector(|| "share-cancel".into())
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .capture_any_mouse_down(move |event, window, _| {
+                        .capture_any_mouse_down(move |event, window, cx| {
                             if event.button != MouseButton::Left {
                                 return;
                             }
-                            let pressed =
-                                ready_picker(window, &cancel_down_window, &cancel_down_tab)
-                                    .filter(|shown| shown.request == cancel_down_request)
-                                    .map(|_| PressedTarget::Cancel {
-                                        request: cancel_down_request.clone(),
-                                    });
+                            let pressed = cancellable_request(
+                                window,
+                                &cancel_down_window,
+                                &cancel_down_tab,
+                                motion_clock::now_in(cx),
+                            )
+                            .filter(|request| *request == cancel_down_request)
+                            .map(|request| PressedTarget::Cancel { request });
                             set_pressed(&cancel_down_window, pressed);
                         })
                         .child(pill(
                             "share-cancel",
                             "Cancel",
                             p,
-                            move |event, window, _| {
+                            move |event, window, cx| {
                                 let pressed = take_pressed(&cancel_window);
                                 if !matches!(event, gpui::ClickEvent::Keyboard(_))
                                     && pressed
@@ -1378,8 +1423,13 @@ pub fn share_picker(
                                 {
                                     return;
                                 }
-                                if ready_picker(window, &cancel_window, &cancel_tab)
-                                    .is_some_and(|shown| shown.request == cancel_request)
+                                if cancellable_request(
+                                    window,
+                                    &cancel_window,
+                                    &cancel_tab,
+                                    motion_clock::now_in(cx),
+                                )
+                                .is_some_and(|request| request == cancel_request)
                                 {
                                     cancel_host.answer_display_request(
                                         cancel_tab.clone(),
@@ -1476,14 +1526,14 @@ pub fn share_picker(
             ))
             .child(
                 gpui::canvas(
-                    move |_, _, _| {
+                    move |_, _, cx| {
                         let probed = finalize_probe.borrow();
                         let snapshot = probed.visible.then(|| PickerSnapshot {
                             card_bounds: probed.card_bounds.clone(),
                             sources_bounds: probed.sources_bounds,
                             ..base_snapshot.clone()
                         });
-                        note_frame(&drawn_window, frame_id, snapshot);
+                        note_frame(&drawn_window, frame_id, snapshot, motion_clock::now_in(cx));
                     },
                     |_, _, _, _| {},
                 )

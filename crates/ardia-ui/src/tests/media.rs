@@ -1312,6 +1312,69 @@ fn enter_does_nothing_for_a_first_request_not_yet_presented(cx: &mut TestAppCont
     assert!(answered(&browser, "req-1"));
 }
 
+fn picker_whose_display_is_never_reported(cx: &mut TestAppContext) -> (Browser, TabId) {
+    let browser = Browser::open(cx);
+    cx.set_defers_frame_display(browser.handle.into(), true);
+    let tab = browser.active();
+    browser.act(
+        cx,
+        Action::UpdatePage {
+            tab: tab.clone(),
+            update: ardia_state::PageUpdate {
+                url: Some("https://example.com/docs/start".into()),
+                ..Default::default()
+            },
+        },
+    );
+    browser.host.set_display_request(&tab, display_request());
+    browser.redraw(cx);
+    cx.executor()
+        .advance_clock(crate::primitives::tokens::duration::BASE);
+    browser.redraw(cx);
+    (browser, tab)
+}
+
+#[gpui::test]
+fn escape_closes_a_picker_whose_display_is_never_reported(cx: &mut TestAppContext) {
+    let (browser, _) = picker_whose_display_is_never_reported(cx);
+    browser.keys(cx, "escape");
+    assert!(!answered(&browser, "req-1"), "it was only just drawn");
+    cx.executor()
+        .advance_clock(crate::media::share::CANCEL_WITHOUT_DISPLAY);
+    browser.keys(cx, "enter");
+    browser.click(cx, "share-confirm");
+    assert!(
+        !answered(&browser, "req-1"),
+        "nothing is ever shared from a picker that may not be on screen"
+    );
+    browser.keys(cx, "escape");
+    assert!(answered(&browser, "req-1"));
+}
+
+#[gpui::test]
+fn cancel_closes_a_picker_whose_display_is_never_reported_but_not_its_replacement(
+    cx: &mut TestAppContext,
+) {
+    let (browser, tab) = picker_whose_display_is_never_reported(cx);
+    browser.click(cx, "share-cancel");
+    assert!(!answered(&browser, "req-1"), "it was only just drawn");
+    cx.executor()
+        .advance_clock(crate::media::share::CANCEL_WITHOUT_DISPLAY);
+    browser
+        .host
+        .set_display_request(&tab, display_request_as("req-2"));
+    browser.redraw(cx);
+    cx.executor()
+        .advance_clock(crate::primitives::tokens::duration::BASE);
+    browser.redraw(cx);
+    browser.click(cx, "share-cancel");
+    assert!(!answered(&browser, "req-2"), "the wait starts over");
+    cx.executor()
+        .advance_clock(crate::media::share::CANCEL_WITHOUT_DISPLAY);
+    browser.click(cx, "share-cancel");
+    assert!(answered(&browser, "req-2"));
+}
+
 #[gpui::test]
 fn the_share_and_cancel_buttons_do_nothing_for_a_request_not_yet_presented(
     cx: &mut TestAppContext,

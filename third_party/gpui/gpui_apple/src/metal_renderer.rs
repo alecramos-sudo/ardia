@@ -23,6 +23,7 @@ thread_local! {
 }
 use anyhow::{Context as _, Result};
 use block2::RcBlock;
+use dispatch2::{DispatchQoS, DispatchQueue, DispatchTime, GlobalQueueIdentifier};
 use gpui::{
     Bounds, ContentMask, Corners, DevicePixels, PaintSurface, PaintedPath, PrimitiveBatch,
     ScaledPixels, Scene, SceneBatch, Size, point, size,
@@ -773,7 +774,7 @@ impl ChromeImage {
 
 enum TransactionFrame {
     Queued(Drawable, Vec<Drawable>),
-    Chrome(SmallVec<[ChromeImage; 2]>),
+    Chrome(SmallVec<[ChromeImage; 2]>, Option<CommitDisplayWatch>),
 }
 
 struct ChromeSurface {
@@ -832,7 +833,7 @@ impl ChromeSurfaces {
     }
 
     fn present_frame(&self, frame: TransactionFrame) {
-        let images = match frame {
+        let (images, watch) = match frame {
             TransactionFrame::Queued(drawable, composited) => {
                 drawable.present();
                 for drawable in composited {
@@ -840,7 +841,7 @@ impl ChromeSurfaces {
                 }
                 return;
             }
-            TransactionFrame::Chrome(images) => images,
+            TransactionFrame::Chrome(images, watch) => (images, watch),
         };
         let mut previous = self.0.take();
         let mut current = SmallVec::new();
@@ -869,6 +870,9 @@ impl ChromeSurfaces {
             current.push(frame);
         }
         self.0.replace(current);
+        if let Some(watch) = watch {
+            watch.report_after_commit();
+        }
     }
 }
 
@@ -888,7 +892,7 @@ impl DeferredPresent {
     pub fn observable_drawable(&self) -> Option<&ProtocolObject<dyn CAMetalDrawable>> {
         match &self.frame {
             TransactionFrame::Queued(drawable, _) => Some(drawable),
-            TransactionFrame::Chrome(_) => None,
+            TransactionFrame::Chrome(..) => None,
         }
     }
 
@@ -913,6 +917,59 @@ impl DeferredPresent {
 fn set_layer_opacity(layer: &CAMetalLayer, opaque: bool) {
     if layer.isOpaque() != opaque {
         layer.setOpaque(opaque);
+    }
+}
+
+const POST_COMMIT_PHASE: std::ffi::c_int = 2;
+const COMMIT_TO_DISPLAY_REFRESHES: f64 = 2.;
+const FALLBACK_REFRESH_INTERVAL: f64 = 1. / 60.;
+
+struct CommitDisplayWatch {
+    frame_id: u64,
+    on_displayed: FrameDisplayWatch,
+    delay: Duration,
+}
+
+impl CommitDisplayWatch {
+    fn new(frame_id: u64, on_displayed: FrameDisplayWatch, refresh_interval: f64) -> Self {
+        let interval = if refresh_interval > 0. {
+            refresh_interval
+        } else {
+            FALLBACK_REFRESH_INTERVAL
+        };
+        Self {
+            frame_id,
+            on_displayed,
+            delay: Duration::from_secs_f64(interval * COMMIT_TO_DISPLAY_REFRESHES),
+        }
+    }
+
+    fn report_after_commit(self) {
+        let Self {
+            frame_id,
+            on_displayed,
+            delay,
+        } = self;
+        let committed = RcBlock::new(move || {
+            let on_displayed = Arc::clone(&on_displayed);
+            let queue = DispatchQueue::global_queue(GlobalQueueIdentifier::QualityOfService(
+                DispatchQoS::UserInteractive,
+            ));
+            let when = DispatchTime::NOW.time(delay.as_nanos() as i64);
+            if queue.after(when, move || on_displayed(frame_id)).is_err() {
+                log::error!("couldn't time the display of frame {frame_id}");
+            }
+        });
+        let added: bool = unsafe {
+            msg_send![
+                objc2::class!(CATransaction),
+                addCommitHandler: &*committed,
+                forPhase: POST_COMMIT_PHASE
+            ]
+        };
+        if !added {
+            log::error!("couldn't watch the commit of frame {frame_id}");
+        }
     }
 }
 
@@ -1818,13 +1875,22 @@ impl MetalRenderer {
             }
             self.composited_frames += 1;
         }
+        let mut commit_watch = None;
         if let Some((frame_id, on_displayed)) = display_watch {
-            attach_display_watch(&drawable, &composited, frame_id, on_displayed);
+            if chrome {
+                commit_watch = Some(CommitDisplayWatch::new(
+                    frame_id,
+                    on_displayed,
+                    self.display_refresh_interval,
+                ));
+            } else {
+                attach_display_watch(&drawable, &composited, frame_id, on_displayed);
+            }
         }
         self.observe_display_time(&drawable);
         if transactional {
             let frame = if chrome {
-                TransactionFrame::Chrome(images)
+                TransactionFrame::Chrome(images, commit_watch)
             } else {
                 TransactionFrame::Queued(drawable, composited)
             };
@@ -1892,7 +1958,7 @@ impl MetalRenderer {
         layer_opaque: bool,
         format: MTLPixelFormat,
     ) {
-        let chrome = matches!(frame, TransactionFrame::Chrome(_));
+        let chrome = matches!(frame, TransactionFrame::Chrome(..));
         let wait = transaction_schedule_wait(
             self.deferred_present_ready.is_some(),
             chrome,
@@ -6443,6 +6509,71 @@ mod tests {
         assert_eq!(recorded.ivars().handlers.lock().len(), 1);
         drawable.present();
         assert_eq!(*times.lock(), [(73, Duration::from_millis(42_125))]);
+        Ok(())
+    }
+
+    fn displayed_frames(
+        renderer: &mut MetalRenderer,
+        frame_id: u64,
+    ) -> std::sync::mpsc::Receiver<(u64, Instant)> {
+        let (sent, displayed) = std::sync::mpsc::channel();
+        renderer.set_pending_display_watch(Some((
+            frame_id,
+            Arc::new(move |id| {
+                let _ = sent.send((id, Instant::now()));
+            }),
+        )));
+        displayed
+    }
+
+    #[test]
+    fn a_frame_shown_through_chrome_surfaces_reports_its_display_after_its_commit() -> Result<()> {
+        let refresh = 1. / 60.;
+        let mut renderer = MetalRenderer::new(Default::default(), false, false)?;
+        renderer.update_drawable_size(size(DevicePixels(32), DevicePixels(16)));
+        renderer.set_deferred_present_ready(Some(Arc::new(|| {})));
+        renderer.set_display_refresh_interval(refresh);
+        renderer.set_chrome_transaction(true);
+        let layer = renderer.layer().context("the Metal layer")?.retain();
+        for frame_id in 1..=3 {
+            let displayed = displayed_frames(&mut renderer, frame_id);
+            draw_chrome(&mut renderer, &layer)?;
+            assert!(
+                displayed.recv_timeout(Duration::from_millis(100)).is_err(),
+                "frame {frame_id} was reported before its transaction was committed"
+            );
+            let committed = Instant::now();
+            CATransaction::flush();
+            let (id, at) = displayed
+                .recv_timeout(Duration::from_secs(5))
+                .context("a frame shown through chrome surfaces never counts as displayed")?;
+            assert_eq!(id, frame_id);
+            assert!(
+                at - committed >= Duration::from_secs_f64(refresh * COMMIT_TO_DISPLAY_REFRESHES)
+            );
+        }
+        renderer.set_chrome_transaction(false);
+        assert!(renderer.uses_chrome_surfaces());
+        let displayed = displayed_frames(&mut renderer, 4);
+        draw_chrome(&mut renderer, &layer)?;
+        CATransaction::flush();
+        assert_eq!(displayed.recv_timeout(Duration::from_secs(5))?.0, 4);
+        Ok(())
+    }
+
+    #[test]
+    fn a_chrome_frame_that_is_never_presented_is_never_reported_as_displayed() -> Result<()> {
+        let mut renderer = MetalRenderer::new(Default::default(), false, false)?;
+        renderer.update_drawable_size(size(DevicePixels(32), DevicePixels(16)));
+        renderer.set_deferred_present_ready(Some(Arc::new(|| {})));
+        renderer.set_chrome_transaction(true);
+        let displayed = displayed_frames(&mut renderer, 1);
+        assert!(finished(renderer.draw(&Scene::default()))?);
+        let present = renderer.take_deferred_present();
+        assert!(present.is_some(), "chrome waits for its deferred present");
+        drop(present);
+        CATransaction::flush();
+        assert!(displayed.recv_timeout(Duration::from_millis(200)).is_err());
         Ok(())
     }
 

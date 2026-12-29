@@ -4039,6 +4039,7 @@ impl BrowserWindowView {
                 &tab,
                 key,
                 is_held,
+                crate::sidebar::motion_clock::now_in(cx),
             )
         {
             window.refresh();
