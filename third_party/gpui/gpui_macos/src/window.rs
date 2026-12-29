@@ -740,6 +740,12 @@ pub(crate) enum FrameSource {
     DisplayLink(Option<WindowFrameSource>),
 }
 
+#[derive(Clone, Copy, Default)]
+struct RefreshIntervals {
+    fastest: f64,
+    slowest: f64,
+}
+
 pub(crate) struct MacWindowState {
     pub(crate) handle: AnyWindowHandle,
     pub(crate) foreground_executor: ForegroundExecutor,
@@ -880,7 +886,7 @@ pub(crate) struct MacWindowState {
     cached_bounds: Cell<Option<(u64, Bounds<Pixels>)>>,
     cached_scale_factor: Cell<Option<(u64, f32)>>,
     cached_display_id: Cell<Option<(u64, Option<CGDirectDisplayID>)>>,
-    cached_refresh_interval: Cell<Option<(u64, f64)>>,
+    cached_refresh_intervals: Cell<Option<(u64, RefreshIntervals)>>,
     cached_appearance: Cell<Option<(u64, WindowAppearance)>>,
     cached_is_active: Cell<Option<bool>>,
 }
@@ -897,7 +903,7 @@ impl MacWindowState {
         self.cached_bounds.set(None);
         self.cached_scale_factor.set(None);
         self.cached_display_id.set(None);
-        self.cached_refresh_interval.set(None);
+        self.cached_refresh_intervals.set(None);
     }
 
     fn appearance(&self) -> WindowAppearance {
@@ -930,21 +936,28 @@ impl MacWindowState {
     }
 
     pub(super) fn cached_refresh_interval(&self) -> f64 {
+        self.refresh_intervals().fastest
+    }
+
+    fn refresh_intervals(&self) -> RefreshIntervals {
         let generation = DISPLAY_GENERATION.load(Ordering::Acquire);
-        if let Some((cached_gen, interval)) = self.cached_refresh_interval.get()
+        if let Some((cached_gen, intervals)) = self.cached_refresh_intervals.get()
             && cached_gen == generation
         {
-            return interval;
+            return intervals;
         }
         let screen: *mut AnyObject = unsafe { msg_send![self.native_window, screen] };
-        let interval = if screen.is_null() {
-            0.0
+        let intervals = if screen.is_null() {
+            RefreshIntervals::default()
         } else {
-            unsafe { msg_send![screen, minimumRefreshInterval] }
+            RefreshIntervals {
+                fastest: unsafe { msg_send![screen, minimumRefreshInterval] },
+                slowest: unsafe { msg_send![screen, maximumRefreshInterval] },
+            }
         };
-        self.cached_refresh_interval
-            .set(Some((generation, interval)));
-        interval
+        self.cached_refresh_intervals
+            .set(Some((generation, intervals)));
+        intervals
     }
 
     fn is_active(&self) -> bool {
@@ -2087,7 +2100,7 @@ impl MacWindow {
                 cached_bounds: Cell::new(None),
                 cached_scale_factor: Cell::new(None),
                 cached_display_id: Cell::new(None),
-                cached_refresh_interval: Cell::new(None),
+                cached_refresh_intervals: Cell::new(None),
                 cached_appearance: Cell::new(None),
                 cached_is_active: Cell::new(None),
             }));
@@ -2560,8 +2573,11 @@ impl MacWindow {
         mut native_view_layout: native_views::Layout,
     ) -> bool {
         if this.renderer.presents_with_transaction() || this.renderer.uses_chrome_surfaces() {
-            let interval = this.cached_refresh_interval();
-            this.renderer.set_display_refresh_interval(interval);
+            let intervals = this.refresh_intervals();
+            this.renderer
+                .set_display_refresh_interval(intervals.fastest);
+            this.renderer
+                .set_slowest_refresh_interval(intervals.slowest);
         }
         let watch =
             |this: &MacWindowState,

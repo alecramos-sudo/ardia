@@ -923,6 +923,16 @@ fn set_layer_opacity(layer: &CAMetalLayer, opaque: bool) {
 const POST_COMMIT_PHASE: std::ffi::c_int = 2;
 const COMMIT_TO_DISPLAY_REFRESHES: f64 = 2.;
 const FALLBACK_REFRESH_INTERVAL: f64 = 1. / 60.;
+const LONGEST_REFRESH_INTERVAL: f64 = 1. / 10.;
+
+fn commit_to_display(slowest_refresh_interval: f64) -> Duration {
+    let interval = if slowest_refresh_interval.is_finite() && slowest_refresh_interval > 0. {
+        slowest_refresh_interval.min(LONGEST_REFRESH_INTERVAL)
+    } else {
+        FALLBACK_REFRESH_INTERVAL
+    };
+    Duration::from_secs_f64(interval * COMMIT_TO_DISPLAY_REFRESHES)
+}
 
 struct CommitDisplayWatch {
     frame_id: u64,
@@ -931,19 +941,6 @@ struct CommitDisplayWatch {
 }
 
 impl CommitDisplayWatch {
-    fn new(frame_id: u64, on_displayed: FrameDisplayWatch, refresh_interval: f64) -> Self {
-        let interval = if refresh_interval > 0. {
-            refresh_interval
-        } else {
-            FALLBACK_REFRESH_INTERVAL
-        };
-        Self {
-            frame_id,
-            on_displayed,
-            delay: Duration::from_secs_f64(interval * COMMIT_TO_DISPLAY_REFRESHES),
-        }
-    }
-
     fn report_after_commit(self) {
         let Self {
             frame_id,
@@ -1100,6 +1097,7 @@ pub struct MetalRenderer {
     shows_native_views: bool,
     transaction_presents_handed_off: u64,
     display_refresh_interval: f64,
+    slowest_refresh_interval: f64,
     display_time_observer: Option<DisplayTimeObserver>,
     deferred_present_ready: Option<DeferredPresentReady>,
     deferred_present: Option<DeferredPresent>,
@@ -1475,6 +1473,7 @@ impl MetalRenderer {
             shows_native_views: false,
             transaction_presents_handed_off: 0,
             display_refresh_interval: 0.,
+            slowest_refresh_interval: 0.,
             display_time_observer: None,
             deferred_present_ready: None,
             deferred_present: None,
@@ -1878,11 +1877,11 @@ impl MetalRenderer {
         let mut commit_watch = None;
         if let Some((frame_id, on_displayed)) = display_watch {
             if chrome {
-                commit_watch = Some(CommitDisplayWatch::new(
+                commit_watch = Some(CommitDisplayWatch {
                     frame_id,
                     on_displayed,
-                    self.display_refresh_interval,
-                ));
+                    delay: commit_to_display(self.slowest_refresh_interval),
+                });
             } else {
                 attach_display_watch(&drawable, &composited, frame_id, on_displayed);
             }
@@ -2034,6 +2033,11 @@ impl MetalRenderer {
     #[allow(missing_docs)]
     pub fn set_display_refresh_interval(&mut self, interval: f64) {
         self.display_refresh_interval = interval;
+    }
+
+    #[allow(missing_docs)]
+    pub fn set_slowest_refresh_interval(&mut self, interval: f64) {
+        self.slowest_refresh_interval = interval;
     }
 
     #[allow(missing_docs)]
@@ -6528,11 +6532,12 @@ mod tests {
 
     #[test]
     fn a_frame_shown_through_chrome_surfaces_reports_its_display_after_its_commit() -> Result<()> {
-        let refresh = 1. / 60.;
+        let slowest = 1. / 30.;
         let mut renderer = MetalRenderer::new(Default::default(), false, false)?;
         renderer.update_drawable_size(size(DevicePixels(32), DevicePixels(16)));
         renderer.set_deferred_present_ready(Some(Arc::new(|| {})));
-        renderer.set_display_refresh_interval(refresh);
+        renderer.set_display_refresh_interval(1. / 120.);
+        renderer.set_slowest_refresh_interval(slowest);
         renderer.set_chrome_transaction(true);
         let layer = renderer.layer().context("the Metal layer")?.retain();
         for frame_id in 1..=3 {
@@ -6548,9 +6553,7 @@ mod tests {
                 .recv_timeout(Duration::from_secs(5))
                 .context("a frame shown through chrome surfaces never counts as displayed")?;
             assert_eq!(id, frame_id);
-            assert!(
-                at - committed >= Duration::from_secs_f64(refresh * COMMIT_TO_DISPLAY_REFRESHES)
-            );
+            assert!(at - committed >= commit_to_display(slowest));
         }
         renderer.set_chrome_transaction(false);
         assert!(renderer.uses_chrome_surfaces());
@@ -6562,16 +6565,31 @@ mod tests {
     }
 
     #[test]
+    fn the_wait_for_display_follows_the_slowest_refresh_and_always_ends() {
+        let fallback = commit_to_display(FALLBACK_REFRESH_INTERVAL);
+        for unknown in [0., -1., f64::NAN, f64::INFINITY] {
+            assert_eq!(commit_to_display(unknown), fallback);
+        }
+        assert_eq!(
+            commit_to_display(1. / 24.),
+            Duration::from_secs_f64(2. / 24.)
+        );
+        assert_eq!(commit_to_display(60.), Duration::from_millis(200));
+    }
+
+    #[test]
     fn a_chrome_frame_that_is_never_presented_is_never_reported_as_displayed() -> Result<()> {
         let mut renderer = MetalRenderer::new(Default::default(), false, false)?;
         renderer.update_drawable_size(size(DevicePixels(32), DevicePixels(16)));
         renderer.set_deferred_present_ready(Some(Arc::new(|| {})));
         renderer.set_chrome_transaction(true);
         let displayed = displayed_frames(&mut renderer, 1);
-        assert!(finished(renderer.draw(&Scene::default()))?);
+        let stall = renderer.stall_gpu_queue()?;
+        let drawn = renderer.draw(&Scene::default());
         let present = renderer.take_deferred_present();
-        assert!(present.is_some(), "chrome waits for its deferred present");
-        drop(present);
+        stall.release();
+        assert!(finished(drawn)?);
+        drop(present.context("a stalled frame waits for its deferred present")?);
         CATransaction::flush();
         assert!(displayed.recv_timeout(Duration::from_millis(200)).is_err());
         Ok(())
