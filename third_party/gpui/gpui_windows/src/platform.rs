@@ -41,6 +41,7 @@ use windows::{
     core::*,
 };
 
+use crate::fast::early_devices::{Early, take_or_make};
 use crate::*;
 use gpui::*;
 
@@ -83,6 +84,7 @@ pub struct WindowsPlatform {
     initial_windowing: RefCell<Option<WindowingRequest>>,
     /// Set to stop the current `VSyncProvider` thread, which runs while windowed.
     vsync_stop: RefCell<Option<Arc<AtomicBool>>>,
+    early_devices: RefCell<Option<Early<DirectXDevices>>>,
     // The below members will never change throughout the entire lifecycle of the app.
     /// Created with `headless()`: never windowed, and without a real text system.
     headless: bool,
@@ -246,7 +248,9 @@ impl WindowsPlatform {
                 "this thread already runs an attached GPUI platform"
             ));
         }
+        let early_devices = Early::start(DirectXDevices::new);
         let platform = Self::new(false)?;
+        *platform.early_devices.borrow_mut() = early_devices;
         *platform.inner.host_quit.borrow_mut() = Some(Rc::new(request_host_quit));
         ATTACHED_PLATFORM.with(|attached| *attached.borrow_mut() = Rc::downgrade(&platform.inner));
         Ok(platform)
@@ -337,6 +341,7 @@ impl WindowsPlatform {
             raw_window_handles,
             initial_windowing: RefCell::new(None),
             vsync_stop: RefCell::new(None),
+            early_devices: RefCell::new(None),
             headless,
             icon,
             background_executor,
@@ -370,6 +375,11 @@ impl WindowsPlatform {
     fn generate_creation_info(&self) -> WindowCreationInfo {
         WindowCreationInfo {
             icon: self.icon,
+            app_name: self
+                .app_identity
+                .borrow()
+                .as_ref()
+                .map(|(_, name)| name.as_str().into()),
             executor: self.foreground_executor.clone(),
             current_cursor: self.inner.state.current_cursor.get(),
             cursor_visible: self.inner.state.cursor_visible.clone(),
@@ -451,25 +461,39 @@ impl WindowsPlatform {
     /// Panics if DirectX can't be initialized, since the app can't start. Starts headless if this
     /// process can't show windows, for example when started over SSH.
     fn connect_initially(&self) {
+        if self.starts_windowed() {
+            self.attach_gpu()
+                .unwrap_or_else(|error| panic!("failed to initialize DirectX: {error:#}"));
+        }
+        if let Some(early) = self.early_devices.borrow_mut().as_mut() {
+            early.let_go();
+        }
+    }
+
+    fn starts_windowed(&self) -> bool {
         let request = self
             .initial_windowing
             .borrow_mut()
             .take()
             .unwrap_or_else(|| WindowingRequest::Windowed(GraphicalEnvironment::detect()));
         let WindowingRequest::Windowed(environment) = request else {
-            return;
+            return false;
         };
         if let Err(error) = check_can_show_windows(&environment) {
             log::info!("starting headless: {error:#}");
-            return;
+            return false;
         }
-        self.attach_gpu()
-            .unwrap_or_else(|error| panic!("failed to initialize DirectX: {error:#}"));
+        true
     }
 
     /// Creates the DirectX devices that windows draw with, and starts vsync.
     fn attach_gpu(&self) -> Result<()> {
-        let devices = DirectXDevices::new().context("Creating DirectX devices")?;
+        let devices = take_or_make(
+            self.early_devices.borrow_mut().take(),
+            |devices: &DirectXDevices| !check_device_lost(&devices.device),
+            DirectXDevices::new,
+        )
+        .context("Creating DirectX devices")?;
         *self.inner.state.directx_devices.borrow_mut() = Some(devices);
         self.begin_vsync_thread();
         Ok(())
@@ -584,9 +608,7 @@ fn nearest_in_owner_chain<T>(mut window: HWND, find: impl Fn(HWND) -> Option<T>)
     None
 }
 
-fn encode_restart_arguments(arguments: &[OsString]) -> OsString {
-    // `Start-Process` accepts a single native command line, so quote each argument according to
-    // the Windows argv parsing rules before passing the complete string through the environment.
+pub(crate) fn encode_arguments(arguments: &[impl AsRef<OsStr>]) -> OsString {
     let mut encoded = Vec::new();
 
     for (index, argument) in arguments.iter().enumerate() {
@@ -596,7 +618,7 @@ fn encode_restart_arguments(arguments: &[OsString]) -> OsString {
         encoded.push(b'"' as u16);
 
         let mut backslash_count = 0;
-        for code_unit in argument.encode_wide() {
+        for code_unit in argument.as_ref().encode_wide() {
             if code_unit == b'\\' as u16 {
                 backslash_count += 1;
             } else {
@@ -783,7 +805,7 @@ impl Platform for WindowsPlatform {
         self.foreground_executor
             .spawn(async move {
                 let mut command = new_std_command(powershell);
-                let arguments = encode_restart_arguments(&arguments);
+                let arguments = encode_arguments(&arguments);
                 command
                     .arg("-command")
                     .arg(script)
@@ -827,6 +849,10 @@ impl Platform for WindowsPlatform {
         WindowsDisplay::primary_monitor().map(|display| Rc::new(display) as Rc<dyn PlatformDisplay>)
     }
 
+    fn pointer_position(&self) -> Option<(DisplayId, Point<Pixels>)> {
+        WindowsDisplay::under_pointer()
+    }
+
     fn on_displays_changed(&self, callback: Box<dyn FnMut()>) {
         self.inner
             .state
@@ -850,6 +876,7 @@ impl Platform for WindowsPlatform {
     fn active_window(&self) -> Option<AnyWindowHandle> {
         let active_window_hwnd = unsafe { GetActiveWindow() };
         self.window_from_hwnd(active_window_hwnd)
+            .filter(|inner| !inner.state.fast_teardown.dropped())
             .map(|inner| inner.handle)
     }
 
@@ -1062,6 +1089,7 @@ impl Platform for WindowsPlatform {
     }
 
     fn set_app_identity(&self, identifier: &str, name: &str) {
+        *self.app_identity.borrow_mut() = Some((identifier.to_string(), name.to_string()));
         // If the process has package identity, it's automatally granted an AUMID by the system.
         if self.has_package_identity {
             return;
@@ -1077,7 +1105,6 @@ impl Platform for WindowsPlatform {
             log::warn!("failed to set the process AppUserModelID: {error}");
         }
         crate::taskbar_icon::use_app_id(identifier);
-        *self.app_identity.borrow_mut() = Some((identifier.to_string(), name.to_string()));
     }
 
     fn show_system_notification(&self, notification: gpui::SystemNotification) {
@@ -1179,7 +1206,7 @@ impl Platform for WindowsPlatform {
             let Some(window) = window_from_hwnd(handle.as_raw()) else {
                 continue;
             };
-            if window.state.hovered.get() {
+            if window.state.mouse_tracking.get().is_some() {
                 unsafe { SetCursor(None) };
                 break;
             }
@@ -1194,8 +1221,8 @@ impl Platform for WindowsPlatform {
         should_auto_hide_scrollbars().log_err().unwrap_or(false)
     }
 
-    fn write_to_clipboard(&self, item: ClipboardItem) {
-        write_to_clipboard(item);
+    fn write_to_clipboard(&self, item: ClipboardItem) -> bool {
+        write_to_clipboard(item)
     }
 
     fn read_from_clipboard(&self) -> Option<ClipboardItem> {
@@ -1573,11 +1600,7 @@ impl WindowsPlatformInner {
             return false;
         };
         let mut lock = all_windows.write();
-        let index = lock
-            .iter()
-            .position(|handle| handle.as_raw() == target_window)
-            .unwrap();
-        lock.remove(index);
+        lock.retain(|window| window.as_raw() != target_window);
 
         lock.is_empty()
     }
@@ -1827,6 +1850,10 @@ impl WindowsPlatform {
 
 impl Drop for WindowsPlatform {
     fn drop(&mut self) {
+        drop(self.early_devices.borrow_mut().take());
+        if let Some(helper) = &self.drop_target_helper {
+            helper.finish_prewarm();
+        }
         if self.is_attached() {
             self.retire_attached_windows();
             ATTACHED_PLATFORM.with(|attached| {
@@ -1861,6 +1888,7 @@ impl Drop for WindowsPlatform {
 
 pub(crate) struct WindowCreationInfo {
     pub(crate) icon: HICON,
+    pub(crate) app_name: Option<windows::core::HSTRING>,
     pub(crate) executor: ForegroundExecutor,
     pub(crate) current_cursor: Option<HCURSOR>,
     pub(crate) cursor_visible: Arc<AtomicBool>,
@@ -2002,6 +2030,7 @@ pub(crate) fn new_open_dialog(options: &PathPromptOptions) -> Result<IFileOpenDi
 pub(crate) fn new_save_dialog(
     directory: &Path,
     suggested_name: Option<&str>,
+    shows_extensions: bool,
 ) -> Result<IFileSaveDialog> {
     let dialog: IFileSaveDialog = unsafe { CoCreateInstance(&FileSaveDialog, None, CLSCTX_ALL)? };
     unsafe { dialog.SetOptions(save_dialog_options(dialog.GetOptions()?))? };
@@ -2028,8 +2057,17 @@ pub(crate) fn new_save_dialog(
             dialog
                 .SetFileName(&HSTRING::from(suggested_name))
                 .context("failed to set file name")
-                .log_err()
-        };
+                .log_err();
+        }
+        if let Some(extension) = crate::dialog::default_extension(suggested_name, shows_extensions)
+        {
+            unsafe {
+                dialog
+                    .SetDefaultExtension(&HSTRING::from(extension))
+                    .context("failed to set default extension")
+                    .log_err();
+            }
+        }
     }
 
     unsafe {
@@ -2049,7 +2087,7 @@ pub(crate) fn show_file_dialog(dialog: &IFileDialog, owner: Option<HWND>) -> Res
     }
 }
 
-fn file_system_path(item: &IShellItem) -> Result<PathBuf> {
+pub(crate) fn file_system_path(item: &IShellItem) -> Result<PathBuf> {
     let path = unsafe {
         let name = item.GetDisplayName(SIGDN_FILESYSPATH)?;
         let path = name.to_string();
@@ -2088,7 +2126,11 @@ pub(crate) fn file_save_dialog(
     suggested_name: Option<String>,
     owner: Option<HWND>,
 ) -> Result<Option<PathBuf>> {
-    let dialog = new_save_dialog(&directory, suggested_name.as_deref())?;
+    let dialog = new_save_dialog(
+        &directory,
+        suggested_name.as_deref(),
+        crate::dialog::shows_extensions(),
+    )?;
     if !show_file_dialog(&dialog, owner)? {
         return Ok(None);
     }
@@ -2341,30 +2383,26 @@ unsafe fn username_and_password(credential: &CREDENTIALW) -> Result<(String, Vec
 mod tests {
     use std::ffi::{OsStr, OsString};
 
-    use crate::clipboard::read_raw_clipboard_text;
-    use crate::{read_from_clipboard, write_to_clipboard};
-    use gpui::ClipboardItem;
+    use gpui::{Platform, WindowingRequest};
+    use windows::Win32::Foundation::HWND;
     use windows::Win32::Security::Credentials::{
         CRED_PERSIST_SESSION, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredFree, CredReadW,
         CredWriteW,
     };
-    use windows::core::{PCWSTR, PWSTR};
+    use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow};
+    use windows::core::{PCWSTR, PWSTR, w};
 
-    use super::{encode_restart_arguments, username_and_password};
+    use super::{
+        Early, WindowsPlatform, check_device_lost, encode_arguments, take_or_make,
+        username_and_password,
+    };
 
-    #[test]
-    fn vsync_dispatch_accepts_a_window_closed_after_taking_its_request() {
-        use crate::fast::frame_schedule::{FrameRequest, take_request};
-        use windows::{
-            Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow},
-            core::w,
-        };
-
-        let hwnd = unsafe {
+    fn hidden_window() -> HWND {
+        unsafe {
             CreateWindowExW(
                 Default::default(),
                 w!("STATIC"),
-                w!("gpui_vsync_close"),
+                w!("gpui_hidden_window"),
                 Default::default(),
                 0,
                 0,
@@ -2376,7 +2414,104 @@ mod tests {
                 None,
             )
             .unwrap()
+        }
+    }
+
+    #[test]
+    fn a_window_gets_the_device_its_platform_started_early() {
+        let platform = WindowsPlatform::new_attached(|| {}).unwrap();
+        let early = platform.early_devices.borrow_mut().take();
+        let started = take_or_make(early, |_| true, || panic!("made twice")).unwrap();
+        let handed_over = started.clone();
+        *platform.early_devices.borrow_mut() = Early::start(move || Ok(handed_over));
+        platform.attach_gpu().unwrap();
+        let drawn_with = platform.generate_creation_info().directx_devices.device;
+        assert_eq!(drawn_with, started.device);
+        assert!(!check_device_lost(&drawn_with));
+    }
+
+    #[test]
+    fn a_platform_that_starts_headless_lets_go_of_its_early_device() {
+        let platform = WindowsPlatform::new_attached(|| {}).unwrap();
+        assert!(platform.early_devices.borrow().is_some());
+        platform.set_initial_windowing(WindowingRequest::Headless);
+        platform.connect_initially();
+        assert!(!platform.is_windowed());
+        let early = platform.early_devices.borrow_mut().take();
+        let made_again = take_or_make(early, |_| true, || anyhow::bail!("made again"));
+        assert_eq!(made_again.err().unwrap().to_string(), "made again");
+    }
+
+    fn platform_with_its_threads_done() -> WindowsPlatform {
+        let platform = WindowsPlatform::new_attached(|| {}).unwrap();
+        drop(platform.early_devices.borrow_mut().take());
+        let helper = platform.drop_target_helper.as_ref().unwrap();
+        helper.finish_prewarm();
+        platform
+    }
+
+    #[test]
+    fn a_dropped_platform_leaves_no_drag_and_drop_thread_behind() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+            mpsc::channel,
         };
+
+        let platform = platform_with_its_threads_done();
+        let (start, started) = channel();
+        let (hurry, hurried) = channel::<()>();
+        let finished = Arc::new(AtomicBool::new(false));
+        let helper = platform.drop_target_helper.clone().unwrap();
+        helper.prewarm_on(std::thread::spawn({
+            let finished = finished.clone();
+            move || {
+                start.send(()).unwrap();
+                let _ = hurried.recv_timeout(std::time::Duration::from_millis(500));
+                finished.store(true, Ordering::Release);
+            }
+        }));
+        started.recv().unwrap();
+        drop(platform);
+        assert!(
+            finished.load(Ordering::Acquire),
+            "a process that ends now would hang in Windows' cleanup"
+        );
+        drop((hurry, helper));
+    }
+
+    #[test]
+    fn a_dropped_platform_leaves_no_graphics_thread_behind() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+            mpsc::channel,
+        };
+
+        let platform = platform_with_its_threads_done();
+        let (start, started) = channel();
+        let (hurry, hurried) = channel::<()>();
+        let finished = Arc::new(AtomicBool::new(false));
+        *platform.early_devices.borrow_mut() = Early::start({
+            let finished = finished.clone();
+            move || {
+                start.send(())?;
+                let _ = hurried.recv_timeout(std::time::Duration::from_millis(500));
+                finished.store(true, Ordering::Release);
+                anyhow::bail!("no device")
+            }
+        });
+        started.recv().unwrap();
+        drop(platform);
+        assert!(finished.load(Ordering::Acquire));
+        drop(hurry);
+    }
+
+    #[test]
+    fn vsync_dispatch_accepts_a_window_closed_after_taking_its_request() {
+        use crate::fast::frame_schedule::{FrameRequest, take_request};
+
+        let hwnd = hidden_window();
         let request = FrameRequest::new(Default::default());
         request.request();
         assert!(take_request(hwnd, &request));
@@ -2428,6 +2563,12 @@ mod tests {
             DestroyWindow(stranger).unwrap();
             DestroyWindow(app_window).unwrap();
         }
+    }
+
+    #[test]
+    fn closing_a_window_that_never_finished_opening_is_not_an_error() {
+        let platform = super::WindowsPlatform::new(true).unwrap();
+        platform.inner.close_one_window(Default::default());
     }
 
     #[test]
@@ -2511,61 +2652,18 @@ mod tests {
     }
 
     #[test]
-    fn test_encode_restart_arguments() {
-        assert_eq!(encode_restart_arguments(&[]), OsStr::new(""));
+    fn test_encode_arguments() {
+        assert_eq!(encode_arguments(&[] as &[OsString]), OsStr::new(""));
         assert_eq!(
-            encode_restart_arguments(&[
+            encode_arguments(&[
                 OsString::from("--user-data-dir"),
                 OsString::from(r"C:\Zed Data"),
             ]),
             OsStr::new(r#""--user-data-dir" "C:\Zed Data""#)
         );
         assert_eq!(
-            encode_restart_arguments(&[OsString::from(r"C:\")]),
+            encode_arguments(&[OsString::from(r"C:\")]),
             OsStr::new(r#""C:\\""#)
-        );
-    }
-
-    #[test]
-    fn test_clipboard() {
-        let item = ClipboardItem::new_string("你好，我是张小白".to_string());
-        write_to_clipboard(item.clone());
-        assert_eq!(read_from_clipboard(), Some(item));
-
-        let item = ClipboardItem::new_string("12345".to_string());
-        write_to_clipboard(item.clone());
-        assert_eq!(read_from_clipboard(), Some(item));
-
-        let item = ClipboardItem::new_string_with_json_metadata("abcdef".to_string(), vec![3, 4]);
-        write_to_clipboard(item.clone());
-        assert_eq!(read_from_clipboard(), Some(item));
-
-        let item =
-            ClipboardItem::new_string_with_json_metadata("before\0after".to_string(), vec![12]);
-        write_to_clipboard(item);
-        assert_eq!(
-            read_from_clipboard(),
-            Some(ClipboardItem::new_string_with_json_metadata(
-                "before after".to_string(),
-                vec![12],
-            )),
-        );
-
-        let item = ClipboardItem::new_string_with_json_metadata("a\nb\nc".to_string(), vec![5]);
-        write_to_clipboard(item.clone());
-        assert_eq!(read_raw_clipboard_text().as_deref(), Some("a\r\nb\r\nc"));
-        assert_eq!(read_from_clipboard(), Some(item));
-
-        let item =
-            ClipboardItem::new_string_with_json_metadata("a\r\nb\nc\rd".to_string(), vec![6]);
-        write_to_clipboard(item);
-        assert_eq!(read_raw_clipboard_text().as_deref(), Some("a\r\nb\r\nc\rd"));
-        assert_eq!(
-            read_from_clipboard(),
-            Some(ClipboardItem::new_string_with_json_metadata(
-                "a\nb\nc\rd".to_string(),
-                vec![6],
-            )),
         );
     }
 }

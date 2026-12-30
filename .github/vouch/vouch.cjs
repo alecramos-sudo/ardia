@@ -33,6 +33,7 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 const TAKE = "/take";
 const DROP = "/drop";
 const WORKFLOW_BOT = "github-actions[bot]";
+const READINESS_MARKER = "<!-- ardia:vouch-readiness -->";
 const OPEN_PR_LIMIT = 3;
 const RULED_TIERS = ["outsider", "trusted"];
 const BUG_LABEL = "bug";
@@ -42,6 +43,7 @@ const FAILED_CHECK_CONCLUSIONS = ["failure", "timed_out", "cancelled", "action_r
 const KNOWN_MERGEABLE = ["MERGEABLE", "CONFLICTING"];
 const MERGEABLE_SETTLE_ATTEMPTS = 3;
 const RULES_PAGE_SIZE = 25;
+const DETAILS_PAGE_SIZE = 100;
 const PULL_RULE_ACTIONS = ["edited", "synchronize", "ready_for_review", "converted_to_draft"];
 const MEDIA_EXTENSIONS = "png|jpe?g|gif|webp|avif|heic|svg|bmp|mp4|mov|webm|m4v|mkv|avi";
 const MEDIA_PATTERNS = [
@@ -58,27 +60,9 @@ const REVIEW_BOT_BLOCKS = [
 ];
 const CODE_SPAN = /^ {0,3}(`{3,})[^`\n]*$[\s\S]*?(?:^ {0,3}\1|(?![\s\S]))|^ {0,3}(~{3,}).*$[\s\S]*?(?:^ {0,3}\2|(?![\s\S]))|(`+)(?!`)(?:(?!\n\s*\n)[\s\S])*?(?<!`)\3(?!`)/gm;
 const CLOSING_REFERENCE = /(?:^|[^A-Za-z0-9_])(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?[^\S\n]+#(\d+)/gim;
-const GATED_WORKFLOWS = [
-  "bot.yml",
-  "mobile-core.yml",
-  "arch.yml",
-  "perf-gate.yml",
-  "linux.yml",
-  "linux-engine-fixtures.yml",
-  "windows.yml",
-  "rust.yml",
-  "gpui.yml",
-  "kani.yml",
-  "merge-check.yml",
-  "engine-series.yml",
-  "checks.yml",
-  "conventions.yml",
-  "windows-engine-inputs.yml",
-  "engine-ci.yml",
-  "verus.yml",
-];
+const GATED_WORKFLOWS = ["ci.yml", "verify-formal.yml", "engine.yml", "engine-android.yml"];
 const GATE_JOB = "gate";
-const GATE_JOB_BY_WORKFLOW = { "engine-ci.yml": "vouch" };
+const GATE_JOB_BY_WORKFLOW = { "engine.yml": "vouch" };
 const ROUTE_JOB = "route";
 const NOT_BUILD_JOBS = [GATE_JOB, ROUTE_JOB, ...Object.values(GATE_JOB_BY_WORKFLOW)];
 const TRUSTED_STATUSES = ["bot", "team", "collaborator", "vouched"];
@@ -87,6 +71,8 @@ const COLLABORATOR_ASSOCIATIONS = ["OWNER", "MEMBER", "COLLABORATOR"];
 const VOUCHED_LIST_PATH = ".github/VOUCHED.td";
 const TEAM_LIST_PATH = ".github/TEAM.td";
 const SWEEP_WRITE_INTERVAL_MS = 1000;
+const SWEEP_RERUN_WINDOW_MS = 48 * 60 * 60 * 1000;
+const SWEEP_RERUN_MIN_REMAINING = 2500;
 const RUN_SETTLE_INTERVAL_MS = 15000;
 const RUN_SETTLE_ATTEMPTS = 6;
 const REPO_ROOT = path.resolve(__dirname, "..", "..");
@@ -216,8 +202,8 @@ function isConflicting({ mergeable, labels }) {
   return (labels || []).includes(NEEDS_REBASE);
 }
 
-function hasFailedCheck(checks) {
-  return (checks || []).some((check) => FAILED_CHECK_CONCLUSIONS.includes(String(check.conclusion || "").toLowerCase()));
+function failedCheck(check) {
+  return FAILED_CHECK_CONCLUSIONS.includes(String(check.conclusion || "").toLowerCase());
 }
 
 function createdSinceClaims(createdAt) {
@@ -253,7 +239,7 @@ function holdsIssue(holder, login) {
 }
 
 function claimedByOthers(linkedIssues, login) {
-  return (linkedIssues || []).some((issue) => {
+  return (linkedIssues || []).filter((issue) => {
     const holder = issueHolder(issue);
     return Boolean(holder) && !holdsIssue(holder, login);
   });
@@ -306,25 +292,38 @@ function holderPattern(template, values) {
   return new RegExp(`^${source}$`);
 }
 
-function ruleLabels(pull) {
+function ruleDecision(pull, overLimitNote) {
   if (!RULED_TIERS.includes(pull.tier)) return null;
   if (String(pull.state || "").toLowerCase() !== "open" || !createdSinceRules(pull.createdAt)) return null;
-  const outsider = pull.tier === "outsider";
   const wanted = new Set();
-  if (outsider && (pull.position || 1) > OPEN_PR_LIMIT) wanted.add(OVER_LIMIT);
-  if (createdSinceClaims(pull.createdAt) && claimedByOthers(pull.linkedIssues, pull.login)) wanted.add(ALREADY_CLAIMED);
-  const conflicting = isConflicting(pull);
-  if (conflicting) wanted.add(NEEDS_REBASE);
-  const ready =
-    !pull.draft &&
-    hasMedia(pull.body) &&
-    !(pull.reviewThreads || []).some((thread) => !thread.resolved && thread.startedByBot) &&
-    !conflicting &&
-    !wanted.has(OVER_LIMIT) &&
-    !wanted.has(ALREADY_CLAIMED) &&
-    !hasFailedCheck(pull.checks);
-  wanted.add(ready ? READY : INCOMPLETE);
-  return RULE_LABELS.filter((name) => wanted.has(name));
+  const reasons = [];
+  if (pull.draft) reasons.push("This PR is still a draft.");
+  if (!hasMedia(pull.body)) reasons.push("Missing screenshot or video in the PR body.");
+  const threads = (pull.reviewThreads || []).filter((thread) => !thread.resolved && thread.startedByBot).length;
+  if (threads) reasons.push(`${threads} unresolved bot review thread${threads === 1 ? "" : "s"}.`);
+  if (isConflicting(pull)) {
+    wanted.add(NEEDS_REBASE);
+    reasons.push("Resolve the merge conflicts with the base branch.");
+  }
+  if (pull.tier === "outsider" && (pull.position || 1) > OPEN_PR_LIMIT) {
+    wanted.add(OVER_LIMIT);
+    reasons.push(overLimitNote);
+  }
+  const claimed = createdSinceClaims(pull.createdAt) ? claimedByOthers(pull.linkedIssues, pull.login) : [];
+  if (claimed.length) {
+    wanted.add(ALREADY_CLAIMED);
+    reasons.push(`Someone else already claimed ${claimed.map((issue) => `#${issue.number}`).join(", ")}.`);
+  }
+  const failures = (pull.checks || []).filter(failedCheck).map(({ name }) =>
+    String(name || "").replace(/[`\s]+/g, " ").trim().slice(0, 120) || "unnamed",
+  );
+  for (const name of [...new Set(failures)].sort()) reasons.push(`Check \`${name}\` did not pass.`);
+  wanted.add(reasons.length ? INCOMPLETE : READY);
+  return { labels: RULE_LABELS.filter((name) => wanted.has(name)), reasons };
+}
+
+function ruleLabels(pull) {
+  return ruleDecision(pull, OVER_LIMIT)?.labels ?? null;
 }
 
 function bugFixStatus(tier, rules) {
@@ -372,6 +371,7 @@ function createSession({ github, context, core, files, env = process.env, pace, 
     permissions: new Map(),
     issues: new Map(),
     openPulls: null,
+    openPullsByAuthor: new Map(),
     labelsReady: null,
   };
 }
@@ -569,12 +569,12 @@ async function skippedBuildRun(session, workflow, pr, { waitForCompletion }) {
   return null;
 }
 
-async function rerunSkippedBuilds(session, pr, { waitForCompletion = false } = {}) {
+async function rerunSkippedBuilds(session, pr, { waitForCompletion = false, workflows = GATED_WORKFLOWS } = {}) {
   const { github, repo, core } = session;
   const headSha = pr.head && pr.head.sha;
   const started = [];
   if (!headSha) return started;
-  for (const workflow of GATED_WORKFLOWS) {
+  for (const workflow of workflows) {
     const run = await skippedBuildRun(session, workflow, pr, { waitForCompletion });
     if (!run) continue;
     try {
@@ -588,12 +588,116 @@ async function rerunSkippedBuilds(session, pr, { waitForCompletion = false } = {
   return started;
 }
 
-async function openIssuesBy(session, login) {
+const RERUN_SUITES_QUERY = `
+query VouchRerunSuites($owner: String!, $repo: String!, $number: Int!) {
+  repository(owner: $owner, name: $repo) {
+    pullRequest(number: $number) {
+      commits(last: 1) {
+        nodes {
+          commit {
+            oid
+            checkSuites(first: 100) {
+              pageInfo { hasNextPage }
+              nodes {
+                status
+                conclusion
+                workflowRun { event file { path } }
+                checkRuns(first: 100) {
+                  pageInfo { hasNextPage }
+                  nodes { name conclusion }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}`;
+
+function workflowFileOf(filePath) {
+  if (!filePath || !filePath.startsWith(".github/workflows/")) return null;
+  const name = filePath.slice(".github/workflows/".length);
+  return name.includes("/") ? null : name;
+}
+
+function suiteHasSkippedBuild(suite, workflow) {
+  if (suite.checkRuns && suite.checkRuns.pageInfo && suite.checkRuns.pageInfo.hasNextPage) return true;
+  const runs = nodesOf(suite.checkRuns);
+  if (!runs.length) return false;
+  const gateJob = gateJobOf(workflow);
+  const buildJobs = runs.filter((job) => !NOT_BUILD_JOBS.includes(job.name));
+  return (
+    runs.some((job) => job.name === gateJob && String(job.conclusion || "").toLowerCase() === "success") &&
+    buildJobs.length > 0 &&
+    buildJobs.every((job) => String(job.conclusion || "").toLowerCase() === "skipped")
+  );
+}
+
+async function candidateWorkflowsForRerun(session, pr) {
   const { github, repo } = session;
-  const issues = await github
+  const headSha = pr.head && pr.head.sha;
+  if (!headSha) return [];
+  if (typeof github.graphql !== "function") return null;
+  let data;
+  try {
+    data = await github.graphql(RERUN_SUITES_QUERY, { ...repo, number: pr.number });
+  } catch {
+    return null;
+  }
+  const commitNode = nodesOf(data && data.repository && data.repository.pullRequest && data.repository.pullRequest.commits)[0];
+  const commit = commitNode && commitNode.commit;
+  if (!commit || commit.oid !== headSha) return null;
+  const suites = commit.checkSuites;
+  if (!suites || (suites.pageInfo && suites.pageInfo.hasNextPage)) return null;
+  const matched = new Set();
+  for (const suite of nodesOf(suites)) {
+    const run = suite && suite.workflowRun;
+    if (!run || run.event !== "pull_request") continue;
+    if (String(suite.status || "").toLowerCase() !== "completed") continue;
+    if (String(suite.conclusion || "").toLowerCase() !== "success") continue;
+    const workflow = workflowFileOf(run.file && run.file.path);
+    if (!workflow || !GATED_WORKFLOWS.includes(workflow)) continue;
+    if (suiteHasSkippedBuild(suite, workflow)) matched.add(workflow);
+  }
+  return GATED_WORKFLOWS.filter((workflow) => matched.has(workflow));
+}
+
+function rerunFloorOf(limit) {
+  return typeof limit === "number" && limit > 0 ? Math.min(SWEEP_RERUN_MIN_REMAINING, Math.floor(limit / 2)) : SWEEP_RERUN_MIN_REMAINING;
+}
+
+async function coreRateLimitStatus(session) {
+  const rateLimit = session.github.rest && session.github.rest.rateLimit;
+  if (!rateLimit || typeof rateLimit.get !== "function") return { remaining: Infinity, floor: SWEEP_RERUN_MIN_REMAINING };
+  try {
+    const { data } = await rateLimit.get();
+    const core = data && data.resources && data.resources.core;
+    const remaining = core && typeof core.remaining === "number" ? core.remaining : 0;
+    return { remaining, floor: rerunFloorOf(core && core.limit) };
+  } catch (error) {
+    session.core.warning(`Could not read REST rate limit (${error.message}); stopping sweep build re-runs`);
+    return { remaining: 0, floor: SWEEP_RERUN_MIN_REMAINING };
+  }
+}
+
+function updatedWithin(pr, nowMs, windowMs = SWEEP_RERUN_WINDOW_MS) {
+  const stamp = pr.updated_at || pr.created_at;
+  if (!stamp) return false;
+  const at = Date.parse(stamp);
+  return Number.isFinite(at) && nowMs - at <= windowMs;
+}
+
+async function openItemsBy(session, login) {
+  const { github, repo } = session;
+  const items = await github
     .paginate(github.rest.issues.listForRepo, { ...repo, creator: login, state: "open", per_page: 100 })
     .catch(ignoreStatus(404, 422));
-  return (issues || []).filter((issue) => !issue.pull_request);
+  return items || [];
+}
+
+async function openIssuesBy(session, login) {
+  return (await openItemsBy(session, login)).filter((issue) => !issue.pull_request);
 }
 
 const CLAIM_ISSUE_FRAGMENT = `
@@ -605,8 +709,22 @@ fragment ClaimIssue on Issue {
   closedByPullRequestsReferences(first: 20, includeClosedPrs: false) { nodes { number state createdAt author { __typename login } } }
 }`;
 
-const RULE_PULL_FRAGMENT = `
-fragment RulePull on PullRequest {
+const REVIEW_THREAD_FIELDS = "isResolved comments(first: 1) { nodes { author { __typename login } } }";
+
+const RULE_COMMENT_FIELDS = `
+  pageInfo { hasNextPage endCursor }
+  nodes { fullDatabaseId author { __typename login } body }`;
+
+const RULE_NOTES_QUERY = `
+query VouchRuleNotes($ids: [ID!]!, $after: String) {
+  nodes(ids: $ids) {
+    id
+    ... on PullRequest { comments(first: 20, after: $after) { ${RULE_COMMENT_FIELDS} } }
+  }
+}`;
+
+const RULE_PULL_FIELDS = `
+  id
   number
   state
   isDraft
@@ -618,8 +736,6 @@ fragment RulePull on PullRequest {
   authorAssociation
   author { __typename login }
   labels(first: 100) { nodes { name } }
-  closingIssuesReferences(first: 20) { nodes { ...ClaimIssue } }
-  reviewThreads(last: 100) { nodes { isResolved comments(first: 1) { nodes { author { __typename login } } } } }
   commits(last: 1) {
     nodes {
       commit {
@@ -642,18 +758,21 @@ fragment RulePull on PullRequest {
         }
       }
     }
-  }
-}
-${CLAIM_ISSUE_FRAGMENT}`;
+  }`;
 
 const RULE_PULL_QUERY = `
 query VouchRulePull($owner: String!, $repo: String!, $number: Int!) {
   repository(owner: $owner, name: $repo) {
     defaultBranchRef { name }
-    pullRequest(number: $number) { ...RulePull }
+    pullRequest(number: $number) {
+      ${RULE_PULL_FIELDS}
+      comments(first: 20) { ${RULE_COMMENT_FIELDS} }
+      closingIssuesReferences(first: 20) { nodes { ...ClaimIssue } }
+      reviewThreads(last: 100) { nodes { ${REVIEW_THREAD_FIELDS} } }
+    }
   }
 }
-${RULE_PULL_FRAGMENT}`;
+${CLAIM_ISSUE_FRAGMENT}`;
 
 const RULE_PULLS_QUERY = `
 query VouchRulePulls($owner: String!, $repo: String!, $first: Int!, $after: String) {
@@ -661,11 +780,24 @@ query VouchRulePulls($owner: String!, $repo: String!, $first: Int!, $after: Stri
     defaultBranchRef { name }
     pullRequests(states: OPEN, first: $first, after: $after, orderBy: { field: CREATED_AT, direction: DESC }) {
       pageInfo { hasNextPage endCursor }
-      nodes { ...RulePull }
+      nodes {
+        ${RULE_PULL_FIELDS}
+        closingIssuesReferences(first: 20) { nodes { id } }
+        reviewThreads(last: 100) { nodes { id isResolved } }
+      }
     }
   }
+}`;
+
+const RULE_DETAILS_QUERY = `
+query VouchRuleDetails($ids: [ID!]!) {
+  nodes(ids: $ids) {
+    id
+    ... on Issue { ...ClaimIssue }
+    ... on PullRequestReviewThread { ${REVIEW_THREAD_FIELDS} }
+  }
 }
-${RULE_PULL_FRAGMENT}`;
+${CLAIM_ISSUE_FRAGMENT}`;
 
 const MERGEABLE_QUERY = `
 query VouchMergeable($owner: String!, $repo: String!, $number: Int!) {
@@ -823,6 +955,8 @@ function pullFacts(node, defaultBranch) {
     number: node.number,
     state: String(node.state || "").toLowerCase(),
     createdAt: node.createdAt,
+    id: node.id,
+    comments: node.comments,
     draft: Boolean(node.isDraft),
     body: node.body || "",
     mergeable: node.mergeable,
@@ -853,9 +987,44 @@ async function readRulePull(session, number) {
   return pullFacts(repository.pullRequest, defaultBranch);
 }
 
+async function readRuleDetails(session, ids, query = RULE_DETAILS_QUERY) {
+  const details = new Map();
+  for (let start = 0; start < ids.length; start += DETAILS_PAGE_SIZE) {
+    const page = ids.slice(start, start + DETAILS_PAGE_SIZE);
+    const data = await session.github.graphql(query, { ids: page }).catch((error) => {
+      ignoreGraphNotFound(error);
+      if (!error.data) throw error;
+      return error.data;
+    });
+    for (const node of data.nodes) if (node) details.set(node.id, node);
+  }
+  return details;
+}
+
+async function withRuleDetails(session, listed) {
+  const ids = new Set();
+  const pulls = [];
+  for (const node of listed) {
+    if (!RULED_TIERS.includes(await tierOf(session, actorLogin(node.author), node.authorAssociation))) continue;
+    pulls.push(node.id);
+    const unresolved = nodesOf(node.reviewThreads).filter((thread) => !thread.isResolved);
+    for (const { id } of [...nodesOf(node.closingIssuesReferences), ...unresolved]) ids.add(id);
+  }
+  const details = await readRuleDetails(session, [...ids]);
+  const notes = await readRuleDetails(session, pulls, RULE_NOTES_QUERY);
+  const detailed = (connection) => ({ nodes: nodesOf(connection).map(({ id }) => details.get(id)).filter(Boolean) });
+  return listed.map((node) => ({
+    ...node,
+    comments: notes.get(node.id)?.comments,
+    closingIssuesReferences: detailed(node.closingIssuesReferences),
+    reviewThreads: detailed(node.reviewThreads),
+  }));
+}
+
 async function readNewRulePulls(session) {
   const { github, repo } = session;
   const found = [];
+  const factsOf = async (defaultBranch) => (await withRuleDetails(session, found)).map((node) => pullFacts(node, defaultBranch));
   let after = null;
   for (;;) {
     const data = await github.graphql(RULE_PULLS_QUERY, { owner: repo.owner, repo: repo.repo, first: RULES_PAGE_SIZE, after });
@@ -868,9 +1037,9 @@ async function readNewRulePulls(session) {
         reachedOlder = true;
         continue;
       }
-      found.push(pullFacts(node, defaultBranch));
+      found.push(node);
     }
-    if (reachedOlder || !page.pageInfo.hasNextPage) return found;
+    if (reachedOlder || !page.pageInfo.hasNextPage) return factsOf(defaultBranch);
     after = page.pageInfo.endCursor;
   }
 }
@@ -943,14 +1112,15 @@ async function tierOf(session, login, association) {
   return ruleTier(await statusOf(session, login, association));
 }
 
-async function openPullsOf(session) {
-  if (!session.openPulls) {
-    const { github, repo } = session;
-    session.openPulls = github
-      .paginate(github.rest.pulls.list, { ...repo, state: "open", per_page: 100 })
-      .then((pulls) => pulls.filter((pull) => pull.state === "open").map(openPullEntry));
+async function openPullsOf(session, login) {
+  if (!login) return [];
+  if (session.openPulls) return (await session.openPulls).filter((pull) => sameLogin(pull.login, login));
+  const key = login.toLowerCase();
+  if (!session.openPullsByAuthor.has(key)) {
+    const listed = openItemsBy(session, login).then((items) => items.filter((item) => item.pull_request).map(openPullEntry));
+    session.openPullsByAuthor.set(key, listed);
   }
-  return session.openPulls;
+  return session.openPullsByAuthor.get(key);
 }
 
 function openPullEntry(pull) {
@@ -958,7 +1128,7 @@ function openPullEntry(pull) {
 }
 
 async function positionOf(session, facts, { closed = null, opened = null } = {}) {
-  let pulls = (await openPullsOf(session)).filter((pull) => pull.number !== closed);
+  let pulls = (await openPullsOf(session, facts.login)).filter((pull) => pull.number !== closed);
   if (opened && !pulls.some((pull) => pull.number === opened.number)) pulls = [...pulls, opened];
   if (!pulls.some((pull) => pull.number === facts.number)) {
     pulls = [...pulls, { number: facts.number, login: facts.login, createdAt: facts.createdAt }];
@@ -995,13 +1165,35 @@ function planRetiredCleanup(session, facts, tier) {
   return { facts, change, add: [], remove, note: false, wantedStatus };
 }
 
+async function planReadinessNote(session, facts, reasons, overLimitNote) {
+  let page = facts.comments;
+  let existing;
+  while (page) {
+    existing = nodesOf(page).find((comment) =>
+      actorLogin(comment.author) === WORKFLOW_BOT &&
+      (comment.body.startsWith(READINESS_MARKER) || comment.body.trim() === overLimitNote),
+    );
+    if (existing || !page.pageInfo.hasNextPage) break;
+    const data = await session.github.graphql(RULE_NOTES_QUERY, { ids: [facts.id], after: page.pageInfo.endCursor });
+    page = data.nodes[0]?.comments;
+  }
+  if (!existing && !reasons.length) return null;
+  const message = reasons.length
+    ? `Vouch marked this PR \`incomplete\`.\n\n- ${reasons.join("\n- ")}\n\nComment \`/recheck\` to refresh this list.`
+    : "Vouch marked this PR `ready`.";
+  const body = `${READINESS_MARKER}\n${message}`;
+  return existing?.body === body ? null : { id: existing?.fullDatabaseId, body };
+}
+
 async function planRules(session, facts, around) {
   if (facts.state !== "open" || !createdSinceRules(facts.createdAt)) return null;
   const tier = await tierOf(session, facts.login, facts.association);
   if (!RULED_TIERS.includes(tier)) return tier === "denounced" ? null : planRetiredCleanup(session, facts, tier);
   const position = tier === "outsider" ? await positionOf(session, facts, around) : 1;
   const linkedIssues = await linkedIssuesOf(session, facts);
-  const wanted = ruleLabels({ ...facts, tier, position, linkedIssues });
+  const values = { ...templateValues(session, facts.login, facts.defaultBranch), limit: OPEN_PR_LIMIT };
+  const overLimitNote = fillTemplate(session.files.overLimitNote, values);
+  const { labels: wanted, reasons } = ruleDecision({ ...facts, tier, position, linkedIssues }, overLimitNote);
   const present = MANAGED_RULE_LABELS.filter((name) => facts.labels.includes(name));
   const add = wanted.filter((name) => !present.includes(name));
   const remove = present.filter((name) => !wanted.includes(name));
@@ -1010,9 +1202,9 @@ async function planRules(session, facts, around) {
   const writeStatus =
     Boolean(wantedStatus) && Boolean(facts.headSha) && (tier === "outsider" || Boolean(facts.currentStatus)) &&
     statusDiffers(facts.currentStatus, wantedStatus);
-  const note = add.includes(OVER_LIMIT);
-  if (!add.length && !remove.length && !writeStatus) return null;
-  const change = { number: facts.number, login: facts.login, tier, from: present, to: wanted, add, remove, status: writeStatus ? wantedStatus.state : null, note };
+  const note = await planReadinessNote(session, facts, reasons, overLimitNote);
+  if (!add.length && !remove.length && !writeStatus && !note) return null;
+  const change = { number: facts.number, login: facts.login, tier, from: present, to: wanted, add, remove, status: writeStatus ? wantedStatus.state : null, note: Boolean(note) };
   return { facts, change, add, remove, note, wantedStatus: writeStatus ? wantedStatus : null };
 }
 
@@ -1054,8 +1246,11 @@ async function applyRules(session, given, { dryRun = false, around = {}, readAga
     );
   }
   if (note) {
-    const values = { ...templateValues(session, facts.login, facts.defaultBranch), limit: OPEN_PR_LIMIT };
-    await postOnce(session, facts.number, fillTemplate(session.files.overLimitNote, values));
+    await write(session, () =>
+      note.id
+        ? github.rest.issues.updateComment({ ...repo, comment_id: note.id, body: note.body })
+        : github.rest.issues.createComment({ ...repo, issue_number: facts.number, body: note.body }),
+    );
   }
   return change;
 }
@@ -1086,11 +1281,8 @@ async function evaluateAuthorRules(session, pull, { closed }) {
   const leftover = tier !== "denounced" && carriesRetiredLabel(labelNames(pull));
   if (!closed && createdSinceRules(pull.created_at) && (RULED_TIERS.includes(tier || "outsider") || leftover)) await evaluate(pull.number);
   if (tier === "outsider") {
-    const others = (await openPullsOf(session)).filter(
-      (other) =>
-        other.number !== pull.number &&
-        (other.login || "").toLowerCase() === login.toLowerCase() &&
-        createdSinceRules(other.createdAt),
+    const others = (await openPullsOf(session, login)).filter(
+      (other) => other.number !== pull.number && createdSinceRules(other.createdAt),
     );
     for (const other of others) await evaluate(other.number);
   }
@@ -1307,7 +1499,7 @@ async function writeSweepSummary(session, report) {
   const lines = [
     `## Vouch sweep${report.dryRun ? " (dry run, nothing written)" : ""}`,
     "",
-    "| Label | Pull requests |",
+    "| Label | Open pull requests |",
     "| --- | --- |",
     ...VOUCH_LABELS.map((label) => `| \`${label}\` | ${report.counts[label]} |`),
     "",
@@ -1323,6 +1515,11 @@ async function writeSweepSummary(session, report) {
     "",
     report.rerun.length ? `### Builds started (${report.rerun.length})` : "No waiting builds to start.",
     ...report.rerun.map((item) => `- ${item.workflow} for pull request #${item.number}`),
+    ...(report.rerunStopped
+      ? [
+          `- Stopped build re-runs early with ${report.rerunStopped.remaining} core REST requests remaining (${report.rerunStopped.skipped} pull ${report.rerunStopped.skipped === 1 ? "request" : "requests"} left unchecked).`,
+        ]
+      : []),
     "",
     ...claimSummaryLines(report),
     "",
@@ -1340,24 +1537,28 @@ async function sweep(session, { dryRun }) {
     changes: [],
     closed: [],
     rerun: [],
+    rerunStopped: null,
     rules: [],
     ruleCounts: Object.fromEntries(RULE_LABELS.map((label) => [label, 0])),
     claims: { held: 0, released: [] },
   };
   const mayHaveWaitingBuild = [];
-  const pulls = await github.paginate(github.rest.pulls.list, { ...repo, state: "all", per_page: 100 });
+  const pulls = await github.paginate(github.rest.pulls.list, { ...repo, state: "open", per_page: 100 });
   session.openPulls = Promise.resolve(pulls.filter((pr) => pr.state === "open").map(openPullEntry));
   for (const pr of pulls) {
     const login = loginOf(pr);
     const status = await statusOf(session, login, pr.author_association);
     const label = labelForStatus(status);
     report.counts[label] += 1;
-    const approved = label === TRUSTED || (label === UNVOUCHED && labelNames(pr).includes(RUN_CI));
-    if (pr.state === "open" && approved) mayHaveWaitingBuild.push(pr);
     const change = await applyLabel(session, pr, label, { dryRun });
     if (change) {
       report.changes.push(change);
       core.info(`${dryRun ? "Would change" : "Changed"} ${describeChange(change)}`);
+    }
+    const approved = label === TRUSTED || (label === UNVOUCHED && labelNames(pr).includes(RUN_CI));
+    const newlyApproved = Boolean(change && change.to === TRUSTED && !change.from.includes(TRUSTED));
+    if (pr.state === "open" && approved && (newlyApproved || updatedWithin(pr, session.now()))) {
+      mayHaveWaitingBuild.push(pr);
     }
     if (status === "denounced" && pr.state === "open") {
       core.info(`${dryRun ? "Would close" : "Closing"} pull request #${pr.number} by ${login}`);
@@ -1377,8 +1578,33 @@ async function sweep(session, { dryRun }) {
       }
     }
   }
-  if (!dryRun) {
-    for (const pr of mayHaveWaitingBuild) report.rerun.push(...(await rerunSkippedBuilds(session, pr)));
+  if (!dryRun && mayHaveWaitingBuild.length) {
+    for (let index = 0; index < mayHaveWaitingBuild.length; index += 1) {
+      const { remaining, floor } = await coreRateLimitStatus(session);
+      if (remaining < floor) {
+        const skipped = mayHaveWaitingBuild.length - index;
+        report.rerunStopped = { remaining, floor, skipped };
+        core.warning(
+          `Stopped sweep build re-runs with ${remaining} core REST requests remaining (budget floor ${floor}); ${skipped} pull ${skipped === 1 ? "request" : "requests"} left unchecked`,
+        );
+        break;
+      }
+      const pr = mayHaveWaitingBuild[index];
+      try {
+        const candidates = await candidateWorkflowsForRerun(session, pr);
+        if (candidates === null || candidates.length) {
+          report.rerun.push(...(await rerunSkippedBuilds(session, pr, { workflows: candidates || GATED_WORKFLOWS })));
+        }
+      } catch (error) {
+        const skipped = mayHaveWaitingBuild.length - index;
+        const status = await coreRateLimitStatus(session);
+        report.rerunStopped = { remaining: status.remaining, floor: status.floor, skipped, error: error.message };
+        core.warning(
+          `Stopped sweep build re-runs on pull request #${pr.number} (${error.message}); ${skipped} pull ${skipped === 1 ? "request" : "requests"} left unchecked`,
+        );
+        break;
+      }
+    }
   }
   await claimsPass(session, report, { dryRun });
   await rulesPass(session, report, { dryRun });
@@ -1491,6 +1717,7 @@ async function gate(args) {
 }
 
 module.exports = {
+  QUERIES: { RULE_PULL_QUERY, RULE_PULLS_QUERY, RULE_DETAILS_QUERY, RULE_NOTES_QUERY },
   rollupChecks,
   DRAFT_RUN,
   TRUSTED,
@@ -1512,6 +1739,8 @@ module.exports = {
   CLAIMS_START,
   CLAIM_QUIET_DAYS,
   OPEN_PR_LIMIT,
+  SWEEP_RERUN_WINDOW_MS,
+  SWEEP_RERUN_MIN_REMAINING,
   BUG_FIX_STATUS_CONTEXT,
   LAND_GATE_CHECK,
   LAND_WORKFLOW,

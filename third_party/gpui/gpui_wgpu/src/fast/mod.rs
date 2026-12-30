@@ -21,9 +21,13 @@ pub(crate) mod emoji_fonts;
 pub(crate) mod error_scopes;
 pub mod font_weights;
 pub(crate) mod frame;
+pub(crate) mod frame_blur;
 pub(crate) mod globals;
+pub(crate) mod late_fonts;
 pub(crate) mod layers;
 pub(crate) mod limits;
+#[cfg(not(target_family = "wasm"))]
+pub(crate) mod old_mesa;
 pub(crate) mod pass_state;
 pub(crate) mod pipelines;
 pub(crate) mod rounded_clip;

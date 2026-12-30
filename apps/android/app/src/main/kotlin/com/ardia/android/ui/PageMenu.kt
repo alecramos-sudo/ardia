@@ -80,13 +80,14 @@ import com.ardia.design.ArdiaSymbols
 import com.ardia.design.Corners
 import com.ardia.design.LocalReduceMotion
 import com.ardia.mobile.Tab
+import com.ardia.mobile.cleanLinkTitle
 import com.ardia.mobile.cleanUrl
 import com.ardia.mobile.markdownLink
 import kotlinx.coroutines.launch
 
 fun cleanLink(url: String, clean: (String) -> String = ::cleanUrl): String = runCatching { clean(url) }.getOrDefault(url)
 
-fun cleanSharedTitle(title: String): String = if (title.trim().any(Char::isWhitespace)) title else cleanLink(title.trim())
+fun cleanSharedTitle(title: String, url: String = "", clean: (String, String) -> String = ::cleanLinkTitle): String = runCatching { clean(title, url) }.getOrDefault(title)
 
 fun cleanLinkAsMarkdown(url: String, title: String, format: (String, String) -> String = ::markdownLink): String = runCatching { format(title, url) }.getOrDefault(url)
 
@@ -105,7 +106,7 @@ fun shareLink(context: Context, url: String, title: String?) {
     val send = Intent(Intent.ACTION_SEND).apply {
         type = "text/plain"
         putExtra(Intent.EXTRA_TEXT, cleanLink(url))
-        if (!title.isNullOrBlank()) putExtra(Intent.EXTRA_SUBJECT, cleanSharedTitle(title))
+        if (!title.isNullOrBlank()) putExtra(Intent.EXTRA_SUBJECT, cleanSharedTitle(title, url))
     }
     context.startActivity(Intent.createChooser(send, null).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
 }
@@ -141,9 +142,10 @@ fun PageMenuSheet(browser: Browser, tab: Tab, page: Page?) {
         modifier = Modifier.statusBarsPadding(),
         containerColor = scheme.surfaceContainerLow,
         dragHandle = null,
+        contentWindowInsets = { sheetInsets() },
     ) {
         BackHandler(enabled = pane == PageMenuPane.Site) { pane = PageMenuPane.Main }
-        AnimatedContent(targetState = pane, transitionSpec = { paneTransition(targetState == PageMenuPane.Site, reduceMotion) }, label = "page-menu-pane") { shown ->
+        AnimatedContent(targetState = pane, modifier = Modifier.solidNavigationStrip(scheme.surfaceContainerLow), transitionSpec = { paneTransition(targetState == PageMenuPane.Site, reduceMotion) }, label = "page-menu-pane") { shown ->
             if (shown == PageMenuPane.Site) {
                 Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).navigationBarsPadding().padding(bottom = 12.dp)) {
                     PageSiteSettingsPane(browser, tab, page, state, back = { pane = PageMenuPane.Main }, dismiss = dismiss, note = feedback) { feedback = it }
@@ -431,8 +433,8 @@ fun LinkMenuSheet(browser: Browser, menu: LinkMenu) {
     }
     val privately = menu.isPrivate
     val peekable = LinkPeek.peekableLink(target, menu.inPeek)
-    ModalBottomSheet(onDismissRequest = browser::dismissLinkMenu, containerColor = scheme.surfaceContainerLow) {
-        Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(bottom = 12.dp)) {
+    ModalBottomSheet(onDismissRequest = browser::dismissLinkMenu, containerColor = scheme.surfaceContainerLow, contentWindowInsets = { sheetInsets() }) {
+        Column(Modifier.fillMaxWidth().solidNavigationStrip(scheme.surfaceContainerLow).navigationBarsPadding().padding(bottom = 12.dp)) {
             Text(
                 (target as? PressTarget.Link)?.text?.takeIf { it.isNotBlank() } ?: link ?: target.url,
                 modifier = Modifier.padding(horizontal = 24.dp, vertical = 8.dp),
@@ -486,7 +488,7 @@ fun LinkMenuSheet(browser: Browser, menu: LinkMenu) {
 }
 
 @Composable
-fun PageRequestDialog(request: PageRequest, onChooseFiles: (PageRequest) -> Unit) {
+fun PageRequestDialog(request: PageRequest, onChooseFiles: (PageRequest) -> Unit, isPrivate: Boolean) {
     val context = LocalContext.current
     val title = remember(request.id) { runCatching { request.title(context) }.getOrDefault(request.host) }
     when (val kind = request.kind) {
@@ -511,7 +513,9 @@ fun PageRequestDialog(request: PageRequest, onChooseFiles: (PageRequest) -> Unit
                 text = {
                     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         if (kind.message.isNotBlank()) Text(kind.message)
-                        OutlinedTextField(value = text, onValueChange = { text = it }, singleLine = true)
+                        NoPersonalizedLearning(isPrivate) {
+                            OutlinedTextField(value = text, onValueChange = { text = it }, singleLine = true)
+                        }
                     }
                 },
                 confirmButton = { TextButton(onClick = { request.answer(PageRequest.Answer.Text(text)) }) { Text("OK") } },
@@ -525,10 +529,12 @@ fun PageRequestDialog(request: PageRequest, onChooseFiles: (PageRequest) -> Unit
                 onDismissRequest = request::dismiss,
                 title = { Text(title) },
                 text = {
-                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        runCatching { request.message(context) }.getOrNull()?.let { Text(it) }
-                        OutlinedTextField(value = user, onValueChange = { user = it }, singleLine = true, label = { Text("Username") })
-                        OutlinedTextField(value = password, onValueChange = { password = it }, singleLine = true, label = { Text("Password") }, visualTransformation = PasswordVisualTransformation())
+                    NoPersonalizedLearning(isPrivate) {
+                        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                            runCatching { request.message(context) }.getOrNull()?.let { Text(it) }
+                            OutlinedTextField(value = user, onValueChange = { user = it }, singleLine = true, label = { Text("Username") })
+                            OutlinedTextField(value = password, onValueChange = { password = it }, singleLine = true, label = { Text("Password") }, visualTransformation = PasswordVisualTransformation())
+                        }
                     }
                 },
                 confirmButton = { TextButton(onClick = { request.answer(PageRequest.Answer.Credential(user, password)) }) { Text("Sign In") } },

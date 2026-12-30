@@ -1,0 +1,13 @@
+{
+  "source": "crates/app/src/window_frames/platform.rs",
+  "stubs": {
+    "place": "desktop-only:saved-frame-does-it-in-ardia-ui",
+    "place_utility": "desktop-only:appkit-window-handle",
+    "refit": "desktop-only:the-fork-ships-only-on-macos",
+    "rescale_utility": "tracked:#13548",
+    "set_frame": "desktop-only:the-fork-ships-only-on-macos",
+    "shown_frame": "desktop-only:the-fork-ships-only-on-macos",
+    "utility_native": "desktop-only:appkit-window-handle",
+    "watch": "tracked:#13548"
+  }
+}

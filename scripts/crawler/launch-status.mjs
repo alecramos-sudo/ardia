@@ -7,7 +7,7 @@ const USAGE = `usage: scripts/crawler/launch-status.mjs <status.json> <pid> <sta
 
 Exit 0 when the crawler status file was written by this launch (top-level pid equals <pid>, startedAt within 2 s of
 <started ms>, the process start time) and every crawler profile in it has settled (ready, or not ready with a reason);
-exit 1 otherwise. crawler-launch waits on it through scripts/agent/await.`;
+exit 1 otherwise. crawler-launch waits on it through scripts/dev/agent/await.`;
 
 export const STARTED_SLACK_MS = 2000;
 

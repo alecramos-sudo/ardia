@@ -1,7 +1,7 @@
 # Release notes
 
 One Markdown file per version: `apps/site/src/content/release-notes/<version>.md`, where `<version>` is the app's
-`MARKETING_VERSION` exactly (`0.1.4.md`). Write it before running `scripts/release.sh`, which refuses
+`MARKETING_VERSION` exactly (`0.1.4.md`). Write it before running `scripts/release/release.sh`, which refuses
 to build without it. The same file ends up in three places:
 
 - **The website**, `https://ardia.dev/release-notes#<version>` (`apps/site/src/pages/release-notes.astro`),
@@ -35,9 +35,10 @@ else; quote a headline that holds `: `):
 - `date`: the day the release is published, `YYYY-MM-DD`.
 - `headline`: one line, the deadpan part (below).
 - `video` (optional): the release's before-and-after film, by the name of its files in
-  `apps/site/public/release-videos/` (`fixes-0243n1` for `fixes-0243n1.mp4` and `fixes-0243n1.jpg`). The site plays
+  `apps/site/public/release-videos/` (`fixes-0251n6` for `fixes-0251n6.mp4` and `fixes-0251n6.jpg`). The site plays
   it above the notes under Watch, and the GitHub release body links it. Every release gets one (the release skill's
-  step 6b); nightlies that share a film name the same one.
+  step 6b). Nightlies that share a film name the same one. Check captions, recorded menus and posters for
+  third-party comparisons before publishing. The site content test only reads file names and text.
 
 Body:
 
@@ -82,21 +83,23 @@ headline: Sites can share a tab without a second click.
 
 ## The live page
 
-From 0.2.53-nightly.6 on, every release also gets a page that shows its notes in the web demo:
-`https://ardia.dev/release-notes/live/<version>/`. The site builds it from the notes file by itself and links it from the
-release, and a point without a scene goes into a list at the end, so none can be missing.
+A release with scenes also gets a page that shows its notes in the web demo:
+`https://ardia.dev/release-notes/live/<version>/`. The release links to it, and a point without a scene goes into a list at
+the end, so none can be missing. Without scenes there is no page and no link, and the address leads to the notes.
 
-To show a point in the browser instead, add `apps/site/src/data/live/<version>.ts` and list it under `SCENES` in
+To give a release its page, add `apps/site/src/data/live/<version>.ts` and list it under `SCENES` in
 `apps/site/src/data/live/index.ts`. `0.2.53-nightly.7.ts` is a good one to copy. In each scene:
 
-- `points` holds the start of the bold lead of each note it covers, in lower case. Two or more need a `title`. The build warns
-  when one matches nothing.
+- `points` holds the start of the bold lead of each note it covers, in lower case. Two or more need a `title`.
+  `live.test.ts` fails when one matches nothing.
 - `before` and `after` are the words on the switch, 20 characters at most so they fit a phone.
 - `steps` drives the real browser UI. `after` runs on top of `before`. `types.ts` lists what it can do.
-- `props` draws what the demo can't do, such as a system dialog or a crash. Say only what the note says.
+- `props` draws what the demo can't do, such as a system dialog or a crash. Say only what the note says. A panel with `at`
+  stays inside one page at the demo's wide (1200 px) and narrow (620 px) size, or `live.test.ts` fails.
 - `camera` zooms in and `spot` outlines what changed.
 
-Group small fixes that share a before and after. Look at every scene on both sides, at desktop and phone width.
+The first scene must already change something. Group small fixes that share a before and after. Look at every scene on
+both sides, at desktop and phone width.
 
 ## Phones
 
@@ -110,7 +113,7 @@ and `headline`. The body follows the rules above. List only changes in a build p
 The notes are plain and useful. The wit goes in the headline only.
 
 **Headline.** One sentence, 30 to 60 characters, ending with a full stop. It's about the release's most
-noticeable change, said flatly, as if nothing much had happened. Ardia is Arc plus Dia, its logo is a painted
+noticeable change, said flatly, as if nothing much had happened. Ardia’s logo is a painted
 field, and using it should feel like touching grass. So the wit is dry and calm. A light
 open-country touch (a lamb, a field, a quiet week) is welcome where it fits; most headlines won't need one,
 and none should be bent to make room for it. Deadpan, never a pun on the change, never an exclamation mark.
@@ -138,7 +141,6 @@ user's expense.
 - Name menus by their path (Ardia › Check for Updates…, System Settings › Privacy & Security), shortcuts
   with symbols (⌘T, ⇧⌘T), settings by their label in quotes.
 - Say which versions a regression affected when it matters ("In 0.1.0 and 0.1.1, …").
-- "Like Dia" / "as in Dia" is fine where the feature copies Dia's behaviour.
 - Don't write: "exciting", "we're thrilled", "various", "improvements", "bug fixes and performance
   improvements", "under the hood", emoji, exclamation marks.
 - Straight quotes and apostrophes in the file are fine; the site curls them.
@@ -154,7 +156,10 @@ user's expense.
 4. Sort each section by how many people it affects; crashes and data loss first.
 5. Credit outside contributors. When a change came from someone's pull request, or a commit has a
    `Co-authored-by:` who isn't the owner or Claude, end its item with `Thanks, [@handle](<PR url>).` (their
-   GitHub handle, linking the PR). One credit per item, even when several commits fed it.
+   GitHub handle, linking the PR). One credit per item, unless a second person built a
+   real part of it. When a maintainer carried a contributor's PR over into a new one, thank the contributor
+   and link the PR that was merged. `scripts/release/note-credits.mjs <notes file>` finds the ones you
+   missed.
 6. Pick the headline from the top item.
 7. Check it renders: `pnpm -C apps/site build`, then `pnpm -C apps/site preview` and open
    `http://localhost:4321/release-notes#<version>`.

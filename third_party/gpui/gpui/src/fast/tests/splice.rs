@@ -1241,6 +1241,1222 @@ mod copied_beside_gaps {
         assert!(painted(&drawn, 0x107));
         assert_eq!(drawn, redraw(cx));
     }
+
+    struct CountedSwatch {
+        value: u32,
+        renders: Rc<Cell<usize>>,
+    }
+
+    impl Render for CountedSwatch {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.renders.set(self.renders.get() + 1);
+            div().size(px(24.)).bg(rgb(self.value))
+        }
+    }
+
+    struct OffsetGatedRow {
+        scroll: ScrollHandle,
+        child: Entity<CountedSwatch>,
+        setter: Entity<Setter>,
+        renders: Rc<Cell<usize>>,
+    }
+
+    impl Render for OffsetGatedRow {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.renders.set(self.renders.get() + 1);
+            let show_child = self.scroll.offset().y == px(0.);
+            div()
+                .flex()
+                .children(show_child.then(|| self.child.clone()))
+                .child(
+                    self.setter
+                        .clone()
+                        .cached(StyleRefinement::default().w(px(24.)).h(px(24.))),
+                )
+        }
+    }
+
+    struct DuplicateHost {
+        ancestor: Entity<OffsetGatedRow>,
+        child: Entity<CountedSwatch>,
+        show_dup: bool,
+    }
+
+    impl Render for DuplicateHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            use crate::{ElementId, InteractiveElement as _};
+
+            div()
+                .relative()
+                .size_full()
+                .children(self.show_dup.then(|| {
+                    div().absolute().top_0().left_0().child(
+                        div()
+                            .id(ElementId::View(self.ancestor.entity_id()))
+                            .child(self.child.clone()),
+                    )
+                }))
+                .child(
+                    self.ancestor
+                        .clone()
+                        .cached(StyleRefinement::default().w(px(200.)).h(px(24.))),
+                )
+        }
+    }
+
+    #[crate::test]
+    fn a_retried_splice_with_a_duplicate_record_id_keeps_the_surviving_paint(
+        cx: &mut TestAppContext,
+    ) {
+        let scroll = ScrollHandle::new();
+        let child_renders = Rc::new(Cell::new(0));
+        let ancestor_renders = Rc::new(Cell::new(0));
+        let child = cx.new(|_| CountedSwatch {
+            value: 0x112233,
+            renders: child_renders.clone(),
+        });
+        let setter = cx.new(|_| Setter {
+            scroll: scroll.clone(),
+            value: 0,
+        });
+        let ancestor = cx.new(|_| OffsetGatedRow {
+            scroll,
+            child: child.clone(),
+            setter: setter.clone(),
+            renders: ancestor_renders.clone(),
+        });
+        let (root, cx) = cx.add_window_view(|_, _| DuplicateHost {
+            ancestor,
+            child,
+            show_dup: false,
+        });
+        draw(cx);
+        assert!(painted(&draw(cx), 0x112233));
+        assert_eq!(child_renders.get(), 1);
+        assert_eq!(ancestor_renders.get(), 1);
+
+        let drawn = draw_after(cx, |_, cx| {
+            root.update(cx, |host, cx| {
+                host.show_dup = true;
+                cx.notify();
+            });
+            setter.update(cx, |setter, cx| {
+                setter.value = 7;
+                cx.notify();
+            });
+        });
+        assert_eq!(
+            ancestor_renders.get(),
+            2,
+            "ancestor retried after offset change"
+        );
+        assert_eq!(child_renders.get(), 1, "surviving sibling reused the child");
+        assert!(
+            painted(&drawn, 0x112233),
+            "surviving reused child still paints after splice rollback"
+        );
+
+        let next = draw_after(cx, |_, cx| root.update(cx, |_, cx| cx.notify()));
+        assert!(painted(&next, 0x112233));
+        assert_eq!(
+            child_renders.get(),
+            1,
+            "surviving record stays reusable on the next frame"
+        );
+        assert_eq!(drawn, redraw(cx));
+    }
+
+    struct StateMarker(Rc<Cell<usize>>);
+
+    impl Drop for StateMarker {
+        fn drop(&mut self) {
+            self.0.set(self.0.get() - 1);
+        }
+    }
+
+    struct GapProbe {
+        value: u32,
+        live: Rc<Cell<usize>>,
+        inits: Rc<Cell<usize>>,
+        bounds: Rc<Cell<Option<crate::Bounds<crate::Pixels>>>>,
+    }
+
+    impl crate::Element for GapProbe {
+        type RequestLayoutState = ();
+        type PrepaintState = ();
+
+        fn id(&self) -> Option<crate::ElementId> {
+            Some("gap-probe".into())
+        }
+
+        fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+            None
+        }
+
+        fn request_layout(
+            &mut self,
+            id: Option<&crate::GlobalElementId>,
+            _: Option<&crate::InspectorElementId>,
+            window: &mut Window,
+            cx: &mut App,
+        ) -> (crate::LayoutId, ()) {
+            window.with_element_state(id.unwrap(), |old: Option<StateMarker>, _| {
+                let marker = old.unwrap_or_else(|| {
+                    self.live.set(self.live.get() + 1);
+                    self.inits.set(self.inits.get() + 1);
+                    StateMarker(self.live.clone())
+                });
+                ((), marker)
+            });
+            let mut style = crate::Style::default();
+            style.size.width = crate::Length::from(px(24.));
+            style.size.height = crate::Length::from(px(24.));
+            (window.request_layout(style, None, cx), ())
+        }
+
+        fn prepaint(
+            &mut self,
+            _: Option<&crate::GlobalElementId>,
+            _: Option<&crate::InspectorElementId>,
+            bounds: crate::Bounds<crate::Pixels>,
+            _: &mut (),
+            _: &mut Window,
+            _: &mut App,
+        ) {
+            self.bounds.set(Some(bounds));
+        }
+
+        fn paint(
+            &mut self,
+            _: Option<&crate::GlobalElementId>,
+            _: Option<&crate::InspectorElementId>,
+            bounds: crate::Bounds<crate::Pixels>,
+            _: &mut (),
+            _: &mut (),
+            window: &mut Window,
+            _: &mut App,
+        ) {
+            window.paint_quad(crate::fill(bounds, rgb(self.value)));
+        }
+    }
+
+    struct ProbedGap {
+        value: u32,
+        renders: Rc<Cell<usize>>,
+        live: Rc<Cell<usize>>,
+        inits: Rc<Cell<usize>>,
+        bounds: Rc<Cell<Option<crate::Bounds<crate::Pixels>>>>,
+    }
+
+    impl Render for ProbedGap {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.renders.set(self.renders.get() + 1);
+            GapProbe {
+                value: self.value,
+                live: self.live.clone(),
+                inits: self.inits.clone(),
+                bounds: self.bounds.clone(),
+            }
+        }
+    }
+
+    struct PrepaintSetter {
+        scroll: ScrollHandle,
+        value: u32,
+        prepaints: Rc<Cell<usize>>,
+    }
+
+    impl Render for PrepaintSetter {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let scroll = self.scroll.clone();
+            let value = self.value;
+            let prepaints = self.prepaints.clone();
+            canvas(
+                move |_, _, _| {
+                    prepaints.set(prepaints.get() + 1);
+                    scroll.set_offset(point(px(0.), -px(value as f32)));
+                },
+                |bounds, (), window, _| {
+                    window.paint_quad(crate::fill(bounds, rgb(0xffffff)));
+                },
+            )
+            .size(px(24.))
+        }
+    }
+
+    #[crate::test]
+    fn a_retried_layout_splice_reuses_stashed_unpainted_gaps(cx: &mut TestAppContext) {
+        for during_prepaint in [false, true] {
+            let scroll = ScrollHandle::new();
+            let row_renders = Rc::new(Cell::new(0));
+            let gap_renders = Rc::new(Cell::new(0));
+            let live = Rc::new(Cell::new(0));
+            let inits = Rc::new(Cell::new(0));
+            let bounds = Rc::new(Cell::new(None));
+            let gap = cx.new(|_| ProbedGap {
+                value: 0x200,
+                renders: gap_renders.clone(),
+                live: live.clone(),
+                inits: inits.clone(),
+                bounds: bounds.clone(),
+            });
+            let reader = cx.new(|_| Reader {
+                scroll: scroll.clone(),
+            });
+
+            let (drawn, row_before, gap_before, expected_bounds, cx) = if !during_prepaint {
+                let setter = cx.new(|_| Setter { scroll, value: 0 });
+                let row = cx.new(|_| CountedRow {
+                    row: Row {
+                        views: vec![(reader.into(), false), (gap.clone().into(), false)],
+                    },
+                    renders: row_renders.clone(),
+                });
+                let (root, cx) = cx.add_window_view(|_, _| Row {
+                    views: vec![(row.into(), false), (setter.clone().into(), false)],
+                });
+                draw(cx);
+                assert!(painted(&draw(cx), 0x200));
+                let row_before = row_renders.get();
+                let gap_before = gap_renders.get();
+                bounds.set(None);
+                let drawn = draw_after(cx, |_, cx| {
+                    root.update(cx, |_, cx| cx.notify());
+                    gap.update(cx, |gap, cx| {
+                        gap.value = 0x201;
+                        cx.notify();
+                    });
+                    setter.update(cx, |setter, cx| {
+                        setter.value = 7;
+                        cx.notify();
+                    });
+                });
+                (
+                    drawn,
+                    row_before,
+                    gap_before,
+                    crate::Bounds::new(point(px(24.), px(0.)), crate::size(px(24.), px(24.))),
+                    cx,
+                )
+            } else {
+                let writer_prepaints = Rc::new(Cell::new(0));
+                let writer = cx.new(|_| PrepaintSetter {
+                    scroll,
+                    value: 0,
+                    prepaints: writer_prepaints.clone(),
+                });
+                let (_, cx) = cx.add_window_view(|_, _| CountedRow {
+                    row: Row {
+                        views: vec![
+                            (writer.clone().into(), false),
+                            (reader.into(), false),
+                            (gap.clone().into(), false),
+                        ],
+                    },
+                    renders: row_renders.clone(),
+                });
+                draw(cx);
+                assert!(painted(&draw(cx), 0x200));
+                let row_before = row_renders.get();
+                let gap_before = gap_renders.get();
+                let writer_before = writer_prepaints.get();
+                bounds.set(None);
+                let drawn = draw_after(cx, |_, cx| {
+                    writer.update(cx, |writer, cx| {
+                        writer.value = 7;
+                        cx.notify();
+                    });
+                    gap.update(cx, |gap, cx| {
+                        gap.value = 0x201;
+                        cx.notify();
+                    });
+                });
+                assert_eq!(
+                    writer_prepaints.get(),
+                    writer_before + 2,
+                    "speculative prepaint and retry"
+                );
+                (
+                    drawn,
+                    row_before,
+                    gap_before,
+                    crate::Bounds::new(point(px(48.), px(0.)), crate::size(px(24.), px(24.))),
+                    cx,
+                )
+            };
+
+            assert_eq!(
+                row_renders.get(),
+                row_before + 1,
+                "ancestor retried (during_prepaint: {during_prepaint})"
+            );
+            assert_eq!(
+                gap_renders.get(),
+                gap_before + 1,
+                "stashed layout gap built once (during_prepaint: {during_prepaint})"
+            );
+            assert_eq!(
+                bounds.get(),
+                Some(expected_bounds),
+                "stashed layout gap bounds (during_prepaint: {during_prepaint})"
+            );
+            assert!(
+                painted(&drawn, 0x107),
+                "reader shows moved offset (during_prepaint: {during_prepaint})"
+            );
+            assert!(
+                painted(&drawn, 0x201),
+                "stashed layout gap painted (during_prepaint: {during_prepaint})"
+            );
+            assert_eq!(
+                (live.get(), inits.get()),
+                (1, 1),
+                "gap element state survived retry (during_prepaint: {during_prepaint})"
+            );
+
+            assert_eq!(draw(cx), drawn);
+            assert_eq!(
+                gap_renders.get(),
+                gap_before + 1,
+                "gap stayed cached on idle frame (during_prepaint: {during_prepaint})"
+            );
+            assert_eq!(
+                (live.get(), inits.get()),
+                (1, 1),
+                "gap element state survived idle frame (during_prepaint: {during_prepaint})"
+            );
+            assert_eq!(drawn, redraw(cx));
+        }
+    }
+
+    struct AnimSwatch {
+        animate: bool,
+    }
+
+    impl Render for AnimSwatch {
+        fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            if self.animate {
+                window.request_animation_frame();
+            }
+            div().h(px(24.)).w_full().bg(rgb(0x44aa44))
+        }
+    }
+
+    struct ListBarOverlay {
+        list_state: crate::ListState,
+    }
+
+    impl Render for ListBarOverlay {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let offset = self.list_state.scroll_px_offset_for_scrollbar().y;
+            let value = (-offset.0).round().max(0.) as u32;
+            div().size(px(16.)).bg(rgb(0x300 + value))
+        }
+    }
+
+    struct ListSurface {
+        list_state: crate::ListState,
+        row_view: Entity<Swatch>,
+        anim_view: Entity<AnimSwatch>,
+        scroll_action: Option<ListScrollAction>,
+        grow_row_four: bool,
+        renders: Rc<Cell<usize>>,
+    }
+
+    #[derive(Clone, Copy)]
+    enum ListScrollAction {
+        JumpTo(usize),
+        ScrollBy(f32),
+    }
+
+    impl Render for ListSurface {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.renders.set(self.renders.get() + 1);
+            match self.scroll_action {
+                Some(ListScrollAction::JumpTo(item_ix)) => {
+                    self.list_state.scroll_to(crate::ListOffset {
+                        item_ix,
+                        offset_in_item: px(0.),
+                    });
+                }
+                Some(ListScrollAction::ScrollBy(dy)) => {
+                    self.list_state.scroll_by(px(dy));
+                }
+                None => {}
+            }
+            let row_view = self.row_view.clone();
+            let anim_view = self.anim_view.clone();
+            let grow_row_four = self.grow_row_four;
+            div().size_full().bg(rgb(0x228822)).child(
+                crate::list(self.list_state.clone(), move |ix, _, _| {
+                    if ix == 2 {
+                        row_view
+                            .clone()
+                            .cached(StyleRefinement::default().h(px(24.)).w_full())
+                            .into_any_element()
+                    } else if ix == 3 {
+                        anim_view
+                            .clone()
+                            .cached(StyleRefinement::default().h(px(24.)).w_full())
+                            .into_any_element()
+                    } else if ix == 4 && grow_row_four {
+                        div()
+                            .h(px(36.))
+                            .w_full()
+                            .bg(rgb(0x444444))
+                            .into_any_element()
+                    } else {
+                        div()
+                            .h(px(24.))
+                            .w_full()
+                            .bg(rgb(0x333333))
+                            .into_any_element()
+                    }
+                })
+                .size_full(),
+            )
+        }
+    }
+
+    struct ListShell {
+        surface: Entity<ListSurface>,
+        overlay: Entity<ListBarOverlay>,
+        pad_dispatch: usize,
+    }
+
+    impl Render for ListShell {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .flex()
+                .size_full()
+                .bg(rgb(0x882222))
+                .child(
+                    self.surface
+                        .clone()
+                        .cached(StyleRefinement::default().w(px(200.)).h(px(120.))),
+                )
+                .child(
+                    self.overlay
+                        .clone()
+                        .cached(StyleRefinement::default().size(px(16.))),
+                )
+                .children((0..self.pad_dispatch).map(|_| div().size(px(1.))))
+        }
+    }
+
+    fn painted_in_frame(window: &Window, color: u32) -> bool {
+        let target = Some(Hsla::from(rgb(color)));
+        if window
+            .painted_quads()
+            .iter()
+            .any(|quad| quad.background.as_solid() == target)
+        {
+            return true;
+        }
+        window
+            .rendered_frame
+            .scene
+            .layers
+            .frames
+            .iter()
+            .any(|frame| {
+                frame.content.operations().any(|op| {
+                    matches!(
+                        op,
+                        crate::scene::PaintOperation::Primitive(
+                            crate::scene::Primitive::Quad(quad)
+                        ) if quad.background.as_solid() == target
+                    )
+                })
+            })
+    }
+
+    #[crate::test]
+    fn a_retried_splice_clears_repainted_list_layer_frame(cx: &mut TestAppContext) {
+        use crate::fast::layers::policy::{Decision, last_decision};
+
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        let list_state = crate::ListState::new(30, crate::ListAlignment::Top, px(0.)).measure_all();
+        let row_view = cx.new(|_| Swatch { value: 0x0044ff });
+        let anim_view = cx.new(|_| AnimSwatch { animate: false });
+        let renders = Rc::new(Cell::new(0));
+        let surface = cx.new(|_| ListSurface {
+            list_state: list_state.clone(),
+            row_view,
+            anim_view: anim_view.clone(),
+            scroll_action: None,
+            grow_row_four: false,
+            renders: renders.clone(),
+        });
+        let overlay = cx.new(|_| ListBarOverlay { list_state });
+        let (shell, cx) = cx.add_window_view(|_, _| ListShell {
+            surface: surface.clone(),
+            overlay,
+            pad_dispatch: 80,
+        });
+        draw(cx);
+        for _ in 0..3 {
+            cx.update(|window, cx| {
+                let frame = window.fast_layers.frame;
+                window.dispatch_event(
+                    crate::PlatformInput::Scroll(crate::ScrollEvent {
+                        position: point(px(40.), px(40.)),
+                        delta: crate::ScrollDelta::Pixels(point(px(0.), px(-8.))),
+                        modifiers: Default::default(),
+                        touch_phase: crate::TouchPhase::Moved,
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+                if window.fast_layers.frame == frame {
+                    window.draw(cx).clear(cx);
+                }
+            });
+        }
+
+        let before = renders.get();
+        let drawn = draw_after(cx, |_, cx| {
+            surface.update(cx, |surface, cx| {
+                surface.scroll_action = Some(ListScrollAction::JumpTo(2));
+                surface.grow_row_four = true;
+                cx.notify();
+            });
+            anim_view.update(cx, |anim, cx| {
+                anim.animate = true;
+                cx.notify();
+            });
+        });
+        assert_eq!(
+            renders.get(),
+            before + 2,
+            "speculative splice rolled back and retried"
+        );
+        assert!(painted(&drawn, 0x0044ff));
+        let retry_decision = cx.update(|window, _| {
+            let id = window.fast_layers.layers.keys().next().unwrap().clone();
+            last_decision(window, &id)
+        });
+
+        let next = draw_after(cx, |_, cx| {
+            surface.update(cx, |surface, _| {
+                surface.scroll_action = None;
+            });
+            shell.update(cx, |_, cx| cx.notify());
+        });
+        assert!(painted(&next, 0x0044ff));
+        assert_eq!(next, redraw(cx));
+        assert_eq!(retry_decision, Some(Decision::Composite));
+    }
+
+    #[crate::test]
+    fn a_retried_splice_drops_stale_list_extra_elements(cx: &mut TestAppContext) {
+        use crate::fast::layers::policy::{Decision, last_decision};
+
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        let list_state = crate::ListState::new(30, crate::ListAlignment::Top, px(0.)).measure_all();
+        let row_view = cx.new(|_| Swatch { value: 0x0044ff });
+        let anim_view = cx.new(|_| AnimSwatch { animate: false });
+        let renders = Rc::new(Cell::new(0));
+        let surface = cx.new(|_| ListSurface {
+            list_state: list_state.clone(),
+            row_view,
+            anim_view,
+            scroll_action: None,
+            grow_row_four: false,
+            renders: renders.clone(),
+        });
+        let overlay = cx.new(|_| ListBarOverlay { list_state });
+        let (_, cx) = cx.add_window_view(|_, _| ListShell {
+            surface: surface.clone(),
+            overlay,
+            pad_dispatch: 0,
+        });
+        draw(cx);
+        for step in 0..2 {
+            let before = renders.get();
+            let drawn = draw_after(cx, |_, cx| {
+                surface.update(cx, |surface, cx| {
+                    surface.scroll_action = Some(ListScrollAction::ScrollBy(8.));
+                    cx.notify();
+                });
+            });
+            assert_eq!(
+                renders.get(),
+                before + 2,
+                "speculative splice rolled back and retried (step {step})"
+            );
+            assert!(painted(&drawn, 0x0044ff));
+        }
+        cx.update(|window, _| {
+            let id = window.fast_layers.layers.keys().next().unwrap().clone();
+            assert_eq!(
+                last_decision(window, &id),
+                Some(Decision::Repaint),
+                "policy streak survived rollback and promoted the list"
+            );
+        });
+    }
+
+    struct ScrollContainerSurface {
+        scroll: crate::UniformListScrollHandle,
+        uniform: bool,
+        row_view: Entity<Swatch>,
+        set_offset: Option<crate::Pixels>,
+        renders: Rc<Cell<usize>>,
+    }
+
+    impl Render for ScrollContainerSurface {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            use crate::{InteractiveElement as _, StatefulInteractiveElement as _};
+
+            self.renders.set(self.renders.get() + 1);
+            let base = self.scroll.0.borrow().base_handle.clone();
+            if let Some(offset) = self.set_offset {
+                base.set_offset(point(px(0.), offset));
+            }
+            let row_view = self.row_view.clone();
+            let row = move |ix| {
+                if ix == 0 || ix == 40 {
+                    row_view
+                        .clone()
+                        .cached(StyleRefinement::default().h(px(24.)).w_full())
+                        .into_any_element()
+                } else {
+                    div()
+                        .h(px(24.))
+                        .w_full()
+                        .bg(rgb(0x333333))
+                        .into_any_element()
+                }
+            };
+            let content = if self.uniform {
+                crate::uniform_list("rows", 60, move |range, _, _| range.map(&row).collect())
+                    .track_scroll(&self.scroll)
+                    .size_full()
+                    .into_any_element()
+            } else {
+                div()
+                    .id("rows")
+                    .overflow_y_scroll()
+                    .track_scroll(&base)
+                    .size_full()
+                    .children((0..60).map(row))
+                    .into_any_element()
+            };
+            div().size_full().bg(rgb(0x228822)).child(content)
+        }
+    }
+
+    struct ScrollContainerShell {
+        surface: Entity<ScrollContainerSurface>,
+        jumper: Option<Entity<Setter>>,
+        reader: Entity<Reader>,
+    }
+
+    impl Render for ScrollContainerShell {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .flex()
+                .size_full()
+                .bg(rgb(0x882222))
+                .child(
+                    self.surface
+                        .clone()
+                        .cached(StyleRefinement::default().w(px(200.)).h(px(120.))),
+                )
+                .children(self.jumper.iter().map(|jumper| {
+                    jumper
+                        .clone()
+                        .cached(StyleRefinement::default().size(px(24.)))
+                }))
+                .child(
+                    self.reader
+                        .clone()
+                        .cached(StyleRefinement::default().size(px(24.))),
+                )
+        }
+    }
+
+    #[crate::test]
+    fn a_retried_splice_clears_repainted_uniform_list_and_div_layers(cx: &mut TestAppContext) {
+        use crate::fast::layers::policy::{Decision, last_decision};
+
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        for uniform in [true, false] {
+            let scroll = crate::UniformListScrollHandle::new();
+            let base = scroll.0.borrow().base_handle.clone();
+            let row_view = cx.new(|_| Swatch { value: 0x0044ff });
+            let renders = Rc::new(Cell::new(0));
+            let surface = cx.new(|_| ScrollContainerSurface {
+                scroll,
+                uniform,
+                row_view: row_view.clone(),
+                set_offset: None,
+                renders: renders.clone(),
+            });
+            let jumper = cx.new(|_| Setter {
+                scroll: base.clone(),
+                value: 0,
+            });
+            let reader = cx.new(|_| Reader {
+                scroll: base.clone(),
+            });
+            let (shell, cx) = cx.add_window_view(|_, _| ScrollContainerShell {
+                surface: surface.clone(),
+                jumper: Some(jumper.clone()),
+                reader,
+            });
+            draw(cx);
+            draw_after(cx, |_, cx| {
+                base.set_offset(point(px(0.), px(-4.)));
+                surface.update(cx, |_, cx| cx.notify());
+            });
+
+            let before = renders.get();
+            let drawn = draw_after(cx, |_, cx| {
+                surface.update(cx, |surface, cx| {
+                    surface.set_offset = Some(px(-8.));
+                    cx.notify();
+                });
+            });
+            assert_eq!(
+                renders.get(),
+                before + 2,
+                "speculative splice rolled back and retried (uniform: {uniform})"
+            );
+            assert!(painted(&drawn, 0x108), "uniform: {uniform}");
+            let (promotion_decision, promoted_painted) = cx.update(|window, _| {
+                let id = window.fast_layers.layers.keys().next().unwrap().clone();
+                (
+                    last_decision(window, &id),
+                    painted_in_frame(window, 0x0044ff),
+                )
+            });
+
+            let reused = draw_after(cx, |_, cx| {
+                surface.update(cx, |surface, _| surface.set_offset = None);
+                shell.update(cx, |_, cx| cx.notify());
+            });
+            assert!(painted(&reused, 0x108), "uniform: {uniform}");
+            assert_eq!(
+                promotion_decision,
+                Some(Decision::Repaint),
+                "promotion streak survived rollback (uniform: {uniform})"
+            );
+            assert!(
+                promoted_painted,
+                "row painted into layer (uniform: {uniform})"
+            );
+
+            let before = renders.get();
+            let jumped = draw_after(cx, |_, cx| {
+                surface.update(cx, |surface, cx| {
+                    surface.set_offset = None;
+                    cx.notify();
+                });
+                row_view.update(cx, |swatch, cx| {
+                    swatch.value = 0x0055ff;
+                    cx.notify();
+                });
+                jumper.update(cx, |setter, cx| {
+                    setter.value = 960;
+                    cx.notify();
+                });
+            });
+            assert_eq!(
+                renders.get(),
+                before + 2,
+                "speculative Repaint rolled back after jump (uniform: {uniform})"
+            );
+            assert!(painted(&jumped, 0x0055ff), "uniform: {uniform}");
+            assert!(painted(&jumped, 0x100 + 960), "uniform: {uniform}");
+            let jump_decision = cx.update(|window, _| {
+                let id = window.fast_layers.layers.keys().next().unwrap().clone();
+                last_decision(window, &id)
+            });
+
+            let next = draw_after(cx, |_, cx| {
+                shell.update(cx, |_, cx| cx.notify());
+            });
+            assert!(painted(&next, 0x0055ff), "uniform: {uniform}");
+            assert!(painted(&next, 0x100 + 960), "uniform: {uniform}");
+            assert_eq!(next, redraw(cx), "uniform: {uniform}");
+            assert_eq!(
+                jump_decision,
+                Some(Decision::Bypass),
+                "jump bypassed layer on retry (uniform: {uniform})"
+            );
+        }
+    }
+
+    #[crate::test]
+    fn a_retried_splice_preserves_list_item_count_change(cx: &mut TestAppContext) {
+        use crate::fast::layers::policy::{Decision, last_decision};
+
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        let list_state = crate::ListState::new(20, crate::ListAlignment::Top, px(0.)).measure_all();
+        let row_view = cx.new(|_| Swatch { value: 0x0044ff });
+        let anim_view = cx.new(|_| AnimSwatch { animate: false });
+        let renders = Rc::new(Cell::new(0));
+        let surface = cx.new(|_| ListSurface {
+            list_state: list_state.clone(),
+            row_view,
+            anim_view,
+            scroll_action: None,
+            grow_row_four: false,
+            renders: renders.clone(),
+        });
+        let scroll = ScrollHandle::new();
+        let jumper = cx.new(|_| Setter {
+            scroll: scroll.clone(),
+            value: 0,
+        });
+        let reader = cx.new(|_| Reader { scroll });
+        struct SpliceItemShell {
+            surface: Entity<ListSurface>,
+            jumper: Entity<Setter>,
+            reader: Entity<Reader>,
+        }
+        impl Render for SpliceItemShell {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .flex()
+                    .size_full()
+                    .bg(rgb(0x882222))
+                    .child(
+                        self.surface
+                            .clone()
+                            .cached(StyleRefinement::default().w(px(200.)).h(px(120.))),
+                    )
+                    .child(
+                        self.jumper
+                            .clone()
+                            .cached(StyleRefinement::default().size(px(24.))),
+                    )
+                    .child(
+                        self.reader
+                            .clone()
+                            .cached(StyleRefinement::default().size(px(24.))),
+                    )
+            }
+        }
+        let (_, cx) = cx.add_window_view(|_, _| SpliceItemShell {
+            surface: surface.clone(),
+            jumper: jumper.clone(),
+            reader,
+        });
+        draw(cx);
+        for _ in 0..3 {
+            cx.update(|window, cx| {
+                let frame = window.fast_layers.frame;
+                window.dispatch_event(
+                    crate::PlatformInput::Scroll(crate::ScrollEvent {
+                        position: point(px(40.), px(40.)),
+                        delta: crate::ScrollDelta::Pixels(point(px(0.), px(-8.))),
+                        modifiers: Default::default(),
+                        touch_phase: crate::TouchPhase::Moved,
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+                if window.fast_layers.frame == frame {
+                    window.draw(cx).clear(cx);
+                }
+            });
+        }
+
+        let before = renders.get();
+        let drawn = draw_after(cx, |_, cx| {
+            list_state.splice(0..0, 1);
+            surface.update(cx, |_, cx| cx.notify());
+            jumper.update(cx, |setter, cx| {
+                setter.value = 7;
+                cx.notify();
+            });
+        });
+        assert_eq!(renders.get(), before + 2);
+        assert!(painted(&drawn, 0x107));
+        cx.update(|window, _| {
+            let id = window.fast_layers.layers.keys().next().unwrap().clone();
+            assert_eq!(last_decision(window, &id), Some(Decision::Repaint));
+        });
+        assert_eq!(drawn, redraw(cx));
+    }
+
+    #[crate::test]
+    fn a_nested_retried_splice_preserves_outer_and_clears_inner_layers(cx: &mut TestAppContext) {
+        use crate::fast::layers::policy::{Decision, last_decision};
+
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        struct InnerNestedShell {
+            surface: Entity<ListSurface>,
+            setter: Entity<PrepaintSetter>,
+            reader: Entity<Reader>,
+            renders: Rc<Cell<usize>>,
+        }
+        impl Render for InnerNestedShell {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders.set(self.renders.get() + 1);
+                div()
+                    .flex()
+                    .size_full()
+                    .bg(rgb(0x442222))
+                    .child(
+                        self.surface
+                            .clone()
+                            .cached(StyleRefinement::default().w(px(200.)).h(px(120.))),
+                    )
+                    .child(
+                        self.setter
+                            .clone()
+                            .cached(StyleRefinement::default().size(px(24.))),
+                    )
+                    .child(
+                        self.reader
+                            .clone()
+                            .cached(StyleRefinement::default().size(px(24.))),
+                    )
+            }
+        }
+        struct OuterNestedShell {
+            outer_surface: Entity<ListSurface>,
+            inner_shell: Entity<InnerNestedShell>,
+            outer_setter: Entity<PrepaintSetter>,
+            outer_reader: Entity<Reader>,
+            renders: Rc<Cell<usize>>,
+        }
+        impl Render for OuterNestedShell {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders.set(self.renders.get() + 1);
+                div()
+                    .flex()
+                    .flex_col()
+                    .size_full()
+                    .bg(rgb(0x882222))
+                    .child(
+                        self.outer_surface
+                            .clone()
+                            .cached(StyleRefinement::default().w(px(200.)).h(px(120.))),
+                    )
+                    .child(
+                        self.inner_shell
+                            .clone()
+                            .cached(StyleRefinement::default().w(px(260.)).h(px(120.))),
+                    )
+                    .child(
+                        self.outer_setter
+                            .clone()
+                            .cached(StyleRefinement::default().size(px(24.))),
+                    )
+                    .child(
+                        self.outer_reader
+                            .clone()
+                            .cached(StyleRefinement::default().size(px(24.))),
+                    )
+            }
+        }
+
+        let outer_list = crate::ListState::new(30, crate::ListAlignment::Top, px(0.)).measure_all();
+        let inner_list = crate::ListState::new(30, crate::ListAlignment::Top, px(0.)).measure_all();
+        let outer_row = cx.new(|_| Swatch { value: 0x0044ff });
+        let outer_anim = cx.new(|_| AnimSwatch { animate: false });
+        let inner_row = cx.new(|_| Swatch { value: 0x0066ff });
+        let inner_anim = cx.new(|_| AnimSwatch { animate: false });
+        let outer_surface_renders = Rc::new(Cell::new(0));
+        let inner_surface_renders = Rc::new(Cell::new(0));
+        let inner_shell_renders = Rc::new(Cell::new(0));
+        let outer_shell_renders = Rc::new(Cell::new(0));
+        let outer_surface = cx.new(|_| ListSurface {
+            list_state: outer_list.clone(),
+            row_view: outer_row,
+            anim_view: outer_anim,
+            scroll_action: None,
+            grow_row_four: false,
+            renders: outer_surface_renders.clone(),
+        });
+        let inner_surface = cx.new(|_| ListSurface {
+            list_state: inner_list.clone(),
+            row_view: inner_row,
+            anim_view: inner_anim.clone(),
+            scroll_action: None,
+            grow_row_four: false,
+            renders: inner_surface_renders.clone(),
+        });
+        let inner_scroll = ScrollHandle::new();
+        let inner_setter = cx.new(|_| PrepaintSetter {
+            scroll: inner_scroll.clone(),
+            value: 0,
+            prepaints: Rc::new(Cell::new(0)),
+        });
+        let inner_reader = cx.new(|_| Reader {
+            scroll: inner_scroll,
+        });
+        let inner_shell = cx.new(|_| InnerNestedShell {
+            surface: inner_surface.clone(),
+            setter: inner_setter.clone(),
+            reader: inner_reader,
+            renders: inner_shell_renders.clone(),
+        });
+        let outer_scroll = ScrollHandle::new();
+        let outer_setter = cx.new(|_| PrepaintSetter {
+            scroll: outer_scroll.clone(),
+            value: 0,
+            prepaints: Rc::new(Cell::new(0)),
+        });
+        let outer_reader = cx.new(|_| Reader {
+            scroll: outer_scroll,
+        });
+        let (outer_shell, cx) = cx.add_window_view(|_, _| OuterNestedShell {
+            outer_surface: outer_surface.clone(),
+            inner_shell: inner_shell.clone(),
+            outer_setter: outer_setter.clone(),
+            outer_reader,
+            renders: outer_shell_renders.clone(),
+        });
+        draw(cx);
+        for y in [40., 160.] {
+            for _ in 0..3 {
+                cx.update(|window, cx| {
+                    let frame = window.fast_layers.frame;
+                    window.dispatch_event(
+                        crate::PlatformInput::Scroll(crate::ScrollEvent {
+                            position: point(px(40.), px(y)),
+                            delta: crate::ScrollDelta::Pixels(point(px(0.), px(-8.))),
+                            modifiers: Default::default(),
+                            touch_phase: crate::TouchPhase::Moved,
+                            ..Default::default()
+                        }),
+                        cx,
+                    );
+                    if window.fast_layers.frame == frame {
+                        window.draw(cx).clear(cx);
+                    }
+                });
+            }
+        }
+        cx.update(|window, _| {
+            assert_eq!(window.fast_layers.layers.len(), 2);
+            assert!(
+                window
+                    .fast_layers
+                    .layers
+                    .values()
+                    .all(|layer| layer.record.is_some()),
+                "both lists promoted to layers"
+            );
+        });
+
+        let outer_shell_before = outer_shell_renders.get();
+        let inner_shell_before = inner_shell_renders.get();
+        let inner_surface_before = inner_surface_renders.get();
+        let drawn = draw_after(cx, |_, cx| {
+            inner_list.splice(0..0, 1);
+            outer_surface.update(cx, |_, cx| cx.notify());
+            inner_surface.update(cx, |_, cx| cx.notify());
+            outer_setter.update(cx, |setter, cx| {
+                setter.value = 9;
+                cx.notify();
+            });
+        });
+        assert_eq!(
+            outer_shell_renders.get(),
+            outer_shell_before + 1,
+            "outer splice rolled back and retried"
+        );
+        assert_eq!(
+            inner_shell_renders.get(),
+            inner_shell_before,
+            "inner shell stayed spliced during outer's speculative pass and retry"
+        );
+        assert_eq!(
+            inner_surface_renders.get(),
+            inner_surface_before + 2,
+            "inner list ran in the rolled-back nested splice and again on outer retry"
+        );
+        assert!(painted(&drawn, 0x0044ff));
+        assert!(painted(&drawn, 0x0066ff));
+        assert!(painted(&drawn, 0x109));
+        cx.update(|window, _| {
+            let decisions: Vec<_> = window
+                .fast_layers
+                .layers
+                .keys()
+                .filter_map(|id| last_decision(window, id))
+                .collect();
+            assert!(
+                decisions.contains(&Decision::Repaint),
+                "inner list item_count change survived outer rollback: {decisions:?}"
+            );
+        });
+        let next = draw_after(cx, |_, cx| {
+            outer_shell.update(cx, |_, cx| cx.notify());
+        });
+        assert!(painted(&next, 0x0044ff));
+        assert!(painted(&next, 0x0066ff));
+        assert!(painted(&next, 0x109));
+        assert_eq!(next, redraw(cx));
+
+        let outer_shell_before = outer_shell_renders.get();
+        let outer_surface_before = outer_surface_renders.get();
+        let inner_shell_before = inner_shell_renders.get();
+        let inner_surface_before = inner_surface_renders.get();
+        let drawn = draw_after(cx, |_, cx| {
+            outer_surface.update(cx, |_, cx| cx.notify());
+            inner_surface.update(cx, |surface, cx| {
+                surface.grow_row_four = true;
+                cx.notify();
+            });
+            inner_anim.update(cx, |anim, cx| {
+                anim.animate = true;
+                cx.notify();
+            });
+            inner_setter.update(cx, |setter, cx| {
+                setter.value = 5;
+                cx.notify();
+            });
+        });
+        assert_eq!(
+            outer_shell_renders.get(),
+            outer_shell_before,
+            "outer splice succeeded without retrying"
+        );
+        assert_eq!(
+            outer_surface_renders.get(),
+            outer_surface_before + 1,
+            "outer list painted once"
+        );
+        assert_eq!(
+            inner_shell_renders.get(),
+            inner_shell_before + 1,
+            "inner splice rolled back and retried"
+        );
+        assert_eq!(
+            inner_surface_renders.get(),
+            inner_surface_before + 2,
+            "inner list prepainted speculatively and retried"
+        );
+        assert!(painted(&drawn, 0x0044ff));
+        assert!(painted(&drawn, 0x0066ff));
+        assert!(painted(&drawn, 0x105));
+        assert_eq!(drawn, redraw(cx));
+
+        let reused = draw_after(cx, |_, cx| {
+            outer_shell.update(cx, |_, cx| cx.notify());
+        });
+        assert!(painted(&reused, 0x0044ff));
+        assert!(painted(&reused, 0x0066ff));
+        assert_eq!(reused, redraw(cx));
+    }
 }
 
 mod deferred_beside_gaps {
@@ -1979,5 +3195,9 @@ mod isolated_views {
         assert_eq!(root_renders(cx, &renders, &plain), 1);
         stale.set(false);
         assert_eq!(root_renders(cx, &renders, &plain), 0);
+        stale.set(true);
+        cx.update(|window, _| window.splice_without_asking(root.entity_id()));
+        assert_eq!(root_renders(cx, &renders, &plain), 0);
+        assert_eq!(Rc::strong_count(&stale), 1, "the probe is dropped");
     }
 }

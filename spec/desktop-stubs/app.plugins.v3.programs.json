@@ -1,0 +1,7 @@
+{
+  "source": "crates/app/src/plugins/v3/programs.rs",
+  "stubs": {
+    "files_signature": "desktop-only:the-fork-ships-only-on-macos",
+    "well_formed_files": "desktop-only:the-fork-ships-only-on-macos"
+  }
+}

@@ -1,0 +1,1 @@
+1 the fork's scratch-folder guard tests use symlinks and Unix sockets throughout; split them when the fork ports the guard to Windows

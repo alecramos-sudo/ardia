@@ -413,6 +413,9 @@ const [first] = shots;
       aspect-ratio: 1 / 1;
       max-height: 44svh;
     }
+    .captions {
+      align-self: start;
+    }
     .captions > li {
       align-self: start !important;
     }
@@ -423,6 +426,23 @@ const [first] = shots;
     }
     .rail {
       display: none;
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    :global(.js) .captions > li,
+    :global(.js) .captions > li[data-current],
+    .switch,
+    .switch[data-idle],
+    .switch::before,
+    .switch button,
+    .camera,
+    .props :global([data-when]),
+    .spot,
+    .rail button::before {
+      transition: none;
+    }
+    :global(.js) .captions > li {
+      transform: none;
     }
   }
 </style>

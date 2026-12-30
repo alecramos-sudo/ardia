@@ -39,7 +39,8 @@ pub(crate) struct TestWindowState {
     renderer: Option<Box<dyn PlatformHeadlessRenderer>>,
     pub(crate) should_close_handler: Option<Box<dyn FnMut() -> bool>>,
     close_callback: Option<Box<dyn FnOnce()>>,
-    hit_test_window_control_callback: Option<Box<dyn FnMut() -> Option<WindowControlArea>>>,
+    hit_test_window_control_callback:
+        Option<Box<dyn FnMut(Point<Pixels>) -> Option<WindowControlArea>>>,
     attached_native_views: Rc<Cell<usize>>,
     focused_native_view: Option<NativeViewId>,
     leaves_keys_to_pointer: bool,
@@ -51,6 +52,7 @@ pub(crate) struct TestWindowState {
     loses_draws: bool,
     native_view_placements_shown: Option<bool>,
     shades_foreign_windows: bool,
+    frame_on_screen: Option<bool>,
     hit_test_native_view_callback: Option<Box<dyn FnMut(Point<Pixels>) -> Option<NativeViewId>>>,
     native_view_focused_callback: Option<Box<dyn FnMut(NativeViewId)>>,
     key_down_before_native_view_callback: Option<Box<dyn FnMut(KeyDownEvent) -> bool>>,
@@ -206,6 +208,7 @@ impl TestWindow {
             loses_draws: false,
             native_view_placements_shown: None,
             shades_foreign_windows: true,
+            frame_on_screen: None,
             hit_test_native_view_callback: None,
             native_view_focused_callback: None,
             key_down_before_native_view_callback: None,
@@ -313,6 +316,10 @@ impl TestWindow {
         self.0.lock().native_view_placements_shown = Some(shown);
     }
 
+    pub fn set_frame_on_screen(&self, shown: Option<bool>) {
+        self.0.lock().frame_on_screen = shown;
+    }
+
     pub fn set_shades_foreign_windows(&self, shades: bool) {
         self.0.lock().shades_foreign_windows = shades;
     }
@@ -399,9 +406,9 @@ impl TestWindow {
         self.0.lock().titlebar_double_clicks
     }
 
-    pub fn hit_test_window_control(&self) -> Option<WindowControlArea> {
+    pub fn hit_test_window_control(&self, position: Point<Pixels>) -> Option<WindowControlArea> {
         let mut callback = self.0.lock().hit_test_window_control_callback.take()?;
-        let area = callback();
+        let area = callback(position);
         self.0.lock().hit_test_window_control_callback = Some(callback);
         area
     }
@@ -839,14 +846,17 @@ impl PlatformWindow for TestWindow {
         detail: Option<&str>,
         answers: &[PromptButton],
     ) -> Option<futures::channel::oneshot::Receiver<usize>> {
-        Some(
-            self.0
-                .lock()
-                .platform
-                .upgrade()
-                .expect("platform dropped")
-                .prompt(msg, detail, answers),
-        )
+        let state = self.0.lock();
+        let platform = state.platform.upgrade().expect("platform dropped");
+        Some(platform.prompt(state.handle, msg, detail, answers))
+    }
+
+    fn has_native_dialog(&self) -> bool {
+        let state = self.0.lock();
+        state
+            .platform
+            .upgrade()
+            .is_some_and(|platform| platform.has_prompt_in(state.handle))
     }
 
     fn activate(&self) {
@@ -905,6 +915,10 @@ impl PlatformWindow for TestWindow {
         self.0.lock().composites_opacity_groups
     }
 
+    fn blurs_painted_frame(&self) -> bool {
+        !self.composites_opacity_groups()
+    }
+
     fn knocks_out_shadows(&self) -> bool {
         true
     }
@@ -923,6 +937,10 @@ impl PlatformWindow for TestWindow {
 
     fn native_view_placements_shown(&self) -> bool {
         self.0.lock().native_view_placements_shown.unwrap_or(true)
+    }
+
+    fn frame_on_screen(&self) -> Option<bool> {
+        self.0.lock().frame_on_screen
     }
 
     fn shades_foreign_windows(&self) -> bool {
@@ -1095,7 +1113,10 @@ impl PlatformWindow for TestWindow {
         self.0.lock().close_callback = Some(callback);
     }
 
-    fn on_hit_test_window_control(&self, callback: Box<dyn FnMut() -> Option<WindowControlArea>>) {
+    fn on_hit_test_window_control(
+        &self,
+        callback: Box<dyn FnMut(Point<Pixels>) -> Option<WindowControlArea>>,
+    ) {
         self.0.lock().hit_test_window_control_callback = Some(callback);
     }
 

@@ -2,7 +2,7 @@
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 
 import { fileURLToPath } from "node:url";
-import { createCrawlerMatcher } from "../../packages/ardiacore/scripts/crawler-rules.mjs";
+import { createCrawlerMatcher } from "../../engine/scripts/crawler-rules.mjs";
 
 const USAGE = `usage: scripts/crawler/netlog-check.mjs <netlog.json> [--expect-blocked | --expect-leaks] [--vendors a,b,…] [--first-party host,…] [--json]
 

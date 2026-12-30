@@ -6,29 +6,31 @@ import { dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { gitIn, lookAtLane, writeLane } from "../agent/ci-lane.mjs";
+import { gitIn, lookAtLane, writeLane } from "../dev/agent/ci-lane.mjs";
 import { REPO } from "../lib/repo.mjs";
 import { HOLD_MINUTES, holdCi, reviewHold } from "./nightly-hold.mjs";
+import { COMMIT_FIELDS, PULL_FIELDS, handles, missingCredits } from "./note-credits.mjs";
 import { channelOf, feedFacts, versionSettings } from "./preflight.mjs";
 
 const USAGE = `usage: scripts/release/nightly.mjs [status] [<version>]    only reads: which step comes next, or what it waits for
        scripts/release/nightly.mjs [<version>] --go        does that one step, except publishing
        scripts/release/nightly.mjs <version> --publish     publishes the dry run whose speed gate passed, nothing else
   --issue <n>   the release issue, for the two steps that open a PR
-While a build it started runs, other agents' checks on CI wait (scripts/agent/ci-lane), for ${HOLD_MINUTES} minutes at most.
+  --credit-checked <PR>   a person read this PR and its thanks are right, whatever the check says; once for each PR
+While a build it started runs, other agents' checks on CI wait (scripts/dev/agent/ci-lane), for ${HOLD_MINUTES} minutes at most.
 It never merges, labels, reruns or cancels. Exits 0 when a step is ready or done, 75 while it waits, 1 when
 something is wrong, 64 for a wrong command.`;
 const ROOT = fileURLToPath(new URL("../..", import.meta.url));
 const SELF = "scripts/release/nightly.mjs";
-const SKILL = ".claude/skills/release/scripts";
+const SKILL = "scripts/release";
 const API = `repos/${REPO}`;
 const NOTES = "apps/site/src/content/release-notes";
-const HISTORY = "apps/browser/official-plugins-history.json";
-export const PINS = ["apps/site/src/data/release.json", "nix/nightly.json"];
+const HISTORY = "spec/data/official-plugins-history.json";
+export const PINS = ["apps/site/src/data/release.json", "packaging/nix/nightly.json"];
 const ENGINES = {
-  macos: ["packages/ardiacore/prebuilt-engines.tsv", "packages/ardiacore/prebuilt-engines-mac-x64.tsv"],
-  linux: ["packages/ardiacore/prebuilt-engines-linux.tsv", "packages/ardiacore/prebuilt-engines-linux-arm64.tsv"],
-  win: ["scripts/windows/engine/prebuilt.json"],
+  macos: ["engine/prebuilt/macos-arm64.tsv", "engine/prebuilt/macos-x64.tsv"],
+  linux: ["engine/prebuilt/linux-x64.tsv", "engine/prebuilt/linux-arm64.tsv"],
+  win: ["engine/windows/prebuilt.json"],
 };
 const PLACEHOLDER = "REPLACE ME";
 const BENCH = "mini";
@@ -60,7 +62,7 @@ export function planScript(workflow) {
   return block.replace(/^ {10}/gm, "");
 }
 
-async function survey(io, wanted, issue) {
+async function survey(io, wanted, issue, checked) {
   const steps = [];
   const done = (name, detail) => void steps.push({ name, state: "done", detail });
   const end = (name, state, detail, extra) => steps.push({ name, state, detail, ...extra });
@@ -100,7 +102,7 @@ async function survey(io, wanted, issue) {
     const [count] = await github(`${API}/actions/runs?status=queued&per_page=1`, ".total_count");
     return count > 20 ? `. ${count} runs are queued in CI, so its jobs may wait for machines` : "";
   };
-  const watch = (run) => ({ run: ["scripts/agent/ci-status", "--run", String(run.id), "--wait"] });
+  const watch = (run) => ({ run: ["scripts/dev/agent/ci-status", "--run", String(run.id), "--wait"] });
 
   const change = (argv, answers = [0]) => {
     io.say(`$ ${argv.join(" ")}`);
@@ -132,7 +134,7 @@ async function survey(io, wanted, issue) {
     if (state === "closed") change(["gh", "api", "-X", "PATCH", `${API}/issues/${issue}`, "-f", "state=open"]);
   };
   const dispatch = (title, inputs) => ({
-    run: ["gh", "api", "-X", "POST", `${API}/actions/workflows/release.yml/dispatches`, "-f", "ref=main", ...Object.entries({ version, windows: true, linux: true, ...inputs }).flatMap(([name, value]) => ["-f", `inputs[${name}]=${value}`])],
+    run: ["gh", "api", "-X", "POST", `${API}/actions/workflows/release.yml/dispatches`, "-f", "ref=main", ...Object.entries({ version, ...inputs }).flatMap(([name, value]) => ["-f", `inputs[${name}]=${value}`])],
     async act() {
       const before = await releaseRuns();
       const other = before.find(live);
@@ -177,14 +179,23 @@ async function survey(io, wanted, issue) {
       written += `${(body ?? "").split("<!--")[0].replace(/^closes #\d+.*$/gim, "")}\n`;
     }
     const named = [...new Set([...written.matchAll(/#(\d+)\b/g), ...notes.matchAll(/\/pull\/(\d+)\b/g)].map((match) => match[1]))];
-    const onMain = local("git", "log", "--format=%s", main);
+    const onMain = `\n${local("git", "log", "--format=%s", main)}`;
     const missing = [];
-    for (const number of named.filter((candidate) => !onMain.includes(`(#${candidate})`))) {
+    for (const number of named.filter((candidate) => ![`(#${candidate})`, `\nMerge pull request #${candidate} from `].some((subject) => onMain.includes(subject)))) {
       const [item] = await github(`${API}/issues/${number}`, "{title, state, pull: (.pull_request != null), merged: (.pull_request.merged_at != null)}", { missing: true });
       if (item?.pull && (item.state === "open" || item.merged)) missing.push(`#${number} (${item.title})`);
     }
     if (missing.length) return end("notes", "blocked", `they describe work that isn't on main: ${missing.join(", ")}. Merge it, or take it out of the notes`);
-    return done("notes", `no PR named in them, or in the PRs that wrote them, is missing from main (${named.length} named, ${notes.match(/^- /gm)?.length ?? 0} items: check the others by hand)`);
+    const people = (name) => handles(local("git", "show", `${main}:.github/${name}.td`));
+    const uncredited = await missingCredits(notes, {
+      pull: async (number) => (await github(`${API}/pulls/${number}`, PULL_FIELDS, { missing: true }))[0],
+      commits: (number) => github(`${API}/pulls/${number}/commits?per_page=100`, COMMIT_FIELDS, { all: true }),
+      team: people("TEAM"),
+      owner: people("OWNER"),
+    }, checked);
+    const byHand = checked.length ? `. Thanks checked by a person: ${checked.map((number) => `#${number}`).join(", ")}` : "";
+    if (uncredited.length) return end("notes", "blocked", `they leave out who wrote a change: ${uncredited.join("; ")}. If a person has read the PR and the thanks are right, add --credit-checked <PR>${byHand}`);
+    return done("notes", `no PR named in them, or in the PRs that wrote them, is missing from main (${named.length} named, ${notes.match(/^- /gm)?.length ?? 0} items: check the others by hand)${byHand}`);
   }
 
   function enginesMissing() {
@@ -205,10 +216,12 @@ async function survey(io, wanted, issue) {
     if (local("git", "rev-parse", "HEAD") !== main) return end(name, "blocked", "the checks read this checkout, which isn't at main's newest commit", { run: ["git", "checkout", "--detach", main] });
     if (local("git", "status", "--porcelain", "--untracked-files=no")) return end(name, "blocked", "the checks read this checkout, which has uncommitted changes: use a clean one");
     if (local("git", "rev-parse", "--is-shallow-repository") === "true") return end(name, "blocked", "the checks need the whole history, and this checkout is shallow", { run: ["git", "fetch", "--unshallow", "origin"] });
-    const [gpui] = from ? [] : await github(`${API}/actions/workflows/gpui.yml/runs?branch=main&event=push&per_page=1`, ".workflow_runs[] | {id, status, sha: .head_sha}");
-    if (gpui && live(gpui)) return end(name, "waiting", `main's GPUI run for ${gpui.sha.slice(0, 10)} hasn't finished. A merge that changes the app starts this wait again, so hold merges`, watch(gpui));
+    const [ci] = from ? [] : await github(`${API}/actions/workflows/ci.yml/runs?branch=main&event=push&per_page=1`, ".workflow_runs[] | {id, status, conclusion, sha: .head_sha}");
+    if (ci && live(ci)) return end(name, "waiting", `main's CI run for ${ci.sha.slice(0, 10)} hasn't finished. A merge that changes the app starts this wait again, so hold merges`, watch(ci));
+    if (!from && (!ci || ci.sha !== main)) return end(name, "waiting", `main's CI hasn't started for ${main.slice(0, 10)} yet`);
+    if (!from && ci.conclusion !== "success") return failedRun(name, ci);
     const script = planScript(io.readFile(".github/workflows/release.yml"));
-    const env = { VERSION: version, DRY_RUN: String(!from), FROM_RUN: String(from), GPUI_REF: "", IPHONE: "false", LINUX_REQUESTED: "true", WINDOWS_REQUESTED: "true", GITHUB_REPOSITORY: REPO, GITHUB_SHA: main, RELEASE_PREFLIGHT_WAIT_BUDGET: "0" };
+    const env = { VERSION: version, DRY_RUN: String(!from), FROM_RUN: String(from), GITHUB_REPOSITORY: REPO, GITHUB_SHA: main };
     const problem = await retried(() => {
       const { status, stdout, stderr } = io.plan(script, env);
       if (status === 0) return { value: "" };
@@ -232,7 +245,7 @@ async function survey(io, wanted, issue) {
         act() {
           startBranch(branch);
           save("version.env", mainEnv.replace(/^ARDIA_VERSION=.*$/m, `ARDIA_VERSION=${version}`).replace(/^ARDIA_BUILD=(\d+)$/m, (_, build) => `ARDIA_BUILD=${Number(build) + 1}`));
-          save(HISTORY, historyWith(io.readFile(HISTORY), JSON.parse(io.readFile("apps/browser/official-plugins.json")), version));
+          save(HISTORY, historyWith(io.readFile(HISTORY), JSON.parse(io.readFile("spec/data/official-plugins.json")), version));
           if (!io.exists(notes)) save(notes, `---\ndate: ${io.today()}\nheadline: "${PLACEHOLDER}: one dry, true sentence of 30 to 60 characters."\n---\n\n## Fixed\n\n- **${PLACEHOLDER}: what works again, from the user's side.** At most three plain sentences.\n`);
         },
       });
@@ -251,7 +264,7 @@ async function survey(io, wanted, issue) {
 
   async function cut(runs) {
     done("bump PR", "merged; reopen the release issue if that closed it");
-    const builtHere = (run) => run.title === "macOS release dry run" && run.branch === "main" && run.conclusion !== "cancelled" && versionIn(io.exec(["git", "show", `${run.sha}:version.env`]).stdout) === version;
+    const builtHere = (run) => run.title === `Release ${version} (dry run)` && run.branch === "main" && run.conclusion !== "cancelled" && versionIn(io.exec(["git", "show", `${run.sha}:version.env`]).stdout) === version;
     const dry = runs.find(builtHere);
     const other = runs.find((run) => live(run) && run !== dry);
     const busy = (name) => end(name, "waiting", `Release run ${other.id} (${other.title}) is live, and only one may run`, watch(other));
@@ -261,9 +274,9 @@ async function survey(io, wanted, issue) {
       benchProblems();
       if (enginesMissing() || (await notesAhead()) || (await refused("main's checks"))) return;
       if (other) return busy("dry run");
-      return end("dry run", "next", `builds the candidate from ${main.slice(0, 10)}${failed ? `; run ${dry.id} failed on an older commit` : ""}${await queued()}`, dispatch("macOS release dry run", { dry_run: true }));
+      return end("dry run", "next", `builds the candidate from ${main.slice(0, 10)}${failed ? `; run ${dry.id} failed on an older commit` : ""}${await queued()}`, dispatch(`Release ${version} (dry run)`, { dry_run: true }));
     }
-    const artifacts = await github(`${API}/actions/runs/${dry.id}/artifacts?name=release-dmg&per_page=100`, ".artifacts[] | {id, expired}");
+    const artifacts = await github(`${API}/actions/runs/${dry.id}/artifacts?name=macos-arm64&per_page=100`, ".artifacts[] | {id, expired}");
     const artifact = Math.max(...artifacts.filter(({ expired }) => !expired).map(({ id }) => id));
     if (artifact < 0) return live(dry) ? end("dry run", "waiting", `run ${dry.id} is building; the speed gate can start once its DMG exists${await queued()}`, watch(dry)) : end("dry run", "blocked", `run ${dry.id} has no DMG left to publish`);
     const record = `dist/${version}-gate/gate.json`;
@@ -289,7 +302,7 @@ async function survey(io, wanted, issue) {
     done("speed gate", `passed for run ${dry.id}`);
     if (other) return busy("publish");
     if (await refused("publish", dry.id)) return;
-    return end("publish", "next", `ships run ${dry.id}'s files to everyone on Nightly${await queued()}`, { ...dispatch(`Publish macOS release ${version}`, { dry_run: false, from_run: dry.id }), flag: "--publish" });
+    return end("publish", "next", `ships run ${dry.id}'s files to everyone on Nightly${await queued()}`, { ...dispatch(`Release ${version}`, { dry_run: false, from_run: dry.id }), flag: "--publish" });
   }
 
   async function aftercare() {
@@ -307,15 +320,13 @@ async function survey(io, wanted, issue) {
     const run = [`${SKILL}/update-tap.sh`, version];
     if (!Buffer.from(cask.content, "base64").toString().includes(`\n  version "${version}"\n`)) return end("Homebrew tap", "next", "CI has no token for the tap, so it is updated from here", { run, act: () => change(run) });
     done("Homebrew tap", `ardia@nightly is ${version}`);
-    const [arch] = await github(`${API}/actions/workflows/arch.yml/runs?event=workflow_dispatch&per_page=20`, `[.workflow_runs[] | select(.display_title == "Publish ardia-bin ${version}")][0] // empty | {id, status, conclusion}`);
-    if (!arch) return end("Arch packages", "blocked", "arch.yml has no run for it: start that workflow by hand with this version");
-    if (live(arch)) return end("Arch packages", "waiting", `run ${arch.id} is adding them`, watch(arch));
-    if (arch.conclusion !== "success") return failedRun("Arch packages", arch);
-    done("Arch packages", `added by run ${arch.id}`);
     const [base, count] = version.split("-nightly.");
     const earlier = `${base}-nightly.${count - 1}`;
     const files = async (name) => (await github(`${API}/releases/tags/v${name}`, "[.assets[].name]", { missing: true }))[0]?.filter((file) => !file.endsWith(".delta")) ?? [];
     const [now, then] = [await files(version), await files(earlier)];
+    const arch = `ardia-bin-${version.replace("-", "")}-1-x86_64.pkg.tar.zst`;
+    if (!now.includes(arch) || !now.includes(arch + ".sig")) return end("Arch packages", "blocked", `the release is missing ${arch} or its signature: check the publish job`);
+    done("Arch packages", "the package and its signature are on the release");
     const lost = then.map((file) => file.replaceAll(earlier, version).replaceAll(earlier.replace("-", ""), version.replace("-", ""))).filter((file) => !now.includes(file));
     if (lost.length) return end("release files", "blocked", `${earlier} had these and it doesn't: ${lost.join(", ")}`);
     done("release files", then.length ? `all ${now.length} there, none that ${earlier} had is missing` : `${now.length} there; no ${earlier} to compare with, so check them by hand`);
@@ -342,7 +353,7 @@ async function survey(io, wanted, issue) {
     const merged = local("git", "log", "-1", "--format=%H", main, "--", ...PINS);
     const deploys = (await github(`${API}/actions/workflows/deploy.yml/runs?branch=main&per_page=30`, ".workflow_runs[] | {id, status, conclusion, sha: .head_sha}")).filter(({ sha }) => io.exec(["git", "merge-base", "--is-ancestor", merged, sha]).status === 0);
     for (const run of deploys.filter((candidate) => !live(candidate)).slice(0, 5)) {
-      const [job] = await github(`${API}/actions/runs/${run.id}/jobs?per_page=100`, '.jobs[] | select(.name == "site / deploy") | {conclusion}');
+      const [job] = await github(`${API}/actions/runs/${run.id}/jobs?per_page=100`, '.jobs[] | select(.name == "site / deploy" or .name == "site") | {conclusion}');
       if (job?.conclusion === "success") return done("site deploy", `run ${run.id} put them live`);
     }
     const going = deploys.find(live);
@@ -366,7 +377,7 @@ async function survey(io, wanted, issue) {
   if (version === upcoming) await prepare();
   else {
     runs = await releaseRuns();
-    const publishing = runs.find((run) => run.title === `Publish macOS release ${version}`);
+    const publishing = runs.find((run) => run.title === `Release ${version}`);
     if (publishing && live(publishing)) end("publish", "waiting", `run ${publishing.id} is publishing it`, watch(publishing));
     else if (publishing && publishing.conclusion !== "success") await failedRun("publish", publishing);
     else await (published ? aftercare() : cut(runs));
@@ -378,18 +389,20 @@ export async function nightly(argv, io) {
   const say = (code, text) => (io.say(text), code);
   let values, positionals;
   try {
-    ({ values, positionals } = parseArgs({ args: argv, allowPositionals: true, options: { go: { type: "boolean" }, publish: { type: "boolean" }, issue: { type: "string" }, help: { type: "boolean", short: "h" } } }));
+    ({ values, positionals } = parseArgs({ args: argv, allowPositionals: true, options: { go: { type: "boolean" }, publish: { type: "boolean" }, issue: { type: "string" }, "credit-checked": { type: "string", multiple: true, default: [] }, help: { type: "boolean", short: "h" } } }));
     const status = positionals[0] === "status" && positionals.shift();
-    if (positionals.length > 1 || [status, values.go, values.publish].filter(Boolean).length > 1 || !/^[1-9]\d*$/.test(values.issue ?? "1")) throw new Error("these arguments don't go together");
+    if (positionals.length > 1 || [status, values.go, values.publish].filter(Boolean).length > 1 || [values.issue ?? "1", ...values["credit-checked"]].some((number) => !/^[1-9]\d*$/.test(number))) throw new Error("these arguments don't go together");
   } catch (error) {
     return say(64, `error: ${error.message}\n${USAGE}`);
   }
   if (values.help) return say(0, USAGE);
   const [wanted] = positionals;
+  const checked = [...new Set(values["credit-checked"])];
   if (values.publish && !wanted) return say(64, "publishing needs the version by name: scripts/release/nightly.mjs <version> --publish");
   if (wanted && channelOf(wanted) !== "nightly") return say(64, `${wanted} isn't a nightly (<next stable>-nightly.<n>): a stable follows .agents/skills/release/SKILL.md`);
   try {
-    const { version, upcoming, main, steps, runs, beforePublish } = await survey(io, wanted, values.issue);
+    const { version, upcoming, main, steps, runs, beforePublish } = await survey(io, wanted, values.issue, checked);
+    const again = [SELF, version, ...checked.map((number) => `--credit-checked ${number}`)].join(" ");
     const last = steps.at(-1);
     io.say(`Nightly ${version}, main at ${main.slice(0, 10)}`);
     for (const { name, state, detail } of steps) io.say(`  ${state.padEnd(8)} ${name.padEnd(15)} ${detail}`);
@@ -397,14 +410,14 @@ export async function nightly(argv, io) {
     if (last.state === "done") return say(0, `${version} is published and checked. ${upcoming} needs the owner's word; then: ${SELF} ${upcoming} --go`);
     io.say(`  later    ${STEPS.slice(STEPS.indexOf(last.name) + 1).filter((name) => !steps.some((step) => step.name === name)).join(", ") || "nothing"}`);
     if (last.run) io.say(`${last.act ? "It will run" : "Run"}: ${last.run.join(" ")}`);
-    if (last.state === "waiting") return say(75, `Waiting at ${last.name}: run ${SELF} ${version} again later`);
-    if (last.state === "blocked") return say(1, `Stopped at ${last.name}: run ${SELF} ${version} again once that is settled`);
+    if (last.state === "waiting") return say(75, `Waiting at ${last.name}: run ${again} again later`);
+    if (last.state === "blocked") return say(1, `Stopped at ${last.name}: run ${again} again once that is settled`);
     if (beforePublish) io.say(`A nightly needs the owner's word: go on only if they asked for ${version}`);
     const flag = last.flag ?? "--go";
-    if (!values.go && !values.publish) return say(0, `Next: ${SELF} ${version} ${flag}`);
+    if (!values.go && !values.publish) return say(0, `Next: ${again} ${flag}`);
     if (!values[flag.slice(2)]) return say(1, `Nothing was done: the next step is ${last.name}, which needs ${flag}`);
     await last.act();
-    return say(0, `Done: ${last.name}. Run ${SELF} ${version} for what comes next`);
+    return say(0, `Done: ${last.name}. Run ${again} for what comes next`);
   } catch (error) {
     if (!(error instanceof Stop)) throw error;
     return say(1, `Stopped: ${error.message}`);

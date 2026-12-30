@@ -56,6 +56,12 @@ impl<P: Pending, L: Supersedes> DeferredPresents<P, L> {
         self.pending.is_empty()
     }
 
+    pub(super) fn has_ready(&self) -> bool {
+        self.pending
+            .iter()
+            .any(|(present, _)| present.is_ready() && !present.is_stale())
+    }
+
     pub(super) fn holds_layouts(&self) -> bool {
         !self.pending.is_empty() || self.carried.is_some()
     }
@@ -283,9 +289,11 @@ fn present_ready(window_state: &Rc<Mutex<MacWindowState>>) {
     let presented_with_transaction = lock.renderer.presents_with_transaction();
     lock.renderer.set_presents_with_transaction(true);
     drop(lock);
-    super::liquid_glass::with_disabled_actions(|| {
+    let renewed = super::liquid_glass::with_disabled_actions(|| {
         present.present();
+        let renewed = super::show_renewed_layer(window_state);
         native_views::apply_layout(window_state, layout);
+        renewed
     });
     let (metal_frames, in_gesture, wake_non_gesture) = {
         let mut lock = window_state.lock();
@@ -299,6 +307,9 @@ fn present_ready(window_state: &Rc<Mutex<MacWindowState>>) {
         let keep_transactional = presented_with_transaction || in_gesture;
         lock.renderer
             .set_presents_with_transaction(keep_transactional);
+        if renewed && !in_gesture && lock.frame_demand.pending() {
+            lock.start_display_link(window_state);
+        }
         let wake_non_gesture = !in_gesture
             && lock.unpresented_frames > 0
             && !lock.closed.load(std::sync::atomic::Ordering::Acquire)
@@ -488,13 +499,16 @@ mod tests {
         }
         stale.set(true);
         readies[0].set(true);
+        assert!(!queue.has_ready(), "a stale frame is never waited for");
         assert!(
             queue.take_ready().is_none(),
             "the old-format frame is ready but must not present"
         );
         assert_eq!(queue.len(), 1, "the old-format frame is released at once");
         readies[1].set(true);
+        assert!(queue.has_ready());
         let (frame, layout) = queue.take_ready().expect("the new-format frame");
+        assert!(!queue.has_ready());
         assert_eq!(frame.number, 2);
         assert_eq!(layout, Placements(vec![1, 2]));
         frame.present();

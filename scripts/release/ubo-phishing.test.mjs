@@ -10,7 +10,7 @@ import { checkBundledUbo, phishingListOn } from "./ubo-phishing.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = resolve(here, "../..");
-const ubo = join(root, "crates/ardia-app/resources/ubo.sh");
+const ubo = join(root, "crates/app/resources/ubo.sh");
 const version = /UBO_VERSION="([^"]+)"/.exec(readFileSync(ubo, "utf8"))[1];
 
 test("the phishing list counts as on only when assets.json lists it without off", () => {

@@ -5,8 +5,8 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { attach, isAlive, launch, session, sleep } from "../lib/instance.mjs";
-import { GpuiControl } from "../benchmarks/desktop/gpui-driver.mjs";
-import { createCrawlerMatcher } from "../../packages/ardiacore/scripts/crawler-rules.mjs";
+import { GpuiControl } from "../perf/desktop/driver.mjs";
+import { createCrawlerMatcher } from "../../engine/scripts/crawler-rules.mjs";
 import { EXPIRED, FIXTURE_HOSTS, MUST_LOAD, OTHER, SHOP, startFixtureServer } from "./fixture-server.mjs";
 import { checkNetLog as readNetLog } from "./netlog-check.mjs";
 import { appSwitches } from "./netlog-switches.mjs";
@@ -32,7 +32,7 @@ blocks, a top-level google-analytics.com page included. Every instance
 is quit by its pid. Prints a pass/fail table and the evidence folder; exit 0 only when every check passes.`;
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
-const launcher = join(repo, "scripts/agent/crawler-launch");
+const launcher = join(repo, "scripts/dev/agent/crawler-launch");
 const VENDORS = ["google", "shopify", "meta", "microsoft", "klaviyo", "tiktok", "pinterest", "hotjar"];
 const FAKE_SIGNATURE = "sig1=:Y3Jhd2xlci1wcm9vZi1zaWduYXR1cmU=:";
 const SIGNATURE_MARK = "Y3Jhd2xlci1wcm9vZi1zaWduYXR1cmU";

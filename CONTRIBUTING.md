@@ -1,6 +1,6 @@
 # Contributing to Ardia
 
-Ardia is a macOS browser with Dia's polish and Arc's sidebar, running on Chrome's own framework (Chromium 157). Two
+Ardia is a Chromium browser with a collapsible sidebar, split views and built-in ad blocking. Two
 people run it, with a lot of help from coding agents, and ship nightlies most days. We take bug fixes and features
 from anyone. This page is the rules, and what the owner keeps asking for in review, written down so you don't have to
 learn it there.
@@ -18,8 +18,8 @@ much you can have open at once depends on who you are.
 | Mobile releasers, `.github/MOBILE_RELEASERS.td` | Mobile releases (iOS and Android) | None |
 | Owner, `.github/OWNER.td` | Everything, including cutting desktop releases | None |
 
-A crash, a regression, and something that shipped and behaves wrong are bugs. A new setting, a new shortcut, a
-restyle, a new platform, and a Dia feature Ardia doesn't have yet are features. Both start as an issue: use the bug
+A crash, a regression, and something that shipped and behaves wrong are bugs. A new setting, a new shortcut,
+a restyle and support for a new platform are features. Both start as an issue: use the bug
 report or feature request form. If you only have a rough idea and want to talk it through first, post it in
 [Ideas](https://github.com/ardia-browser/ardia/discussions/categories/ideas).
 
@@ -35,35 +35,34 @@ requests opened from 14 November 2026; earlier ones are looked at one by one.
 
 ## What we will and won't take
 
-Ardia copies Dia's look and behaviour on purpose, and uses Arc's layout for the sidebar. A change that makes it
-behave more like Dia is almost always welcome. A change that restyles it to taste is not, unless the owner asked.
+Follow Ardia's [desktop design system](.agents/skills/design-system/SKILL.md). Use the existing controls and layout.
+Ask the owner before changing the sidebar's appearance or proposing a restyle.
 
 Out of scope:
 
 - **AI features in the base browser.** AI ships only as a first-party Plugins v3 plugin (#2462, #2463), off
-  until the user enables it. Dia's AI rows in `spec/dia-parity.md` stay ⏸ until the plugin ships them.
+  until the user enables it.
 - **Accounts or sign-in of our own.** Sync goes through the user's iCloud Drive and nothing else.
 - **Telemetry that carries browsing data.** Crash reports are opt-in and never include sites or searches.
 
-`spec/dia-parity.md` is the checklist of what's done and what isn't. If you want something to do, pick from there,
-open or claim its issue, and update its row in the same PR.
+To find work, browse the [open issues](https://github.com/ardia-browser/ardia/issues) and claim one before you start.
 
 ## Getting it running
 
 ### Preview a Rust desktop view
 
-Run `scripts/ui-preview.mjs --watch` from the checkout with Node 24 and the pinned Rust toolchain.
+Run `scripts/dev/ui-preview.mjs --watch` from the checkout with Node 24 and the pinned Rust toolchain.
 It opens the real GPUI onboarding view on an in-memory host. It needs the usual native GPUI build
 dependencies (Xcode or Command Line Tools on macOS, X11 and Vulkan on Linux). It skips Chromium,
 the app bundle and browser profiles.
 
 ```sh
-scripts/ui-preview.mjs --watch layout fresh
-scripts/ui-preview.mjs --watch browser
-scripts/ui-preview.mjs --watch components
-scripts/ui-preview.mjs settings
-scripts/ui-preview.mjs --watch popovers
-scripts/ui-preview.mjs --watch ntp ask
+scripts/dev/ui-preview.mjs --watch layout fresh
+scripts/dev/ui-preview.mjs --watch browser
+scripts/dev/ui-preview.mjs --watch components
+scripts/dev/ui-preview.mjs settings
+scripts/dev/ui-preview.mjs --watch popovers
+scripts/dev/ui-preview.mjs --watch ntp ask
 ```
 
 `ntp` opens the New Tab page with one of its cards showing: `ask` (Help fix Ardia?), `check-in`
@@ -97,7 +96,7 @@ Onboarding. Patterns compose the same production renderers with local example da
 `#sidebar` to review the selected-tab pill and hover cards, `#toolbar` for floating navigation
 and `#site` for the interactive site popover. Expand individual controls there for edge cases.
 
-On macOS, `scripts/ui-preview.mjs popovers` builds only the Swift panel sources and opens Site Controls and Downloads side by side with sample data. Toggle Liquid Glass to compare the system material with the solid fill. The Camera, Pause, Clear and Reset controls change preview data only. Use the browser for end-to-end action and anchor checks.
+On macOS, `scripts/dev/ui-preview.mjs popovers` builds only the Swift panel sources and opens Site Controls and Downloads side by side with sample data. Toggle Liquid Glass to compare the system material with the solid fill. The Camera, Pause, Clear and Reset controls change preview data only. Use the browser for end-to-end action and anchor checks.
 
 Keep actions, settings, form rows, onboarding choices and selection tiles on stable surfaces.
 Use glass for floating navigation, popovers and transient overlays. Group related navigation
@@ -114,7 +113,7 @@ Shape uses five fixed radii (4, 8, 10, 12 and 16 pt), square edges and height-de
 Choose a component role such as `radius::field()` or `radius::tile()` when styling a control.
 Derive nested corners with `concentric(outer, inset)` and use `capsule(height)` for a full pill.
 Colors starts with 12 semantic swatches and contrast examples. Expand Show all roles to
-inspect the complete inventory. The light and dark neutral scales in `ardia-theme` supply
+inspect the complete inventory. The light and dark neutral scales in `theme` supply
 shared default values. Preserve role names that themes or contrast settings override separately.
 
 Use `.loading(true)` on `PushButton`, `PillButton` and `IconButton` while a request is
@@ -129,8 +128,8 @@ Use `progress_bar` for determinate progress and `spinner` for indeterminate work
    The invariant suite scans public `RenderOnce` primitives, control functions returning
    elements, named variants and theme roles. It also checks indirect examples and excludes
    the nonvisual sheet focus wrapper. Review app-specific compositions in their own context.
-2. Run `scripts/lint-patterns.sh --test crates/ardia-ui/src` and
-   `node --test scripts/gpui-invariants.test.mjs`. Pattern lint rejects new raw colors,
+2. Run `tools/checks/lint-patterns.sh --test crates/ui/src` and
+   `node --test tools/checks/invariants.test.mjs`. Pattern lint rejects new raw colors,
    corner radii, arbitrary type measurements and styled clickable div chains in feature code.
    Existing findings remain warnings until migrated. Local comparisons use the merge base
    with `origin/main` (or `HEAD` when the remote is absent) and include untracked files.
@@ -145,15 +144,15 @@ glass experiments are developer diagnostics at `ardia://design-system#glass-play
 High contrast and systems without native glass use Classic. Normal release builds exclude the page.
 
 When adding a new control or visual variant, add a live example in
-`crates/ardia-ui/src/pages/components/`. Use the production renderer and its own metrics.
+`crates/ui/src/pages/components/`. Use the production renderer and its own metrics.
 The GPUI invariants check references to control variants and color roles. The browser interaction
 test exercises each section and checks that the examples leave the real tab and settings alone.
 
-Use `--help` for onboarding steps. An optional source such as `arc` applies the usual preset, which
+Use `--help` for onboarding steps. An optional source such as `chrome` applies the usual preset, which
 can skip questions. Use `fresh` to see the full set. Omit `--watch` for one launch.
 
 The first build prepares the cache. Keep the same checkout, `CARGO_TARGET_DIR` and compiler flags.
-With `--watch`, saving a Rust file in `crates/ardia-ui` or `crates/ardia-theme` starts an incremental
+With `--watch`, saving a Rust file in `crates/ui` or `crates/theme` starts an incremental
 build. A successful build restarts the preview at the requested step and source. In-window edits
 reset on restart. A failed build leaves the previous window running. Ctrl-C stops the watcher.
 
@@ -166,12 +165,12 @@ You need a Mac on macOS 14 or later, Xcode 26+ and the Rust toolchain pinned in 
 installs it on the first build). Node 24 and pnpm 12 run the scripts.
 
 ```sh
-scripts/build-gpui-macos.sh --out build
+scripts/build/macos.sh --out build
 open -g -n --env ARDIA_BACKGROUND=1 --env ARDIA_DATA_DIR=/tmp/ardia-dev build/Ardia.app
 ```
 
 You don't need to build Chromium. The app's build downloads the prebuilt engine that matches your checkout's macOS
-engine key (`engine/engine-key.sh --platform macos`) from `packages/ardiacore/prebuilt-engines*.tsv`. To change the
+engine key (`engine/engine-key.sh --platform macos`) from `engine/prebuilt/*.tsv`. To change the
 engine, change `engine/` in your branch and let Engine CI build it (`.agents/guides/engine.md`).
 
 Every test instance gets a throwaway `ARDIA_DATA_DIR`, so it never touches the Ardia you browse with, and
@@ -182,10 +181,11 @@ Where things live:
 | Path | What |
 | --- | --- |
 | `crates/` | The GPUI desktop app |
-| `apps/browser` | Repo conventions, security boundary table, and official plugins pin |
-| `packages/ardiacore` | Prebuilt engine index, fetch/strip scripts, and engine fixtures |
-| `packages/core` | Omnibox parsing and suggestions, pure TypeScript with tests |
-| `packages/core-rs`, `packages/sync` | Shared Rust cores, iCloud sync |
+| `tools/checks` | Repo conventions, invariants and security boundary table |
+| `spec/data` | Official plugin pins and release history |
+| `engine` | Prebuilt engine index, fetch/strip scripts, and engine fixtures |
+| `spec/data` | Omnibox parsing and suggestions, pure TypeScript with tests |
+| `crates/sync-core`, `crates/import-core`, `crates/update-core` | Shared Rust cores, iCloud sync |
 | `engine/` | Our patches to Chromium and our Chrome-side code |
 | `apps/site` | ardia.dev (Astro) |
 | `infra/<service>` | Deploy setups, one folder per service |
@@ -194,14 +194,12 @@ Where things live:
 
 ## What a good change looks like
 
-### It matches Dia, measured
+### Measure visual changes
 
-"Looks close" isn't a match. Compare against a Dia capture of the same state with the same crop, and give the
-numbers: sizes, spacing, colours, and for motion, timing in frames. Record both browsers and step through at 30 fps.
-A bug fixed at 24 fps has come back more than once because the glitch lived between frames. `spec/dia-spec.md` holds
-the values already measured from Dia.
+Capture Ardia before and after the change in the same state and crop. Report sizes, spacing, colours and motion
+timing in frames. Step through both recordings at 30 fps. At 24 fps a glitch can disappear between frames.
 
-Parity covers behaviour too. Most bugs the owner reports are UX that any browser user expects without thinking:
+Check behaviour too. Most bugs the owner reports are UX that any browser user expects without thinking:
 
 - Dismissing something never pauses playback, opens a window, or drags you to another tab. Closing the mini player
   must not bring the browser forward.
@@ -213,7 +211,7 @@ Parity covers behaviour too. Most bugs the owner reports are UX that any browser
 - Hover never moves anything.
 - Motion animates. Sidebars slide, the toolbar eases away, the command bar grows out of the URL field. Nothing snaps
   into place or flickers, traffic lights included.
-- Shortcuts match Chrome and Dia, in every focus. On a trackpad ⌘-scroll scrolls; with a mouse it zooms. That one
+- Shortcuts work consistently wherever focus is. On a trackpad ⌘-scroll scrolls; with a mouse it zooms. That one
   has regressed twice.
 - Check every layout you touched: address bar in the sidebar, address bar on top, horizontal tabs. Several bugs only
   showed up in one of them.
@@ -234,7 +232,7 @@ layer, not adding a guard. Prefer the change that removes code. Reject complexit
 ### It's fast, and stays fast
 
 Performance is judged against the previous stable release: same or better, measured interleaved on a quiet machine
-(`scripts/benchmarks/perf/README.md`). Every cache, prefetch or cut request ships with a staleness test. Create something, reload,
+(`scripts/perf/README.md`). Every cache, prefetch or cut request ships with a staleness test. Create something, reload,
 and it's there. Delete it, and it's gone. Fewer requests isn't a goal by itself, and a metric that hasn't been shown
 to follow real wall-clock time doesn't count as proof.
 
@@ -245,7 +243,7 @@ to follow real wall-clock time doesn't count as proof.
   stay.
 - Read the surrounding code first and match its naming and idioms. New features go in new files where that makes
   sense.
-- Repo skills live only in `.agents/skills` (linked as `.claude/skills`) and hold only Ardia-specific maintainer
+- Repo skills live only in `.agents/skills` and hold only Ardia-specific maintainer
   workflows (`release`, `stats`). Personal workflow skills and generic design or language skills belong in your own
   agent's user directory, so the repo never overrides them. Deploy setups live only in `infra/<service>`.
 
@@ -277,7 +275,7 @@ a PR use neutral pages, never someone's feed or personal data.
 
 Chromium builds are incremental. Never run `gn clean` or `gclient sync` on a tree you care about, and don't delete
 `out/`: a full rebuild costs about five hours. Patches go in `engine/patches/` in the order `engine/patches/series`
-gives, and our Chrome-side code lives in `engine/chromium` and `engine/ardiacore`. `spec/engine/build.md` covers
+gives, and our Chrome-side code lives in `engine/chromium` and `engine/core`. `spec/engine/build.md` covers
 both. A PR that changes `engine/` means the next release publishes a new prebuilt engine, so say so in the
 description.
 
@@ -288,8 +286,8 @@ prompts, re-auth) needs a strong reason in the PR.
 ## Reporting a bug
 
 Use the bug report form; blank issues are off. The form adds the `bug` label. Something Ardia doesn't do yet goes in
-the feature request form instead, which adds `enhancement`: say what you want, why it helps, and show how Dia or Arc
-does it if they do. A maintainer swaps the label when a report lands in the wrong form.
+the feature request form instead, which adds `enhancement`: say what you want, why it helps, and show the workflow
+you have in mind. A maintainer swaps the label when a report lands in the wrong form.
 
 The fastest bug to fix is one with a screen recording. Include:
 
@@ -297,7 +295,7 @@ The fastest bug to fix is one with a screen recording. Include:
 - your layout: sidebar or top address bar, sidebar or horizontal tabs,
 - how many profiles and windows you have open,
 - the steps, and how often it happens if it's only sometimes,
-- the same steps recorded in Dia, if Dia behaves differently,
+- the last version that worked, if you know it,
 - the crash report from `~/Library/Logs/DiagnosticReports`, if it crashed.
 
 ## Claiming an issue
@@ -328,23 +326,23 @@ issue.
   links an issue only for a PR into `main`; for a PR stacked on another PR's branch the check reads
   `Closes #<issue>` from the description itself.
 - **Bug fixes and features.** Anyone can send either. A feature still has to fit
-  [What we will and won't take](#what-we-will-and-wont-take): it makes Ardia behave more like Dia, or Arc for the
-  sidebar, and puts no AI in the base browser.
+  [What we will and won't take](#what-we-will-and-wont-take): it follows Ardia's design and keeps AI out of
+  the base browser.
 - **One problem per PR.** Fix one problem and include everything that fix needs: code, tests, docs. Cleanup,
   refactors and a second fix go in their own PRs. Describe the change the way a user would notice it ("dragging a
   tab onto another groups them").
 - **Show that it works.** Under Verification, say how you reproduced the bug and what you saw after the fix, with
-  screenshots, or a video when the change is about motion or timing, ideally next to Dia's. Upload them to the PR;
+  screenshots, or a video when the change is about motion or timing, showing the same steps before and after. Upload them to the PR;
   don't commit them. "Tests pass" is not evidence. A change with nothing to see still has something to show: the
   failing check before and the passing one after. You don't need a local build to open the PR: push it, let CI
   build and test it (once a maintainer starts it, if you aren't vouched), and add screenshots or a video once you
   or a maintainer can build it.
-- **Handle the review bots.** Codex reviews every PR and must finish on your latest push before it can land;
-  CodeRabbit and Greptile may comment too. Fix or answer each comment and resolve its thread.
-- **`ready` and `incomplete`.** A PR is `ready` when it has a screenshot or video, no open bot threads, no conflicts
-  with `main` and no failed check (the Land gate doesn't count: it only says whether a maintainer can land the PR).
-  Otherwise it is `incomplete`. The labels update on every push and once a day;
-  comment `/recheck` to update them now. We look at `ready` PRs first.
+- **Handle the review bots.** CodeRabbit reviews every PR and must finish cleanly on your latest push with all of its threads resolved before it can land (a clean Codex review on the head is also accepted); Greptile may comment too. Fix or answer each comment and resolve its thread.
+- **`ready` and `incomplete`.** A PR is `ready` once it leaves draft, includes a screenshot or video in its body,
+  and has no unresolved bot review threads, merge conflicts or failed checks. The Land gate doesn't count.
+  A PR also waits if it exceeds the open PR limit or closes an issue someone else has claimed.
+  If the PR is `incomplete`, Vouch lists the reasons in one comment. It updates the labels and that comment
+  on edits, pushes and a daily sweep. Comment `/recheck` to refresh them now. We look at `ready` PRs first.
 - **3 open PRs per person**, unless you're vouched. A fourth gets `over-limit` and waits until one of your earlier
   ones is merged or closed.
 - **Keep it mergeable.** `main` moves fast and the owner commits straight to it. A PR that conflicts gets
@@ -387,8 +385,8 @@ come first: if you tell it to skip local builds, it pushes and lets CI check the
 local app build or the full toolchain to open a PR. If you want a second opinion on risky logic (races, object
 lifetimes, security, migrations, sync), ask for one with the provider and model of your choice, and reproduce each
 finding before acting on it; an agent doesn't start another provider's model unless you ask. The local
-multi-agent guards (`scripts/agent/guard-git`, `scripts/agent/guard-kill` and a pre-push hook) are off unless you
-turn them on with `scripts/agent/guard-launch --enable`. Check the agent's diff yourself before you open the PR. You're the one
+multi-agent guards (`scripts/dev/agent/guard-git`, `scripts/dev/agent/guard-kill` and a pre-push hook) are off unless you
+turn them on with `scripts/dev/agent/guard-launch --enable`. Check the agent's diff yourself before you open the PR. You're the one
 answering for it. End the PR description with the model and harness that did the work.
 
 ## License

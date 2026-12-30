@@ -2,7 +2,7 @@ const { execFileSync } = require("node:child_process");
 const fs = require("node:fs");
 const path = require("node:path");
 
-const DESKTOP_UI_PREFIXES = ["crates/ardia-ui/src/", "crates/ardia-theme/src/"];
+const DESKTOP_UI_PREFIXES = ["crates/ui/src/", "crates/theme/src/"];
 const EXCLUDED_PATH = /(?:^|\/)(?:tests?|i18n)\/|(?:^|\/)tests\.rs$|_tests?\.rs$/;
 const NAMED_FILES = 3;
 const UI_SURFACE_NEEDS_APPROVAL = "Needs human UI sign-off";
@@ -373,10 +373,6 @@ function parseUnifiedDiff(diffText) {
   return files;
 }
 
-function analyzeDiff(diffText) {
-  return analyzeFiles(parseUnifiedDiff(diffText));
-}
-
 function readGitDiff(range, cwd = process.cwd()) {
   if (typeof range !== "string" || !range || range.startsWith("-")) {
     throw new Error(`Invalid git diff range: ${String(range)}`);
@@ -520,7 +516,6 @@ module.exports = {
   parsePatchLines,
   parseUnifiedDiff,
   analyzeFiles,
-  analyzeDiff,
   readGitDiff,
   runCli,
 };

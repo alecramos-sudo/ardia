@@ -7,10 +7,6 @@
       "issue": 12460,
       "reason": "Desktop capture source approval is not wired in LinuxAppHost::DispatchEngineOp"
     },
-    "engine.askBeforeTerminating": {
-      "status": "macOS-only",
-      "reason": "macOS NSApplicationDelegate::applicationShouldTerminate hook; desktop hosts run quit confirmation via app.quit"
-    },
     "engine.closeCastDialog": {
       "status": "tracked",
       "issue": 13141,
@@ -148,12 +144,12 @@
     "service.ac_tab_diagnostics": {
       "status": "tracked",
       "issue": 13519,
-      "reason": "The service lives in the Mac's own layer (engine/ardiacore), so tabs.diagnostics falls back to DevTools"
+      "reason": "The service lives in the Mac's own layer (engine/core), so tabs.diagnostics falls back to DevTools"
     },
     "service.ac_tab_input": {
       "status": "tracked",
       "issue": 13519,
-      "reason": "The service lives in the Mac's own layer (engine/ardiacore), so tabs.input falls back to DevTools"
+      "reason": "The service lives in the Mac's own layer (engine/core), so tabs.input falls back to DevTools"
     },
     "tab.askBeforeLeaving": {
       "status": "tracked",
@@ -189,6 +185,11 @@
       "issue": 5077,
       "reason": "Docked DevTools split layout query op is not wired in DispatchDesktopTabOp"
     },
+    "tab.endSilentPage": {
+      "status": "tracked",
+      "issue": 6739,
+      "reason": "The host cannot verify a pending askBeforeLeaving question until it supports that operation"
+    },
     "tab.executeJavaScriptInFrame": {
       "status": "tracked",
       "issue": 13138,
@@ -220,11 +221,6 @@
       "status": "tracked",
       "issue": 13139,
       "reason": "Password prompt resolution op is not wired in DispatchDesktopTabOp"
-    },
-    "tab.resolveUnresponsive": {
-      "status": "tracked",
-      "issue": 5077,
-      "reason": "Unresponsive renderer wait/kill handler is not wired in LinuxAppHost::DispatchTabCall or DispatchDesktopTabCall"
     },
     "tab.setContentsBackgroundColor": {
       "status": "macOS-only",
@@ -268,6 +264,10 @@
       "issue": 12586,
       "reason": "The shared desktop discard answers unsupported for unload: it does not yet close a discarded tab while keeping its history the way macOS unloadKeepingHistory does, so the app keeps the tab instead of unbinding a live WebContents"
     },
+    "window.pageInFront": {
+      "status": "windows-only",
+      "reason": "The Windows host keeps every visible page in its own Browser and must be told which one is in front; Linux and Mac show a window's pages from one Browser. The app sends it only to a host whose host.info has pageInFront"
+    },
     "window.setActedFullScreen": {
       "status": "macOS-only",
       "reason": "macOS AppKit full-screen presentation state for ArdiaCoreWindow"
@@ -289,8 +289,9 @@
       "reason": "Quit confirmation answer op is not wired in Windows Host::DispatchEngineOp"
     },
     "engine.askBeforeTerminating": {
-      "status": "macOS-only",
-      "reason": "macOS NSApplicationDelegate::applicationShouldTerminate hook; desktop hosts run quit confirmation via app.quit"
+      "status": "tracked",
+      "issue": 18660,
+      "reason": "Asking the app before a quit that Chromium starts is not wired in Windows Host::DispatchEngineOp"
     },
     "engine.closeCastDialog": {
       "status": "tracked",
@@ -420,6 +421,10 @@
       "status": "macOS-only",
       "reason": "macOS MetalFX video upscaling state query"
     },
+    "engine.writeClipboardText": {
+      "status": "linux-only",
+      "reason": "Hands a hidden Linux instance's own copies to its pages' private clipboard; Windows pages keep the system clipboard"
+    },
     "profile.sleepIdleProfile": {
       "status": "tracked",
       "issue": 13142,
@@ -485,12 +490,12 @@
     "service.ac_tab_diagnostics": {
       "status": "tracked",
       "issue": 13519,
-      "reason": "The service lives in the Mac's own layer (engine/ardiacore), so tabs.diagnostics falls back to DevTools"
+      "reason": "The service lives in the Mac's own layer (engine/core), so tabs.diagnostics falls back to DevTools"
     },
     "service.ac_tab_input": {
       "status": "tracked",
       "issue": 13519,
-      "reason": "The service lives in the Mac's own layer (engine/ardiacore), so tabs.input falls back to DevTools"
+      "reason": "The service lives in the Mac's own layer (engine/core), so tabs.input falls back to DevTools"
     },
     "service.ac_web_apps_launch": {
       "status": "tracked",
@@ -530,6 +535,11 @@
       "status": "tracked",
       "issue": 5077,
       "reason": "Docked DevTools split layout query op is not wired in DispatchDesktopTabOp"
+    },
+    "tab.endSilentPage": {
+      "status": "tracked",
+      "issue": 6739,
+      "reason": "The host cannot verify a pending askBeforeLeaving question until it supports that operation"
     },
     "tab.executeJavaScriptInFrame": {
       "status": "tracked",
@@ -609,18 +619,6 @@
       "status": "tracked",
       "issue": 12586,
       "reason": "The shared desktop discard answers unsupported for unload: it does not yet close a discarded tab while keeping its history the way macOS unloadKeepingHistory does, so the app keeps the tab instead of unbinding a live WebContents"
-    },
-    "window.extensionRequestFailed": {
-      "status": "linux-only",
-      "reason": "Linux extension windows registry (chrome.windows per Ardia window); the app sends it only to a host listing ArdiaShell.extensionWindows, which the Mac and Windows hosts don't"
-    },
-    "window.extensionWindow": {
-      "status": "linux-only",
-      "reason": "Linux extension windows registry (chrome.windows per Ardia window); the app sends it only to a host listing ArdiaShell.extensionWindows, which the Mac and Windows hosts don't"
-    },
-    "window.extensionWindowClosing": {
-      "status": "linux-only",
-      "reason": "Linux extension windows registry (chrome.windows per Ardia window); the app sends it only to a host listing ArdiaShell.extensionWindows, which the Mac and Windows hosts don't"
     },
     "window.setActedFullScreen": {
       "status": "macOS-only",

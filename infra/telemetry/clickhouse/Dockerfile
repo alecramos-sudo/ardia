@@ -1,4 +1,4 @@
-FROM docker.io/clickhouse/clickhouse-server:26.10.38@sha256:b1c946a64404ae97d7c92830a960d62d7e00b503f78a806be41c561deea105e9
+FROM docker.io/clickhouse/clickhouse-server:26.10.42@sha256:366c50035061dc713a0d936eb04374e664b680c9740c9e968b74bf1408daca28
 COPY --chmod=0644 clickhouse/config.d/ardia.xml /etc/clickhouse-server/config.d/ardia.xml
 COPY --chmod=0644 clickhouse/users.d/ardia.xml /etc/clickhouse-server/users.d/ardia.xml
 COPY --chmod=0644 clickhouse/schema.sql /etc/ac/schema.sql

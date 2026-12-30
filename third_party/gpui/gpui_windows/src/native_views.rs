@@ -8,9 +8,9 @@ use std::{
 };
 
 use gpui::{
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseUpEvent,
-    NativeViewDevicePlacement as NativeViewPlacement, NativeViewId, NavigationDirection, Pixels,
-    PlatformInput, Point, Scene,
+    HoveredPage, KeyDownEvent, MouseButton, MouseDownEvent, MouseUpEvent,
+    NativeViewDevicePlacement as NativeViewPlacement, NativeViewId, NativeViewPointerEvent,
+    NavigationDirection, Pixels, PlatformInput, Point, Scene,
 };
 use windows::{
     Win32::{
@@ -28,7 +28,7 @@ type HitTestCallback = Box<dyn FnMut(Point<Pixels>) -> Option<NativeViewId>>;
 type FocusedCallback = Box<dyn FnMut(NativeViewId)>;
 type KeyDownBeforeCallback = Box<dyn FnMut(KeyDownEvent) -> bool>;
 
-const NATIVE_VIEW_HOST_CLASS_NAME: PCWSTR = w!("Zed::NativeViewHost");
+pub(crate) const NATIVE_VIEW_HOST_CLASS_NAME: PCWSTR = w!("Zed::NativeViewHost");
 
 struct AttachedView {
     id: NativeViewId,
@@ -44,6 +44,7 @@ pub(crate) struct NativeViews {
     views: RefCell<Vec<AttachedView>>,
     stacked: RefCell<Vec<NativeViewId>>,
     focused: Cell<Option<NativeViewId>>,
+    page_under_pointer: Cell<HWND>,
     buttons_pressed_in_view: RefCell<Vec<MouseButton>>,
     hit_test: Cell<Option<HitTestCallback>>,
     focused_callback: Cell<Option<FocusedCallback>>,
@@ -540,7 +541,7 @@ fn apply_placement(container: HWND, view: HWND, placement: Option<NativeViewPlac
     }
 }
 
-fn module_instance() -> HINSTANCE {
+pub(crate) fn module_instance() -> HINSTANCE {
     let mut module = HMODULE::default();
     let address = register_native_view_host_class as *const () as *const u16;
     unsafe {
@@ -555,7 +556,7 @@ fn module_instance() -> HINSTANCE {
     module.into()
 }
 
-fn register_native_view_host_class() {
+pub(crate) fn register_native_view_host_class() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
         let class = WNDCLASSW {
@@ -677,6 +678,19 @@ impl WindowsWindowInner {
                 }
             }
             _ => false,
+        }
+    }
+
+    pub(crate) fn handle_page_pointer(&self, page: WPARAM) -> Option<isize> {
+        self.pointer_over_page(HWND(page.0 as *mut c_void));
+        Some(0)
+    }
+
+    pub(crate) fn pointer_over_page(&self, page: HWND) {
+        if self.native_views.page_under_pointer.replace(page) != page {
+            self.dispatch_input(PlatformInput::NativeViewPointer(NativeViewPointerEvent {
+                page: (!page.is_invalid()).then_some(HoveredPage::AtCursor),
+            }));
         }
     }
 

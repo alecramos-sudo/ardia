@@ -54,14 +54,14 @@ test("the feed must be https and the key a private file outside the repository",
   assert.match(packageRun("--out", out, "--identity", "Developer ID Application: X").stderr, /needs --profile, --team and --notary-profile/);
 });
 
-test("a dry run builds with gpui-archive, signs ad hoc, verifies and makes a signed feed, without writing anything", () => {
+test("a dry run builds with archive.sh, signs ad hoc, verifies and makes a signed feed, without writing anything", () => {
   const out = join(scratch, "dry");
   const run = packageRun("--out", out, "--base", "HEAD", "--dry-run", "--framework", "/nowhere/Chromium Framework.framework",
     "--feed", "https://u.example.com/f/", "--ed-key-file", keyFile(), "--sparkle", fakeSparkle());
   assert.equal(run.status, 0, run.stderr);
   const lines = run.stdout.split("\n");
   const step = (pattern) => lines.findIndex((line) => pattern.test(line));
-  const order = [/gpui-archive\.sh .* stable /, /Info\.plist string CFBundleIdentifier = com\.alecramos\.ardiafork/, /Info\.plist remove LSEnvironment\.ARDIA_DATA_DIR/,
+  const order = [/release\/archive\.sh .* stable /, /Info\.plist string CFBundleIdentifier = com\.alecramos\.ardiafork/, /Info\.plist remove LSEnvironment\.ARDIA_DATA_DIR/,
     /Info\.plist bool SURequireSignedFeed = true/, /codesign --force --sign - /, /fork\/verify\.sh .* adhoc --signed-feed/, /ditto -c -k --keepParent/,
     /generate_appcast --ed-key-file /, /dry run: nothing/].map(step);
   assert.ok(order.every((at) => at >= 0), `missing a step:\n${run.stdout}`);
@@ -83,9 +83,9 @@ test("a Developer ID dry run exports with the fork's bundle id and notarizes wit
 });
 
 test("no build script takes a prebuilt engine's SHA-256 from the host that serves the engine", () => {
-  for (const script of ["scripts/build-gpui-macos.sh", "packages/ardiacore/scripts/fetch-engine.sh"]) {
+  for (const script of ["scripts/build/macos.sh", "engine/scripts/fetch-engine.sh"]) {
     const text = readFileSync(join(root, script), "utf8");
-    assert.ok(!/raw\.githubusercontent\.com\/[^\s"]*prebuilt-engines/.test(text) && !/raw\.githubusercontent\.com\/\$prebuilt_repo/.test(text), `${script} reads the expected SHA-256 from GitHub`);
+    assert.ok(!/raw\.githubusercontent\.com\/[^\s"]*prebuilt-engines/.test(text) && !/raw\.githubusercontent\.com\/[^\s"]*prebuilt_table/.test(text), `${script} reads the expected SHA-256 from GitHub`);
   }
 });
 

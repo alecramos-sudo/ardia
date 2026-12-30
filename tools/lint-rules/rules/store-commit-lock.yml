@@ -4,10 +4,10 @@ severity: error
 message: "[ardia perf] only a commit may take the store's commit lock"
 note: "The main thread needs this lock for every state change. Read the published state instead: it carries its own revisions."
 files:
-  - crates/ardia-state/src/store.rs
-  - crates/ardia-state/src/store/**
+  - crates/state/src/store.rs
+  - crates/state/src/store/**
 ignores:
-  - crates/ardia-state/src/store/reader_tests.rs
+  - crates/state/src/store/reader_tests.rs
 rule:
   all:
     - any:
@@ -20,6 +20,6 @@ rule:
           kind: function_item
           has:
             field: name
-            regex: ^(on_commit|commit_if|edit|replace|replace_settled|replace_settled_if_current|replace_bookmarks_if_current|replace_history_if_current|save_and_close_by)$
+            regex: ^(on_commit|commit_if|edit|replace|replace_settled|replace_settled_if_current|replace_bookmarks_if_current|replace_history_if_current|commit_histories|save_and_close_by)$
     - not:
         matches: in-test-code

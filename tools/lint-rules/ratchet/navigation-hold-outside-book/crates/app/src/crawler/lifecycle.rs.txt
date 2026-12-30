@@ -1,0 +1,1 @@
+2 the fork's crawler mode holds its own scratch profile's navigations until its rulesets load; route it through the blocker book in a fork follow-up

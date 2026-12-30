@@ -21,6 +21,12 @@ use x11rb::{
     xcb_ffi::XCBConnection,
 };
 
+use crate::fast::x11_borrowed_keys::{self as borrowed_keys, Cause, Holder, Step};
+
+mod first_frame;
+
+use first_frame::{Change, FirstFrame, covers_a_page_below};
+
 type HitTestCallback = Box<dyn FnMut(Point<Pixels>) -> Option<NativeViewId>>;
 type FocusedCallback = Box<dyn FnMut(NativeViewId)>;
 
@@ -44,6 +50,17 @@ impl NativeViewPlacement {
             layout: native_view.layout_size,
             scales: native_view.scales(),
         })
+    }
+
+    fn view_window(&self) -> [i32; 4] {
+        let [x, y, width, height] = self.view;
+        let at_least = |shown: i32, layout: ScaledPixels| shown.max(layout.0.round() as i32);
+        [
+            x,
+            y,
+            at_least(width, self.layout.width),
+            at_least(height, self.layout.height),
+        ]
     }
 
     fn rounded_rect(&self) -> [i32; 4] {
@@ -170,11 +187,15 @@ struct WindowShape {
 }
 
 impl WindowShape {
-    fn new(size: Size<gpui::DevicePixels>, radii: Corners<ScaledPixels>) -> Option<Self> {
-        (radii != Corners::default()).then_some(Self { size, radii })
+    fn after(
+        shown: Option<Self>,
+        size: Size<gpui::DevicePixels>,
+        radii: Corners<ScaledPixels>,
+    ) -> Option<Self> {
+        (shown.is_some() || radii != Corners::default()).then_some(Self { size, radii })
     }
 
-    fn bands(self) -> Option<Vec<[i32; 4]>> {
+    fn bands(self) -> Vec<[i32; 4]> {
         let radii = self.radii;
         let corners = [
             radii.top_left,
@@ -186,6 +207,7 @@ impl WindowShape {
             [0, 0, self.size.width.0, self.size.height.0],
             corners.map(|r| (f64::from(r.0), f64::from(r.0))),
         )
+        .unwrap_or_else(|| vec![[0, 0, self.size.width.0, self.size.height.0]])
     }
 }
 
@@ -317,6 +339,8 @@ fn host_input(steps: &[NativeViewInputStep], container: [i32; 4], scale: f32) ->
         .collect()
 }
 
+pub(crate) const KEYS_FOLLOW_POINTER: xproto::Window = 1;
+
 const PAGE_CLICK_BUTTONS: [xproto::ButtonIndex; 2] =
     [xproto::ButtonIndex::M1, xproto::ButtonIndex::M2];
 
@@ -392,6 +416,23 @@ fn clamp_offset(value: i32) -> i16 {
     clamp_position(value) as i16
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum PageBackground {
+    Fills,
+    KeepsPicture,
+}
+
+impl PageBackground {
+    fn change(self, alive: bool, shown: bool, shaped: bool) -> Option<Self> {
+        let wanted = if shown && shaped {
+            Self::KeepsPicture
+        } else {
+            Self::Fills
+        };
+        (alive && wanted != self).then_some(wanted)
+    }
+}
+
 struct AttachedView {
     id: NativeViewId,
     view: xproto::Window,
@@ -400,7 +441,10 @@ struct AttachedView {
     view_alive: bool,
     placement: Option<NativeViewPlacement>,
     view_shaped: bool,
+    background: PageBackground,
     opaque_host: bool,
+    watches_frames: bool,
+    first_frame: FirstFrame,
     host_pixel: u32,
     radii: Corners<Pixels>,
     applied_shape: ContainerShape,
@@ -415,6 +459,7 @@ pub(crate) struct OpaqueVisual {
 }
 
 pub(crate) const OPAQUE_HOST_UNSET_PIXEL: u32 = 0;
+const CHROMIUM_PAGE_PIXEL: u32 = 0;
 
 pub(crate) fn opaque_host_pixel(background: Hsla) -> Option<u32> {
     let Rgba { r, g, b, a } = Rgba::from(background);
@@ -466,7 +511,10 @@ pub(crate) struct X11NativeViews {
     window: xproto::Window,
     focus_moved: xproto::Atom,
     moved_to: Cell<Option<xproto::Window>>,
+    asked_for: Cell<Option<NativeViewId>>,
     shapes: bool,
+    damage: Cell<Option<bool>>,
+    change_began_at: Cell<u16>,
     window_shape: Cell<Option<WindowShape>>,
     scale: Cell<f32>,
     views: RefCell<Vec<AttachedView>>,
@@ -476,9 +524,12 @@ pub(crate) struct X11NativeViews {
     view_with_keys: Cell<Option<NativeViewId>>,
     view_may_return: Cell<bool>,
     leaves_keys_to_pointer: Cell<bool>,
+    borrows_keys: Cell<bool>,
     hit_test: Cell<Option<HitTestCallback>>,
     focused_callback: Cell<Option<FocusedCallback>>,
     host_visual: Cell<Option<Option<HostVisual>>>,
+    shape_stage: Cell<Option<xproto::Window>>,
+    window_mapped: Cell<bool>,
     input: RefCell<Option<Vec<NativeViewInputStep>>>,
 }
 
@@ -522,7 +573,10 @@ impl X11NativeViews {
             window,
             focus_moved,
             moved_to: Cell::new(None),
+            asked_for: Cell::new(None),
             shapes,
+            damage: Cell::new(None),
+            change_began_at: Cell::new(0),
             window_shape: Cell::default(),
             scale: Cell::new(1.),
             views: RefCell::default(),
@@ -532,15 +586,29 @@ impl X11NativeViews {
             view_with_keys: Cell::new(None),
             view_may_return: Cell::new(false),
             leaves_keys_to_pointer: Cell::new(false),
+            borrows_keys: Cell::new(false),
             hit_test: Cell::new(None),
             focused_callback: Cell::new(None),
             host_visual: Cell::new(None),
+            shape_stage: Cell::new(None),
+            window_mapped: Cell::new(false),
             input: RefCell::new(None),
         })
     }
 
     pub(crate) fn shapes_native_window(&self) -> bool {
         self.shapes
+    }
+
+    pub(crate) fn fit_square_window(&self, size: Size<gpui::DevicePixels>) {
+        let square = Corners::default();
+        if self
+            .window_shape
+            .get()
+            .is_some_and(|shown| shown.radii == square)
+        {
+            self.shape_window(size, square);
+        }
     }
 
     pub(crate) fn shape_window(
@@ -551,34 +619,28 @@ impl X11NativeViews {
         if !self.shapes {
             return;
         }
-        let next = WindowShape::new(size, radii);
-        if self.window_shape.replace(next) == next {
+        let shown = self.window_shape.get();
+        let next = WindowShape::after(shown, size, radii);
+        if shown == next {
             return;
         }
-        if let Some(bands) = next.and_then(WindowShape::bands) {
-            self.xcb
-                .shape_rectangles(
-                    shape::SO::SET,
-                    shape::SK::BOUNDING,
-                    xproto::ClipOrdering::UNSORTED,
-                    self.window,
-                    0,
-                    0,
-                    &bands.into_iter().map(x11_rectangle).collect::<Vec<_>>(),
-                )
-                .log_err();
-        } else {
-            self.xcb
-                .shape_mask(
-                    shape::SO::SET,
-                    shape::SK::BOUNDING,
-                    self.window,
-                    0,
-                    0,
-                    x11rb::NONE,
-                )
-                .log_err();
-        }
+        self.window_shape.set(next);
+        let Some(next) = next else { return };
+        self.xcb
+            .shape_rectangles(
+                shape::SO::SET,
+                shape::SK::BOUNDING,
+                xproto::ClipOrdering::UNSORTED,
+                self.window,
+                0,
+                0,
+                &next
+                    .bands()
+                    .into_iter()
+                    .map(x11_rectangle)
+                    .collect::<Vec<_>>(),
+            )
+            .log_err();
         self.xcb.flush().log_err();
     }
 
@@ -696,6 +758,7 @@ impl X11NativeViews {
             return None;
         }
         let view_shaped = self.watch_shape(view);
+        let watches_frames = opaque_host && self.shapes && self.reports_damage();
         self.views.borrow_mut().push(AttachedView {
             id,
             view,
@@ -704,7 +767,10 @@ impl X11NativeViews {
             view_alive: true,
             placement: None,
             view_shaped,
+            background: PageBackground::Fills,
             opaque_host,
+            watches_frames,
+            first_frame: FirstFrame::Hidden,
             host_pixel: OPAQUE_HOST_UNSET_PIXEL,
             radii: Corners::default(),
             applied_shape: ContainerShape::default(),
@@ -735,7 +801,10 @@ impl X11NativeViews {
             return;
         };
         attached.view_shaped = shaped;
+        self.change_begins();
         self.apply_container_shape(attached, true);
+        self.settle_background(attached);
+        self.first_frame_changes(attached, Change::Reshaped);
         self.xcb.flush().log_err();
     }
 
@@ -748,7 +817,9 @@ impl X11NativeViews {
             return;
         }
         attached.radii = radii;
+        self.change_begins();
         if self.apply_container_shape(attached, false) {
+            self.first_frame_changes(attached, Change::Reshaped);
             self.xcb.flush().log_err();
         }
     }
@@ -772,18 +843,12 @@ impl X11NativeViews {
         if wanted == attached.applied_shape && !(remirror_view && mirrors_view) {
             return false;
         }
+        let stage = match (wanted.mirrored_view_offset, &wanted.rounded) {
+            (Some(_), Some(_)) => self.shape_stage().unwrap_or(attached.container),
+            _ => attached.container,
+        };
         if let Some((x, y)) = wanted.mirrored_view_offset {
-            self.xcb
-                .shape_combine(
-                    shape::SO::SET,
-                    shape::SK::BOUNDING,
-                    shape::SK::BOUNDING,
-                    attached.container,
-                    x,
-                    y,
-                    attached.view,
-                )
-                .log_err();
+            self.copy_shape(attached.view, stage, (x, y));
         }
         match (&wanted.rounded, mirrors_view) {
             (Some(rounded), mirrors_view) => {
@@ -796,7 +861,7 @@ impl X11NativeViews {
                         },
                         shape::SK::BOUNDING,
                         xproto::ClipOrdering::UNSORTED,
-                        attached.container,
+                        stage,
                         0,
                         0,
                         &rounded
@@ -806,6 +871,9 @@ impl X11NativeViews {
                             .collect::<Vec<_>>(),
                     )
                     .log_err();
+                if stage != attached.container {
+                    self.copy_shape(stage, attached.container, (0, 0));
+                }
             }
             (None, false) => {
                 if attached.applied_shape.is_unshaped() {
@@ -828,12 +896,76 @@ impl X11NativeViews {
         true
     }
 
+    pub(crate) fn window_mapped(&self, mapped: bool) {
+        self.window_mapped.set(mapped);
+        for attached in self.views.borrow_mut().iter_mut() {
+            self.settle_background(attached);
+            if attached.first_frame.keeps_page_below() {
+                self.set_backgrounds(attached);
+            }
+        }
+        self.xcb.flush().log_err();
+    }
+
+    fn settle_background(&self, attached: &mut AttachedView) {
+        let Some(background) = attached.background.change(
+            attached.view_alive,
+            self.window_mapped.get() && attached.placement.is_some(),
+            attached.view_shaped,
+        ) else {
+            return;
+        };
+        attached.background = background;
+        self.set_page_background(attached);
+    }
+
+    fn copy_shape(&self, from: xproto::Window, to: xproto::Window, (x, y): (i16, i16)) {
+        self.xcb
+            .shape_combine(
+                shape::SO::SET,
+                shape::SK::BOUNDING,
+                shape::SK::BOUNDING,
+                to,
+                x,
+                y,
+                from,
+            )
+            .log_err();
+    }
+
+    fn shape_stage(&self) -> Option<xproto::Window> {
+        if self.shape_stage.get().is_none() {
+            self.shape_stage.set(self.create_shape_stage().log_err());
+        }
+        self.shape_stage.get()
+    }
+
+    fn create_shape_stage(&self) -> anyhow::Result<xproto::Window> {
+        let stage = self.xcb.generate_id()?;
+        self.xcb
+            .create_window(
+                0,
+                stage,
+                self.window,
+                -1,
+                -1,
+                1,
+                1,
+                0,
+                xproto::WindowClass::INPUT_ONLY,
+                x11rb::COPY_FROM_PARENT,
+                &xproto::CreateWindowAux::new(),
+            )?
+            .check()?;
+        Ok(stage)
+    }
+
     fn create_container(&self) -> anyhow::Result<(xproto::Window, bool)> {
         if let Some(host) = self.host_visual() {
             match self.create_container_with(
                 host.depth,
                 host.visual,
-                &xproto::CreateWindowAux::new()
+                xproto::CreateWindowAux::new()
                     .background_pixel(OPAQUE_HOST_UNSET_PIXEL)
                     .border_pixel(0)
                     .colormap(host.colormap),
@@ -850,7 +982,7 @@ impl X11NativeViews {
         let container = self.create_container_with(
             x11rb::COPY_DEPTH_FROM_PARENT,
             x11rb::COPY_FROM_PARENT,
-            &xproto::CreateWindowAux::new(),
+            xproto::CreateWindowAux::new(),
         )?;
         Ok((container, false))
     }
@@ -871,12 +1003,16 @@ impl X11NativeViews {
             return false;
         }
         attached.host_pixel = pixel;
-        self.xcb
-            .change_window_attributes(
-                attached.container,
-                &xproto::ChangeWindowAttributesAux::new().background_pixel(pixel),
-            )
-            .log_err();
+        if attached.watches_frames {
+            self.set_backgrounds(attached);
+        } else {
+            self.xcb
+                .change_window_attributes(
+                    attached.container,
+                    &xproto::ChangeWindowAttributesAux::new().background_pixel(pixel),
+                )
+                .log_err();
+        }
         self.xcb
             .clear_area(false, attached.container, 0, 0, 0, 0)
             .log_err();
@@ -887,7 +1023,7 @@ impl X11NativeViews {
         &self,
         depth: u8,
         visual: xproto::Visualid,
-        aux: &xproto::CreateWindowAux,
+        aux: xproto::CreateWindowAux,
     ) -> anyhow::Result<xproto::Window> {
         let container = self.xcb.generate_id()?;
         self.xcb
@@ -902,7 +1038,7 @@ impl X11NativeViews {
                 0,
                 xproto::WindowClass::INPUT_OUTPUT,
                 visual,
-                aux,
+                &aux.event_mask(xproto::EventMask::ENTER_WINDOW | xproto::EventMask::LEAVE_WINDOW),
             )?
             .check()?;
         Ok(container)
@@ -983,7 +1119,10 @@ impl X11NativeViews {
         self.xcb.flush().log_err();
     }
 
-    fn release(&self, attached: AttachedView) {
+    fn release(&self, mut attached: AttachedView) {
+        self.first_frame_changes(&mut attached, Change::Gone);
+        attached.placement = None;
+        self.settle_background(&mut attached);
         let released = !attached.view_alive || self.return_view(&attached);
         if released {
             self.xcb.destroy_window(attached.container).log_err();
@@ -1061,6 +1200,7 @@ impl X11NativeViews {
             if attached.view == view && attached.view_alive {
                 attached.view_alive = false;
                 attached.placement = None;
+                self.first_frame_changes(attached, Change::Gone);
                 self.xcb.unmap_window(attached.container).log_err();
             }
         }
@@ -1072,6 +1212,14 @@ impl X11NativeViews {
             .borrow()
             .iter()
             .find(|attached| attached.view == view)
+            .map(|attached| attached.id)
+    }
+
+    pub(crate) fn id_for_container(&self, container: xproto::Window) -> Option<NativeViewId> {
+        self.views
+            .borrow()
+            .iter()
+            .find(|attached| attached.container == container)
             .map(|attached| attached.id)
     }
 
@@ -1211,29 +1359,40 @@ impl X11NativeViews {
                 placements.push((native_view.id, placement, native_view.background));
             }
         }
+        self.change_begins();
+        let mut placed = Vec::new();
         let mut changed = false;
         let mut repainted = false;
         let mut input_changed = false;
         {
             let mut views = self.views.borrow_mut();
-            for attached in views.iter_mut() {
-                let shown = placements
-                    .iter()
-                    .find(|(id, _, _)| *id == attached.id)
-                    .filter(|_| attached.view_alive);
-                let placement = shown.map(|(_, placement, _)| *placement);
-                if let Some((_, _, background)) = shown {
-                    repainted |= self.paint_host_background(attached, *background);
+            for attached in views.iter_mut().filter(|attached| attached.view_alive) {
+                let Some(at) = placements.iter().position(|(id, _, _)| *id == attached.id) else {
+                    continue;
+                };
+                let (_, placement, background) = placements[at];
+                let covers_a_page =
+                    covers_a_page_below(placement, placements[..at].iter().map(|below| below.1));
+                if attached.placement.is_none() {
+                    self.first_frame_changes(attached, Change::Shown { covers_a_page });
                 }
-                if attached.placement != placement {
-                    attached.placement = placement;
+                repainted |= self.paint_host_background(attached, background);
+                if attached.placement != Some(placement) {
+                    attached.placement = Some(placement);
+                    input_changed |= self.apply_host_input(attached);
+                    input_changed |= self.apply_click_catch(attached);
                     self.apply_placement(attached);
+                    placed.push(attached.id);
                     changed = true;
-                } else if rescaled {
-                    changed |= self.apply_container_shape(attached, false);
+                } else if rescaled && self.apply_container_shape(attached, false) {
+                    self.first_frame_changes(attached, Change::Reshaped);
+                    changed = true;
                 }
-                input_changed |= self.apply_host_input(attached);
-                input_changed |= self.apply_click_catch(attached);
+                if attached.first_frame.keeps_page_below() && !covers_a_page {
+                    self.first_frame_changes(attached, Change::Uncovered);
+                    placed.push(attached.id);
+                    repainted = true;
+                }
             }
         }
         if *self.stacked.borrow() != shown_order {
@@ -1249,6 +1408,19 @@ impl X11NativeViews {
             }
             *self.stacked.borrow_mut() = shown_order;
             changed = true;
+        }
+        for attached in self.views.borrow_mut().iter_mut() {
+            let shown = placements.iter().any(|(id, _, _)| *id == attached.id);
+            if placed.contains(&attached.id) {
+                self.first_frame_changes(attached, Change::Placed);
+            } else if attached.placement.is_some() && !shown {
+                attached.placement = None;
+                self.apply_placement(attached);
+                self.first_frame_changes(attached, Change::Gone);
+                changed = true;
+            }
+            input_changed |= self.apply_host_input(attached);
+            input_changed |= self.apply_click_catch(attached);
         }
         if changed {
             if let Some(focused) = self.focused.get() {
@@ -1271,7 +1443,7 @@ impl X11NativeViews {
     fn apply_placement(&self, attached: &mut AttachedView) {
         match attached.placement {
             Some(placement) => {
-                let [x, y, width, height] = placement.view;
+                let [x, y, width, height] = placement.view_window();
                 self.xcb
                     .configure_window(
                         attached.view,
@@ -1295,9 +1467,11 @@ impl X11NativeViews {
                     .log_err();
                 self.apply_container_shape(attached, true);
                 self.xcb.map_window(attached.container).log_err();
+                self.settle_background(attached);
             }
             None => {
                 self.xcb.unmap_window(attached.container).log_err();
+                self.settle_background(attached);
             }
         }
     }
@@ -1323,6 +1497,7 @@ impl X11NativeViews {
             return;
         };
         if focus.focus == self.window
+            || self.step(Cause::KeysWanted) == Step::Take
             || self.is_key_window(focus.focus)
             || (focus.focus != press.child && self.id_for_view(focus.focus).is_some())
         {
@@ -1335,6 +1510,7 @@ impl X11NativeViews {
             .set_input_focus(xproto::InputFocus::PARENT, target, time)
             .log_err();
         self.moved_to.set(Some(target));
+        self.asked_for.set(None);
         self.tell_window_manager_focus_moved();
     }
 
@@ -1362,6 +1538,7 @@ impl X11NativeViews {
             .map(|attached| attached.view);
         if let Some(view) = target {
             self.move_focus(view, time);
+            self.asked_for.set(Some(id));
         }
         target.is_some()
     }
@@ -1375,7 +1552,9 @@ impl X11NativeViews {
 
     pub(crate) fn window_lost_focus(&self) {
         self.moved_to.set(None);
+        self.asked_for.set(None);
         self.view_may_return.set(true);
+        self.step(Cause::FocusLost);
     }
 
     fn shows(&self, id: NativeViewId) -> bool {
@@ -1432,7 +1611,88 @@ impl X11NativeViews {
         self.leaves_keys_to_pointer.set(leaves);
     }
 
+    pub(crate) fn window_manager_runs(&self) -> bool {
+        self.xcb
+            .get_window_attributes(self.root())
+            .ok()
+            .and_then(|cookie| cookie.reply().log_err())
+            .is_none_or(|root| {
+                root.all_event_masks
+                    .contains(xproto::EventMask::SUBSTRUCTURE_REDIRECT)
+            })
+    }
+
+    fn pointer_is_over_window(&self) -> bool {
+        self.xcb
+            .query_pointer(self.root())
+            .ok()
+            .and_then(|cookie| cookie.reply().log_err())
+            .is_some_and(|pointer| {
+                crate::fast::composition::x11::pointer_window_id(pointer.child) == self.window
+            })
+    }
+
+    fn nobody_holds_keys(&self) -> bool {
+        self.xcb
+            .get_input_focus()
+            .ok()
+            .and_then(|cookie| cookie.reply().log_err())
+            .is_some_and(|focus| focus.focus == KEYS_FOLLOW_POINTER)
+    }
+
+    fn holder(&self) -> Holder {
+        let held = self.input_focus_ancestors();
+        match held.first() {
+            Some(&KEYS_FOLLOW_POINTER) => Holder::Nobody,
+            Some(_) if held.contains(&self.window) => Holder::Ardia,
+            _ => Holder::Other,
+        }
+    }
+
+    fn step(&self, cause: Cause) -> Step {
+        let holder = self.holder();
+        let (borrowed, step) = borrowed_keys::step(
+            self.borrows_keys.get(),
+            cause,
+            holder,
+            || self.pointer_is_over_window(),
+            || self.window_manager_runs(),
+        );
+        if step != Step::Leave && self.holder() != holder {
+            self.borrows_keys.set(false);
+            return Step::Leave;
+        }
+        self.borrows_keys.set(borrowed);
+        if step == Step::GiveBack {
+            self.move_focus(KEYS_FOLLOW_POINTER, x11rb::CURRENT_TIME);
+        }
+        step
+    }
+
+    pub(crate) fn pointer_crossed(&self) {
+        if !self.has_views() || !(self.borrows_keys.get() || self.nobody_holds_keys()) {
+            return;
+        }
+        let focused = self.focused.get();
+        let wants_keys = focused.map_or(!self.leaves_keys_to_pointer.get(), |id| self.shows(id));
+        if self.step(Cause::PointerCrossed { wants_keys }) == Step::Take {
+            self.take_keys(focused);
+        }
+    }
+
+    fn take_keys(&self, focused: Option<NativeViewId>) {
+        match focused {
+            Some(id) => {
+                self.focus_view(id, x11rb::CURRENT_TIME);
+            }
+            None => self.focus_key_window(x11rb::CURRENT_TIME),
+        }
+    }
+
     fn leave_keys_on_window(&self) {
+        if self.step(Cause::FieldClosed) == Step::GiveBack {
+            return;
+        }
         let focus = self.input_focus_ancestors();
         if focus.first() != Some(&self.window) && focus.contains(&self.window) {
             self.move_focus(self.window, x11rb::CURRENT_TIME);
@@ -1479,9 +1739,13 @@ impl X11NativeViews {
     }
 
     pub(crate) fn keys_are_elsewhere(&self) -> bool {
-        let held = self.input_focus_ancestors();
-        let nobody = [x11rb::NONE, u32::from(xproto::InputFocus::POINTER_ROOT)];
-        held.first().is_some_and(|focus| !nobody.contains(focus)) && !held.contains(&self.window)
+        match self.input_focus_ancestors()[..] {
+            [] | [x11rb::NONE, ..] => false,
+            [KEYS_FOLLOW_POINTER, ..] => {
+                !self.pointer_is_over_window() && !self.window_manager_runs()
+            }
+            ref held => !held.contains(&self.window),
+        }
     }
 
     fn input_focus_is_in_a_view(&self) -> bool {
@@ -1497,7 +1761,8 @@ impl X11NativeViews {
         match id {
             Some(id) => {
                 self.view_may_return.set(true);
-                if !self.keys_are_elsewhere() {
+                let takes = self.shows(id) && self.step(Cause::KeysWanted) == Step::Take;
+                if takes || !self.keys_are_elsewhere() {
                     self.focus_view(id, x11rb::CURRENT_TIME);
                 }
             }
@@ -1509,6 +1774,9 @@ impl X11NativeViews {
                     self.focus_key_window(x11rb::CURRENT_TIME);
                 } else {
                     self.move_keys_off_window(x11rb::CURRENT_TIME);
+                    if self.has_views() && self.step(Cause::KeysWanted) == Step::Take {
+                        self.take_keys(None);
+                    }
                 }
             }
         }
@@ -1540,6 +1808,10 @@ impl X11NativeViews {
     }
 
     pub(crate) fn view_focused(&self, id: NativeViewId) {
+        let answers_us = self.asked_for.get() == Some(id);
+        if answers_us {
+            self.asked_for.set(None);
+        }
         let still_focused = self
             .container_of(id)
             .is_some_and(|container| self.input_focus_ancestors().contains(&container));
@@ -1548,7 +1820,9 @@ impl X11NativeViews {
                 self.tell_window_manager_focus_moved();
             }
             self.note_view_with_keys(Some(id));
-            self.notify_focused(id);
+            if !answers_us {
+                self.notify_focused(id);
+            }
         }
     }
 
@@ -1755,25 +2029,32 @@ mod tests {
     }
 
     #[test]
-    fn window_shape_follows_the_drawable_and_resets_when_maximized() {
+    fn window_shape_follows_the_drawable_and_covers_it_when_maximized() {
         let size = |w| gpui::size(gpui::DevicePixels(w), gpui::DevicePixels(75));
         let radii = Corners {
             top_left: ScaledPixels(16.),
             bottom_right: ScaledPixels(16.),
             ..Default::default()
         };
-        let shape = WindowShape::new(size(80), radii);
-        let wider = WindowShape::new(size(120), radii);
+        let shape = WindowShape::after(None, size(80), radii);
+        let wider = WindowShape::after(shape, size(120), radii);
         assert!(shape != wider);
         for (w, frame) in [(80, shape), (120, wider)] {
             assert_exact(
-                frame.and_then(WindowShape::bands),
+                frame.map(WindowShape::bands),
                 w,
                 75,
                 circles([16., 0., 16., 0.]),
             );
         }
-        assert!(WindowShape::new(size(120), Corners::default()).is_none());
+        let square = Corners::default();
+        assert!(WindowShape::after(None, size(120), square).is_none());
+        let maximized = WindowShape::after(shape, size(120), square);
+        assert_eq!(
+            maximized.map(WindowShape::bands),
+            Some(vec![[0, 0, 120, 75]])
+        );
+        assert!(WindowShape::after(maximized, size(80), radii) == shape);
     }
 
     #[test]
@@ -1886,6 +2167,130 @@ mod tests {
         let shape = rounded_container_shape(&squashed, corners(20., 20.), 1.);
         assert!(shape.is_some());
         assert_exact(shape, 400, 150, [(10., 5.); 4]);
+    }
+
+    #[test]
+    fn only_a_shown_page_with_a_hole_loses_its_background_in_every_order_of_events() {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        struct Page {
+            alive: bool,
+            shown: bool,
+            mapped: bool,
+            shaped: bool,
+            known: PageBackground,
+            on_server: PageBackground,
+        }
+        let settle = |mut page: Page| {
+            if let Some(background) =
+                page.known
+                    .change(page.alive, page.mapped && page.shown, page.shaped)
+            {
+                assert!(page.alive, "a destroyed window gets no request: {page:?}");
+                assert_ne!(
+                    background, page.on_server,
+                    "nothing is asked twice: {page:?}"
+                );
+                page.known = background;
+                page.on_server = background;
+            }
+            page
+        };
+        let events: [(&str, fn(Page) -> Page); 8] = [
+            ("show", |page| Page {
+                shown: page.alive,
+                ..page
+            }),
+            ("hide", |page| Page {
+                shown: false,
+                ..page
+            }),
+            ("map the window", |page| Page {
+                mapped: true,
+                ..page
+            }),
+            ("unmap the window", |page| Page {
+                mapped: false,
+                ..page
+            }),
+            ("cut a hole", |page| Page {
+                shaped: true,
+                ..page
+            }),
+            ("close the hole", |page| Page {
+                shaped: false,
+                ..page
+            }),
+            ("detach", |page| Page {
+                shown: false,
+                ..page
+            }),
+            ("destroy", |page| Page {
+                alive: false,
+                shown: false,
+                ..page
+            }),
+        ];
+        let mut waiting: Vec<Page> = [false, true]
+            .map(|shaped| Page {
+                alive: true,
+                shown: false,
+                mapped: false,
+                shaped,
+                known: PageBackground::Fills,
+                on_server: PageBackground::Fills,
+            })
+            .into();
+        let mut seen = std::collections::HashSet::new();
+        while let Some(page) = waiting.pop() {
+            if !seen.insert(page) {
+                continue;
+            }
+            for (event, apply) in events {
+                let next = settle(apply(page));
+                if next.alive {
+                    assert_eq!(
+                        next.on_server == PageBackground::KeepsPicture,
+                        next.mapped && next.shown && next.shaped,
+                        "{event} from {page:?}"
+                    );
+                } else {
+                    assert_eq!(next.on_server, page.on_server, "{event} from {page:?}");
+                }
+                waiting.push(next);
+            }
+        }
+        assert_eq!(seen.len(), 16, "every reachable state was walked: {seen:?}");
+    }
+
+    #[test]
+    fn a_page_keeps_one_window_size_while_its_card_grows_and_shrinks() {
+        let rest = [936, 652];
+        let steps = [0.12f32, 0.3, 0.55, 0.8, 0.97, 1., 0.8, 0.3, 0.12];
+        for scale in steps {
+            let shown = rest.map(|side| (side as f32 * scale).round() as i32);
+            let page = scaled_placement(
+                [600 - shown[0] / 2, 400 - shown[1] / 2, shown[0], shown[1]],
+                rest.map(|side| side as f32),
+                [scale, scale],
+            );
+            assert_eq!(page.view_window(), [0, 0, rest[0], rest[1]], "at {scale}");
+            assert_eq!(
+                page.container[2..],
+                shown,
+                "the card still clips at {scale}"
+            );
+            assert_eq!(page.rounded_rect(), [0, 0, shown[0], shown[1]]);
+        }
+    }
+
+    #[test]
+    fn a_page_pinched_past_its_layout_still_fills_its_card() {
+        let page = scaled_placement([0, 0, 1030, 717], [936., 652.], [1.1, 1.1]);
+        assert_eq!(page.view_window(), [0, 0, 1030, 717]);
+        let stretched = scaled_placement([0, 0, 1030, 326], [936., 652.], [1.1, 0.5]);
+        assert_eq!(stretched.view_window(), [0, 0, 1030, 652]);
+        let clipped = placement([240, 52, 700, 500], [-20, -10, 800, 600], false);
+        assert_eq!(clipped.view_window(), [-20, -10, 800, 600]);
     }
 
     #[test]

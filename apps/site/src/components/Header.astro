@@ -15,7 +15,7 @@ import { DISCORD, LINUX_NIGHTLY, MIN_MACOS_MAJOR, REPO, WINDOWS_LABEL } from "..
 const starPath =
   "M8 .75l2.22 4.5 4.97.72-3.6 3.5.85 4.95L8 12.08l-4.44 2.34.85-4.95-3.6-3.5 4.97-.72L8 .75z";
 
-export type Page = "try" | "cli" | "arc" | "benchmarks" | "downloads" | "donate" | "notes";
+export type Page = "try" | "cli" | "benchmarks" | "downloads" | "donate" | "notes";
 interface Props {
   home?: string;
   current?: Page;
@@ -27,7 +27,6 @@ const pages: { page?: Page; href: string; section?: string; label: string; label
   { page: "cli", href: `${home}#agents`, section: "agents", label: "Agents", labelWidth: "3.26em" },
   { page: "benchmarks", href: `${home}#speed`, section: "speed", label: "Benchmarks", labelWidth: "5.75em" },
   { href: `${home}#voices`, section: "voices", label: "Reviews", labelWidth: "3.9em" },
-  { page: "arc", href: pagePath("arc"), label: "From Arc", labelWidth: "4.18em" },
 ];
 ---
 
@@ -304,15 +303,10 @@ const pages: { page?: Page; href: string; section?: string; label: string; label
     --download-ink: var(--hero-cta-ink, #301e2b);
     --download-texture: var(--hero-texture, var(--impasto-soft));
   }
-  :global(body:has(.hero[data-sky="dark"])) .bar[data-underlay="hero"]:not([data-tone="stage"], [data-tone="leaving"], [data-tone="page"]) .bar-inner {
+  .bar[data-sky="dark"][data-underlay="hero"]:not([data-tone="stage"], [data-tone="leaving"], [data-tone="page"]) .bar-inner {
     --ink: #efe8dc;
     --forest: #efe8dc;
     --stamp: #fbcf5b;
-  }
-  :global(:root:not([data-look]) body:has(.navbar-underlay.dark)) .bar:not([data-tone="stage"], [data-tone="leaving"], [data-tone="page"]) .bar-inner {
-    --ink: var(--night-ink);
-    --forest: var(--night-ink);
-    --stamp: var(--sun-pale);
   }
   .bar:is([data-tone="stage"], [data-tone="leaving"]) .bar-inner {
     --ink: var(--on-stage, var(--night-ink));
@@ -850,7 +844,7 @@ const pages: { page?: Page; href: string; section?: string; label: string; label
     const section = link && document.getElementById(link.dataset.section!);
     if (!section) return;
     e.preventDefault();
-    if (location.hash === `#${section.id}`) section.scrollIntoView();
+    if (location.hash === `#${section.id}`) location.replace(location.hash);
     else location.hash = section.id;
   });
   matchMedia("(min-width: 901px)").addEventListener("change", (e) => e.matches && setOpen(false));

@@ -5,6 +5,23 @@ This policy covers **Ardia Fork**, the build of Ardia published from
 official Ardia app from ardia.dev, use the upstream repository's own policy at
 [ardia-browser/ardia](https://github.com/ardia-browser/ardia).
 
+## Code signing policy
+
+Free code signing provided by SignPath.io, certificate by SignPath Foundation
+
+The [Windows signing workflow](.github/workflows/_os-windows.yml) builds Ardia on GitHub-hosted runners.
+It signs `Ardia.exe`, `ArdiaApp.dll` and `ardia-update-verify.exe` before packaging them. It then signs the Inno Setup
+installers `Ardia-<version>-windows-x64-setup.exe` and `Ardia-<version>-windows-arm64-setup.exe`.
+We do not re-sign Chromium runtime binaries or other third-party files.
+
+- **Authors** are the [Ardia team](.github/TEAM.td) members who can commit changes.
+- **Reviewers** on the [Ardia team](.github/TEAM.td) review changes from outside contributors, including build scripts.
+- **Approvers** are listed in [OWNER.td](.github/OWNER.td). The owner checks the source revision and build before
+  manually approving each release signing request in SignPath.
+
+Test signatures are for internal verification only. The regular Windows release workflow still signs the update
+feed separately. See our [privacy policy](https://ardia.dev/privacy) and [list of network services](spec/privacy.md).
+
 ## Reporting a vulnerability
 
 Please report privately, through GitHub's private vulnerability reporting: open the repository's **Security** tab and
@@ -24,7 +41,7 @@ If the problem is also in upstream Ardia, say so; we'll tell upstream privately,
 In scope:
 
 - the desktop app (`crates/`: the GPUI app, its views, its state and its bridge to the engine);
-- the engine patches (`engine/patches`) and Ardia's own engine code (`engine/chromium`, `engine/ardiacore`);
+- the engine patches (`engine/patches`) and Ardia's own engine code (`engine/chromium`, `engine/core`);
 - the control socket and its token, and the `ardia` command line tool that uses them;
 - sync, and importing from other browsers;
 - plugins and their approval, and the updater;

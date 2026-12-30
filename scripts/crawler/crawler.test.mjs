@@ -130,7 +130,7 @@ test("the fixture server serves the page and vendor stubs over HTTPS and logs ea
 });
 
 test("crawler-launch prints its help and refuses bad arguments without launching", () => {
-  const launcher = fileURLToPath(new URL("../agent/crawler-launch", import.meta.url));
+  const launcher = fileURLToPath(new URL("../dev/agent/crawler-launch", import.meta.url));
   const help = spawnSync(process.execPath, [launcher, "--help"], { encoding: "utf8" });
   assert.equal(help.status, 0);
   assert.match(help.stdout, /crawler-launch <app>/);
@@ -144,7 +144,7 @@ test("crawler-launch prints its help and refuses bad arguments without launching
 });
 
 test("crawler-launch refuses Shopify signatures together with a NetLog, however the NetLog is asked for", () => {
-  const launcher = fileURLToPath(new URL("../agent/crawler-launch", import.meta.url));
+  const launcher = fileURLToPath(new URL("../dev/agent/crawler-launch", import.meta.url));
   const dir = scratch();
   const signatures = join(dir, "signatures.json");
   writeFileSync(signatures, "[]", { mode: 0o600 });

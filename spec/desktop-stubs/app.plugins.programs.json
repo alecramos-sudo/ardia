@@ -1,0 +1,7 @@
+{
+  "source": "crates/app/src/plugins/programs.rs",
+  "stubs": {
+    "approved_files::is_digest": "desktop-only:the-fork-ships-only-on-macos",
+    "approved_files::skipped_file": "desktop-only:the-fork-ships-only-on-macos"
+  }
+}

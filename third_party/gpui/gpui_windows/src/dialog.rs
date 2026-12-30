@@ -1,5 +1,6 @@
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
+    path::Path,
     rc::Rc,
     sync::{
         Arc,
@@ -21,6 +22,7 @@ use windows::{
         System::{Com::*, Threading::GetCurrentThreadId},
         UI::{
             Controls::{TASKDIALOG_NOTIFICATIONS, TDN_BUTTON_CLICKED},
+            Shell::{SHELLFLAGSTATE, SHGetSettings, SSF_SHOWEXTENSIONS},
             WindowsAndMessaging::*,
         },
     },
@@ -33,6 +35,22 @@ pub(crate) struct DialogOwner {
     hwnd: HWND,
     closed: Arc<AtomicBool>,
     serialization: Mutex<()>,
+    requests: Cell<usize>,
+}
+
+struct Request(Rc<DialogOwner>);
+
+impl Request {
+    fn new(owner: Rc<DialogOwner>) -> Self {
+        owner.requests.update(|open| open + 1);
+        Self(owner)
+    }
+}
+
+impl Drop for Request {
+    fn drop(&mut self) {
+        self.0.requests.update(|open| open - 1);
+    }
 }
 
 impl DialogOwner {
@@ -41,11 +59,16 @@ impl DialogOwner {
             hwnd,
             closed: Arc::new(AtomicBool::new(false)),
             serialization: Mutex::new(()),
+            requests: Cell::new(0),
         })
     }
 
     pub(crate) fn close(&self) {
         self.closed.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn has_dialog(&self) -> bool {
+        self.requests.get() > 0
     }
 
     pub(crate) async fn when_idle(&self) {
@@ -94,8 +117,10 @@ pub(crate) fn show_dialog<T: Send + 'static>(
         return receiver;
     }
     let hwnd = owner.as_ref().map(|owner| SafeHwnd::from(owner.hwnd));
+    let request = owner.clone().map(Request::new);
     executor
         .spawn(async move {
+            let request = request;
             // Let Windows manage enabling and activating the owner. Overlapping
             // modal loops could otherwise re-enable it while another dialog is open.
             let serialization = if let Some(owner) = owner.as_ref() {
@@ -145,6 +170,7 @@ pub(crate) fn show_dialog<T: Send + 'static>(
             // Neither launch another dialog nor destroy the owner until the
             // native loop exits, even if the caller no longer wants its result.
             drop(serialization);
+            drop(request);
             sender
                 .send(result.unwrap_or_else(|error| Err(error.into())))
                 .ok();
@@ -196,10 +222,8 @@ impl Drop for CancellationTimer {
 unsafe extern "system" fn cancel_dialog(_: HWND, _: u32, _: usize, _: u32) {
     if cancellation_requested() {
         unsafe {
-            EnumThreadWindows(GetCurrentThreadId(), Some(close_dialog), LPARAM(0))
-                .ok()
-                .log_err();
-        };
+            let _ = EnumThreadWindows(GetCurrentThreadId(), Some(close_dialog), LPARAM(0));
+        }
     }
 }
 
@@ -243,24 +267,38 @@ unsafe extern "system" fn close_dialog(hwnd: HWND, _: LPARAM) -> BOOL {
     TRUE
 }
 
+pub(crate) fn default_extension(suggested_name: &str, shows_extensions: bool) -> Option<&str> {
+    let extension = Path::new(suggested_name).extension()?.to_str()?;
+    (!shows_extensions && !extension.is_empty() && !extension.contains('\0')).then_some(extension)
+}
+
+pub(crate) fn shows_extensions() -> bool {
+    let mut state = SHELLFLAGSTATE::default();
+    unsafe { SHGetSettings(&mut state, SSF_SHOWEXTENSIONS.0) };
+    state._bitfield & SSF_SHOWEXTENSIONS.0 as i32 != 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::platform::{
-        file_open_dialog, new_open_dialog, new_save_dialog, open_dialog_options,
-        save_dialog_options,
+        file_open_dialog, file_system_path, new_open_dialog, new_save_dialog, open_dialog_options,
+        save_dialog_options, show_file_dialog,
     };
     use futures::FutureExt as _;
     use gpui::{PathPromptOptions, PlatformDispatcher, Priority, RunnableVariant};
     use parking_lot::Mutex as QueueLock;
     use std::{
         collections::VecDeque,
-        path::{Path, PathBuf},
+        path::PathBuf,
         sync::mpsc,
         thread::ThreadId,
         time::{Duration, Instant},
     };
-    use windows::Win32::UI::{Input::KeyboardAndMouse::IsWindowEnabled, Shell::*};
+    use windows::{
+        Win32::UI::{Input::KeyboardAndMouse::IsWindowEnabled, Shell::*},
+        core::HSTRING,
+    };
 
     const FILE_SYSTEM_ONLY: FILEOPENDIALOGOPTIONS =
         FILEOPENDIALOGOPTIONS(FOS_FORCEFILESYSTEM.0 | FOS_PATHMUSTEXIST.0 | FOS_NOCHANGEDIR.0);
@@ -347,7 +385,7 @@ mod tests {
                 unsafe { CoCreateInstance(&FileSaveDialog, None, CLSCTX_ALL) }
                     .expect("save dialog");
             let defaults = unsafe { fresh.GetOptions() }.expect("default options");
-            let dialog = new_save_dialog(Path::new(""), Some("bookmarks.html"))
+            let dialog = new_save_dialog(Path::new(""), Some("bookmarks.html"), true)
                 .expect("configured save dialog");
             let applied = unsafe { dialog.GetOptions() }.expect("applied options");
             (defaults, applied)
@@ -493,6 +531,71 @@ mod tests {
 
         assert_eq!(shown.owner, None);
         assert!(matches!(shown.result, Ok(None)), "{:?}", shown.result);
+    }
+
+    fn saved_name(suggested: &'static str, typed: &'static str, shows_extensions: bool) -> String {
+        let directory =
+            std::env::temp_dir().join(format!("gpui-save-dialog-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).expect("a folder to save in");
+        let (thread_sender, thread_receiver) = mpsc::channel();
+        let (result_sender, result_receiver) = mpsc::channel();
+        let folder = directory.clone();
+        let worker = std::thread::spawn(move || {
+            let _apartment = Apartment::new().expect("single-threaded apartment");
+            thread_sender.send(unsafe { GetCurrentThreadId() }).ok();
+            let dialog = new_save_dialog(&folder, Some(suggested), shows_extensions)
+                .expect("configured save dialog");
+            unsafe { dialog.SetFileName(&HSTRING::from(typed)) }.expect("the typed name");
+            let saved = show_file_dialog(&dialog, None).map(|saved| {
+                saved.then(|| {
+                    let item = unsafe { dialog.GetResult() }.expect("the chosen file");
+                    file_system_path(&item).expect("a file system path")
+                })
+            });
+            result_sender.send(saved).ok();
+        });
+        let dialog_thread = thread_receiver.recv().expect("dialog thread id");
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let saved = loop {
+            if let Ok(saved) = result_receiver.recv_timeout(Duration::from_millis(250)) {
+                break saved;
+            }
+            assert!(Instant::now() < deadline, "the Save dialog never saved");
+            if let Some(dialog) = visible_dialog_on(dialog_thread) {
+                let save = WPARAM(IDOK.0 as usize);
+                unsafe { PostMessageW(Some(dialog), WM_COMMAND, save, LPARAM(0)) }.ok();
+            }
+        };
+        worker.join().expect("dialog thread");
+        std::fs::remove_dir(&directory).ok();
+        let path = saved.expect("the Save dialog").expect("a saved file");
+        let name = path.file_name().expect("a file name");
+        name.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    #[ignore = "interactive desktop; shows a real Shell dialog: cargo test -p gpui_windows --lib dialog::tests::modal_ -- --ignored"]
+    fn modal_save_dialog_keeps_a_hidden_extension_when_the_name_changes() {
+        assert_eq!(saved_name("note.txt", "note2", false), "note2.txt");
+        assert_eq!(saved_name("a.rs", "Makefile", true), "Makefile");
+    }
+
+    #[test]
+    fn a_default_extension_is_set_only_while_windows_hides_extensions() {
+        for (name, extension) in [("note.txt", "txt"), ("archive.tar.gz", "gz")] {
+            assert_eq!(default_extension(name, false), Some(extension), "{name}");
+            assert_eq!(default_extension(name, true), None, "{name}");
+        }
+        for name in [
+            "",
+            "Makefile",
+            ".gitignore",
+            "note.",
+            "dir.d\\Makefile",
+            "note.t\0t",
+        ] {
+            assert_eq!(default_extension(name, false), None, "{name:?}");
+        }
     }
 
     #[test]
@@ -658,6 +761,53 @@ mod tests {
         let raw = 0x1234_isize;
         let owner = DialogOwner::new(HWND(raw as *mut _));
         assert_eq!(owner_handed_to_dialog(Some(owner)), Some(raw));
+    }
+
+    #[test]
+    fn an_owner_has_a_dialog_from_the_request_until_its_answer_or_withdrawal() {
+        let queue = MainQueue::new();
+        let executor = ForegroundExecutor::new(queue.clone());
+        let owner = DialogOwner::new(HWND::default());
+        let ask = || {
+            let (answer, answered) = mpsc::channel::<()>();
+            let (opened, opens) = mpsc::channel::<()>();
+            let dialog = show_dialog(Some(owner.clone()), &executor, move |_| {
+                opened.send(()).ok();
+                answered.recv().ok();
+                Ok(())
+            });
+            (answer, opens, dialog)
+        };
+        let until = |settled: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !settled() {
+                assert!(Instant::now() < deadline, "the dialog never settled");
+                queue.run_pending();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        assert!(!owner.has_dialog());
+        let (first_answer, first_opens, _first) = ask();
+        assert!(owner.has_dialog(), "a request counts before it is shown");
+        let (second_answer, second_opens, second) = ask();
+        let (_third_answer, _third_opens, third) = ask();
+        until(&|| first_opens.try_recv().is_ok());
+        first_answer.send(()).expect("the first dialog is open");
+        until(&|| second_opens.try_recv().is_ok());
+        assert_eq!(owner.requests.get(), 2, "the waiting one counts too");
+        drop(third);
+        until(&|| owner.requests.get() == 1);
+        drop(second);
+        for _ in 0..20 {
+            queue.run_pending();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            owner.has_dialog(),
+            "a withdrawn dialog counts until it ends"
+        );
+        drop(second_answer);
+        until(&|| !owner.has_dialog());
     }
 
     #[test]

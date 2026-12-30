@@ -2,7 +2,7 @@
 
 The owner picked the hybrid from a prototype of three motions (2026-11-16): a Peek opens with a Genie warp out of the link it
 came from, and everything after that (pinch, settle, close, Open as Tab) is Seamless, one uniform scale of the page.
-A resting Peek lays its page out at the card's own size and draws it 1:1, like Arc and Dia (#3150); Open as Tab lays it
+A resting Peek lays its page out at the card's own size and draws it 1:1 (#3150). Open as Tab lays it
 out once at the tab's size as it starts.
 
 ## GPUI (current desktop app)
@@ -10,7 +10,7 @@ out once at the tab's size as it starts.
 The GPUI port (d9a4275c29) carried over only the Windows and Linux zoom, so from 0.2.51 every Mac Peek grew and
 shrank as a plain zoom from the click (#12591). The Genie is back on the Mac with the same motion as before:
 
-- **Shared motion.** `crates/ardia-ui/src/content/peek_genie.rs` holds the Genie's math (36 rows, 4 columns, the rows'
+- **Shared motion.** `crates/ui/src/content/peek_genie.rs` holds the Genie's math (36 rows, 4 columns, the rows'
   staggered critically damped springs, the 12 % neck, rows held in order) and `peek_motion.rs` plays it: the entrance
   and every close (×, Esc, ⌘W, a click on the dim, a pinch-in) warp, a close during the entrance starts from the mesh
   on screen, and a pinch or Open as Tab during the entrance lands it at rest first. Each frame carries the card's mesh
@@ -38,7 +38,8 @@ shrank as a plain zoom from the click (#12591). The Genie is back on the Mac wit
   margin around the card follows its nearest edge outward along the card's resting axes and shrinks with that edge
   but never grows past its resting size (`GenieMesh::sample`), so a fold can't turn it inside out or smear the shadow
   across the window. The live chrome stays hidden while the mesh is on and takes over, whole, on the frame the mesh
-  settles; a close hands the chrome to the sheet on its first frame and folds at once. The entrance waits for the
+  settles, and the page's rounded corners wait for that same frame, since the stage they would clip still holds the dim
+  and the sheet; a close hands the chrome to the sheet on its first frame and folds at once. The entrance waits for the
   first snapshot that matches what the live chrome would show, redrawing at once while it waits, so a page that
   finishes loading just before the open still opens on its loaded bar. A warp keeps the sheet it started with: the image is never redrawn while the mesh is on,
   and at rest it is redrawn once the tab's title, address, icon, security, the theme or the card's place and size (the
@@ -96,8 +97,8 @@ shrank as a plain zoom from the click (#12591). The Genie is back on the Mac wit
 - **Pinch stays inside the window.** The spread follows the fingers up to 80 % of the way, then eases into exactly the
   tab's size with no overshoot; the card is clipped to the content area with its corner radius.
 - **Genie, both ways.** Each mesh row moves straight between its place on the card and its place in the link's
-  rectangle (28 × 18 pt around the click, widened to 12 % of the card) on its own critically damped spring, inspired
-  by [DiaTweaks](https://github.com/JaceThings/DiaTweaks)' Peek. The rows' responses are staggered by the link's height on the card: 0.2 s at the middle row (0.17 s closing), from
+  rectangle (28 × 18 pt around the click, widened to 12 % of the card) on its own critically damped spring.
+  The rows' responses are staggered by the link's height on the card: 0.2 s at the middle row (0.17 s closing), from
   0.5× to 1.5× toward the edges, the rows nearest the link slowest on the way out and fastest on the way back in, and the
   stagger fades to nothing as the link nears the card's middle (75 % strength below it). An edge link bends the card
   like the Dock's Genie, a centred one zooms straight out, and no row ever passes another (each row's height is held at or below the next row's, since staggered springs alone can cross by a few points for links inside the card), so nothing folds. The card is
@@ -141,8 +142,9 @@ shrank as a plain zoom from the click (#12591). The Genie is back on the Mac wit
 
 ## Failure scenarios
 
-Written before the implementation. Each names how it breaks and the check in `apps/browser/scripts/peek-hybrid-test.mjs`
-that catches it. Every check writes its geometry, identity and frame trace to the run's `peek-hybrid.json`.
+Written before the first implementation. Each names how it breaks and what a check has to see. The check names are from
+the old app's hybrid Peek test, which is gone with it: nothing runs them by these names now. The current app's Peek
+tests are in `crates/ui/src/content/peek_motion.rs` and `crates/ui/src/tests/peek_*.rs`.
 
 | # | Failure | How it shows | Check |
 | --- | --- | --- | --- |

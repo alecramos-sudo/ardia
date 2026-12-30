@@ -1,0 +1,6 @@
+{
+  "source": "crates/app/src/scratch_dir.rs",
+  "stubs": {
+    "same_file": "desktop-only:the-fork-ships-only-on-macos"
+  }
+}

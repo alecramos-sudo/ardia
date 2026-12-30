@@ -22,7 +22,7 @@ use std::{
     time::Instant,
 };
 
-pub(super) use gpui_apple::drawable::Drawable;
+pub(super) use gpui_apple::{drawable::Drawable, metal_renderer::FrameTarget};
 
 /// What a frame drawn outside a display link's update draws into.
 pub(super) enum FrameDrawable {
@@ -237,6 +237,11 @@ impl Acquisition {
         self.prefetched.take();
     }
 
+    pub(super) fn forget_layer(&mut self) {
+        self.cancel_prefetch();
+        self.mailbox = Mailbox::default();
+    }
+
     pub(super) fn prefetch(&self, layer: &CAMetalLayer) {
         if let Some(ticket) = self.request(layer) {
             self.prefetched.set(Some(ticket));
@@ -356,7 +361,7 @@ pub(super) fn prefetch(state: &MacWindowState, groups: &[gpui::CompositedGroup])
 pub(super) fn immediate(
     window_state: &Mutex<MacWindowState>,
     prepare: impl FnOnce(&mut MacWindowState) -> bool,
-) -> Option<Drawable> {
+) -> Option<FrameTarget> {
     let (drawable, live) = with_unlocked(
         window_state,
         |state| {
@@ -370,18 +375,24 @@ pub(super) fn immediate(
             }
             let acquisition = &state.drawable_acquisition;
             let live = state.native_window().inLiveResize();
-            let now = Instant::now();
-            let deadline = now
-                + acquisition
-                    .budget
-                    .wait(live, true, state.zoom_drawable_size.is_some());
-            let request = acquisition.frame_request(layer);
-            state
-                .composited_groups
-                .set_deadline(now + frame_drawable_wait(live, true), false);
-            Some((request, deadline, live))
+            let deadline = Instant::now() + acquisition.budget.gesture_wait(live);
+            let chrome = (!live
+                && state.pending_drawable_size.is_none()
+                && !state.drawable_parking.is_parked())
+            .then(|| state.renderer.chrome_frame_target())
+            .flatten();
+            let request = if chrome.is_some() {
+                acquisition.cancel_prefetch();
+                None
+            } else {
+                acquisition.frame_request(layer)
+            };
+            Some((chrome, request, deadline, live))
         },
-        |(request, deadline, live)| Some((request.and_then(|r| r.drawable(deadline)), live)),
+        |(chrome, request, deadline, live)| {
+            let target = chrome.or_else(|| request?.drawable(deadline).map(FrameTarget::Drawable));
+            Some((target, live))
+        },
     )?;
     if !live && drawable.is_none() {
         notify_deferred_frame(window_state);
@@ -475,9 +486,12 @@ pub(super) fn next_drawable(window_state: &Mutex<MacWindowState>) -> FrameDrawab
         );
         let continuing_gesture = state.in_frame_callback
             && matches!(&state.frame_source, super::FrameSource::Metal(frames) if !frames.is_attached());
-        state
-            .composited_groups
-            .set_deadline(now + wait, continuing_gesture);
+        let group_wait = if continuing_gesture {
+            state.drawable_acquisition.budget.gesture_wait(live)
+        } else {
+            wait
+        };
+        state.composited_groups.set_deadline(now + group_wait);
         let layer = match layer_to_fetch(&state) {
             Fetch::Layer(layer) => layer,
             Fetch::Skip { drawable, cancel } => {

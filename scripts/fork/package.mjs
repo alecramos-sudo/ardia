@@ -18,7 +18,7 @@ signed Sparkle appcast for it. The checkout must be clean, so the build names on
   --base <ref>              the upstream the fork's commits are counted from (default ${DEFAULT_BASE}); the build number is
                             ARDIA_BUILD.<commits ahead of it>
   --framework <path>        the Chromium Framework.framework to bundle (default: the prebuilt engine for this checkout's
-                            engine key, from scripts/build-gpui-macos.sh --release --print-framework)
+                            engine key, from scripts/build/macos.sh --release --print-framework)
   --target-dir <dir>        the cargo target dir for the release build (default: $CARGO_TARGET_DIR, else target/release-gpui)
   --feed <https URL>        the folder the updates are served from, ending in /; turns updates on with a signed feed
   --ed-key-file <file>      the Sparkle EdDSA private key file (base64 seed, outside the repository, mode 600); needed with --feed
@@ -139,8 +139,8 @@ if (!dry) {
 }
 
 let framework = opts.framework ? resolve(opts.framework) : null;
-if (!framework) framework = must(join(repo, "scripts/build-gpui-macos.sh"), ["--release", "--print-framework"]).trim() || "<prebuilt engine>";
-must(join(repo, "scripts/release/gpui-archive.sh"), [dist, framework, target, version, build, FORK_CHANNEL, minMacos], {
+if (!framework) framework = must(join(repo, "scripts/build/macos.sh"), ["--release", "--print-framework"]).trim() || "<prebuilt engine>";
+must(join(repo, "scripts/release/archive.sh"), [dist, framework, target, version, build, FORK_CHANNEL, minMacos], {
   env: { ...process.env, GPUI_TREE: repo },
 });
 

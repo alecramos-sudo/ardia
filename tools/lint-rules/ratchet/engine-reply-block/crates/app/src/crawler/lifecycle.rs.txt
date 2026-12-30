@@ -1,0 +1,1 @@
+1 the fork's crawler mode loads its extension from the control socket's worker; move it to an awaited reply in a fork follow-up
