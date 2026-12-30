@@ -409,7 +409,7 @@ const WRITERS: &[(&str, &str)] = &[
         "names cliControl only to refuse it from config.json",
     ),
     (
-        "ardia-app/src/guarded_settings.rs",
+        "app/src/guarded_settings.rs",
         "holds it off at launch until the record of choices made in Ardia, or the launch question, allows it",
     ),
 ];
@@ -441,8 +441,10 @@ fn cli_control_is_written_only_through_a_setter_that_says_whose_choice_it_is() {
         .parent()
         .expect("crates");
     let mut files = Vec::new();
-    for krate in ["ardia-app", "ardia-ui", "ardia-state"] {
+    for krate in ["app", "ui", "state"] {
+        let before = files.len();
         sources(&crates.join(krate).join("src"), &mut files);
+        assert!(files.len() > before, "no sources to read in {krate}");
     }
     let mut strays: Vec<String> = files
         .iter()
