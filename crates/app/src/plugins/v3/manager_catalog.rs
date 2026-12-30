@@ -5,7 +5,7 @@ use std::sync::Arc;
 use sha2::{Digest, Sha256};
 use shell::HostModule;
 use ui::host::{LinkedProgram, OfficialPlugin, OfficialPluginState, PluginDetail};
-use ui::plugins::disclosure::{AccessToggle, reviewed};
+use ui::plugins::disclosure::reviewed;
 use ui::plugins::model::{PluginPrograms, PluginRemoval, ProgramsStatus, RemovalIdentity};
 
 use super::super::host::{self, PluginCtx};
@@ -731,7 +731,12 @@ impl Manager {
             .map(|grants| reviewed(&hash, grants.files.as_deref()));
         saved.is_some_and(|reviewed| {
             self.files_still_approved(id)
-                && self.set_toggle(id, AccessToggle::Enabled, true, &reviewed)
+                && self.set_toggle(
+                    id,
+                    ui::plugins::disclosure::AccessToggle::Enabled,
+                    true,
+                    &reviewed,
+                )
         })
     }
 
